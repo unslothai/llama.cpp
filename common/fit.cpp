@@ -67,8 +67,7 @@ private:
 #include <cstdio>
 #endif
 
-// free host memory as seen by the OS in bytes, -1 if unknown.
-// phys is ullAvailPhys / MemAvailable, commit is ullAvailPageFile (-1 where commit is not a limit).
+// free host RAM and commit in bytes, -1 if unknown (commit is -1 where it is not a limit).
 static void common_fit_get_host_free(int64_t & phys, int64_t & commit) {
     phys   = -1;
     commit = -1;
@@ -96,11 +95,8 @@ static void common_fit_get_host_free(int64_t & phys, int64_t & commit) {
 #endif
 }
 
-// cap the free memory of integrated GPUs at the host memory left after the host buffers in dmds.back().
-// WDDM reports dedicated + shared system memory, which can exceed what is left.
-// Windows uses commit (ullAvailPageFile) minus a margin: every GPU allocation is charged to it, even in a carve-out.
-// Linux uses MemAvailable; several integrated devices split the budget by their free memory.
-// margins == nullptr applies no margin, discrete GPUs are not changed, and re-applying only lowers the cap.
+// cap iGPU free memory at the host memory left after dmds.back(): WDDM reports dedicated + shared, which can exceed it.
+// Windows uses commit: every GPU allocation is charged to it, even in a carve-out. Re-applying only lowers the cap.
 static void common_fit_cap_integrated_free(
         std::vector<llama_device_memory_data> & dmds, const std::vector<ggml_backend_dev_t> & devs, const size_t * margins = nullptr) {
     int64_t sum_free_igpu = 0;
@@ -387,7 +383,6 @@ static void common_params_fit_impl(
     // its memory is measured again whenever the context it follows changes
     auto add_extra_memory = [&](dmds_t & dmds) {
         if (extra == nullptr) {
-            // apply the margin of the commit limit (Windows) to integrated GPUs
             common_fit_cap_integrated_free(dmds, devs, margins_s);
             return;
         }
