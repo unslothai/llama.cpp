@@ -35,9 +35,11 @@ static int64_t inkling2_env_i64(const char * name, int64_t def) {
     return env == nullptr ? def : std::max<int64_t>(0, atoll(env));
 }
 
-static int64_t inkling2_dense_n_max() {
-    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_DENSE_NMAX", n_tokens_dense_max);
-    return v;
+// the default holds on CUDA only: on Metal (M5 Max) the dense path is 2-3% slower at 3-16 tokens and 10-12% at 32K
+// cells, and other backends were not measured, so they keep the banded path unless LLAMA_INKLING_DENSE_NMAX is set
+static int64_t inkling2_dense_n_max(bool cuda) {
+    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_DENSE_NMAX", -1);
+    return getenv("LLAMA_INKLING_DENSE_NMAX") ? v : (cuda ? n_tokens_dense_max : 1);
 }
 
 static int64_t inkling2_dense_kv_max() {
@@ -408,7 +410,14 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     // a few-token ubatch (speculative verify, prompt tails) over a short enough cache stays dense too: the FA tile
     // kernel with the indexed bias beats the banded op plus its merge there. n_kv is part of can_reuse(), so a reused
     // graph made the same choice
-    const bool small_dense = n_tokens > 1 && n_tokens <= inkling2_dense_n_max() && !kv_converted &&
+    // layers left on the CPU keep the CUDA choice of a partly offloaded model; any other GPU backend turns it off
+    bool dense_cuda = true;
+    for (uint32_t il = 0; il < hparams.n_layer() && dense_cuda; ++il) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "CPU";
+        dense_cuda = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
+    }
+    const bool small_dense = n_tokens > 1 && n_tokens <= inkling2_dense_n_max(dense_cuda) && !kv_converted &&
         (int64_t) base->get_n_kv() <= inkling2_dense_kv_max();
     inp->banded     = cparams.flash_attn && ((n_tokens > 1 && !small_dense) || decode_banded);
     inp->banded_pad = n_tokens <= n_tokens_banded_min;
