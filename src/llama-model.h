@@ -1133,7 +1133,8 @@ struct llama_model_base : public llama_model {
     void load_tensors_hadamard();
 
     // helper: give the weights of a type that needs a weight scale, whose file has none, a scale of 1.0
-    void load_tensors_default_scales(const std::vector<std::pair<ggml_tensor *, ggml_backend_buffer_type_t>> & weights, bool no_alloc);
+    void load_tensors_default_scales(
+            const std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> & weights, bool no_alloc);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

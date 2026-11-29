@@ -1994,23 +1994,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
-    // weights whose file has no weight scale, with the buffer type the scale goes in: the weight's, as for a scale
-    // from the file (CPU extra buffer types only hold their weights, lazy weights are read from host memory)
-    std::vector<std::pair<ggml_tensor *, ggml_backend_buffer_type_t>> default_scale_weights;
-    if (!ml.default_scale_weights.empty()) {
-        for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
-            ggml_backend_buffer_type_t buft = ctx_key.buft;
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-            if (ctx_key.lazy) {
-                buft = ggml_backend_cpu_buffer_type();
-            } else if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
-                buft = ggml_backend_dev_buffer_type(dev);
+    // weights whose file has no weight scale, by name (a tied embedding can be two tensors of one name, they share
+    // the scale), with the buffer type of the matmul weight
+    std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> default_scale_weights;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+            if (!ml.default_scale_weights.count(ggml_get_name(cur))) {
+                continue;
             }
-            for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
-                if (ml.default_scale_weights.count(ggml_get_name(cur))) {
-                    default_scale_weights.emplace_back(cur, buft);
-                }
+            auto & [buft, ws] = default_scale_weights[ggml_get_name(cur)];
+            if (buft == nullptr) {
+                const auto it = ml.matmul_weight_bufts.find(ggml_get_name(cur));
+                buft = it != ml.matmul_weight_bufts.end() ? it->second : ctx_key.buft;
             }
+            ws.push_back(cur);
         }
     }
 
@@ -2356,18 +2353,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
 // a file converted before the weight scale was required has no ".scale" for these weights: each gets a scalar F32 scale
 // of 1.0 in w_scales, so the matmul computes what it computed for such files before, and a re-saved model carries it
-void llama_model_base::load_tensors_default_scales(const std::vector<std::pair<ggml_tensor *, ggml_backend_buffer_type_t>> & weights, bool no_alloc) {
-    std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
-    for (const auto & [w, buft] : weights) {
-        if (w_scales.scale.count(w) == 0) {
-            by_buft[buft].push_back(w);
+void llama_model_base::load_tensors_default_scales(
+        const std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> & weights, bool no_alloc) {
+    // the scale goes where the weight is, as a scale from the file does (CPU extra buffer types only hold their weights)
+    std::map<ggml_backend_buffer_type_t, std::vector<std::pair<std::string, const std::vector<ggml_tensor *> *>>> by_buft;
+    for (const auto & [name, entry] : weights) {
+        ggml_backend_buffer_type_t buft = entry.first;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+            buft = ggml_backend_dev_buffer_type(dev);
         }
+        by_buft[buft].emplace_back(name, &entry.second);
     }
 
     const float one = 1.0f;
-    for (const auto & [buft, ws] : by_buft) {
+    for (const auto & [buft, named] : by_buft) {
         ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead()*ws.size(),
+            /*.mem_size   =*/ ggml_tensor_overhead()*named.size(),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -2377,14 +2379,14 @@ void llama_model_base::load_tensors_default_scales(const std::vector<std::pair<g
         }
 
         std::vector<ggml_tensor *> scales;
-        scales.reserve(ws.size());
-        for (ggml_tensor * w : ws) {
-            std::string name = w->name;
-            if (name.size() > 7 && name.compare(name.size() - 7, 7, ".weight") == 0) {
-                name.resize(name.size() - 7);
+        scales.reserve(named.size());
+        for (const auto & [name, ws] : named) {
+            std::string scale_name = name;
+            if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
+                scale_name.resize(scale_name.size() - 7);
             }
             ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
-            ggml_set_name(s, (name + ".scale").c_str());
+            ggml_set_name(s, (scale_name + ".scale").c_str());
             scales.push_back(s);
         }
 
@@ -2402,11 +2404,13 @@ void llama_model_base::load_tensors_default_scales(const std::vector<std::pair<g
         }
         ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
-        for (size_t i = 0; i < ws.size(); ++i) {
+        for (size_t i = 0; i < named.size(); ++i) {
             if (!no_alloc) {
                 ggml_backend_tensor_set(scales[i], &one, 0, sizeof(one));
             }
-            w_scales.scale[ws[i]] = scales[i];
+            for (ggml_tensor * w : *named[i].second) {
+                w_scales.scale.emplace(w, scales[i]);
+            }
         }
 
         std::vector<ggml_backend_buffer_ptr> buffers;
