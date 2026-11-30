@@ -467,6 +467,7 @@ jobs:
         REM ROCm's clang rejects ggml's _mm_prefetch calls against MSVC's declaration
         REM (arch/x86/quants.c); upstream avoids it by building only ggml-hip here.
         cmake .. -G Ninja ^
+          -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF ^
           -DCMAKE_C_COMPILER="C:\opt\rocm\lib\llvm\bin\clang.exe" ^
           -DCMAKE_CXX_COMPILER="C:\opt\rocm\lib\llvm\bin\clang++.exe" ^
           -DCMAKE_C_FLAGS="-Wno-error=incompatible-pointer-types" ^
@@ -1072,6 +1073,7 @@ jobs:
         # Setting CMAKE_SYSTEM_NAME without a processor forces generic CPU code.
         # Keep native detection and select CPU variants at runtime.
         cmake .. -G Ninja \
+          -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
           -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
           -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
           -DCMAKE_CXX_FLAGS="-I/opt/rocm/include" \

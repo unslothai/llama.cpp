@@ -32,6 +32,7 @@ on:
       - scripts/unsloth/check_workflow_triggers.py
       - scripts/unsloth/check_workflow_outputs.py
       - scripts/unsloth/check_workflow_network_retries.py
+      - scripts/unsloth/check_workflow_no_ui.py
       # The retry helper, and every script the network lint scans (check_workflow_network_retries.py).
       - scripts/unsloth/net_retry.sh
       - scripts/unsloth/*.sh
@@ -60,6 +61,7 @@ on:
       - scripts/unsloth/check_workflow_triggers.py
       - scripts/unsloth/check_workflow_outputs.py
       - scripts/unsloth/check_workflow_network_retries.py
+      - scripts/unsloth/check_workflow_no_ui.py
       # The retry helper, and every script the network lint scans (check_workflow_network_retries.py).
       - scripts/unsloth/net_retry.sh
       - scripts/unsloth/*.sh
@@ -180,6 +182,7 @@ jobs:
                    scripts/unsloth/test_feature_matrix.py \
                    scripts/unsloth/test_check_workflow_triggers.py \
                    scripts/unsloth/test_check_workflow_network_retries.py \
+                   scripts/unsloth/test_check_workflow_no_ui.py \
                    scripts/unsloth/test_finalize_artifacts.py \
                    scripts/unsloth/test_relocate_kpack.py \
                    scripts/unsloth/test_slim_source_archive.py \
@@ -243,4 +246,9 @@ jobs:
       # (run 45410618008: a Chocolatey 504 on `choco install llvm`). See check_workflow_network_retries.py.
       - name: Every network step retries (workflows, their actions and scripts)
         run: python3 scripts/unsloth/check_workflow_network_retries.py --root .
+
+      # Studio has its own UI, so llama-server ships without the embedded one; that also drops a configure-time
+      # download from the release (b12372's UI asset was missing upstream). See check_workflow_no_ui.py.
+      - name: Every prebuilt configure turns the llama-server web UI off
+        run: python3 scripts/unsloth/check_workflow_no_ui.py --root .
 

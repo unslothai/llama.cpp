@@ -165,6 +165,7 @@ runs:
         # CMAKE_CXX_FLAGS cannot reach, so any libstdc++ false positive fails a release
         # (cuda13-newer/portable died on GCC 11 -Wstringop-overflow in ggml_cuda_try_fuse).
         cmake -S . -B build -G Ninja \
+          -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
           -DCMAKE_BUILD_TYPE=Release \
           -DGGML_NATIVE=OFF \
           -DGGML_BACKEND_DL=ON \
