@@ -5,25 +5,25 @@
 
 #define CONV_CHAIN_BLOCK_SIZE 128
 
-// the longest per-sequence ubatch fused: decode, batched decode and speculative verify
+// max tokens per sequence in a fused chain
 #define CONV_CHAIN_MAX_TOKENS 32
 
 struct conv_chain_params {
-    const float * cur;     // [C, T*ns] contiguous
-    const float * past;    // [n_conv - 1, C, ns], strides in floats
+    const float * cur;
+    const float * past;
     int64_t       past_nb1;
     int64_t       past_nb2;
-    const float * w;       // [n_conv, C], row stride in floats
+    const float * w;
     int64_t       w_nb1;
-    const float * dyn;     // [n_conv, n_head, T*ns] contiguous, or null
+    const float * dyn;
     int           ch_per_head;
     int           n_head;
-    float       * dst;     // [C, T*ns] contiguous, may be cur
+    float       * dst;
     float         scale;
     float         bias;
-    float         conv_bias; // 0: the bias add of ssm_conv_f32
-    char        * st;      // state window of slot 0, column 0, channel 0, sequence 0
-    int64_t       st_slot; // bytes
+    float         conv_bias;
+    char        * st;
+    int64_t       st_slot;
     int64_t       st_ch;
     int64_t       st_seq;
     int           n_win;   // windows stored: start columns T - n_win + 1 .. T go to slots n_win - 1 .. 0
@@ -48,8 +48,7 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
         w[j] = p.w[c*p.w_nb1 + j];
     }
 
-    // xr[j] = column t + j of x; every input is read before the output of its token is written, so dst may be cur, and all
-    // of past is read here before the first store, so the stored cell may be past
+    // dst may be cur: each input is read before the output that overwrites it
     float xr[n_conv];
 #pragma unroll
     for (int j = 0; j < n_conv - 1; ++j) {
@@ -73,12 +72,11 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
     for (int t = 0; t < p.T; ++t) {
         xr[n_conv - 1] = cur[int64_t(t)*p.C];
 
-        // the window starting at column t
         if (t >= p.T - p.n_win + 1) {
             store(p.T - t);
         }
 
-        // SSM_CONV as ssm_conv_f32: contracted products in tap order, then the (zero) bias
+        // as ssm_conv_f32: fma per tap in tap order, then the zero bias add
         float sumf = 0.0f;
 #pragma unroll
         for (int j = 0; j < n_conv; ++j) {
@@ -87,7 +85,6 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
         sumf = __fadd_rn(sumf, p.conv_bias);
 
         if (has_dyn) {
-            // MUL, ADD per lag: window lag starts n_conv - 1 - lag columns into x
             const float * tap = p.dyn + ((tok0 + t)*p.n_head + h)*n_conv;
 #pragma unroll
             for (int lag = 0; lag < n_conv; ++lag) {
@@ -95,7 +92,6 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
             }
         }
 
-        // ADD cur + out, then SCALE as scale_f32 (contracted)
         dst[int64_t(t)*p.C] = __fmaf_rn(p.scale, __fadd_rn(xr[n_conv - 1], sumf), p.bias);
 
 #pragma unroll
@@ -103,7 +99,6 @@ static __global__ void conv_chain_f32(const conv_chain_params p) {
             xr[j] = xr[j + 1];
         }
     }
-    // the last window, the next tokens' history
     store(0);
 }
 
@@ -122,7 +117,6 @@ static bool conv_chain_is_view(const ggml_tensor * t) {
     return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE;
 }
 
-// the tensor a chain of RESHAPE nodes is computed from
 static const ggml_tensor * conv_chain_unreshape(const ggml_tensor * t) {
     while (t && t->op == GGML_OP_RESHAPE) {
         t = t->src[0];
@@ -156,9 +150,8 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return 0;
     }
 
-    // the compute nodes after x in order, views skipped: store, SSM_CONV, [CONT, (MUL, ADD) x n_conv], ADD, SCALE
     const int n_scan_max = 64;
-    const ggml_tensor * store = nullptr; // CPY or SET_ROWS
+    const ggml_tensor * store = nullptr;
     const ggml_tensor * arange = nullptr, * slot_scale = nullptr, * slot_cast = nullptr;
     const ggml_tensor * ssm = nullptr, * xt = nullptr;
     const ggml_tensor * muls[16] = {}, * adds[16] = {};
@@ -173,7 +166,7 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         if (!store) {
             if (n->op == GGML_OP_ARANGE && !arange) { arange = n; continue; }
             if (n->op == GGML_OP_SCALE && arange && !slot_scale) { slot_scale = n; continue; }
-            if (n->op == GGML_OP_CPY && slot_scale && !slot_cast) { slot_cast = n; continue; } // ggml_cast
+            if (n->op == GGML_OP_CPY && slot_scale && !slot_cast) { slot_cast = n; continue; }
             if ((n->op == GGML_OP_CPY && !arange) || (n->op == GGML_OP_SET_ROWS && slot_cast)) { store = n; continue; }
             return conv_chain_decline(__LINE__);
         }
@@ -195,7 +188,6 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     }
     const int i_last = j - 1;
 
-    // SSM_CONV(x, w)
     const ggml_tensor * w = ssm->src[1];
     const int64_t nc = w->ne[0];
     const int64_t C  = x->ne[1];
@@ -206,7 +198,6 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return conv_chain_decline(__LINE__);
     }
 
-    // x = concat(past, transpose(cur)): cur is [C, T*ns] contiguous
     const ggml_tensor * past = x->src[0];
     const ggml_tensor * xT   = x->src[1];
     const ggml_tensor * add_res = adds[n_add - 1];
@@ -278,11 +269,9 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         }
     }
 
-    // the state store
     conv_chain_params p = {};
     const ggml_tensor * st_dst = nullptr;
     if (store->op == GGML_OP_CPY) {
-        // the last n_conv - 1 columns of x into [(n_conv - 1)*C, ns] rows
         const ggml_tensor * last = store->src[0];
         const ggml_tensor * cell = store->src[1];
         if (last->view_src != x || last->view_offs != (size_t) T*sizeof(float) || last->ne[0] != nc - 1 || last->ne[1] != C ||
@@ -298,7 +287,6 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         p.st_seq  = cell->nb[1];
         p.n_win   = 1;
     } else {
-        // SET_ROWS(slots, windows, slot_order): window k starts at column T - (n_win - 1) + k and goes to slot n_win - 1 - k
         const ggml_tensor * wins  = store->src[0];
         const ggml_tensor * order = store->src[1];
         const ggml_tensor * slots = store->src[2];
@@ -332,7 +320,7 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         p.n_win   = (int) n_win;
     }
 
-    // every intermediate is read only inside the chain; the store and the final SCALE are the outputs
+    // intermediates must have no readers outside the chain
     for (int k = i; k <= i_last; ++k) {
         const ggml_tensor * n = cgraph->nodes[k];
         if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -357,11 +345,9 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
     if (conv_chain_overlap(scl, w) || conv_chain_overlap(st_dst, w)) {
         return conv_chain_decline(__LINE__);
     }
-    // with the recurrent states read in place, past is the cell the state is stored into: a thread reads all of the past
-    // of its channel before it stores the state there, so past may be the stored cell itself with the same strides
+    // past may be the state cell itself (same strides): each thread reads past before storing
     const bool past_in_place = store->op == GGML_OP_CPY && past->data == st_dst->data &&
         past->nb[1] == (size_t) p.st_ch && past->nb[2] == (size_t) p.st_seq;
-    // dst may be cur (in place), nothing else may alias an output
     if ((scl->data != cur->data && conv_chain_overlap(scl, cur)) || conv_chain_overlap(scl, past) || conv_chain_overlap(scl, dyn) ||
         conv_chain_overlap(scl, st_dst) || conv_chain_overlap(st_dst, cur) || (!past_in_place && conv_chain_overlap(st_dst, past)) ||
         conv_chain_overlap(st_dst, dyn)) {
@@ -390,7 +376,6 @@ int ggml_cuda_try_fuse_conv_chain(ggml_backend_cuda_context & ctx, ggml_cgraph *
         return conv_chain_decline(__LINE__);
     }
 
-    // GGML_CUDA_CONV_CHAIN_DEBUG=N logs the first N fused chains
     static const int n_debug = getenv("GGML_CUDA_CONV_CHAIN_DEBUG") ? atoi(getenv("GGML_CUDA_CONV_CHAIN_DEBUG")) : 0;
     if (n_debug > 0) {
         static int n_logged = 0;

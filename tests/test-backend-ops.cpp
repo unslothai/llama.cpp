@@ -5253,16 +5253,13 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
-// short convolution chain of Inkling 2 (convolve): CONCAT(past, transpose(cur)), the state store (CPY, or the rollback
-// SET_ROWS after ARANGE, SCALE, CAST), SSM_CONV, optional dynamic taps (CONT, MUL, ADD per lag), ADD(cur, out), SCALE.
-// in_place: past is the state cell the CPY stores into, as when the recurrent states are read in place
 struct test_conv_chain_fuse : public test_case {
     const int64_t C;
-    const int64_t T;      // tokens per sequence
-    const int64_t ns;     // sequences
-    const int64_t nc;     // conv width
-    const int64_t n_head; // 0: no dynamic taps
-    const int64_t K;      // 0: CPY store, else SET_ROWS into K rollback slots
+    const int64_t T;
+    const int64_t ns;
+    const int64_t nc;
+    const int64_t n_head;
+    const int64_t K;      // rollback slots, 0: CPY store
     const bool    in_place;
 
     ggml_tensor * store = nullptr;
@@ -5288,7 +5285,7 @@ struct test_conv_chain_fuse : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        // the windows of the rollback store overlap: only the tensors that own their data
+        // init owners only: views alias them and the rollback windows overlap
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (!t->view_src) {
                 init_tensor_uniform(t);
@@ -5298,7 +5295,7 @@ struct test_conv_chain_fuse : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_cols = nc - 1;
-        const int64_t n_ch   = C + 64; // channels of the whole state row, this conv at channel offset 32
+        const int64_t n_ch   = C + 64;
 
         ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_cols, n_ch, ns);
         ggml_set_name(hist, "hist");
@@ -5315,14 +5312,13 @@ struct test_conv_chain_fuse : public test_case {
         ggml_tensor * past = ggml_view_3d(ctx, hist, n_cols, C, ns, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
         ggml_tensor * x = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, ns)), 0);
 
-        // the state: rows of n_cols*n_ch floats, this ubatch at cell 1, this conv at byte offset 32*n_cols*4
+        // state: rows of n_cols*n_ch floats, this ubatch at cell 1, this conv at channel 32
         const int64_t size = ns + 2;
         const size_t  offs = ggml_row_size(GGML_TYPE_F32, n_ch*n_cols) + 32*n_cols*sizeof(float);
         if (K == 0) {
             ggml_tensor * s    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_cols*n_ch, size);
             ggml_set_name(s, "state");
             if (in_place) {
-                // past is read from the cell the store below writes
                 past = ggml_view_3d(ctx, s, n_cols, C, ns, n_cols*sizeof(float), s->nb[1], offs);
                 x    = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, C, T, ns)), 0);
             }
@@ -13012,7 +13008,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // conv chain fusion: decode, batched decode, verify, several sequences, prefill (unfused), rollback slots
     for (int64_t n_head : { 0, 8 }) {
         for (int64_t K : { 0, 3 }) {
             for (int64_t T : { 1, 2, 3, 4, 8, 32 }) {
