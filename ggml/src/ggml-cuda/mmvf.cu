@@ -885,10 +885,7 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
-// Datacenter Blackwell (B200) at small batch sizes: MMF costs a near-constant ~12 us per matrix there (bound by its K
-// loop) while MMVF scales with rows x columns, so MMVF is faster for matrices with few rows.
-// Measured over the decode shapes of a batched MoE model: MMVF wins up to rows x columns = 4096 (e.g. 64 x 8, 384 x 8,
-// 1024 x 4) and loses from 8192 (1024 x 8, 3072 x 4); below 64 rows the existing rules already pick the faster kernel.
+// MMVF beats MMF at small batch when rows x batch <= 4096 (B200 measured); loses from 8192.
 static bool ggml_cuda_mmvf_blackwell_dc_small_rows(const int cc, const int64_t nrows, const int64_t ne11) {
     static const bool disabled = getenv("GGML_CUDA_DISABLE_BLACKWELL_DC_DECODE_TUNING") != nullptr;
     return !disabled && GGML_CUDA_CC_HAS_SMALL_BATCH_TUNING(cc) && ne11 >= 2 && ne11 <= MMVF_MAX_BATCH_SIZE &&
