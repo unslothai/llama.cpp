@@ -67,7 +67,6 @@ private:
 #include <cstdio>
 #endif
 
-// free host RAM and commit in bytes, -1 if unknown (commit is -1 where it is not a limit).
 static void common_fit_get_host_free(int64_t & phys, int64_t & commit) {
     phys   = -1;
     commit = -1;
@@ -79,7 +78,7 @@ static void common_fit_get_host_free(int64_t & phys, int64_t & commit) {
         commit = int64_t(status.ullAvailPageFile);
     }
 #elif defined(__linux__)
-    // the CPU device reports free == total on Linux, MemAvailable is what can still be allocated
+    // the CPU device reports free == total on Linux, so use MemAvailable instead
     FILE * f = fopen("/proc/meminfo", "r");
     if (f != nullptr) {
         char line[256];
@@ -95,8 +94,7 @@ static void common_fit_get_host_free(int64_t & phys, int64_t & commit) {
 #endif
 }
 
-// cap iGPU free memory at the host memory left after dmds.back(): WDDM reports dedicated + shared, which can exceed it.
-// Windows uses commit: every GPU allocation is charged to it, even in a carve-out. Re-applying only lowers the cap.
+// WDDM dedicated + shared can exceed host RAM; Windows uses commit, as GPU allocations are charged to it even in carve-outs.
 static void common_fit_cap_integrated_free(
         std::vector<llama_device_memory_data> & dmds, const std::vector<ggml_backend_dev_t> & devs, const size_t * margins = nullptr) {
     int64_t sum_free_igpu = 0;
@@ -438,7 +436,6 @@ static void common_params_fit_impl(
             dmds[id].mb.compute += dmds_extra[id].mb.compute;
         }
 
-        // the host buffers of the extra model come out of the same memory as those of an integrated GPU
         common_fit_cap_integrated_free(dmds, devs, margins_s);
     };
 
