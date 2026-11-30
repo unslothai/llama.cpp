@@ -24,7 +24,6 @@ static __global__ void mul_mat_vec_f(
     const float   * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
-    // a block of warp_size threads can take several rows, one warp each (blockDim.y rows per block)
     const int row         = blockIdx.x*blockDim.y + threadIdx.y;
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
@@ -509,7 +508,7 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
-    // short rows (one warp each): pack several rows per block, each warp computes its row exactly as a single-warp block
+    // short rows: each warp computes its row exactly as a single-warp block would
     int64_t rows_per_block = 1;
     if (block_size_best == warp_size) {
         for (const int64_t r : {8, 4, 2}) {
