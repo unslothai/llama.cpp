@@ -182,9 +182,9 @@ rc, rep, out = run(d, m, "--gpu")
 check("a full (--gpu) build without llama-server is a failure, not a deferral",
       rc == 1 and rep["deferred"] == 0 and "missing from this full build" in json.dumps(rep), out)
 
-# --- 12. decode-kernels: a fused kernel that never launched is a failure ---
+
 def fake_nsys(dirp: Path, csv_rows: str, rc: int = 0) -> Path:
-    # profile runs the command; stats writes <-o>_cuda_gpu_kern_sum.csv with the given rows
+    # profile runs the command; stats writes <-o>_cuda_gpu_kern_sum.csv
     p = dirp / "nsys"
     p.write_text("#!/bin/sh\nif [ \"$1\" = profile ]; then shift 7; \"$@\" > /dev/null; exit " + str(rc) + "; fi\n"
                  "out=$7; cat > \"${out}_cuda_gpu_kern_sum.csv\" <<'XEOF'\n"

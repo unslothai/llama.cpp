@@ -226,10 +226,7 @@ def probe_penalize_prompt(check: dict, b: Path, gpu: bool) -> str:
 
 
 def probe_decode_kernels(check: dict, b: Path, gpu: bool) -> str:
-    """Every kernel in "kernels" launches during test-llama-archs -a ARCH under nsys.
-
-    Backend-op tests build their own graph, so they stay green when the model's graph stops matching a fusion.
-    """
+    """Count launches in test-llama-archs, not backend-op tests: those build their own graph and stay green when a fusion stops matching the model."""
     import os
 
     if not gpu:
@@ -251,7 +248,6 @@ def probe_decode_kernels(check: dict, b: Path, gpu: bool) -> str:
     return f"{', '.join(seen)} in the {arch} decode"
 
 
-# one profiled decode per (build, arch), shared by every check that names the arch
 _DECODE_KERNELS: dict = {}
 
 
