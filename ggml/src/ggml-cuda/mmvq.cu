@@ -1188,14 +1188,10 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, const int cc, cudaStream_t stream) {
 
-    // 2 rows per block gives best perf based on tuning; on NVIDIA Turing to Ada and on datacenter Blackwell (cc 10.x) 4 rows
-    // give each warp more independent loads (NVFP4 experts at 4 and 8 tokens: -8% kernel time). Each row is reduced exactly
-    // as before. Hopper is not measured; consumer Blackwell (cc 12.x) measured 0.2-0.5% slower at 4 sequences, so both keep 2.
-    // The kernel reads whole row groups, so only a row count that 4 divides takes 4.
+    // 4 rows/block only on Turing-Ada and DC Blackwell (Hopper unmeasured, cc 12.x measured slower). Kernel reads whole row groups: nrows % 4 must be 0.
 #define MMVQ_MOE_LAUNCH(R) mul_mat_vec_q_moe_launch_rows<type, R>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, \
         stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst, \
         ncols_dst, ids_stride, warp_size, nchannels_dst, stream)
-    // GGML_CUDA_DISABLE_MOE_VEC_ROWS4=1 keeps 2 rows per block everywhere
     static const bool rows4_disabled = getenv("GGML_CUDA_DISABLE_MOE_VEC_ROWS4") != nullptr;
     const bool rows4_cc = GGML_CUDA_CC_IS_NVIDIA(cc) &&
         ((cc >= GGML_CUDA_CC_TURING && cc < GGML_CUDA_CC_HOPPER) || (cc >= 1000 && cc < 1100));
