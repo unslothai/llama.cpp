@@ -269,7 +269,6 @@ void ggml_cuda_mul_mat_q(
         const int ntj = (ne1 + J_best - 1) / J_best;
 
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        // src1 quantized by an earlier MUL_MAT of this graph in the same q8_1 layout is reused as is
         bool src1_q8_1_cached = false;
         void * src1_q8_1_reuse = use_native_fp4 ? nullptr :
             ggml_cuda_src1_cache_get(ctx, src1, 1 + (int) mmq_get_q8_1_ds_layout(src0->type), nbytes_src1_q8_1, &src1_q8_1_cached);

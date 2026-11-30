@@ -4751,9 +4751,7 @@ struct test_add_unary_mul : public test_case {
     }
 };
 
-// several MUL_MATs of quantized weights that read the same src1, as the projections of one layer input do
-// CUDA quantizes such a src1 once; mode 1 runs an unrelated MUL_MAT in between, mode 2 overwrites src1 in place between
-// the first and the second MUL_MAT, so that its quantization must be redone
+// MUL_MATs sharing one src1 (CUDA src1 cache); mode 1: unrelated MUL_MAT in between, mode 2: src1 overwritten in between
 struct test_mul_mat_shared_src1 : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;
@@ -4793,12 +4791,10 @@ struct test_mul_mat_shared_src1 : public test_case {
 
         ggml_tensor * out = ggml_mul_mat(ctx, a0, y);
         if (mode == 1) {
-            // another src1 in between
             ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
             ggml_set_name(z, "z");
             out = ggml_add(ctx, out, ggml_mul_mat(ctx, a1, ggml_scale(ctx, z, 0.5f)));
         } else if (mode == 2) {
-            // y overwritten in place after the first MUL_MAT read it
             ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
             ggml_set_name(z, "z");
             ggml_tensor * w = ggml_cpy(ctx, ggml_scale(ctx, z, -2.0f), y);
@@ -11806,7 +11802,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
     }
 
-    // MUL_MATs that share one src1: MMVQ (1-8 columns) and MMQ (64 columns), mixed weight types and q8_1 layouts
+    // MMVQ (1-8 columns) and MMQ (64 columns) paths; mixed weight types and q8_1 layouts
     for (int mode : { 0, 1, 2 }) {
         for (int64_t n : { 1, 2, 3, 4, 5, 8, 64 }) {
             test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, n, 256, mode));

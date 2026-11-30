@@ -1632,7 +1632,6 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
-    // src1 quantized by an earlier MUL_MAT of this graph that read the same tensor is reused as is
     bool src1_q8_1_cached = false;
     void * src1_q8_1_reuse = ids ? nullptr : ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes_src1_q8_1, &src1_q8_1_cached);
     ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());

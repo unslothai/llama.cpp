@@ -3268,7 +3268,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            // MUL_MAT nodes that read the same src1 quantize it once (see ggml_cuda_src1_cache)
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
             src1_cache.release();
@@ -3324,8 +3323,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                // only a MUL_MAT node of the graph, on one stream, uses the cache: the cache is freed between nodes,
-                // so no pool allocation of a caller may be live below it
+                // Pool frees must be LIFO (VMM asserts), so release the cache only when no node allocation is live.
                 if (is_concurrent_event_active) {
                     src1_cache.release();
                 }

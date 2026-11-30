@@ -1401,10 +1401,6 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
-// a MUL_MAT src1 quantized for MMVQ or MMQ, kept from one MUL_MAT node to the next one that reads the same tensor
-// (GGML_CUDA_DISABLE_Q8_1_REUSE=1 turns it off). The graph evaluation loop enables it for MUL_MAT nodes on one stream
-// and drops it at the start and end of a graph and after any node whose output overlaps the quantized tensor.
-// The buffer is a pool allocation: it is freed only between nodes, when it is the top of the pool stack.
 struct ggml_cuda_src1_cache {
     bool                enabled = false;
     const ggml_tensor * src1    = nullptr;
@@ -1429,7 +1425,6 @@ struct ggml_cuda_src1_cache {
         size = 0;
     }
 
-    // after a node ran: drop the cache when the node wrote memory of the quantized tensor
     void invalidate_if_written(const ggml_tensor * node) {
         if (!src1 || !node->data) {
             return;
@@ -1547,8 +1542,7 @@ struct ggml_backend_cuda_context {
     }
 };
 
-// the buffer for src1 quantized with `layout` (nbytes or more) when the src1 cache is on, else nullptr;
-// *hit is set when the buffer already holds src1 in that layout, so that the quantization can be skipped
+// Cache-owned buffer for src1 in q8_1 `layout` (nullptr if not cacheable); *hit: it already holds src1, skip quantizing.
 static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
     ggml_cuda_src1_cache & c = ctx.src1_cache;
     *hit = false;
