@@ -3041,22 +3041,6 @@ kernel void kernel_mul_mv_iq4_xs_f32(
     kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// decode the E2M1 value in the low nibble of n, scaled by 2^-14, without a lookup table: the 3 magnitude bits
-// land in the fp16 exponent/mantissa (e=0 gives the 0.5 subnormal). same decode as MLX's fp4_e2m1
-static inline half e2m1_dq1(uint32_t n) {
-    const half c = as_type<half>(ushort((n & 7) << 9));
-    return (n & 8) ? -c : c;
-}
-
-// low / high nibbles of the 4 bytes of w, in byte order, scaled by 2^-14
-static inline float4 e2m1_lo4(uint32_t w) {
-    return float4(e2m1_dq1(w), e2m1_dq1(w >> 8), e2m1_dq1(w >> 16), e2m1_dq1(w >> 24));
-}
-
-static inline float4 e2m1_hi4(uint32_t w) {
-    return float4(e2m1_dq1(w >> 4), e2m1_dq1(w >> 12), e2m1_dq1(w >> 20), e2m1_dq1(w >> 28));
-}
-
 template<int NR0, typename args_t>
 void kernel_mul_mv_mxfp4_f32_impl(
         args_t args,

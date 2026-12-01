@@ -382,21 +382,27 @@ void dequantize_mxfp4_t4(device const block_mxfp4 * xb, short il, thread type4 &
 // the 16 weights of a sub-block are the low nibbles of its 8 bytes followed by the high nibbles
 template <typename type4x4>
 void dequantize_nvfp4(device const block_nvfp4 * xb, short il, thread type4x4 & reg) {
-    device const uint8_t * q = (device const uint8_t *)xb->qs + 8*il;
+    device const uint8_t * q = xb->qs + 8*il;
 
-    const float d = ue4m3_to_fp32(xb->d[il]);
+    uint32_t w0, w1;
+    if (((ulong) q & 3) == 0) {
+        w0 = ((device const uint32_t *) q)[0];
+        w1 = ((device const uint32_t *) q)[1];
+    } else {
+        // rows of a view need not start 4-byte aligned
+        w0 = q[0] | (q[1] << 8) | (q[2] << 16) | ((uint32_t) q[3] << 24);
+        w1 = q[4] | (q[5] << 8) | (q[6] << 16) | ((uint32_t) q[7] << 24);
+    }
+
+    // 16384 undoes the 2^-14 of the decode
+    const float d = ue4m3_to_fp32(xb->d[il])*16384.0f;
 
     float4x4 reg_f;
 
-    for (int i = 0; i < 4; ++i) {
-        device const uint8_t * qb = q + 4*(i % 2);
-        const uint8_t shr = i < 2 ? 0 : 4;
-
-        reg_f[i][0] = d * kvalues_mxfp4_f[(qb[0] >> shr) & 0x0F];
-        reg_f[i][1] = d * kvalues_mxfp4_f[(qb[1] >> shr) & 0x0F];
-        reg_f[i][2] = d * kvalues_mxfp4_f[(qb[2] >> shr) & 0x0F];
-        reg_f[i][3] = d * kvalues_mxfp4_f[(qb[3] >> shr) & 0x0F];
-    }
+    reg_f[0] = d*e2m1_lo4(w0);
+    reg_f[1] = d*e2m1_lo4(w1);
+    reg_f[2] = d*e2m1_hi4(w0);
+    reg_f[3] = d*e2m1_hi4(w1);
 
     reg = (type4x4) reg_f;
 }
