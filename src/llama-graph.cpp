@@ -3349,6 +3349,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
                 bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
             }
+            if (model.arch == LLM_ARCH_INKLING && kq_mask->type != GGML_TYPE_F32) {
+                // the Inkling relative bias stays F32 (the F16 mask of flash attention would round it)
+                kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+            }
             bias_dense = ggml_cast(ctx0, bias_dense, kq_mask->type);
             cb(bias_dense, "kq_bias", il);
             kq_mask = ggml_add(ctx0, bias_dense, kq_mask);
