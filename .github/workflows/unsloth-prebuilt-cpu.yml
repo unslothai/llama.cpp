@@ -168,6 +168,7 @@ jobs:
           # this leg on 08-27 over a deprecation in code we do not own, so that
           # one diagnostic is off. Every other warning stays fatal.
           cmake -S . -B build -G Ninja \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
@@ -368,6 +369,7 @@ jobs:
           # Llama-cpp-binaries Vulkan wheel recipe. -Wno-deprecated-declarations: clang-19 + GCC 12 libstdc++
           # flags get_temporary_buffer in std::stable_sort (failed 08-27); every other warning stays fatal.
           cmake -S . -B build -G Ninja \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
@@ -588,6 +590,7 @@ jobs:
         run: |
           call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.vcvars }}
           cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF ^
             -D CMAKE_TOOLCHAIN_FILE=cmake/${{ matrix.arch }}-windows-llvm.cmake ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
             -DBORINGSSL_GIT=https://github.com/google/boringssl.git ^

@@ -178,6 +178,7 @@ jobs:
           # (the CPU backend is a GPU-offload fallback and uses ggml's threadpool).
           $env:CMAKE_PREFIX_PATH = $env:VULKAN_SDK
           cmake -S . -B build -G Ninja `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_BUILD_TYPE=Release `
             -DGGML_NATIVE=OFF `
             -DGGML_BACKEND_DL=ON `
@@ -411,6 +412,7 @@ jobs:
           if (-not (Test-Path $vkLib)) { Write-Error "$vkLib missing"; exit 1 }
           $env:CMAKE_PREFIX_PATH = $env:VULKAN_SDK
           cmake -S . -B build -G "Ninja Multi-Config" `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -D CMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake `
             "-DVulkan_LIBRARY=$vkLib" `
             -DGGML_NATIVE=OFF `

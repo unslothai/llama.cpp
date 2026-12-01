@@ -249,6 +249,7 @@ jobs:
         run: |
           $archs = "${{ env.ARCHS }}".Replace(' ', ';')
           cmake -S . -B build -G Ninja `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_BUILD_TYPE=Release `
             '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake' `
             -DGGML_NATIVE=OFF `
