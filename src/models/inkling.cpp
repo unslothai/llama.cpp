@@ -7,6 +7,8 @@
 #include "../llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 
 void llama_model_inkling::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -580,7 +582,17 @@ llama_model_inkling::graph::graph(const llama_model & model, const llm_graph_par
         ggml_tensor * all_logits = ggml_concat(ctx0, topk_logits, shared_logits, 0);
 
         ggml_tensor * w = ggml_neg(ctx0, ggml_softplus(ctx0, ggml_neg(ctx0, all_logits)));
-        w = ggml_soft_max(ctx0, w);
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        const int64_t n_w = w->ne[0];
+        if (n_w <= 8 && dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
+            // CUDA runs rows of up to 8 on a one-thread-per-row soft_max (ggml-org b12878), which rounds differently from
+            // the block kernel: a -inf column keeps the row on the block kernel, which then gives the same bits as before
+            w = ggml_concat(ctx0, w, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens), -INFINITY), 0);
+            w = ggml_soft_max(ctx0, w);
+            w = ggml_cont(ctx0, ggml_view_2d(ctx0, w, n_w, n_tokens, w->nb[1], 0));
+        } else {
+            w = ggml_soft_max(ctx0, w);
+        }
         w = ggml_scale(ctx0, w, hparams.expert_weights_scale);
         w = ggml_mul(ctx0, w, layer.ffn_gscale);
         cb(w, "inkling_moe_weights", il);
