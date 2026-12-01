@@ -661,10 +661,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         } else {
             // project before gathering: only the gathered bias is n_kv x n_tokens x n_head
-            ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
 
             // per-query sink t: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s)))
-            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
             // zero sinks, filled once per graph and layer device
             ggml_tensor *& zero = clip_limits[{ { model.dev_layer(il), -n_head }, 0.0f }];
@@ -687,7 +687,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             if (n_rows_max == n_seq_tokens) {
                 cur = build_attn(inp,
                         nullptr, nullptr,
-                        Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
+                        Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
             } else {
                 auto rows = [&](ggml_tensor * t, int d, int64_t r0, int64_t nr) {
                     int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
@@ -703,14 +703,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                     ggml_tensor * q_c = ggml_reshape_3d(ctx0,
                             rows(ggml_reshape_4d(ctx0, Qcur, n_embd_head, n_head, n_seq_tokens, n_stream), 2, r0, nr),
                             n_embd_head, n_head, nr*n_stream);
-                    ggml_tensor * table_c = ggml_reshape_3d(ctx0,
-                            rows(ggml_reshape_4d(ctx0, table, table->ne[0], table->ne[1], n_seq_tokens, n_stream), 2, r0, nr),
-                            table->ne[0], table->ne[1], nr*n_stream);
+                    ggml_tensor * bias_c = ggml_reshape_3d(ctx0,
+                            rows(ggml_reshape_4d(ctx0, bias, bias->ne[0], bias->ne[1], n_seq_tokens, n_stream), 2, r0, nr),
+                            bias->ne[0], bias->ne[1], nr*n_stream);
 
                     // only the first chunk stores K and V
                     ggml_tensor * out = build_attn(inp,
                             nullptr, nullptr,
-                            q_c, r0 == 0 ? Kcur : nullptr, r0 == 0 ? Vcur : nullptr, table_c, sinks, 1.0f/sqrtf(n_embd_head), il, r0);
+                            q_c, r0 == 0 ? Kcur : nullptr, r0 == 0 ? Vcur : nullptr, bias_c, sinks, 1.0f/sqrtf(n_embd_head), il, r0);
                     ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_3d(ctx0, out, out->ne[0], nr, n_stream),
                             ggml_view_3d(ctx0, out_all, out_all->ne[0], nr, n_stream, out_all->nb[1], out_all->nb[2], r0*out_all->nb[1])));
                 }
