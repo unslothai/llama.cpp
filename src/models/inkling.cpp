@@ -584,9 +584,13 @@ llama_model_inkling::graph::graph(const llama_model & model, const llm_graph_par
         ggml_tensor * w = ggml_neg(ctx0, ggml_softplus(ctx0, ggml_neg(ctx0, all_logits)));
         ggml_backend_dev_t dev = model.dev_layer(il);
         const int64_t n_w = w->ne[0];
-        if (n_w <= 8 && dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0) {
-            // CUDA runs rows of up to 8 on a one-thread-per-row soft_max (ggml-org b12878), which rounds differently from
-            // the block kernel: a -inf column keeps the row on the block kernel, which then gives the same bits as before
+        const char * reg_name = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+        const bool short_row_sm = strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 ||
+                                  strcmp(reg_name, "MUSA") == 0 || strcmp(reg_name, "Vulkan") == 0;
+        if (n_w <= 8 && short_row_sm) {
+            // CUDA/ROCm/MUSA (ggml-org b12878) and Vulkan (b12916) run rows of up to 8 on a one-thread-per-row soft_max,
+            // which rounds differently from the block kernel: a -inf column keeps the row on the block kernel, which then
+            // gives the same bits as before
             w = ggml_concat(ctx0, w, ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_tokens), -INFINITY), 0);
             w = ggml_soft_max(ctx0, w);
             w = ggml_cont(ctx0, ggml_view_2d(ctx0, w, n_w, n_tokens, w->nb[1], 0));
