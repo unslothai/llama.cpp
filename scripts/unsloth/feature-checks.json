@@ -64,6 +64,12 @@
         { "kind": "arch",       "arch": "inkling2_loop" }
       ]
     },
+    "inkling2-expert-scales": {
+      "owner": null,
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "scale_gran=[12]" }
+      ]
+    },
     "inkling2-banded-attn": {
       "owner": "unslothai#386",
       "checks": [
