@@ -692,7 +692,6 @@ jobs:
           exit 1
         }
 
-    # The MIT notice has to travel with the binaries, as it does in the CPU and Vulkan bundles.
     - name: Add the llama.cpp license
       if: ${{ (matrix.slice || 0) == 0 }}
       run: Copy-Item llama.cpp\LICENSE llama.cpp\build\bin\LICENSE
@@ -1145,9 +1144,7 @@ jobs:
         # If artifacts from ROCm or Llama.cpp change, you may need to update this list
         # To get a new list of all libraries, run:
         # gather_required_libs.py --rocm-dir /opt/rocm --dest-dir llama.cpp/build/bin
-        # cp -P keeps TheRock's libX.so -> libX.so.N -> libX.so.N.M links. Following them stored
-        # every library two or three times (1.2 GB of a 2.0 GB gfx1151 bundle), and gzip cannot
-        # fold copies that far apart, so the download was twice the size it needed to be.
+        # cp -P keeps TheRock's soname links; following them stored each library two or three times.
         echo "Copying required ROCm libraries to build directory..."
         cp -Pv /opt/rocm/lib/libhipblas.so* "$build_bin_path/" 2>/dev/null || echo "libhipblas.so* not found"
         cp -Pv /opt/rocm/lib/librocblas.so* "$build_bin_path/" 2>/dev/null || echo "librocblas.so* not found"
@@ -1286,7 +1283,6 @@ jobs:
         fi
         echo "libhsa-runtime64 rebuilt from rocm-systems $sha with the KFD wave count"
 
-    # The MIT notice has to travel with the binaries, as it does in the CPU and Vulkan bundles.
     - name: Add the llama.cpp license
       run: cp llama.cpp/LICENSE llama.cpp/build/bin/LICENSE
 
@@ -1294,9 +1290,8 @@ jobs:
       run: |
         sudo apt-get -o Acquire::Retries=5 install -y patchelf
         cd llama.cpp/build/bin
-        # Set RPATH to $ORIGIN so all libraries (including the comgr stub loader) find deps locally.
-        # Every ELF file, not a name pattern: `llama` and `ggml-rpc-server` match neither *.so* nor
-        # llama-*, and shipped with the build tree's RUNPATH (lemonade-sdk/llamacpp-rocm#153).
+        # Set RPATH to $ORIGIN so all libraries (including the comgr stub loader) find deps locally
+        # Every ELF: `llama` and `ggml-rpc-server` match neither *.so* nor llama-* (lemonade-sdk/llamacpp-rocm#153).
         for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] || continue
           file -b "$file" | grep -q '^ELF' || continue
@@ -1311,7 +1306,7 @@ jobs:
         sparse-checkout: scripts/unsloth
         persist-credentials: false
 
-    # After patchelf, which can leave a second copy of the reference in a library; rewrites every copy (unslothai/unsloth#13663).
+    # After patchelf, which can leave a second copy of the reference; rewrites every copy (unslothai/unsloth#13663).
     - name: Ship the rocBLAS kernel packs
       run: python3 kpack-tooling/scripts/unsloth/relocate_kpack.py --bundle llama.cpp/build/bin --kpack-src /opt/rocm/.kpack --archs "$MAPPED_TARGET"
 

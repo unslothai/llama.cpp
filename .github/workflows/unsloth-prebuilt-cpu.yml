@@ -581,12 +581,10 @@ jobs:
       # Build recipe copied from ggml-org/llama.cpp release.yml (windows-cpu):
       # clang via the per-arch LLVM toolchain file, "Ninja Multi-Config", OpenMP,
       # BoringSSL, and GGML_CPU_ALL_VARIANTS only on x64 (it is an x86 microarch
-      # fan-out). GGML_OPENMP_FETCH takes the OpenMP runtime from LLVM's own
-      # release (checksum pinned in ggml/src/CMakeLists.txt) and puts libomp.dll
-      # and its license beside the binaries, as upstream does since
-      # ggml-org/llama.cpp#26678. vcvarsall sets the env (incl. the amd64_arm64 cross toolchain),
+      # fan-out). vcvarsall sets the env (incl. the amd64_arm64 cross toolchain),
       # so this runs in cmd. CMAKE_ARGS mirrors upstream's env.CMAKE_ARGS and
       # builds the full tool + server set (no --target), matching the macOS bins.
+      # GGML_OPENMP_FETCH ships LLVM's libomp.dll and its license (ggml-org/llama.cpp#26678).
       - name: Build
         working-directory: src
         shell: cmd
