@@ -3,7 +3,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Reconcile the hand-written ggml op counts after the pins are merged.
 
-Two pins that each add an op both take `GGML_OP_COUNT`'s assert to N+1; git merges the identical edits silently, leaving N+2 entries under N+1 asserts that do not compile. Nothing is rewritten unless every table matches its enum. Exits 0 when consistent, 1 on a mismatch or an unbumped RPC version, 2 when a layout cannot be parsed.
+Two pins that each add an op both take `GGML_OP_COUNT`'s assert to N+1; git merges the identical edits silently, leaving N+2 entries under N+1 asserts that do not compile.
 """
 
 from __future__ import annotations
@@ -41,8 +41,7 @@ def blank_comments_and_strings(text: str) -> str:
         c = text[i]
         delim = _raw_delim(text, i)
         if delim is not None:
-            # a raw string ends only at )delim"
-            end = text.find(")" + delim + '"', i + len(delim) + 3)
+            end =text.find(")" + delim + '"', i + len(delim) + 3)
             j = n if end < 0 else end + len(delim) + 2
             for k in range(i, j):
                 if out[k] != "\n":
@@ -121,7 +120,6 @@ def enum_entries(text: str, clean: str, enum: str, count: str) -> tuple[int, int
     if not m:
         raise LayoutError(f"enum {enum} not found in {HEADER}")
     start, end = braced_body(clean, m.end() - 1)
-    # preprocessor lines would make the count depend on the build
     if re.search(r"^\s*#", clean[start:end], re.M):
         raise LayoutError(f"enum {enum} ({HEADER}:{line_of(text, m.start())}) has preprocessor lines")
     value, names = 0, []
@@ -161,7 +159,6 @@ def table_entries(text: str, clean: str, table: str) -> tuple[list[tuple[str, in
 
 
 def check_order(names: list[str], prefix: str, table: str, entries: list[tuple[str, int]]) -> list[str]:
-    """Problems with a NAME table not in enum order, prefix stripped (upstream holds to this, checked on b11580)."""
     bad = []
     for i, (name, (entry, eline)) in enumerate(zip(names, entries)):
         want = '"' + (name[len(prefix):] if name.startswith(prefix) else name) + '"'
@@ -195,7 +192,6 @@ def base_has_assert(root: Path, ref: str, count: str) -> bool:
 
 
 def check_symbols(root: Path, ref: str, names: list[str], entries: list[tuple[str, int]]) -> list[str]:
-    """GGML_OP_SYMBOL is free text: every op the base had keeps its symbol; new ops' symbols are only counted."""
     bh, bs = git_show(root, ref, HEADER), git_show(root, ref, SOURCE)
     _, _, bnames = enum_entries(bh, blank_comments_and_strings(bh), "ggml_op", "GGML_OP_COUNT")
     bentries, _ = table_entries(bs, blank_comments_and_strings(bs), "GGML_OP_SYMBOL")
@@ -232,7 +228,7 @@ def rewrite_assert(text: str, start: int, end: int, old: int, new: int) -> str:
     clean = clean[:start] + str(new) + clean[end:]
     comma = clean.find(",", start)
     s = comma + 1
-    while 0 < s < len(clean) and clean[s].isspace():     # comments between are blank in clean
+    while 0 < s < len(clean) and clean[s].isspace():
         s += 1
     if comma >= 0 and s < len(text) and text[s] == '"':
         e = s
@@ -247,7 +243,6 @@ def rpc_version_matches(text: str) -> dict[str, re.Match]:
     found = {}
     for part in RPC_PARTS:
         prefix = r"^[ \t]*#[ \t]*define[ \t]+RPC_PROTO_" + part + r"_VERSION\b"
-        # any definition counts, whatever its value
         ms = list(re.finditer(prefix + r"[^\n]*", clean, re.M))
         if not ms:
             continue
@@ -294,14 +289,13 @@ def is_ancestor(root: Path, a: str, b: str) -> bool:
 
 
 def merged_pins(root: Path, base_ref: str) -> list[str]:
-    """Pins merged onto base_ref in HEAD's first-parent history; a repin.py merge takes the pin as first parent."""
+    """Pins merged onto base_ref: a repin.py merge takes the pin as first parent."""
     pins = []
     for line in git_lines(root, "rev-list", "--first-parent", "--parents", f"{base_ref}..HEAD"):
         parents = line.split()[1:]
         if len(parents) < 2:
             continue
         side = [p for p in parents[1:] if not is_ancestor(root, p, base_ref)]
-        # first parent lacks the base: a pin checked on its own, refreshed past the tag
         if side and not is_ancestor(root, base_ref, parents[0]):
             for p in side:
                 if past_base(root, base_ref, p):
@@ -330,9 +324,9 @@ def refuse_past_base(base_ref: str, merge: str, parent: str) -> None:
 
 
 def pin_before_base_merge(root: Path, base_ref: str, pin: str) -> str:
-    """Pin, or the commit below the base merge repin.py made into it when nothing after moved the op count or RPC.
+    """The pin, or the commit below the base merge repin.py made into it when nothing after moved the op count or RPC.
 
-    Else the fork point is the base, which already holds upstream's PATCH bump, so an identical bump reads as none.
+    Otherwise the fork point is the base, which already holds upstream's PATCH bump, so an identical bump reads as none.
     """
     for line in git_lines(root, "rev-list", "--first-parent", "--parents", f"{base_ref}..{pin}"):
         commit, *parents = line.split()
@@ -372,7 +366,6 @@ def unbumped_pins(root: Path, base_ref: str) -> tuple[list[str], int]:
 
 
 def check_rpc(root: Path, base_ref: str | None, n: int, has_assert: bool = True) -> tuple[str, int | None]:
-    """('ok' | 'refuse: why', PATCH or None). Dropping ggml-rpc.h's GGML_OP_COUNT assert, which the base had, is a refusal."""
     if not base_ref:
         return ("refuse: the RPC assert guards RPC_PROTO_*_VERSION and can only be rewritten "
                 "against the base tag; pass --base-ref", None)
@@ -397,7 +390,6 @@ def check_rpc(root: Path, base_ref: str | None, n: int, has_assert: bool = True)
     if unbumped:
         return ("refuse: " + "; ".join(unbumped) + "; a pin added or removed an op without bumping the RPC "
                 "protocol", None)
-    # unchanged from base: refuse unless a pin bumped it (upstream made the same bump)
     if delta and cur_v == base_v and not bumped:
         return (f"refuse: GGML_OP_COUNT changed by {delta:+d} versus {base_ref} but RPC_PROTO_*_VERSION "
                 f"is still {fmt(base_v)}; a pin added or removed an op without bumping the RPC protocol", None)
@@ -433,7 +425,6 @@ def main() -> int:
     bad = layout = 0
     for count, enum, tables in FAMILIES:
         asserts = find_asserts(root, count)
-        # with --base-ref the RPC check runs even with no assert or ggml-rpc.h left
         rpc_check = count == "GGML_OP_COUNT" and bool(args.base_ref) and (
             rpc_path.is_file() or base_has_file(root, args.base_ref, RPC_HEADER))
         # before parsing: an unreadable layout must not hide a deleted last assert
@@ -453,7 +444,6 @@ def main() -> int:
             n, eline, names = enum_entries(htext, hclean, enum, count)
             entries = {t: table_entries(stext, sclean, t) for t in tables}
         except LayoutError as e:
-            # skip only a family the tree does not declare (an older tag)
             if not asserts and not rpc_check and not re.search(r"\benum\s+" + re.escape(enum) + r"\b", hclean):
                 print(f"skip {count}: no static_assert in the tree and {e}")
                 continue
@@ -484,7 +474,7 @@ def main() -> int:
             print(f"ok   {count} = {n}: enum and {', '.join(tables)} agree; no static_assert in the tree")
             continue
         stale = [a for a in asserts if a[2] != n]
-        # the RPC assert is checked against the base even when current: a pin may have edited it
+        # checked against the base even when current: a pin may have edited it
         rpc_assert = any(p == rpc_path for p, *_ in asserts)
         rpc_stale = any(p == rpc_path for p, *_ in stale)
         if rpc_assert and not args.base_ref and not rpc_stale:
@@ -517,7 +507,6 @@ def main() -> int:
     if not args.dry_run:
         for p, edits in plan.items():
             text = p.read_text(encoding="utf-8", errors="surrogateescape")
-            # back to front, so earlier offsets stay valid
             for st, en, old, new, is_assert in sorted(edits, reverse=True):
                 if is_assert:
                     text = rewrite_assert(text, st, en, old, new)

@@ -244,7 +244,6 @@ rc, rep, err = run(d, ps9)
 check("a non-op PATCH bump that was lost fails the pin",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# reconcile raises PATCH only for GGML_OP_COUNT, so a unary-only change keeps its own line.
 UN_BASE = OPS_BASE + 'static_assert(GGML_UNARY_OP_COUNT == 1, "GGML_UNARY_OP_COUNT != 1");\n'
 d = Path(tempfile.mkdtemp(prefix="pc_"))
 git(d, "init", "-q", "-b", "main")
@@ -318,7 +317,6 @@ check("a higher PATCH under a different MINOR does not count as the pin's bump",
 
 
 def pin_repo(base_files, pin_files, num):
-    """Base tag b1 with base_files, one pin commit writing pin_files, merged; returns (repo, pr-set)."""
     d = Path(tempfile.mkdtemp(prefix="pc_"))
     git(d, "init", "-q", "-b", "main")
     for files in (base_files, pin_files):
@@ -410,7 +408,6 @@ check("a reconciled assert sharing a line with kept code does not fail the pin",
 rc, rep, err = run(d, ps)
 check("an op-count assert outside ggml/ is still owed", rc == 1 and "tools/t.cpp" in err, err)
 
-# The whole line is owed, digits of the assert aside.
 MID = 'int checked_count() { static_assert(GGML_OP_COUNT == 1, "op count"); return GGML_OP_COUNT; }\n'
 TAIL = 'static_assert(GGML_OP_COUNT == 1, "c"); f();\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/src/ggml.c": BASE_C + "void f(void);\n"},

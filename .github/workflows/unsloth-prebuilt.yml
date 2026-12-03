@@ -150,7 +150,6 @@ jobs:
       # trialled. pick_base.py prints BASE back unchanged when BASE merges, or when nothing does (the merge loop then fails as before),
       # and fetches what it needs. The one-line note it writes goes to the summary, the release notes, the health issue and, through
       # UNSLOTH_BASE_FALLBACK.txt in the source tree, every bundle's BUILD_INFO.txt (package_bundle.py).
-      #
       # Step r runs before the source tar, since the tar is what ships.
       - id: r
         run: |

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for reconcile_op_count.py. Run: python3 scripts/unsloth/test_reconcile_op_count.py"""
 import subprocess
 import sys
 import tempfile
@@ -107,7 +106,6 @@ def write_tree(d, ops, names, symbols, n_assert, rpc_n, major, patch, **kw):
 
 
 def make(ops, names, symbols, n_assert, rpc_n=None, major=8, patch=None, **kw):
-    """A repo tagged `base` (101 ops, RPC 8.0.0), then worked over to the given tree; patch defaults to 1 if the op count changed."""
     d = Path(tempfile.mkdtemp(prefix="roc_"))
     git(d, "init", "-q")
     write_tree(d, BASE, NAMES, SYMS, 101, None, 8, 0)
@@ -165,7 +163,6 @@ after = snapshot(d)
 rc, out = run(d)
 check("a second run is a no-op", rc == 0 and "clean" in out and snapshot(d) == after, out)
 
-# --dry-run reports the same thing and writes nothing.
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
          SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102)
 before = snapshot(d)
@@ -173,7 +170,6 @@ rc, out = run(d, "--dry-run")
 check("--dry-run reports the rewrite", rc == 0 and "102 -> 103" in out, out)
 check("--dry-run changes nothing", snapshot(d) == before)
 
-# A merge that kept the enum entry and lost the SYMBOL entry: the bug the assert exists for.
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
          SYMS + ["moe_cache_lookup(x)"], 102)
 before = snapshot(d)
@@ -184,13 +180,11 @@ check("the failure names the table with file and line",
 check("the table that does match is not reported", "GGML_OP_NAME has" not in out, out)
 check("nothing is rewritten when a table is wrong", snapshot(d) == before)
 
-# A duplicated table entry (a union kept both sides) is the same class of bug.
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP", "MOE_CACHE_LOOKUP"],
          SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102)
 rc, out = run(d)
 check("a duplicated table entry fails", rc == 1 and "GGML_OP_NAME has 104 entries" in out, out)
 
-# One op family wrong blocks the rewrite of the others too: the tree is not consistent.
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
          SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102,
          unary=("ABS", "SGN", "NEW"), u_assert=2)
@@ -202,7 +196,6 @@ rc, out = run(d)
 check("a unary table missing an entry fails", rc == 1 and "GGML_UNARY_OP_NAME has 2 entries" in out, out)
 check("and the op asserts are not rewritten either", snapshot(d) == before)
 
-# Unary ops follow the same pattern.
 d = make(BASE, NAMES, SYMS, 101, unary=("ABS", "SGN", "NEW_A", "NEW_B"), u_assert=3)
 rc, out = run(d)
 src = (d / "ggml" / "src" / "ggml.c").read_text()
@@ -211,7 +204,6 @@ check("a stale unary count is reconciled",
 check("and the op count, already right, is untouched",
       src.count('static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");') == 2, src)
 
-# Commas, braces and quotes inside entries and comments must not be counted as entries.
 d = make(BASE, NAMES, SYMS, 101)
 src = (d / "ggml" / "src" / "ggml.c").read_text()
 src = src.replace('    "NONE",', '    "NONE", // first, {never} "counted"\n    /* a, b, c */')
@@ -220,10 +212,9 @@ src = src.replace('    "none",', '    "f(x,y)",')
 h = (d / "ggml" / "include" / "ggml.h").read_text()
 h = h.replace("        GGML_OP_NONE = 0,", "        GGML_OP_NONE = 0, // none, really\n        /* GGML_OP_GONE, */")
 (d / "ggml" / "include" / "ggml.h").write_text(h)
-rc, out = run(d, base=None)    # "none" -> "f(x,y)" changes a base symbol, which --base-ref would refuse
+rc, out = run(d, base=None)
 check("commas in strings and comments are not entries", rc == 0 and "clean" in out, out)
 
-# A number inside the message that is not the stale count is left alone.
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
          SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102)
 p = d / "ggml" / "src" / "extra.c"
@@ -233,8 +224,6 @@ check("only the stale number is rewritten in a message",
       rc == 0 and p.read_text() == 'static_assert(GGML_OP_COUNT == 103, "103 ops, 1020 is not 103x");\n',
       p.read_text())
 
-# The RPC assert guards the protocol version. Two ops added and RPC_PROTO_* left at 8.0.0: a pin
-# forgot the bump, and rewriting would hide it.
 TWO = (ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
        SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102)
 d = make(*TWO, patch=0)
@@ -244,7 +233,6 @@ check("op count rose and the RPC version did not move: exit 1",
       rc == 1 and "without bumping the RPC protocol" in out, out)
 check("and nothing is rewritten, not even ggml.c", snapshot(d) == before)
 
-# Without the base ref there is nothing to check the version against: refuse, do not rewrite.
 d = make(*TWO)
 before = snapshot(d)
 rc, out = run(d, base=None)
@@ -255,14 +243,12 @@ d = make(*TWO)
 rc, out = run(d, base="no-such-tag")
 check("an unreadable --base-ref exits 1", rc == 1 and "cannot read" in out, out)
 
-# PATCH already moved by at least the op delta: assert rewritten, PATCH left alone.
 d = make(*TWO, patch=3)
 rc, out = run(d)
 rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
 check("PATCH that already covers the op delta is kept",
       rc == 0 and "#define RPC_PROTO_PATCH_VERSION    3\n" in rpc and "GGML_OP_COUNT == 103" in rpc, out + rpc)
 
-# A MAJOR bump is a protocol break on its own: PATCH is not touched.
 d = make(*TWO, major=9, patch=0)
 rc, out = run(d)
 rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
@@ -270,22 +256,18 @@ check("a MAJOR bump counts as moved",
       rc == 0 and "#define RPC_PROTO_MAJOR_VERSION    9\n" in rpc
       and "#define RPC_PROTO_PATCH_VERSION    0\n" in rpc and "GGML_OP_COUNT == 103" in rpc, out + rpc)
 
-# --dry-run reports the PATCH bump too and writes nothing.
 d = make(*TWO)
 before = snapshot(d)
 rc, out = run(d, "--dry-run")
 check("--dry-run reports the PATCH bump", rc == 0 and "RPC_PROTO_PATCH_VERSION 1 -> 2" in out, out)
 check("--dry-run leaves the version alone", snapshot(d) == before)
 
-# A ggml.c assert only needs the tables; it does not need --base-ref when the RPC one is right.
 d = make(*TWO, rpc_n=103, patch=2)
 rc, out = run(d, base=None)
 check("ggml.c asserts are rewritten without --base-ref when the RPC assert is already right",
       rc == 0 and "GGML_OP_COUNT == 102 -> 103" in out and "rpc " not in out, out)
 check("and the output says the RPC version was not checked", "RPC_PROTO_*_VERSION not checked" in out, out)
 
-# One pin added an op and moved every assert, RPC included, to 102 but left RPC_PROTO_* at 8.0.0:
-# the RPC assert is current, the protocol was still not bumped.
 ONE = (BASE + ["MOE_CACHE_LOOKUP"], NAMES + ["MOE_CACHE_LOOKUP"], SYMS + ["moe_cache_lookup(x)"], 102)
 d = make(*ONE, patch=0)
 before = snapshot(d)
@@ -307,7 +289,6 @@ rc, out = run(d, base=None)
 check("without --base-ref a current RPC assert passes and says the version was not checked",
       rc == 0 and "RPC_PROTO_*_VERSION not checked" in out, out)
 
-# A pin that deletes or comments out the RPC assert must not switch the version check off.
 RPC_ASSERT = 'static_assert(GGML_OP_COUNT == {n}, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");'
 
 
@@ -332,7 +313,6 @@ rc, out = run(d)
 check("RPC assert deleted with the version bumped still exits 1 (assert removed)",
       rc == 1 and "is gone from the merged tree" in out, out)
 
-# Every GGML_OP_COUNT assert gone, ggml.c too: the RPC check still runs.
 d = make(*ONE)
 drop_rpc_assert(d, 102, "delete")
 p = d / "ggml" / "src" / "ggml.c"
@@ -341,7 +321,6 @@ rc, out = run(d)
 check("no GGML_OP_COUNT assert left anywhere: the family is still checked and refuses",
       rc == 1 and "base has a static_assert(GGML_OP_COUNT" in out and "skip GGML_OP_COUNT" not in out, out)
 
-# A base without the RPC assert: the version is still checked against the op count.
 d = make(BASE, NAMES, SYMS, 101)
 drop_rpc_assert(d, 101, "delete")
 git(d, "commit", "-qam", "no rpc assert")
@@ -356,7 +335,6 @@ drop_rpc_assert(d, 102, "delete")
 rc, out = run(d, base="base_noassert")
 check("base without the RPC assert, op added, PATCH bumped: clean", rc == 0 and "RPC_PROTO 8.0.0 -> 8.0.1" in out, out)
 
-# Commented-out and quoted asserts are text, not declarations: they stay as they are.
 d = make(*TWO)
 p = d / "ggml" / "src" / "ggml.c"
 noise = ('// static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");\n'
@@ -370,7 +348,6 @@ check("while the two real ones are rewritten",
       src.count('static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");') == 2, out)
 check("and only real asserts are reported", out.count("fix  ggml/src/ggml.c") == 2, out)
 
-# Two asserts on one line: both rewritten, offsets stay right.
 d = make(*TWO)
 p = d / "ggml" / "src" / "extra.c"
 p.write_text('static_assert(GGML_OP_COUNT == 102, "a 102"); static_assert(GGML_OP_COUNT == 102, "b 102");\n')
@@ -379,7 +356,6 @@ check("two asserts on one line are both rewritten",
       rc == 0 and p.read_text() == 'static_assert(GGML_OP_COUNT == 103, "a 103"); static_assert(GGML_OP_COUNT == 103, "b 103");\n',
       p.read_text())
 
-# A layout this does not understand must stop the run, not be guessed at.
 d = make(BASE, NAMES, SYMS, 101)
 h = d / "ggml" / "include" / "ggml.h"
 h.write_text(h.read_text().replace("enum ggml_op {", "enum ggml_op_renamed {"))
@@ -390,7 +366,6 @@ d = make(BASE, NAMES, SYMS, 101, enum_extra="#ifdef GGML_EXTRA\n        GGML_OP_
 rc, out = run(d)
 check("a preprocessor line inside the enum exits 2", rc == 2 and "preprocessor" in out, out)
 
-# A family whose last assert the merge deleted: the base had one, so that is refused with --base-ref.
 GLU_ASSERT = 'static_assert(GGML_GLU_OP_COUNT == 2, "GGML_GLU_OP_COUNT != 2");'
 d = make(BASE, NAMES, SYMS, 101)
 src = d / "ggml" / "src" / "ggml.c"
@@ -404,7 +379,6 @@ src.write_text(src.read_text().replace('"REGLU",', '"REGLU", // ' + GLU_ASSERT))
 rc, out = run(d)
 check("a commented-out assert counts as deleted", rc == 1 and "base has a static_assert(GGML_GLU_OP_COUNT" in out, out)
 
-# Without --base-ref there is no base to compare with, but the enum and table are still checked.
 rc, out = run(d, base=None)
 check("no assert and no --base-ref: the family is still validated",
       rc == 0 and "ok   GGML_GLU_OP_COUNT = 2: enum and GGML_GLU_OP_NAME agree; no static_assert" in out, out)
@@ -415,7 +389,6 @@ rc, out = run(d, base=None)
 check("no assert left and a dropped GLU table entry: exit 1",
       rc == 1 and "GGML_GLU_OP_NAME has 1 entries" in out, out)
 
-# A family that never had asserts, and whose enum is not there either, is skipped.
 d = make(BASE, NAMES, SYMS, 101)
 src = d / "ggml" / "src" / "ggml.c"
 src.write_text(src.read_text().replace(GLU_ASSERT, ""))
@@ -427,7 +400,6 @@ rc, out = run(d, base="base_noglu")
 check("a family with no assert and no enum, in base and merge: skipped",
       rc == 0 and "skip GGML_GLU_OP_COUNT" in out, out)
 
-# Equal counts do not prove order: the tables are indexed by enum value.
 NEW2 = ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"]
 d = make(*TWO[:1], NAMES + NEW2[::-1], TWO[2], 102)
 before = snapshot(d)
@@ -450,8 +422,6 @@ src.write_text(src.read_text().replace('    "REGLU",\n    "GEGLU",', '    "GEGLU
 rc, out = run(d)
 check("swapped GLU names: exit 1", rc == 1 and "GGML_GLU_OP_NAME[0] is \"GEGLU\"" in out, out)
 
-# GGML_OP_SYMBOL is free text: a new op's symbol inserted before an existing op's (count right,
-# names right) shifts that op's symbol, which the base mapping catches.
 d = make(*TWO[:2], SYMS[:50] + ["flash_attn_ext_banded(x)"] + SYMS[50:] + ["moe_cache_lookup(x)"], 102)
 rc, out = run(d)
 check("a symbol line out of place: exit 1",
@@ -460,7 +430,6 @@ d = make(*TWO[:2], SYMS + ["moe_cache_lookup(x)", "flash_attn_ext_banded(x)"], 1
 rc, out = run(d)
 check("two new symbols swapped are not detectable (only counted): passes", rc == 0, out)
 
-# Two pins that each remove an op and each bump PATCH 0 -> 1: PATCH goes to 0 + 2, as for adds.
 d = make(BASE[:-2], NAMES[:-2], SYMS[:-2], 100)
 rc, out = run(d)
 rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
@@ -472,8 +441,7 @@ rc, out = run(d)
 check("op count fell and the version did not move: exit 1",
       rc == 1 and "without bumping the RPC protocol" in out, out)
 
-# --- the pins as real merges: each one is checked against its own fork point -----------------
-MID = BASE[:50] + ["UP_NEW"] + BASE[50:]          # an op inserted mid-enum: merges apart from an append
+MID = BASE[:50] + ["UP_NEW"] + BASE[50:]
 
 
 def tree(ops, n, patch):
@@ -487,10 +455,6 @@ def commit_tree(d, msg, t):
 
 
 def history(upstream, pins, merge_into_pin=False, resolved=None):
-    """tag fork = the 101-op tree; tag base = fork + upstream (None: no change); pins branch off fork.
-
-    resolved: the tree a conflicted merge is resolved to (an unbumped PATCH line next to a bumped one
-    conflicts; the resolution keeps the bump, which is what hides the unbumped pin)."""
     d = Path(tempfile.mkdtemp(prefix="roc_"))
     git(d, "init", "-q", "-b", "main")
     commit_tree(d, "fork", tree(BASE, 101, 0))
@@ -501,10 +465,10 @@ def history(upstream, pins, merge_into_pin=False, resolved=None):
     for i, t in enumerate(pins):
         git(d, "checkout", "-qb", f"pin{i}", "fork")
         commit_tree(d, f"pin{i}", t)
-    if merge_into_pin:                               # repin.py: the base merged into the pin
+    if merge_into_pin:
         git(d, "checkout", "-q", "pin0")
         git(d, "merge", "-q", "--no-ff", "--no-edit", "base")
-    else:                                            # the nightly: the pins merged onto the base
+    else:
         git(d, "checkout", "-q", "--detach", "base")
         for i in range(len(pins)):
             r = subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q",
@@ -514,8 +478,6 @@ def history(upstream, pins, merge_into_pin=False, resolved=None):
     return d
 
 
-# argon 1: upstream and a pin each add an op and bump PATCH 0 -> 1 from the same fork point. The
-# merged version equals the base's, yet both bumped: accepted, PATCH raised to cover the pin's op.
 for into_pin in (False, True):
     d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 1)], merge_into_pin=into_pin)
     rc, out = run(d)
@@ -532,7 +494,6 @@ rc, out = run(d)
 check("upstream bumped and the pin did not: still refused",
       rc == 1 and "without bumping" in out and snapshot(d) == before, out)
 
-# argon 3: pin A bumps PATCH, pin B adds an op without: A's bump must not cover B.
 A, B = BASE[:30] + ["PIN_A"] + BASE[30:], BASE + ["PIN_B"]
 AB = BASE[:30] + ["PIN_A"] + BASE[30:] + ["PIN_B"]
 d = history(None, [tree(A, 102, 1), tree(B, 102, 0)], resolved=tree(AB, 102, 1))
@@ -546,7 +507,6 @@ rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
 check("both pins bumped (the 10-13 shape as real merges): PATCH 0 + 2",
       rc == 0 and "#define RPC_PROTO_PATCH_VERSION    2\n" in rpc and "GGML_OP_COUNT == 103" in rpc, out)
 
-# argon 4: a C++14 digit separator is not a char literal; char literals still are.
 d = make(*TWO)
 p = d / "ggml" / "src" / "extra.cpp"
 p.write_text("static const int BUF = 100'000;\nstatic const wchar_t Q = L'\"';\n"
@@ -555,7 +515,6 @@ rc, out = run(d)
 check("an assert after a digit separator is still found and rewritten",
       rc == 0 and 'static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");' in p.read_text(), out + p.read_text())
 
-# argon 5: a comment between the condition and the message.
 d = make(*TWO)
 p = d / "ggml" / "src" / "extra.c"
 p.write_text('static_assert(GGML_OP_COUNT == 102, /* keep "102" */ "GGML_OP_COUNT != 102");\n')
@@ -564,7 +523,6 @@ check("the message is rewritten past a comment",
       rc == 0 and p.read_text() == 'static_assert(GGML_OP_COUNT == 103, /* keep "102" */ "GGML_OP_COUNT != 103");\n',
       p.read_text())
 
-# argon 6: a fatal git error is not "no match".
 import importlib.util  # noqa: E402
 spec = importlib.util.spec_from_file_location("roc", SCRIPT)
 roc = importlib.util.module_from_spec(spec)
@@ -577,7 +535,6 @@ except roc.LayoutError:
     check("base_has_assert on a bad ref raises", True)
 check("base_has_assert still finds the base's assert", roc.base_has_assert(d, "base", "GGML_OP_COUNT"))
 
-# argon 7: a byte that is not UTF-8 survives the rewrite, and does not crash it.
 d = make(*TWO)
 p = d / "ggml" / "src" / "extra.c"
 p.write_bytes(b'// caf\xe9\nstatic_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");\n')
@@ -586,7 +543,6 @@ check("a non-UTF-8 byte is kept and the assert rewritten",
       rc == 0 and p.read_bytes() == b'// caf\xe9\nstatic_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");\n',
       out + repr(p.read_bytes()))
 
-# astra 5 / argon 8: explicit enum values that are not sequential break the value-indexed tables.
 d = make(BASE, NAMES, SYMS, 101)
 h = d / "ggml" / "include" / "ggml.h"
 h.write_text(h.read_text().replace("GGML_OP_OP0,", "GGML_OP_OP0 = 2,").replace("GGML_OP_OP1,", "GGML_OP_OP1 = 1,")
@@ -596,7 +552,6 @@ rc, out = run(d)
 check("non-sequential explicit enum values exit 2", rc == 2 and "expected the sequential value" in out
       and snapshot(d) == before, out)
 
-# astra 1: the last GLU assert deleted and the GLU table unreadable must not take the skip.
 d = make(*TWO)
 src = d / "ggml" / "src" / "ggml.c"
 src.write_text(src.read_text().replace(GLU_ASSERT, "")
@@ -606,7 +561,6 @@ rc, out = run(d)
 check("a deleted assert next to an unreadable table is refused, not skipped",
       rc == 1 and "base has a static_assert(GGML_GLU_OP_COUNT" in out and snapshot(d) == before, out)
 
-# astra 3: an initializer under #if is missing from builds where the condition is false.
 d = make(*TWO)
 src = d / "ggml" / "src" / "ggml.c"
 src.write_text(src.read_text().replace('    "flash_attn_ext_banded(x)",\n    "moe_cache_lookup(x)",',
@@ -616,14 +570,12 @@ rc, out = run(d)
 check("a preprocessor line inside a table exits 2", rc == 2 and "GGML_OP_SYMBOL" in out and "preprocessor" in out
       and snapshot(d) == before, out)
 
-# astra 4: deleting ggml-rpc.h, which the base has, must not switch the RPC check off.
 d = make(*TWO)
 (d / "ggml" / "include" / "ggml-rpc.h").unlink()
 before = snapshot(d)
 rc, out = run(d)
 check("ggml-rpc.h deleted by the merge: exit 1, nothing rewritten", rc == 1 and snapshot(d) == before, out)
 
-# astra r7 2: the merge kept a pin's older protocol series (8.0.1) over upstream's 9.0.0.
 d = history((BASE, ["NONE"] + BASE, ["none"] + [o.lower() + "(x)" for o in BASE], 101, None, 9, 0),
             [tree(BASE + ["PIN_NEW"], 102, 1)],
             resolved=tree(BASE + ["PIN_NEW"], 102, 1))
@@ -633,7 +585,6 @@ before = snapshot(d)
 rc, out = run(d)
 check("a merged RPC series older than the base's is refused", rc == 1 and "regressed" in out and snapshot(d) == before, out)
 
-# astra r7 3: a pin that changed the op count and LOWERED its version did not bump it.
 d = history(None, [(BASE + ["PIN_NEW"], ["NONE"] + BASE + ["PIN_NEW"],
                     ["none"] + [o.lower() + "(x)" for o in BASE + ["PIN_NEW"]], 102, None, 7, 9)])
 h = d / "ggml" / "include" / "ggml-rpc.h"
@@ -644,7 +595,6 @@ rc, out = run(d)
 check("a pin whose op change lowered RPC_PROTO_* is refused as unbumped",
       rc == 1 and "without bumping RPC_PROTO_*_VERSION" in out and snapshot(d) == before, out)
 
-# astra r7 4: an RPC define under #if is not the version every build sees.
 for repl, word, name in (
         ("#if 0\n#define RPC_PROTO_PATCH_VERSION    1\n#else\n#define RPC_PROTO_PATCH_VERSION    0\n#endif\n",
          "definitions", "an #if/#else pair of RPC_PROTO defines"),
@@ -657,7 +607,6 @@ for repl, word, name in (
     rc, out = run(d)
     check(f"{name} is refused, nothing rewritten", rc == 1 and word in out and snapshot(d) == before, out)
 
-# astra r8 1: no op change, and the merge kept an older PATCH than the base's (upstream bumped it).
 d = history((BASE, ["NONE"] + BASE, ["none"] + [o.lower() + "(x)" for o in BASE], 101, None, 8, 2), [])
 h = d / "ggml" / "include" / "ggml-rpc.h"
 h.write_text(h.read_text().replace("RPC_PROTO_PATCH_VERSION    2", "RPC_PROTO_PATCH_VERSION    1"))
@@ -665,7 +614,6 @@ before = snapshot(d)
 rc, out = run(d)
 check("a PATCH below the base's with no op change is refused", rc == 1 and "regressed" in out and snapshot(d) == before, out)
 
-# astra r8 2: an RPC define that is not a plain integer, or a second one the number regex misses.
 for repl, name in (("#define RPC_PROTO_PATCH_VERSION    1 - 1\n", "an expression as the PATCH value"),
                    ("#define RPC_PROTO_PATCH_VERSION    1\n#undef RPC_PROTO_PATCH_VERSION\n"
                     "#define RPC_PROTO_PATCH_VERSION (0)\n", "a parenthesized redefinition")):
@@ -677,7 +625,6 @@ for repl, name in (("#define RPC_PROTO_PATCH_VERSION    1 - 1\n", "an expression
     check(f"{name} is refused, nothing rewritten", rc == 1 and "RPC_PROTO_PATCH_VERSION" in out
           and snapshot(d) == before, out)
 
-# astra r9 1: a raw string holding a quote and assert-like text is a literal, not code.
 d = make(*TWO)
 p = d / "ggml" / "src" / "extra.c"
 RAW = 'const char * doc = R"doc(a " quote\nstatic_assert(GGML_OP_COUNT == 101, "literal 101");\n)doc";\n'
@@ -686,8 +633,6 @@ rc, out = run(d)
 check("a raw string's assert-like text is left alone and the real assert after it is rewritten",
       rc == 0 and p.read_text() == RAW + 'static_assert(GGML_OP_COUNT == 103, "real 103");\n', p.read_text() + out)
 
-# astra r9 2: a carry pin refreshed by repin.py (the base merged into it), then merged onto the base by the
-# nightly. Upstream and the pin each added an op and made the same PATCH 0 -> 1 edit.
 d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 1)], merge_into_pin=True)
 git(d, "checkout", "-q", "--detach", "base")
 git(d, "merge", "-q", "--no-ff", "--no-edit", "pin0")
@@ -695,12 +640,12 @@ rc, out = run(d)
 rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
 check("a refreshed carry pin is judged on its own bump, not refused: PATCH 0 + 2",
       rc == 0 and "#define RPC_PROTO_PATCH_VERSION    2\n" in rpc and "GGML_OP_COUNT == 103" in rpc, out)
-d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 0)],     # the nightly merge is redone below
+d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 0)],
             resolved=tree(MID + ["PIN_NEW"], 102, 1))
 git(d, "checkout", "-q", "pin0")
 r = subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff",
                     "--no-edit", "base"], capture_output=True)
-if r.returncode:                                     # repin.py's resolution: both ops, upstream's PATCH
+if r.returncode:
     commit_tree(d, "refresh pin0", tree(MID + ["PIN_NEW"], 103, 1))
 git(d, "checkout", "-q", "--detach", "base")
 r = subprocess.run(["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff",
@@ -711,7 +656,6 @@ rc, out = run(d)
 check("a refreshed carry pin that never bumped is still refused",
       rc == 1 and "without bumping" in out and snapshot(d) == before, out)
 
-# astra r10 1: an unrelated ggml.h edit after repin.py's base merge does not hide the pin's own bump.
 d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 1)], merge_into_pin=True)
 h = d / "ggml" / "include" / "ggml.h"
 h.write_text(h.read_text() + "// a later unrelated declaration\nint ggml_unrelated_helper(void);\n")
@@ -723,8 +667,6 @@ rpc = (d / "ggml" / "include" / "ggml-rpc.h").read_text()
 check("a refreshed carry pin with a later unrelated header edit: PATCH 0 + 2",
       rc == 0 and "#define RPC_PROTO_PATCH_VERSION    2\n" in rpc, out)
 
-# astra r10 2: a family whose enum is declared, with no assert left, and a table this cannot read is refused,
-# not skipped (the skip is for a family the tree does not have at all).
 d = make(BASE, NAMES, SYMS, 101)
 src = d / "ggml" / "src" / "ggml.c"
 src.write_text(src.read_text().replace(GLU_ASSERT, "").replace('    "GEGLU",\n', '#ifdef X\n    "GEGLU",\n#endif\n'))
@@ -733,7 +675,6 @@ rc, out = run(d, base=None)
 check("a declared family with no assert and an unreadable table exits 2, nothing rewritten",
       rc == 2 and "GGML_GLU_OP_NAME" in out and snapshot(d) == before, out)
 
-# astra r11: the pin merged an upstream commit newer than the tag the nightly uses (same ops, same RPC version).
 def newer_upstream_refresh(pin_patch):
     d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, pin_patch)],
                 resolved=tree(MID + ["PIN_NEW"], 102, 1))
@@ -751,21 +692,18 @@ def newer_upstream_refresh(pin_patch):
     return d
 
 
-# Its own bump cannot be told apart from upstream's past the tag (astra r12: a changed-op upstream past the tag
-# hides a missing bump), so such a pin is refused outright with the fix: repin it onto the tag.
 for patch, how in ((1, "that bumped"), (0, "that never bumped")):
     d = newer_upstream_refresh(patch)
     before = snapshot(d)
     rc, out = run(d)
     check(f"a pin {how}, refreshed onto upstream past the tag: refused, repin onto the tag",
           rc == 1 and "past base" in out and "repin" in out and snapshot(d) == before, out)
-    git(d, "checkout", "-q", "pin0")                 # astra r12 1: the refreshed pin checked on its own
+    git(d, "checkout", "-q", "pin0")
     before = snapshot(d)
     rc, out = run(d)
     check(f"the same pin {how} checked directly: refused the same way",
           rc == 1 and "past base" in out and snapshot(d) == before, out)
 
-# astra r12 2: upstream past the tag changed the ops and bumped; the pin's own op had no bump.
 d = history(tree(MID, 102, 1), [tree(BASE + ["PIN_NEW"], 102, 0)], resolved=tree(MID + ["PIN_NEW"], 102, 1))
 git(d, "checkout", "-q", "-b", "upstream_next", "base")
 commit_tree(d, "upstream adds another op past the tag", tree(MID + ["UP_NEXT"], 103, 2))

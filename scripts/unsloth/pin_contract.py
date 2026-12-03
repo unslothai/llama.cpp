@@ -281,7 +281,6 @@ def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
 
 
 def rpc_raised(pin_text: str, text: str, allow_newer_series: bool = False) -> bool:
-    """text has the pin's MAJOR.MINOR and a PATCH at least the pin's; allow_newer_series also takes a higher MAJOR.MINOR."""
     try:
         found = [rpc_version_matches(t) for t in (pin_text, text)]
     except LayoutError:
