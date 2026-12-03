@@ -90,9 +90,6 @@ MIN_LINE = 12
 # NOT use it.
 COMMENT_RE = re.compile(r"//.*$|/\*.*?\*/|(?<!\S)#(?!\s*(?:include|define|if|el|endif|pragma)).*$")
 
-# A pin's op-count assert is owed with its count normalized (reconcile_op_count.py rewrites it).
-# Its PATCH line is met by a PATCH at least the pin's in the same MAJOR.MINOR, or a newer series
-# if the pin changes GGML_OP_COUNT.
 RPC_PATCH_RE = re.compile(r"^#\s*define\s+RPC_PROTO_PATCH_VERSION\b")
 
 # Binary and generated paths whose "lines" are meaningless.
@@ -165,14 +162,13 @@ def _op_assert_spans(text: str) -> list[range]:
 
 
 def normalize_op_asserts(text: str) -> str:
-    """Replace each number in an op-count assert with '#', the only part reconcile_op_count.py rewrites."""
     for span in sorted(_op_assert_spans(text), key=lambda r: r.start, reverse=True):
         text = text[:span.start] + re.sub(r"\d+", "#", text[span.start:span.stop]) + text[span.stop:]
     return text
 
 
 def op_assert_lines(text: str) -> dict[str, str]:
-    """Stripped op-count assert lines -> their normalize_op_asserts form: the line is owed, only its count is free."""
+    """Stripped op-count assert lines -> their normalize_op_asserts form: owed, with only the count free."""
     hit = [False] * len(text)
     for span in _op_assert_spans(text):
         for i in span:
@@ -219,7 +215,7 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
     asserts = {path: op_assert_lines(git(["show", f"{pin['sha']}:{path}"], cwd, check=False))
                for path in {p for p, _ in added}
                if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES}
-    # main_op_pin reads the enum (as reconcile_op_count.py does), not an assert line the pin may only have reworded.
+    # main_op_pin reads the enum, not an assert line the pin may only have reworded.
     pin_n = op_count(pin["sha"], cwd)
     main_op_pin = pin_n is not None and pin_n != op_count(fork, cwd)
     for cur, text in added:
@@ -285,10 +281,7 @@ def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
 
 
 def rpc_raised(pin_text: str, text: str, allow_newer_series: bool = False) -> bool:
-    """text has the pin's MAJOR.MINOR and a PATCH at least the pin's.
-
-    allow_newer_series (a pin that changes the op enum) also accepts a higher MAJOR.MINOR.
-    """
+    """text has the pin's MAJOR.MINOR and a PATCH at least the pin's; allow_newer_series also takes a higher MAJOR.MINOR."""
     try:
         found = [rpc_version_matches(t) for t in (pin_text, text)]
     except LayoutError:
@@ -326,8 +319,8 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
             continue                          # already reported, or a deletion
         text = target.read_text(errors="replace")
         if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES:
-            text = normalize_op_asserts(text)       # contract entries are normalized the same way
-        # PATCH lines are judged by rpc_raised (comment-blanked), never by their raw text
+            text = normalize_op_asserts(text)
+        # PATCH lines are judged by rpc_raised (comment-blanked), never by raw text.
         patch = [w for w in wanted if RPC_PATCH_RE.match(w)]
         lost = [w for w in wanted if not RPC_PATCH_RE.match(w) and w not in text]
         if patch and not rpc_raised(git(["show", f"{pin['sha']}:{path}"], cwd, check=False), text,

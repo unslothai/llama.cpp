@@ -210,7 +210,7 @@ for op in ("GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
         git(d, "add", "-A"); git(d, "commit", "-qm", f"merge {op}")
 c = d / "ggml" / "ggml.c"
 c.write_text(c.read_text().replace("== 2, \"GGML_OP_COUNT != 2\"", "== 3, \"GGML_OP_COUNT != 3\"")
-             .replace("VERSION    1", "VERSION    2"))   # reconcile_op_count.py's result: asserts to 3, PATCH 0 + 2 for the two ops
+             .replace("VERSION    1", "VERSION    2"))
 ps8 = Path(tempfile.mkdtemp(prefix="pcset_")) / "pr-set.json"
 ps8.write_text(json.dumps({"prs": [
     f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in enumerate(shas, 1)]}))
@@ -244,7 +244,7 @@ rc, rep, err = run(d, ps9)
 check("a non-op PATCH bump that was lost fails the pin",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# reconcile_op_count.py raises PATCH only for GGML_OP_COUNT, so a unary-only change keeps its own PATCH line.
+# reconcile raises PATCH only for GGML_OP_COUNT, so a unary-only change keeps its own line.
 UN_BASE = OPS_BASE + 'static_assert(GGML_UNARY_OP_COUNT == 1, "GGML_UNARY_OP_COUNT != 1");\n'
 d = Path(tempfile.mkdtemp(prefix="pc_"))
 git(d, "init", "-q", "-b", "main")
@@ -274,7 +274,6 @@ rc, rep, err = run(d, ps10)
 check("a unary-only pin whose PATCH bump was lost fails",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# reconcile_op_count.py raised the merged PATCH past the RPC-only pin's, so that pin's own line is gone but covered.
 RPC_H = ("#define RPC_PROTO_MAJOR_VERSION    3\n#define RPC_PROTO_MINOR_VERSION    6\n"
          "#define RPC_PROTO_PATCH_VERSION    {p}\n\n\n\n"
          'static_assert(GGML_OP_COUNT == {n}, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");\n')
@@ -302,7 +301,7 @@ for b in ("rpconly", "GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
         git(d, "add", "-A"); git(d, "commit", "-qm", f"merge {b}")
 rpc = d / "ggml" / "ggml-rpc.h"
 check("(fixture) the three PATCH bumps merged into one", "PATCH_VERSION    1\n" in rpc.read_text(), rpc.read_text())
-rpc.write_text(RPC_H.format(p=2, n=3))                 # what reconcile_op_count.py writes
+rpc.write_text(RPC_H.format(p=2, n=3))
 ps11 = Path(tempfile.mkdtemp(prefix="pcset_")) / "pr-set.json"
 ps11.write_text(json.dumps({"prs": [
     f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in enumerate(shas, 11)]}))
@@ -344,7 +343,6 @@ RPC_V = ("#define RPC_PROTO_MAJOR_VERSION    3\n#define RPC_PROTO_MINOR_VERSION 
 OP_H = "enum ggml_op {{\n    GGML_OP_NONE,\n{ops}    GGML_OP_COUNT,\n}};\n"
 HANDLER = "int rpc_new_command_handler(void) { return 3; }\n"
 
-# a PATCH named only in a comment is not the tree's version: the live 0 loses the bump.
 d, ps = pin_repo({"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0)},
                  {"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=1), "ggml/src/rpc.c": HANDLER}, 12)
 h = d / "ggml/include/ggml-rpc.h"
@@ -353,7 +351,6 @@ rc, rep, err = run(d, ps)
 check("a PATCH named only in a comment does not cover a lost bump",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# Rewording the assert message leaves the enum alone: the pin is no op pin and still owns its PATCH bump.
 ASSERT_C = 'static_assert(GGML_OP_COUNT == 1, "{msg}");\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0),
                   "ggml/src/ggml.c": ASSERT_C.format(msg="GGML_OP_COUNT != 1")},
@@ -394,7 +391,6 @@ for v, want, name in ((RPC_V.format(mi=6, p=1), 1, "an op pin's PATCH left below
     rc, rep, err = run(d, ps)
     check(name, rc == want and (want == 0 or "RPC_PROTO_PATCH_VERSION" in err), err)
 
-# The base already names these symbols, so only line survival can catch a dropped shared or outside-ggml/ assert.
 SHARED ='static_assert(GGML_OP_COUNT == 1, "count"); int required_kernel_entry = 1;\n'
 OUTSIDE = 'static_assert(GGML_OP_COUNT == 1, "tools guard on the op count");\n'
 BASE_C = "extern int required_kernel_entry; int count = GGML_OP_COUNT;\n"
@@ -414,9 +410,7 @@ check("a reconciled assert sharing a line with kept code does not fail the pin",
 rc, rep, err = run(d, ps)
 check("an op-count assert outside ggml/ is still owed", rc == 1 and "tools/t.cpp" in err, err)
 
-# --- 17. an op-count assert between code on one line ------------------------
-# An assert between code on one line: the intact and the reconciled line both pass; a dropped short call
-# after the assert still fails (the whole line is owed, digits of the assert aside).
+# The whole line is owed, digits of the assert aside.
 MID = 'int checked_count() { static_assert(GGML_OP_COUNT == 1, "op count"); return GGML_OP_COUNT; }\n'
 TAIL = 'static_assert(GGML_OP_COUNT == 1, "c"); f();\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/src/ggml.c": BASE_C + "void f(void);\n"},
@@ -430,7 +424,6 @@ check("and passes with its count reconciled", rc == 0, err)
 rc, rep, err = run(d, ps)
 check("a short call dropped after an assert still fails", rc == 1, err)
 
-# --- 18. a count crossing a decimal boundary, and a PATCH line kept only in a comment --------
 WIDE = 'static_assert(GGML_OP_COUNT == 99, "count 99"); int required_kernel_entry = 1;\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/src/ggml.c": BASE_C},
                  {"ggml/src/ggml.c": BASE_C + WIDE}, 18)
@@ -444,7 +437,6 @@ d, ps = pin_repo({"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0)},
 rc, rep, err = run(d, ps)
 check("the pin's PATCH line kept only in a comment fails", rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# --- 19. a whole-line op-count assert is owed (count normalized), not exempt -------
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/src/ggml.c": BASE_C},
                  {"ggml/include/ggml.h": OP_H.format(ops="    GGML_OP_BANDED,\n"),
                   "ggml/src/ggml.c": BASE_C + ASSERT_C.format(msg="GGML_OP_COUNT != 2").replace("== 1", "== 2")}, 20)
@@ -456,7 +448,6 @@ c.write_text(BASE_C)
 rc, rep, err = run(d, ps)
 check("a whole-line op-count assert the merge deleted fails the pin", rc == 1 and "ggml/src/ggml.c" in err, err)
 
-# --- 20. an RPC_PROTO define under #if is not the tree's version ------------------
 d, ps = pin_repo({"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0)},
                  {"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=1), "ggml/src/rpc.c": HANDLER}, 21)
 (d / "ggml/include/ggml-rpc.h").write_text(

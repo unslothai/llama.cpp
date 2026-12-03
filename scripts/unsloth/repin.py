@@ -170,7 +170,7 @@ def repin_one(pin: dict, base: str, work: Path) -> dict:
         out["files"] = [f["file"] for f in res.get("resolved", [])]
         run(["git", *git_id, "commit", "-q", "--no-edit"], cwd=repo)
 
-    # As the nightly does: a stale N+1 assert left by the merge would hand it a pin that does not compile.
+    # As the nightly does: a stale N+1 assert would leave the pin uncompilable.
     rec = subprocess.run(
         [sys.executable, str(HERE / "reconcile_op_count.py"), "--root", str(repo),
          "--base-ref", f"refs/tags/{base}"],

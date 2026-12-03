@@ -1,13 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for reconcile_op_count.py. Run: python3 scripts/unsloth/test_reconcile_op_count.py
-
-The positive case is the real 10-13 shape: a base with 101 ops, two pins that each add one
-and each bump the asserts to 102, merged into a tree with 103 enum entries.
-The negative cases are the shapes that must NOT be rewritten, because a rewrite that hides a
-dropped table entry ships wrong op names just as surely as the assert would have stopped it.
-"""
+"""Tests for reconcile_op_count.py. Run: python3 scripts/unsloth/test_reconcile_op_count.py"""
 import subprocess
 import sys
 import tempfile
@@ -113,10 +107,7 @@ def write_tree(d, ops, names, symbols, n_assert, rpc_n, major, patch, **kw):
 
 
 def make(ops, names, symbols, n_assert, rpc_n=None, major=8, patch=None, **kw):
-    """A git repo whose tag `base` is the plain 101-op tree at RPC 8.0.0, worked over to the given tree.
-
-    patch defaults to 0 when the tree has the base's op count, else 1: what each op-adding pin does.
-    """
+    """A repo tagged `base` (101 ops, RPC 8.0.0), then worked over to the given tree; patch defaults to 1 if the op count changed."""
     d = Path(tempfile.mkdtemp(prefix="roc_"))
     git(d, "init", "-q")
     write_tree(d, BASE, NAMES, SYMS, 101, None, 8, 0)
@@ -139,7 +130,6 @@ def snapshot(d):
     return {p: p.read_text() for p in sorted(d.rglob("*")) if p.is_file() and ".git" not in p.parts}
 
 
-# 101 ops (NONE + 100 more) in the base, so the base assert says 101.
 BASE = BASE_OPS[:100]
 NAMES = ["NONE"] + BASE
 SYMS = ["none"] + [o.lower() + "(x)" for o in BASE]
@@ -150,7 +140,6 @@ rc, out = run(d)
 check("an untouched upstream tree is clean", rc == 0 and "clean" in out, out)
 check("and nothing is rewritten", snapshot(d) == before)
 
-# The 10-13 shape: Inkling adds FLASH_ATTN_EXT_BANDED, #268 adds MOE_CACHE_LOOKUP, each took 101 -> 102.
 ops = BASE + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"]
 d = make(ops, NAMES + ["FLASH_ATTN_EXT_BANDED", "MOE_CACHE_LOOKUP"],
          SYMS + ["flash_attn_ext_banded(x)", "moe_cache_lookup(x)"], 102)

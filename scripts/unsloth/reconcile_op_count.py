@@ -3,18 +3,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Reconcile the hand-written ggml op counts after the pins are merged.
 
-Two pins that each add a ggml op both take `static_assert(GGML_OP_COUNT == N)` to N+1. Git merges
-the identical edits silently, leaving N+2 enum entries under N+1 asserts that do not compile. The
-asserts are rewritten only after the enum and each op table are checked to match (a missing table
-entry compiles and silently shifts names); a mismatch exits 1 and rewrites nothing.
-
-ggml-rpc.h's assert is rewritten only with --base-ref. A changed op count without a moved
-RPC_PROTO_*_VERSION exits 1; a PATCH move smaller than the op count delta is set to base PATCH plus
-that delta, so two pins' PATCH bumps do not collapse into one. Each pin is also checked against its
-own fork point, which the merged tree alone hides.
-
-Nothing is committed. Exits 0 when consistent, 1 on a mismatch or an unbumped RPC version, 2 when a
-layout cannot be parsed.
+Two pins that each add an op both take `GGML_OP_COUNT`'s assert to N+1; git merges the identical edits silently, leaving N+2 entries under N+1 asserts that do not compile. Nothing is rewritten unless every table matches its enum. Exits 0 when consistent, 1 on a mismatch or an unbumped RPC version, 2 when a layout cannot be parsed.
 """
 
 from __future__ import annotations
@@ -32,7 +21,6 @@ HEADER = "ggml/include/ggml.h"
 SOURCE = "ggml/src/ggml.c"
 RPC_HEADER = "ggml/include/ggml-rpc.h"
 RPC_PARTS = ("MAJOR", "MINOR", "PATCH")
-# (count constant, enum name, tables in ggml.c that need one entry per enum value)
 FAMILIES = (
     ("GGML_OP_COUNT", "ggml_op", ("GGML_OP_NAME", "GGML_OP_SYMBOL")),
     ("GGML_UNARY_OP_COUNT", "ggml_unary_op", ("GGML_UNARY_OP_NAME",)),
@@ -42,7 +30,7 @@ SCAN_SUFFIXES = {".h", ".c", ".cpp", ".hpp", ".cu", ".cuh", ".m", ".mm"}
 
 
 class LayoutError(Exception):
-    """The enum or a table could not be found or read."""
+    """A layout this tool cannot read, or a git lookup it needs, failed."""
 
 
 def blank_comments_and_strings(text: str) -> str:
@@ -94,7 +82,6 @@ def line_of(text: str, pos: int) -> int:
 
 
 def braced_body(clean: str, open_pos: int) -> tuple[int, int]:
-    """(start, end) of the text between the brace at open_pos and its match."""
     depth = 0
     for i in range(open_pos, len(clean)):
         if clean[i] == "{":
@@ -107,7 +94,6 @@ def braced_body(clean: str, open_pos: int) -> tuple[int, int]:
 
 
 def item_spans(body: str) -> list[tuple[int, int]]:
-    """(start, end) in body of each comma-separated item at brace/paren depth 0, empty ones dropped."""
     spans, depth, st = [], 0, 0
     for i, c in enumerate(body + ","):
         if c in "({[":
@@ -126,13 +112,11 @@ def top_level_items(body: str) -> list[str]:
 
 
 def enum_count(text: str, clean: str, enum: str, count: str) -> tuple[int, int]:
-    """(value of `count` in `enum <enum> {`, line of the enum)."""
     n, line, _ = enum_entries(text, clean, enum, count)
     return n, line
 
 
 def enum_entries(text: str, clean: str, enum: str, count: str) -> tuple[int, int, list[str]]:
-    """(value of `count`, line of the enum, names of the entries before `count`)."""
     m = re.search(r"\benum\s+" + re.escape(enum) + r"\s*\{", clean)
     if not m:
         raise LayoutError(f"enum {enum} not found in {HEADER}")
@@ -157,13 +141,11 @@ def enum_entries(text: str, clean: str, enum: str, count: str) -> tuple[int, int
 
 
 def table_count(text: str, clean: str, table: str) -> tuple[int, int]:
-    """(number of initializers of `static const char * <table>[...] = {`, line of the table)."""
     items, line = table_entries(text, clean, table)
     return len(items), line
 
 
 def table_entries(text: str, clean: str, table: str) -> tuple[list[tuple[str, int]], int]:
-    """([(initializer with comments dropped, its line)], line of the table)."""
     m = re.search(r"\bstatic\s+const\s+char\s*\*\s*" + re.escape(table) + r"\s*\[[^\]]*\]\s*=\s*\{", clean)
     if not m:
         raise LayoutError(f"table {table} not found in {SOURCE}")
@@ -173,7 +155,6 @@ def table_entries(text: str, clean: str, table: str) -> tuple[list[tuple[str, in
     items = []
     for a, b in item_spans(clean[start:end]):
         a, b = start + a, start + b
-        # keep code and literals; comments are blank in clean
         raw = "".join(t for t, c in zip(text[a:b], clean[a:b]) if c == t or c == "S")
         items.append((" ".join(raw.split()), line_of(text, a + len(clean[a:b]) - len(clean[a:b].lstrip()))))
     return items, line_of(text, m.start())
@@ -232,7 +213,6 @@ def assert_re(count: str) -> re.Pattern:
 
 
 def find_asserts(root: Path, count: str) -> list[tuple[Path, int, int, int, int]]:
-    """Every real `static_assert(<count> == N` under ggml/: (file, line, N, start, end of N)."""
     pat = assert_re(count)
     hits = []
     for p in sorted((root / "ggml").rglob("*")):
@@ -247,7 +227,6 @@ def find_asserts(root: Path, count: str) -> list[tuple[Path, int, int, int, int]
 
 
 def rewrite_assert(text: str, start: int, end: int, old: int, new: int) -> str:
-    """The number at text[start:end], and the same number inside the assert's message string."""
     clean = blank_comments_and_strings(text)
     text = text[:start] + str(new) + text[end:]
     clean = clean[:start] + str(new) + clean[end:]
@@ -264,7 +243,6 @@ def rewrite_assert(text: str, start: int, end: int, old: int, new: int) -> str:
 
 
 def rpc_version_matches(text: str) -> dict[str, re.Match]:
-    """The one active #define of each RPC_PROTO_*_VERSION; a second, or one under a conditional, is a LayoutError."""
     clean = blank_comments_and_strings(text)
     found = {}
     for part in RPC_PARTS:
@@ -288,7 +266,6 @@ def rpc_version_matches(text: str) -> dict[str, re.Match]:
 
 
 def rpc_version(text: str) -> tuple[dict[str, int], dict[str, tuple[int, int]]]:
-    """RPC_PROTO_*_VERSION values and the (start, end) of each number."""
     found = rpc_version_matches(text)
     vals, spans = {}, {}
     for part in RPC_PARTS:
@@ -317,11 +294,7 @@ def is_ancestor(root: Path, a: str, b: str) -> bool:
 
 
 def merged_pins(root: Path, base_ref: str) -> list[str]:
-    """The pins merged onto base_ref to make HEAD, off its first-parent history; [] when there are none.
-
-    The nightly merges pins onto the base, so each merge's other parents are pins. repin.py merges the
-    base into a pin, so the pin is the first parent and the merge's other parents are all in the base.
-    """
+    """Pins merged onto base_ref in HEAD's first-parent history; a repin.py merge takes the pin as first parent."""
     pins = []
     for line in git_lines(root, "rev-list", "--first-parent", "--parents", f"{base_ref}..HEAD"):
         parents = line.split()[1:]
@@ -342,13 +315,11 @@ def merged_pins(root: Path, base_ref: str) -> list[str]:
 
 
 def op_entries_at(root: Path, ref: str) -> list[str]:
-    """The ggml_op entries at ref, in order (the same ops, not just the same count)."""
     text = git_show(root, ref, HEADER)
     return enum_entries(text, blank_comments_and_strings(text), "ggml_op", "GGML_OP_COUNT")[2]
 
 
 def past_base(root: Path, base_ref: str, commit: str) -> bool:
-    """commit is strictly past base_ref: base_ref is its ancestor, and not the reverse."""
     return is_ancestor(root, base_ref, commit) and not is_ancestor(root, commit, base_ref)
 
 
@@ -361,12 +332,12 @@ def refuse_past_base(base_ref: str, merge: str, parent: str) -> None:
 def pin_before_base_merge(root: Path, base_ref: str, pin: str) -> str:
     """Pin, or the commit below the base merge repin.py made into it when nothing after moved the op count or RPC.
 
-    Otherwise merge-base(base_ref, pin) is the base, already holding upstream's PATCH bump: an identical bump reads as none.
+    Else the fork point is the base, which already holds upstream's PATCH bump, so an identical bump reads as none.
     """
     for line in git_lines(root, "rev-list", "--first-parent", "--parents", f"{base_ref}..{pin}"):
         commit, *parents = line.split()
         if len(parents) < 2:
-            continue                         # non-merge, e.g. a reconcile commit
+            continue
         for p in parents[1:]:
             if past_base(root, base_ref, p):
                 refuse_past_base(base_ref, commit, p)
@@ -380,10 +351,7 @@ def pin_before_base_merge(root: Path, base_ref: str, pin: str) -> str:
 
 
 def unbumped_pins(root: Path, base_ref: str) -> tuple[list[str], int]:
-    """(problems, number of pins that changed GGML_OP_COUNT and bumped RPC_PROTO_*_VERSION).
-
-    Each pin is checked against its fork point, since the merged version can hide a pin's missing bump.
-    """
+    """Check each pin against its own fork point: the merged RPC version can hide a missing bump."""
     bad, bumped = [], 0
     for pin in merged_pins(root, base_ref):
         pin = pin_before_base_merge(root, base_ref, pin)
@@ -404,10 +372,7 @@ def unbumped_pins(root: Path, base_ref: str) -> tuple[list[str], int]:
 
 
 def check_rpc(root: Path, base_ref: str | None, n: int, has_assert: bool = True) -> tuple[str, int | None]:
-    """('ok' | 'refuse: why', PATCH to write or None) for RPC_PROTO_*_VERSION versus base_ref.
-
-    has_assert: the merged tree still has the GGML_OP_COUNT assert. Losing one the base had is a refusal.
-    """
+    """('ok' | 'refuse: why', PATCH or None). Dropping ggml-rpc.h's GGML_OP_COUNT assert, which the base had, is a refusal."""
     if not base_ref:
         return ("refuse: the RPC assert guards RPC_PROTO_*_VERSION and can only be rewritten "
                 "against the base tag; pass --base-ref", None)
@@ -432,12 +397,11 @@ def check_rpc(root: Path, base_ref: str | None, n: int, has_assert: bool = True)
     if unbumped:
         return ("refuse: " + "; ".join(unbumped) + "; a pin added or removed an op without bumping the RPC "
                 "protocol", None)
-    # unchanged with a bumping pin merged: upstream made the same bump from the same fork point
+    # unchanged from base: refuse unless a pin bumped it (upstream made the same bump)
     if delta and cur_v == base_v and not bumped:
         return (f"refuse: GGML_OP_COUNT changed by {delta:+d} versus {base_ref} but RPC_PROTO_*_VERSION "
                 f"is still {fmt(base_v)}; a pin added or removed an op without bumping the RPC protocol", None)
     same_mm = all(cur_v[p] == base_v[p] for p in ("MAJOR", "MINOR"))
-    # with an op change the PATCH repair below raises it past the base's anyway
     if same_mm and not delta and cur_v["PATCH"] < base_v["PATCH"]:
         return (f"refuse: RPC_PROTO_*_VERSION regressed from {fmt(base_v)} at {base_ref} to {fmt(cur_v)} "
                 "in the merged tree", None)
@@ -465,15 +429,14 @@ def main() -> int:
     hclean, sclean = blank_comments_and_strings(htext), blank_comments_and_strings(stext)
     rpc_path = root / RPC_HEADER
 
-    # file -> [(start, end, old, new, is_assert)] spans to replace
     plan: dict[Path, list[tuple[int, int, int, int, bool]]] = {}
     bad = layout = 0
     for count, enum, tables in FAMILIES:
         asserts = find_asserts(root, count)
-        # with --base-ref the RPC version is checked even with no assert left, or ggml-rpc.h gone
+        # with --base-ref the RPC check runs even with no assert or ggml-rpc.h left
         rpc_check = count == "GGML_OP_COUNT" and bool(args.base_ref) and (
             rpc_path.is_file() or base_has_file(root, args.base_ref, RPC_HEADER))
-        # before parsing: a deleted last assert must not pass by leaving an unreadable layout (the skip below)
+        # before parsing: an unreadable layout must not hide a deleted last assert
         if not asserts and args.base_ref:
             try:
                 had = base_has_assert(root, args.base_ref, count)
@@ -521,7 +484,7 @@ def main() -> int:
             print(f"ok   {count} = {n}: enum and {', '.join(tables)} agree; no static_assert in the tree")
             continue
         stale = [a for a in asserts if a[2] != n]
-        # the RPC assert is checked against the base even when current or gone: a pin may have edited it without a bump
+        # the RPC assert is checked against the base even when current: a pin may have edited it
         rpc_assert = any(p == rpc_path for p, *_ in asserts)
         rpc_stale = any(p == rpc_path for p, *_ in stale)
         if rpc_assert and not args.base_ref and not rpc_stale:

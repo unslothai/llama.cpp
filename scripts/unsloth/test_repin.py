@@ -1,12 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for repin.py. Run: python3 scripts/unsloth/test_repin.py
-
-repin_one is run for real against local repositories: the GitHub API answer is stubbed and the
-clone/fetch URLs are pointed at a local upstream, everything else (merge, additive_merge.py,
-reconcile_op_count.py, commits) is the real code path.
-"""
+"""Tests for repin.py. Run: python3 scripts/unsloth/test_repin.py"""
 import subprocess
 import sys
 import tempfile
@@ -52,8 +47,6 @@ OPS = [f"OP{i}" for i in range(20)]
 
 
 def upstream(pin_patch):
-    """tag b1 = 21 ops at RPC 3.0.0; branch pin adds PIN_NEW; tag b2 adds UP_NEW mid-enum. Both take
-    the asserts 21 -> 22, so merging b2 into the pin leaves 23 ops under stale 22s."""
     d = Path(tempfile.mkdtemp(prefix="repin_up_"))
     git(d, "init", "-q", "-b", "master")
     write(d, OPS, 21, 0)
@@ -86,8 +79,6 @@ def repin_against(up, pin):
         repin.run = real_run
 
 
-# The repinned commit must be what the nightly would build: asserts at the counted 23 and PATCH
-# raised to cover both ops, committed (the pin SHA is what the nightly fetches, not a work tree).
 up, pin = upstream(pin_patch=1)
 out = repin_against(up, pin)
 check("a pin and upstream that both added an op are repinned", out["action"] == "repin", out)
@@ -104,7 +95,6 @@ if out["action"] == "repin":
           git(repo, "status", "--porcelain", "--untracked-files=no") == "")
     check("the markdown says the asserts were reconciled", "reconciled" in repin.markdown("b2", [out]))
 
-# A pin that added an op without bumping RPC_PROTO_*_VERSION is not repinned around.
 up, pin = upstream(pin_patch=0)
 out = repin_against(up, pin)
 check("a pin that added an op without an RPC bump is refused, not repinned",
