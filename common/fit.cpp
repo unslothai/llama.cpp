@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
@@ -411,6 +412,17 @@ static void common_params_fit_impl(
         }
     }
 
+    // adds the memory of the extra contexts to the memory data d of the placement with model params mp: add_extra_memory takes the
+    // placement where it is known (a shared context measured at the placement being tried), else the memory data only
+    const auto add_extra_memory_at = [](auto & add, dmds_t & d, const llama_model_params * mp) {
+        if constexpr (std::is_invocable_v<decltype(add), dmds_t &, const llama_model_params *>) {
+            add(d, mp);
+        } else {
+            GGML_UNUSED(mp);
+            add(d);
+        }
+    };
+
     // shrinks the MoE cache until the measured placement dmds (model params mp) meets the targets, returns the remaining total surplus
     // the cache memory is measured (probe without the cache), the slot sizing itself stays in llama_moe_cache
     // with several devices every device must meet its own target: the cache is split over the devices of its layers, so a device short of
@@ -437,7 +449,7 @@ static void common_params_fit_impl(
         };
         auto measure = [&](const llama_context_params * cp) {
             dmds_t res = common_get_device_memory_data_impl(paths_model, mp, cp, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            add_extra_memory(res);
+            add_extra_memory_at(add_extra_memory, res, mp);
             return res;
         };
         const int64_t surplus = surplus_of(dmds);
@@ -900,7 +912,7 @@ static void common_params_fit_impl(
                     LOG_TRC("%s: getting device memory data with all layers in device memory and the experts of one layer:\n", __func__);
                     dmds_t dmds_all = common_get_device_memory_data_impl(
                         paths_model, &mparams_all, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_all);
+                    add_extra_memory_at(add_extra_memory, dmds_all, &mparams_all);
                     keep = int64_t(dmds_all[0].free) - int64_t(dmds_all[0].mb.total()) < margins[0];
                     // restore the overrides of the probe with all MoE tensors in system memory
                     for (size_t i = 0; i < n_user; i++) {
