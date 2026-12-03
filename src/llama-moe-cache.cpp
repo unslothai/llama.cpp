@@ -1279,6 +1279,19 @@ struct llama_moe_cache::impl {
             if (!lookup_capable(g)) {
                 continue;
             }
+            // the device lookup keeps one slot map row per layer: layers that read the same experts (looped layers) keep the host lookups
+            {
+                std::vector<const void *> data;
+                for (int32_t il : g.layers) {
+                    data.push_back(layers[il].experts[0]->data);
+                }
+                std::sort(data.begin(), data.end());
+                if (std::adjacent_find(data.begin(), data.end()) != data.end()) {
+                    LLAMA_LOG_INFO("%s: %s: some of %zu layers read the same experts, the MoE cache uses host lookups for them\n",
+                        __func__, ggml_backend_name(backend), g.layers.size());
+                    continue;
+                }
+            }
             auto host_map   = (host_map_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_map");
             auto host_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_unmap");
 
@@ -1693,6 +1706,56 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the lookup of a seed in the LRU of a group: moe_cache_lru::plan() for 0 tokens with no miss left to the CPU
+    // each expert is used once at the clock of layer il, a hit moves to the list of its class, a miss takes the victim() slot
+    // returns false if the ids select more distinct experts than there are slots
+    static bool seed_plan(moe_cache_lru & lru, int32_t il, const std::vector<int32_t> & ids, std::vector<moe_cache_lru::fill> & fills, size_t & n_hit) {
+        fills.clear();
+        n_hit = 0;
+        if (++lru.seen_gen == 0) {
+            std::fill(lru.seen.begin(), lru.seen.end(), 0);
+            lru.seen_gen = 1;
+        }
+        lru.uniq.clear();
+        for (const int32_t e : ids) {
+            GGML_ASSERT(e >= 0 && e < lru.n_expert);
+            if (lru.seen[e] != lru.seen_gen) {
+                lru.seen[e] = lru.seen_gen;
+                lru.uniq.push_back(e);
+            }
+        }
+        if (lru.uniq.size() > (size_t) lru.n_slots) {
+            return false;
+        }
+        int32_t * slots = lru.slot_map[il];
+        lru.misses.clear();
+        for (const int32_t e : lru.uniq) {
+            const int32_t key = lru.make_key(il, e);
+            lru.use(il, key);
+            if (slots[e] < lru.n_slots) {
+                lru.move(slots[e], lru.class_of(key));
+                n_hit++;
+            } else {
+                lru.misses.push_back(e);
+            }
+        }
+        std::sort(lru.misses.begin(), lru.misses.end());
+        for (const int32_t e : lru.misses) {
+            const int32_t s = lru.victim(il);
+            if (lru.key_of[s] >= 0) {
+                lru.slot_map[lru.key_layer(lru.key_of[s])][lru.key_expert(lru.key_of[s])] = lru.empty;
+            } else {
+                lru.n_filled++;
+            }
+            const int32_t key = lru.make_key(il, e);
+            lru.key_of[s] = key;
+            slots[e]      = s;
+            lru.move(s, lru.class_of(key));
+            fills.push_back({ e, s });
+        }
+        return true;
+    }
+
     // admit the most used staged experts of the layer of w through the LRU, and fill their slots from the staged copy dst
     void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
         const auto it = bindings.find(w);
@@ -1755,8 +1818,8 @@ struct llama_moe_cache::impl {
             // the seeded experts are used once at the clock of the layer (a prompt does not advance it), the misses evict victim() slots
             // no miss is left to the CPU, the plan fills a real slot for each of them
             size_t n_hit = 0;
-            const bool ok = lru.plan(b.il, seed_ids.data(), seed_ids.size(), 0, 1, 0, [](size_t) { return (size_t) 0; }, sd.fills, cpu, n_hit);
-            GGML_ASSERT(ok && cpu.empty());
+            const bool ok = seed_plan(lru, b.il, seed_ids, sd.fills, n_hit);
+            GGML_ASSERT(ok);
             g.gen++;
             sd.gen = g.gen;
         }
