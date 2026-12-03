@@ -1968,7 +1968,10 @@ static enum llama_load_mode common_moe_cache_load_mode(const common_params & par
     for (ggml_backend_dev_t dev : devs) {
         dev_lookup = dev_lookup && llama_moe_cache_device_lookup_supported(dev);
     }
-    const char * env = getenv("LLAMA_MOE_CACHE_DEVICE");
+    // CPU misses (cpu_share > 0) and LLAMA_MOE_CACHE_TRACE keep every lookup on the host
+    const char * env   = getenv("LLAMA_MOE_CACHE_DEVICE");
+    const char * trace = getenv("LLAMA_MOE_CACHE_TRACE");
+    dev_lookup = dev_lookup && params.moe_cache_cpu_share <= 0.0f && (trace == nullptr || *trace == '\0');
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (dev_lookup && (env == nullptr || atoi(env) != 0) && cpu != nullptr) {
         size_t mem_free  = 0;
