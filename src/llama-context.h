@@ -458,7 +458,6 @@ private:
     bool moe_cache_seed_prev    = false;
     bool moe_cache_record       = false;
     bool moe_cache_seed_enabled = true; // LLAMA_MOE_CACHE_SEED
-    bool moe_cache_seed_prev_enabled = false; // LLAMA_MOE_CACHE_SEED_PREV
 
     // value of moe_cache_seed when the current graph was allocated: the scheduler plans the copies of the experts with it
     bool moe_cache_seed_graph = false;

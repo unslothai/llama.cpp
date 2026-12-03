@@ -398,10 +398,6 @@ llama_context::llama_context(
         // LLAMA_MOE_CACHE_SEED=0 disables the seed of the MoE cache at the end of a prompt
         const char * LLAMA_MOE_CACHE_SEED = getenv("LLAMA_MOE_CACHE_SEED");
         moe_cache_seed_enabled = LLAMA_MOE_CACHE_SEED == nullptr || atoi(LLAMA_MOE_CACHE_SEED) != 0;
-        // LLAMA_MOE_CACHE_SEED_PREV=1: a prefetched last large ubatch seeds from the routing of the large ubatch before it, so its copies do not wait for
-        // its own routing; off by default: the older routing leaves the cache further from what decode reads next (8k prompts, ub 2048: -7% decode on an RTX PRO 6000)
-        const char * LLAMA_MOE_CACHE_SEED_PREV = getenv("LLAMA_MOE_CACHE_SEED_PREV");
-        moe_cache_seed_prev_enabled = LLAMA_MOE_CACHE_SEED_PREV != nullptr && atoi(LLAMA_MOE_CACHE_SEED_PREV) != 0;
 
         if (GGML_SCHED_PREFETCH && atoi(GGML_SCHED_PREFETCH) == 0) {
             prefetch_min_batch = INT64_MAX;
@@ -3453,7 +3449,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     const bool prefetch = ubatch.n_tokens >= prefetch_min_batch;
 
     // read the routing outputs of the previous large ubatch before this graph replaces them, unless this ubatch records newer ones without seeding
-    if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch && moe_cache_seed_prev_enabled))) {
+    if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch))) {
         ggml_backend_sched_synchronize(sched.get());
         std::vector<int32_t> ids_data;
         std::vector<int32_t> counts;
@@ -3472,12 +3468,12 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     moe_cache_ids.clear();
 
     // the last large ubatch of the batch seeds the cache even without outputs: a caller may run the last prompt tokens as a separate small batch (e.g. server checkpoints)
-    // it reads its own ids first; with LLAMA_MOE_CACHE_SEED_PREV=1, without outputs and with an earlier routing, it seeds from the previous large ubatch instead
+    // with outputs or without an earlier routing it reads its own ids first; otherwise it seeds from the previous large ubatch, so its copies do not wait for its ids
     moe_cache_record    = large && prefetch_min_batch != INT64_MAX;
     moe_cache_seed      = false;
     moe_cache_seed_prev = false;
     if (last_large) {
-        if (n_outputs_ub == 0 && prefetch && moe_cache_seed_prev_enabled && moe_cache->has_seed_counts()) {
+        if (n_outputs_ub == 0 && prefetch && moe_cache->has_seed_counts()) {
             moe_cache_seed_prev = true;
         } else {
             moe_cache_seed = true;
