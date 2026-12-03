@@ -35,6 +35,11 @@
 #    include <mach/mach.h>
 #endif
 
+#if defined(__unix__) || defined(__APPLE__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
+
 bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev) {
     if (dev == nullptr) {
         return false;
@@ -47,6 +52,36 @@ bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev) {
 
 static bool llama_moe_cache_is_mapped_file(ggml_backend_buffer_t buf) {
     return buf != nullptr && strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(buf)), "CPU_Mapped") == 0;
+}
+
+// drop the whole pages of [data, data + size) of a read-only file mapping from the resident memory of the process, the bytes stay in the file:
+// once the experts are copied, their mapped pages would otherwise stay resident next to the copy and double the memory they take
+static void llama_moe_cache_release_mapped(const void * data, size_t size) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t page = si.dwPageSize;
+#elif defined(__unix__) || defined(__APPLE__)
+    const long ps = sysconf(_SC_PAGESIZE);
+    const uintptr_t page = ps > 0 ? (uintptr_t) ps : 4096;
+#endif
+#if defined(_WIN32) || defined(__unix__) || defined(__APPLE__)
+    const uintptr_t beg = ((uintptr_t) data + page - 1) & ~(page - 1);
+    const uintptr_t end = ((uintptr_t) data + size) & ~(page - 1);
+    if (end <= beg) {
+        return;
+    }
+#    if defined(_WIN32)
+    // unlocking pages that are not locked removes them from the working set
+    VirtualUnlock((void *) beg, end - beg);
+#    else
+    // a shared file mapping keeps its contents: a later access reads the file again
+    madvise((void *) beg, end - beg, MADV_DONTNEED);
+#    endif
+#else
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+#endif
 }
 
 ggml_backend_buffer_t llama_moe_cache_materialize_mapped(ggml_tensor ** tensors, size_t n_tensors) {
@@ -77,6 +112,7 @@ ggml_backend_buffer_t llama_moe_cache_materialize_mapped(ggml_tensor ** tensors,
     for (ggml_tensor * t : moved) {
         uint8_t * dst = base + offs;
         memcpy(dst, t->data, ggml_nbytes(t));
+        llama_moe_cache_release_mapped(t->data, ggml_nbytes(t));
         t->data   = dst;
         t->buffer = buf;
         offs += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), alignment);
