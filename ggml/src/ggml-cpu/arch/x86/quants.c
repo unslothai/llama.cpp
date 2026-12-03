@@ -4235,7 +4235,7 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_s_q8_K_multi_n(int n, float * GGML_RESTRIC
     const block_iq3_s * GGML_RESTRICT x = vx;
     const int nb = n / QK_K;
 
-    __m256 accumf[GGML_VDM_MAX];
+    __m256 accumf[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accumf[c] = _mm256_setzero_ps();
     }
@@ -4244,8 +4244,8 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_s_q8_K_multi_n(int n, float * GGML_RESTRIC
         const uint8_t * GGML_RESTRICT qs = x[i].qs;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
         const uint16_t * GGML_RESTRICT signs = (const uint16_t *)x[i].signs;
-        __m256i sumi1[GGML_VDM_MAX];
-        __m256i sumi2[GGML_VDM_MAX];
+        __m256i sumi1[GGML_VDM_MAX] = {0};
+        __m256i sumi2[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi1[c] = _mm256_setzero_si256();
             sumi2[c] = _mm256_setzero_si256();
@@ -4302,7 +4302,7 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_s_q8_K_multi_n(int n, float * GGML_RESTRIC
 GGML_VDM_INLINE void ggml_vec_dot_q5_0_q8_0_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
     const block_q5_0 * GGML_RESTRICT x = vx;
     const int nb = n / QK5_0;
-    __m256 acc[GGML_VDM_MAX];
+    __m256 acc[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         acc[c] = _mm256_setzero_ps();
     }
@@ -4332,8 +4332,8 @@ GGML_VDM_INLINE void ggml_vec_dot_iq4_nl_q8_0_multi_n(int n, float * GGML_RESTRI
     const __m128i m4b  = _mm_set1_epi8(0x0f);
     const __m256i mone = _mm256_set1_epi16(1);
 
-    __m256 accum1[GGML_VDM_MAX];
-    __m256 accum2[GGML_VDM_MAX];
+    __m256 accum1[GGML_VDM_MAX] = {0};
+    __m256 accum2[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accum1[c] = _mm256_setzero_ps();
         accum2[c] = _mm256_setzero_ps();
@@ -4379,8 +4379,8 @@ GGML_VDM_INLINE void ggml_vec_dot_iq4_nl_q8_0_multi_n(int n, float * GGML_RESTRI
 GGML_VDM_INLINE void ggml_vec_dot_iq1_s_q8_K_multi_n(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const int nc) {
     const block_iq1_s * GGML_RESTRICT x = vx;
     const int nb = n / QK_K;
-    __m256 accum[GGML_VDM_MAX];
-    float  accum1[GGML_VDM_MAX];
+    __m256 accum[GGML_VDM_MAX] = {0};
+    float  accum1[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accum[c]  = _mm256_setzero_ps();
         accum1[c] = 0;
@@ -4388,8 +4388,8 @@ GGML_VDM_INLINE void ggml_vec_dot_iq1_s_q8_K_multi_n(int n, float * GGML_RESTRIC
     for (int i = 0; i < nb; ++i) {
         const uint8_t  * qs = x[i].qs;
         const uint16_t * qh = x[i].qh;
-        __m256i sumi[GGML_VDM_MAX];
-        int     sumi1[GGML_VDM_MAX];
+        __m256i sumi[GGML_VDM_MAX] = {0};
+        int     sumi1[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi[c]  = _mm256_setzero_si256();
             sumi1[c] = 0;
@@ -4445,15 +4445,15 @@ GGML_VDM_INLINE void ggml_vec_dot_iq2_xxs_q8_K_multi_n(int n, float * GGML_RESTR
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[4];
     const uint8_t * aux8 = (const uint8_t *)aux32;
-    __m256 accumf[GGML_VDM_MAX];
+    __m256 accumf[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accumf[c] = _mm256_setzero_ps();
     }
     for (int i = 0; i < nb; ++i) {
         const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint16_t * GGML_RESTRICT q2 = x[i].qs;
-        __m256i sumi1[GGML_VDM_MAX];
-        __m256i sumi2[GGML_VDM_MAX];
+        __m256i sumi1[GGML_VDM_MAX] = {0};
+        __m256i sumi2[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi1[c] = _mm256_setzero_si256();
             sumi2[c] = _mm256_setzero_si256();
@@ -4497,15 +4497,15 @@ GGML_VDM_INLINE void ggml_vec_dot_iq4_xs_q8_K_multi_n(int n, float * GGML_RESTRI
     const int nb = n / QK_K;
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
-    __m256 accum[GGML_VDM_MAX];
+    __m256 accum[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accum[c] = _mm256_setzero_ps();
     }
     for (int ibl = 0; ibl < nb; ++ibl) {
         const uint8_t * qs = x[ibl].qs;
         uint16_t sh = x[ibl].scales_h;
-        __m256i sumi1[GGML_VDM_MAX];
-        __m256i sumi2[GGML_VDM_MAX];
+        __m256i sumi1[GGML_VDM_MAX] = {0};
+        __m256i sumi2[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi1[c] = _mm256_setzero_si256();
             sumi2[c] = _mm256_setzero_si256();
@@ -4551,8 +4551,8 @@ GGML_VDM_INLINE void ggml_vec_dot_q4_K_q8_K_multi_n(int n, float * GGML_RESTRICT
     static const uint32_t kmask3 = 0x03030303;
     uint32_t utmp[4];
     const __m256i m4 = _mm256_set1_epi8(0xF);
-    __m256 acc[GGML_VDM_MAX];
-    __m128 acc_m[GGML_VDM_MAX];
+    __m256 acc[GGML_VDM_MAX] = {0};
+    __m128 acc_m[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         acc[c]   = _mm256_setzero_ps();
         acc_m[c] = _mm_setzero_ps();
@@ -4570,7 +4570,7 @@ GGML_VDM_INLINE void ggml_vec_dot_q4_K_q8_K_multi_n(int n, float * GGML_RESTRICT
         const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);
         const __m128i sc128   = _mm256_extracti128_si256(mins_and_scales, 0);
         const __m256i scales  = MM256_SET_M128I(sc128, sc128);
-        __m256i sumi[GGML_VDM_MAX];
+        __m256i sumi[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy[c];
             const float dmin = -y[i].d * xmin;
@@ -4622,8 +4622,8 @@ GGML_VDM_INLINE void ggml_vec_dot_q5_K_q8_K_multi_n(int n, float * GGML_RESTRICT
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m128i mzero = _mm_setzero_si128();
     const __m256i mone  = _mm256_set1_epi8(1);
-    __m256 acc[GGML_VDM_MAX];
-    float summs[GGML_VDM_MAX];
+    __m256 acc[GGML_VDM_MAX] = {0};
+    float summs[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         acc[c]   = _mm256_setzero_ps();
         summs[c] = 0.f;
@@ -4639,7 +4639,7 @@ GGML_VDM_INLINE void ggml_vec_dot_q5_K_q8_K_multi_n(int n, float * GGML_RESTRICT
         utmp[0] &= kmask1;
         const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
         const __m128i mins128 = _mm256_extracti128_si256(mins_and_scales, 1);
-        __m256i sumi[GGML_VDM_MAX];
+        __m256i sumi[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy[c];
             const float dmin = -y[i].d * xmin;
@@ -4694,7 +4694,7 @@ GGML_VDM_INLINE void ggml_vec_dot_q6_K_q8_K_multi_n(int n, float * GGML_RESTRICT
     const int nb = n / QK_K;
     const __m256i m3 = _mm256_set1_epi8(3);
     const __m256i m15 = _mm256_set1_epi8(15);
-    __m256 acc[GGML_VDM_MAX];
+    __m256 acc[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         acc[c] = _mm256_setzero_ps();
     }
@@ -4704,7 +4704,7 @@ GGML_VDM_INLINE void ggml_vec_dot_q6_K_q8_K_multi_n(int n, float * GGML_RESTRICT
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
         const __m128i scales = _mm_loadu_si128((const __m128i*)x[i].scales);
         const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
-        __m256i sumi[GGML_VDM_MAX];
+        __m256i sumi[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi[c] = _mm256_setzero_si256();
         }
@@ -4763,7 +4763,7 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_xxs_q8_K_multi_n(int n, float * GGML_RESTR
     const int nb = n / QK_K;
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[2];
-    __m256 accumf[GGML_VDM_MAX];
+    __m256 accumf[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accumf[c] = _mm256_setzero_ps();
     }
@@ -4771,8 +4771,8 @@ GGML_VDM_INLINE void ggml_vec_dot_iq3_xxs_q8_K_multi_n(int n, float * GGML_RESTR
         const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint8_t * GGML_RESTRICT q3 = x[i].qs;
         const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
-        __m256i sumi1[GGML_VDM_MAX];
-        __m256i sumi2[GGML_VDM_MAX];
+        __m256i sumi1[GGML_VDM_MAX] = {0};
+        __m256i sumi2[GGML_VDM_MAX] = {0};
         for (int c = 0; c < nc; ++c) {
             sumi1[c] = _mm256_setzero_si256();
             sumi2[c] = _mm256_setzero_si256();
@@ -4821,8 +4821,8 @@ GGML_VDM_INLINE void ggml_vec_dot_mxfp4_q8_0_multi_n(int n, float * GGML_RESTRIC
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_fp4);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
     const __m256i mone = _mm256_set1_epi16(1);
-    __m256 accum1[GGML_VDM_MAX];
-    __m256 accum2[GGML_VDM_MAX];
+    __m256 accum1[GGML_VDM_MAX] = {0};
+    __m256 accum2[GGML_VDM_MAX] = {0};
     for (int c = 0; c < nc; ++c) {
         accum1[c] = _mm256_setzero_ps();
         accum2[c] = _mm256_setzero_ps();
