@@ -219,8 +219,7 @@ static bool common_sampler_greedy_penalty_enabled() {
     return on;
 }
 
-// penalties on the argmax only if no sampler before the penalties stage changes the logits (a truncating one would select among
-// unpenalized logits, a temperature other than 1 would rescale them before the penalties)
+// penalties on the argmax only if no earlier stage truncates or rescales the logits
 static bool common_sampler_penalties_argmax(const common_params_sampling & params) {
     if (!common_sampler_greedy_penalty_enabled()) {
         return false;
