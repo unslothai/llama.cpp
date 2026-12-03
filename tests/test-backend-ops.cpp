@@ -14190,6 +14190,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type type : {GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+                           GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
+        for (int n : {2, 3, 5, 7, 8, 9}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 4, false, 33, n, 512));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 4, true, 33, 3, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 8, 4, false, 33, 5, 512));
+    }
+
     // as is a view whose experts are strided by more rows than it uses
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 64));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 2, false, 8, 16, 64, 64));
@@ -16205,6 +16214,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 32, 4, false, 2880, bs, 2880, 1));
             }
         }
+    }
+
+    for (int bs : {1, 2, 3, 4, 7}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S,  GGML_TYPE_F32, 8, 8, false,  640, bs, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 8, 8, false, 2560, bs,  640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_0,   GGML_TYPE_F32, 8, 8, false, 2560, bs,  640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 8, 8, false,  640, bs, 2560));
     }
 
     for (int K : {3, 5}) {
