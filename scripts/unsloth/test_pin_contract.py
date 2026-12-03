@@ -182,11 +182,6 @@ check("a reworded comment does not fail the pin", rc == 0, err)
 check("no symbol was harvested from the comment",
       "LLM_ARCH_MISTRAL" not in json.dumps(rep["pins"][0]["symbols"]), rep)
 
-# --- 8. an op-count assert rewritten by reconcile_op_count.py ---------------
-# Two pins each add an op and each take static_assert(GGML_OP_COUNT == 1) to 2;
-# the merged tree has 3 ops, so reconcile_op_count.py rewrites the asserts to 3
-# and neither pin's own "== 2" line survives. That must not fail the pin, and
-# every other line the pin adds is still held.
 d = Path(tempfile.mkdtemp(prefix="pc_"))
 git(d, "init", "-q", "-b", "main")
 (d / "ggml").mkdir()
@@ -207,7 +202,7 @@ for op in ("GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
 git(d, "checkout", "-q", "main")
 for op in ("GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
     r = git(d, "merge", "-q", "--no-ff", "--no-edit", "-m", f"merge {op}", op)
-    if r.returncode:                                 # both inserted above COUNT: keep both
+    if r.returncode:
         (d / "ggml" / "ggml.c").write_text(
             OPS_BASE.replace("    GGML_OP_COUNT,", "    GGML_OP_BANDED,\n    GGML_OP_MOE_CACHE,\n    GGML_OP_COUNT,")
             .replace("== 1, \"GGML_OP_COUNT != 1\"", "== 2, \"GGML_OP_COUNT != 2\"")
@@ -215,7 +210,7 @@ for op in ("GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
         git(d, "add", "-A"); git(d, "commit", "-qm", f"merge {op}")
 c = d / "ggml" / "ggml.c"
 c.write_text(c.read_text().replace("== 2, \"GGML_OP_COUNT != 2\"", "== 3, \"GGML_OP_COUNT != 3\"")
-             .replace("VERSION    1", "VERSION    2"))   # and the PATCH bump that covers both ops
+             .replace("VERSION    1", "VERSION    2"))   # reconcile_op_count.py's result: asserts to 3, PATCH 0 + 2 for the two ops
 ps8 = Path(tempfile.mkdtemp(prefix="pcset_")) / "pr-set.json"
 ps8.write_text(json.dumps({"prs": [
     f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in enumerate(shas, 1)]}))
@@ -227,9 +222,6 @@ check("the pins still own their new op symbols",
 rc, rep, err = run(d, ps8)
 check("any other lost line still fails", rc == 1 and "ggml_op_banded_kernel_entry" in err, err)
 
-# --- 9. a PATCH bump that is not an op-count change keeps its contract ------
-# A pin that bumps RPC_PROTO_PATCH_VERSION for a non-op RPC change is not
-# reconcile_op_count.py's to rewrite, so losing that line must fail the pin.
 d = Path(tempfile.mkdtemp(prefix="pc_"))
 git(d, "init", "-q", "-b", "main")
 (d / "ggml").mkdir()
@@ -252,9 +244,7 @@ rc, rep, err = run(d, ps9)
 check("a non-op PATCH bump that was lost fails the pin",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# --- 10. a unary-only op change that bumps PATCH keeps the PATCH line --------
-# reconcile_op_count.py only raises PATCH from the GGML_OP_COUNT delta, so a pin whose only count
-# change is GGML_UNARY_OP_COUNT must still own its PATCH bump; its own unary assert stays exempt.
+# reconcile_op_count.py raises PATCH only for GGML_OP_COUNT, so a unary-only change keeps its own PATCH line.
 UN_BASE = OPS_BASE + 'static_assert(GGML_UNARY_OP_COUNT == 1, "GGML_UNARY_OP_COUNT != 1");\n'
 d = Path(tempfile.mkdtemp(prefix="pc_"))
 git(d, "init", "-q", "-b", "main")
@@ -284,11 +274,7 @@ rc, rep, err = run(d, ps10)
 check("a unary-only pin whose PATCH bump was lost fails",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# --- 11. an RPC-only pin whose PATCH bump reconcile_op_count.py raised -------
-# Two op pins and an RPC-only pin each bump PATCH 0 -> 1; the three identical edits merge to one, and
-# reconcile_op_count.py raises PATCH to 0 + 2 for the two ops. The RPC-only pin's own "PATCH 1" line
-# is gone, but its bump is still covered (PATCH only went up): that must not fail the pin. A PATCH
-# that went below the pin's, or a MINOR that moved, still does.
+# reconcile_op_count.py raised the merged PATCH past the RPC-only pin's, so that pin's own line is gone but covered.
 RPC_H = ("#define RPC_PROTO_MAJOR_VERSION    3\n#define RPC_PROTO_MINOR_VERSION    6\n"
          "#define RPC_PROTO_PATCH_VERSION    {p}\n\n\n\n"
          'static_assert(GGML_OP_COUNT == {n}, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");\n')
@@ -311,7 +297,7 @@ for op in ("GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
     git(d, "add", "-A"); git(d, "commit", "-qm", op); shas.append(git(d, "rev-parse", "HEAD").stdout.strip())
 git(d, "checkout", "-q", "main")
 for b in ("rpconly", "GGML_OP_BANDED", "GGML_OP_MOE_CACHE"):
-    if git(d, "merge", "-q", "--no-ff", "--no-edit", b).returncode:     # both ops above COUNT: keep both
+    if git(d, "merge", "-q", "--no-ff", "--no-edit", b).returncode:
         (d / "ggml" / "ggml.c").write_text(ENUM_C.format(ops="    GGML_OP_BANDED,\n    GGML_OP_MOE_CACHE,\n"))
         git(d, "add", "-A"); git(d, "commit", "-qm", f"merge {b}")
 rpc = d / "ggml" / "ggml-rpc.h"
@@ -358,9 +344,7 @@ RPC_V = ("#define RPC_PROTO_MAJOR_VERSION    3\n#define RPC_PROTO_MINOR_VERSION 
 OP_H = "enum ggml_op {{\n    GGML_OP_NONE,\n{ops}    GGML_OP_COUNT,\n}};\n"
 HANDLER = "int rpc_new_command_handler(void) { return 3; }\n"
 
-# --- 12. a commented RPC_PROTO define is not the tree's version --------------
-# An RPC-only pin bumps PATCH 0 -> 1. The merged tree has PATCH 0 active under a comment naming PATCH 2:
-# the compiler sees 0, as reconcile_op_count.rpc_version does, so the bump is lost.
+# a PATCH named only in a comment is not the tree's version: the live 0 loses the bump.
 d, ps = pin_repo({"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0)},
                  {"ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=1), "ggml/src/rpc.c": HANDLER}, 12)
 h = d / "ggml/include/ggml-rpc.h"
@@ -369,9 +353,7 @@ rc, rep, err = run(d, ps)
 check("a PATCH named only in a comment does not cover a lost bump",
       rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# --- 13. rewording an op-count assert does not make a pin an op pin ----------
-# The pin bumps PATCH for an RPC command and only rewords the GGML_OP_COUNT assert message; the enum is
-# unchanged, so reconcile_op_count.py never raises PATCH for it and the pin still owns its bump.
+# Rewording the assert message leaves the enum alone: the pin is no op pin and still owns its PATCH bump.
 ASSERT_C = 'static_assert(GGML_OP_COUNT == 1, "{msg}");\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0),
                   "ggml/src/ggml.c": ASSERT_C.format(msg="GGML_OP_COUNT != 1")},
@@ -386,8 +368,6 @@ h.write_text(RPC_V.format(mi=7, p=0))
 rc, rep, err = run(d, ps)
 check("nor lets a newer MINOR stand in for it", rc == 1 and "RPC_PROTO_PATCH_VERSION" in err, err)
 
-# --- 14. a multiline op-count assert reconcile_op_count.py rewrote -----------
-# reconcile_op_count.py rewrites the number on both lines; neither line is the pin's to keep.
 ML = 'static_assert(GGML_OP_COUNT == {n},\n    "GGML_OP_COUNT != {n}");\nint keep_this_line_of_code(void);\n'
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/src/ggml.c": ML.format(n=1)},
                  {"ggml/include/ggml.h": OP_H.format(ops="    GGML_OP_BANDED,\n"),
@@ -400,8 +380,6 @@ c.write_text(ML.format(n=3))
 rc, rep, err = run(d, ps)
 check("the multiline exemption covers only the assert", rc == 1 and "banded_kernel_entry_point" in err, err)
 
-# --- 15. an op pin's PATCH requirement is a floor, not exempt ----------------
-# The pin adds one op and takes PATCH 0 -> 2; a resolution that leaves PATCH 1 lost part of its bump.
 d, ps = pin_repo({"ggml/include/ggml.h": OP_H.format(ops=""), "ggml/include/ggml-rpc.h": RPC_V.format(mi=6, p=0),
                   "ggml/src/ggml.c": ASSERT_C.format(msg="GGML_OP_COUNT != 1")},
                  {"ggml/include/ggml.h": OP_H.format(ops="    GGML_OP_BANDED,\n"),
@@ -416,11 +394,8 @@ for v, want, name in ((RPC_V.format(mi=6, p=1), 1, "an op pin's PATCH left below
     rc, rep, err = run(d, ps)
     check(name, rc == want and (want == 0 or "RPC_PROTO_PATCH_VERSION" in err), err)
 
-# --- 16. only whole-line asserts reconcile_op_count.py rewrites are exempt ----
-# Code sharing a line with an op-count assert, and an assert outside ggml/ (which reconcile never
-# rewrites), are still the pin's: a merge that drops them loses the pin. The base already names every
-# symbol on those lines, so only line survival can catch the loss.
-SHARED = 'static_assert(GGML_OP_COUNT == 1, "count"); int required_kernel_entry = 1;\n'
+# The base already names these symbols, so only line survival can catch a dropped shared or outside-ggml/ assert.
+SHARED ='static_assert(GGML_OP_COUNT == 1, "count"); int required_kernel_entry = 1;\n'
 OUTSIDE = 'static_assert(GGML_OP_COUNT == 1, "tools guard on the op count");\n'
 BASE_C = "extern int required_kernel_entry; int count = GGML_OP_COUNT;\n"
 BASE_T = "int tool_ops = GGML_OP_COUNT;\n"

@@ -90,19 +90,10 @@ MIN_LINE = 12
 # NOT use it.
 COMMENT_RE = re.compile(r"//.*$|/\*.*?\*/|(?<!\S)#(?!\s*(?:include|define|if|el|endif|pragma)).*$")
 
-# The op-count asserts belong to reconcile_op_count.py, which runs first and rewrites them to the
-# counted enum when two pins each took the same N to N+1 (each pin's own line then survives in
-# no merged tree), after proving the op tables match the enum. It is the check those lines stood for.
-# It also raises RPC_PROTO_PATCH_VERSION when the pins' identical PATCH bumps merged into one.
-# A pin's own op-count assert, as a whole line reconcile_op_count.py rewrites (any family, ggml/ only), is
-# exempt; anything else on those lines is still owed. Its PATCH line stays in
-# the contract and is satisfied by any PATCH at least the pin's under the same MAJOR.MINOR; for a pin
-# that changes the GGML_OP_COUNT enum (the only delta reconcile_op_count.py raises PATCH from, and
-# which it checks per pin itself) a newer MAJOR.MINOR also counts.
+# A pin's op-count assert is owed with its count normalized (reconcile_op_count.py rewrites it).
+# Its PATCH line is met by a PATCH at least the pin's in the same MAJOR.MINOR, or a newer series
+# if the pin changes GGML_OP_COUNT.
 RPC_PATCH_RE = re.compile(r"^#\s*define\s+RPC_PROTO_PATCH_VERSION\b")
-# A PATCH line the pin keeps owning still survives when reconcile_op_count.py raised PATCH past it
-# (another pin's op bump merged into the same line): same MAJOR and MINOR, PATCH at least the pin's.
-# Read with reconcile_op_count.rpc_version_matches: comment-blanked, the one unconditional define.
 
 # Binary and generated paths whose "lines" are meaningless.
 SKIP_SUFFIXES = (".npy", ".png", ".jpg", ".gguf", ".bin", ".safetensors", ".ico", ".pdf")
@@ -164,7 +155,6 @@ def load_pins(pr_set: Path) -> list[dict]:
 
 
 def _op_assert_spans(text: str) -> list[range]:
-    """Every op-count static_assert reconcile_op_count.py rewrites (any family, comment-blanked), to its `;`."""
     joined = blank_comments_and_strings(text)
     spans = []
     for count, _, _ in FAMILIES:
@@ -175,28 +165,20 @@ def _op_assert_spans(text: str) -> list[range]:
 
 
 def normalize_op_asserts(text: str) -> str:
-    """text with every number inside an op-count assert (count and message) replaced by one '#'.
-
-    Those are the only characters reconcile_op_count.py rewrites, so a contract line and the merged
-    tree compared in this form agree whatever count the reconcile settled on (9 -> 10 included).
-    """
+    """Replace each number in an op-count assert with '#', the only part reconcile_op_count.py rewrites."""
     for span in sorted(_op_assert_spans(text), key=lambda r: r.start, reverse=True):
         text = text[:span.start] + re.sub(r"\d+", "#", text[span.start:span.stop]) + text[span.stop:]
     return text
 
 
 def op_assert_lines(text: str) -> dict[str, str]:
-    """Stripped lines of text holding op-count static_asserts -> the line in normalize_op_asserts form.
-
-    The line stays owed (a merge that deletes the assert loses the pin); only the count, which
-    reconcile_op_count.py rewrites, is free. check() matches it against the merged tree in the same form.
-    """
+    """Stripped op-count assert lines -> their normalize_op_asserts form: the line is owed, only its count is free."""
     hit = [False] * len(text)
     for span in _op_assert_spans(text):
         for i in span:
             hit[i] = True
     out, pos = {}, 0
-    # numbers are replaced within a line only, so the normalized text has the same lines
+    # only digits change, so the normalized text keeps its lines.
     for line, norm_line in zip(text.split("\n"), normalize_op_asserts(text).split("\n")):
         span = range(pos, pos + len(line))
         if line.strip() and any(hit[i] for i in span):
@@ -234,12 +216,10 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
             cur = None                       # /dev/null: a deletion
         elif cur and ln.startswith("+") and not ln.startswith("+++"):
             added.append((cur, ln[1:]))
-    # reconcile_op_count.py rewrites the count of every op-count assert (any family), so a pin's assert
-    # lines are owed with the count normalized. The PATCH line is (see rpc_raised); main_op_pin is read off the enum itself, as
-    # reconcile_op_count.py reads it, not off an assert line the pin may have only reworded.
     asserts = {path: op_assert_lines(git(["show", f"{pin['sha']}:{path}"], cwd, check=False))
                for path in {p for p, _ in added}
                if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES}
+    # main_op_pin reads the enum (as reconcile_op_count.py does), not an assert line the pin may only have reworded.
     pin_n = op_count(pin["sha"], cwd)
     main_op_pin = pin_n is not None and pin_n != op_count(fork, cwd)
     for cur, text in added:
@@ -305,10 +285,9 @@ def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
 
 
 def rpc_raised(pin_text: str, text: str, allow_newer_series: bool = False) -> bool:
-    """text has the pin's RPC_PROTO MAJOR and MINOR and a PATCH at least the pin's.
+    """text has the pin's MAJOR.MINOR and a PATCH at least the pin's.
 
-    allow_newer_series: a higher MAJOR.MINOR also counts (a pin that changes the op enum, whose bump
-    reconcile_op_count.py checks per pin and re-derives against the base's version).
+    allow_newer_series (a pin that changes the op enum) also accepts a higher MAJOR.MINOR.
     """
     try:
         found = [rpc_version_matches(t) for t in (pin_text, text)]
@@ -347,8 +326,8 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
             continue                          # already reported, or a deletion
         text = target.read_text(errors="replace")
         if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES:
-            text = normalize_op_asserts(text)       # shared-line contract entries are in this form
-        # a PATCH line is judged on the active (comment-blanked) version only, never on its raw text
+            text = normalize_op_asserts(text)       # contract entries are normalized the same way
+        # PATCH lines are judged by rpc_raised (comment-blanked), never by their raw text
         patch = [w for w in wanted if RPC_PATCH_RE.match(w)]
         lost = [w for w in wanted if not RPC_PATCH_RE.match(w) and w not in text]
         if patch and not rpc_raised(git(["show", f"{pin['sha']}:{path}"], cwd, check=False), text,

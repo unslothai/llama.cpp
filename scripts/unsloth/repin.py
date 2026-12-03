@@ -170,9 +170,7 @@ def repin_one(pin: dict, base: str, work: Path) -> dict:
         out["files"] = [f["file"] for f in res.get("resolved", [])]
         run(["git", *git_id, "commit", "-q", "--no-edit"], cwd=repo)
 
-    # As the nightly does after its merge loop: a pin and upstream that each added a ggml op both
-    # took static_assert(GGML_OP_COUNT == N) to N+1, and the merge kept one stale N+1. Repinning
-    # onto that would hand the nightly a pin that does not compile on its own.
+    # As the nightly does: a stale N+1 assert left by the merge would hand it a pin that does not compile.
     rec = subprocess.run(
         [sys.executable, str(HERE / "reconcile_op_count.py"), "--root", str(repo),
          "--base-ref", f"refs/tags/{base}"],
