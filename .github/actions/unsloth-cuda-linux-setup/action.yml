@@ -147,14 +147,9 @@ runs:
       shell: bash
       # compiler_check=content: the toolkit is re-extracted every run, so mtime identity misses a
       # byte-identical nvcc. Sloppiness is the documented safe set; level 6 fits more under max_size.
-      #
-      # depend_mode: with several target architectures, `nvcc -E` preprocesses for the first one
-      # only. ccache's preprocessor fallback compares that output, so a change to code that a
-      # __CUDA_ARCH__ guard keeps from the first architecture, and that keeps the line count, gets
-      # the old object back. Depend mode never preprocesses: a result is reused only when the
-      # source and every file the compiler read are unchanged. The cache keys say "depend" so a
-      # cache written before this is never restored: its manifests can still map current sources
-      # to a stale object.
+      # depend_mode: `nvcc -E` preprocesses for the first target arch only, so the preprocessor
+      # fallback can return a stale object after an edit under a later-arch __CUDA_ARCH__ guard that
+      # keeps the line count. The "depend" keys keep older caches, which can hold such entries, out.
       run: |
         ccache --set-config=compiler_check=content
         ccache --set-config=sloppiness=include_file_mtime,include_file_ctime,pch_defines,locale
