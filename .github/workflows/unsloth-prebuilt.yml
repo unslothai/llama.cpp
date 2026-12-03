@@ -73,6 +73,11 @@ on:
         default: false
         required: false
         type: boolean
+      base_fallback:
+        description: 'If the base tag refuses a pin, try up to this many older tags (blank = 6 for "latest", 0 = strict for an explicit tag)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -83,7 +88,13 @@ env:
   # release has time to be caught and yanked before we compile and ship it. An
   # explicit b#### tag (manual run) skips it. Per-run override via min_age_hours.
   UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS: "6"
+  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, merge_checks or
+  # pin_contract), try up to this many older aged tags, newest first, never below the last published release's base.
+  # "latest" only; an explicit tag stays strict unless the base_fallback input asks for it.
+  UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"
 
+# Keyed on the input, not the resolved tag: workflow-level concurrency is evaluated before any job runs, so it cannot see
+# what resolve picks, and a base-tag fallback changes the tag, never the group (every nightly still shares 'scheduled').
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.tag || 'scheduled' }}
   # A nightly still in flight when the next one starts is stuck, not busy: a
@@ -110,6 +121,8 @@ jobs:
       ggml_tree: ${{ steps.m.outputs.ggml_tree }}
       ggml_version: ${{ steps.m.outputs.ggml_version }}
       exists: ${{ steps.m.outputs.exists }}
+      # One line naming the skipped tags and the refusing pins; empty when the newest aged tag built.
+      base_fallback: ${{ steps.m.outputs.base_fallback }}
       # The CUDA matrices pass through the `warm` step, which stamps `shards`.
       cuda_matrix: ${{ steps.warm.outputs.cuda_matrix }}
       win_cuda_matrix: ${{ steps.warm.outputs.win_cuda_matrix }}
@@ -126,16 +139,20 @@ jobs:
       # in-place to merge the PRs.
       - name: Checkout (pr-set.json + mix merge workspace)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      # This one step resolves the tag, fetches the base, merges every pinned
+      # PR and bakes build-info. 5 of the 12 failures in the 19 runs before
+      # 09-18 died somewhere inside it and could not be attributed afterwards,
+      # because GitHub serves 410 for run and job logs after a few days. PHASE
+      # names the section and the trap copies it, the line and the failing
+      # command into the run summary, which survives log expiry.
+      #
+      # Base-tag fallback (phase 'base-tag fallback'): an already-published TAG merged when it was built, so only an unbuilt one is
+      # trialled. pick_base.py prints BASE back unchanged when BASE merges, or when nothing does (the merge loop then fails as before),
+      # and fetches what it needs. The one-line note it writes goes to the summary, the release notes, the health issue and, through
+      # UNSLOTH_BASE_FALLBACK.txt in the source tree, every bundle's BUILD_INFO.txt (package_bundle.py).
       - id: r
         run: |
           set -euo pipefail
-
-          # This one step resolves the tag, fetches the base, merges every pinned
-          # PR and bakes build-info. 5 of the 12 failures in the 19 runs before
-          # 09-18 died somewhere inside it and could not be attributed afterwards,
-          # because GitHub serves 410 for run and job logs after a few days. PHASE
-          # names the section and the trap copies it, the line and the failing
-          # command into the run summary, which survives log expiry.
           PHASE='startup'
           on_err() {
             local rc=$? line=$1
@@ -152,6 +169,8 @@ jobs:
             echo "resolve failed in phase '${PHASE}' at line ${line}: ${BASH_COMMAND} (exit ${rc})" >&2
           }
           trap 'on_err $LINENO' ERR
+          # gh_retry / net_retry: 3 retries, 15/30/60 s apart, so one API 5xx cannot cost the nightly.
+          . scripts/unsloth/net_retry.sh
 
           PHASE='read inputs'
           REQ='${{ github.event.inputs.tag || 'latest' }}'
@@ -160,6 +179,7 @@ jobs:
           GFX='${{ github.event.inputs.gfx_target }}'; GFX="${GFX:-$GFX_DEFAULT}"
           OS_LIST='${{ github.event.inputs.operating_systems || 'windows,ubuntu' }}'
           AGE_H='${{ github.event.inputs.min_age_hours }}'
+          FB_N='${{ github.event.inputs.base_fallback }}'
 
           # publish does delete-then-create on the whole release, and the installer
           # treats the published manifest as the authoritative bundle set: a partial
@@ -175,6 +195,10 @@ jobs:
             esac
           fi
           [ -n "$AGE_H" ] || AGE_H="${UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS:-6}"
+          [ -n "$FB_N" ] || { [ "$REQ" = "latest" ] && FB_N="$UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH" || FB_N=0; }
+          [[ "$FB_N" =~ ^[0-9]+$ ]] || { echo "refusing base_fallback='$FB_N' (want a count)" >&2; exit 1; }
+          REL="${RUNNER_TEMP}/releases.json"; CUTOFF=''
+          if [ "$REQ" = "latest" ] || [ "$FB_N" != 0 ]; then gh_retry api 'repos/ggml-org/llama.cpp/releases?per_page=100' > "$REL"; fi
           if [ "$REQ" = "latest" ]; then
             # Newest published b#### build release that has been public for
             # >= AGE_H hours -- the supply-chain aging window. GitHub does not
@@ -184,8 +208,7 @@ jobs:
             # marks the b#### builds prerelease and keeps that flag clear only
             # for the semver v#.#.# releases, which are not what we build.
             CUTOFF="$(date -u -d "-${AGE_H} hours" +%s)"
-            BASE="$(gh api 'repos/ggml-org/llama.cpp/releases?per_page=100' \
-              | jq -r --argjson cutoff "$CUTOFF" '[.[] | select(.draft==false) | select(.tag_name|test("^b[0-9]+$")) | select((.published_at|fromdateiso8601) <= $cutoff)] | max_by(.published_at|fromdateiso8601) | .tag_name')"
+            BASE="$(jq -r --argjson cutoff "$CUTOFF" '[.[] | select(.draft==false) | select(.tag_name|test("^b[0-9]+$")) | select((.published_at|fromdateiso8601) <= $cutoff)] | max_by(.published_at|fromdateiso8601) | .tag_name' "$REL")"
             if [ -z "$BASE" ] || [ "$BASE" = "null" ]; then
               echo "refusing: no ggml-org b#### release older than ${AGE_H}h in the last 100 releases" >&2
               exit 1
@@ -223,7 +246,7 @@ jobs:
             # Abort naming the entry on a gh failure (typo'd numbers 404).
             # Title can contain spaces, so it can't ride a space-delimited
             # read -- pull each field out on its own.
-            PR_JSON="$(gh api "repos/${SRC}/pulls/${NUM}")" \
+            PR_JSON="$(gh_retry api "repos/${SRC}/pulls/${NUM}")" \
               || { echo "refusing ${SRC}#${NUM}: could not fetch PR metadata (nonexistent PR number in '$url', or a transient API failure); fix the pin in scripts/unsloth/pr-set.json or retry" >&2; exit 1; }
             STATE="$(jq -r '.state' <<<"$PR_JSON")"
             HEAD="$(jq -r '.head.sha' <<<"$PR_JSON")"
@@ -264,7 +287,7 @@ jobs:
             # fails whenever grep matches before gh has written its last page
             # (gh dies of SIGPIPE, 141), which refused #61's pin on every run once
             # that PR's commits spanned several pages and the pin sat on the first.
-            elif ! PR_SHAS="$(gh api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha')"; then
+            elif ! PR_SHAS="$(gh_retry api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha')"; then
               echo "refusing ${SRC}#${NUM}: could not list the PR's commits (transient API failure); retry" >&2
               exit 1
             elif ! grep -qxF -- "$SHA" <<<"$PR_SHAS"; then
@@ -297,17 +320,28 @@ jobs:
             REPO="$GITHUB_REPOSITORY"
           fi
           PHASE='check for an existing release'
-          SRC_ARTIFACT="app-source-${TAG}"
           COMMIT=""
           GGML_TREE=""
           GGML_VERSION=""
 
           # Only PUBLISHED releases count as "exists"; a leftover draft (from
           # a failed prior publish) should not block today's rebuild.
-          EXISTS=false
-          if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = "false" ]; then
-            EXISTS=true
+          published() { [ "$(gh_retry release view "$1" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || true)" = "false" ]; }
+          EXISTS=false; ! published "$TAG" || EXISTS=true
+          # The upstream checkout below takes scripts/unsloth/ away. Copy the
+          # whole dir out, not file by file: see the note above the step.
+          cp -r scripts/unsloth "${RUNNER_TEMP}/us"
+          BASE_FALLBACK=''
+          if [ "$EXISTS" != "true" ] && [ "$FB_N" != 0 ] && [ "$REPO" != 'ggml-org/llama.cpp' ]; then
+            PHASE='base-tag fallback'
+            OWN="${RUNNER_TEMP}/own.json"; gh_retry api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > "$OWN" || rm -f "$OWN"
+            B="$(python3 "${RUNNER_TEMP}/us/pick_base.py" --first "$BASE" --depth "$FB_N" --releases "$REL" ${CUTOFF:+--cutoff "$CUTOFF"} \
+                   --published "$OWN" --prs-json "$PRS" --note "${RUNNER_TEMP}/fallback.txt")" && BASE="$B" \
+              || echo "::warning::pick_base.py failed; building $BASE with no fallback"
+            BASE_FALLBACK="$(cat "${RUNNER_TEMP}/fallback.txt" 2>/dev/null || true)"
+            TAG="${BASE}-mix-${SETHASH}"; ! published "$TAG" || EXISTS=true
           fi
+          SRC_ARTIFACT="app-source-${TAG}"
 
           # Build the source tree every child compiles, ONCE, here -- but only
           # when something will actually be built. On a scheduled no-op (the aged
@@ -322,16 +356,15 @@ jobs:
           if [ "$EXISTS" != "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PHASE='fetch base + merge pins'
             git remote add upstream https://github.com/ggml-org/llama.cpp.git
-            # The upstream checkout below takes scripts/unsloth/ away. Copy the
-            # whole dir out, not file by file: see the note above the step.
-            cp -r scripts/unsloth "${RUNNER_TEMP}/us"
+            # 3 tries, 15/30 s apart: one dropped fetch must not cost the whole nightly.
+            retry() { local i; for i in 1 2 3; do "$@" && return 0; [ "$i" = 3 ] || sleep $((15 * i)); done; return 1; }
             ADDITIVE_MERGE="${RUNNER_TEMP}/us/additive_merge.py"
             if [ "$(jq length <<<"$PRS")" != 0 ]; then
               # Merges need a merge-base, so unshallow first.
               if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-                git fetch -q --unshallow --no-tags origin
+                retry git fetch -q --unshallow --no-tags origin
               fi
-              git fetch -q --no-tags upstream "refs/tags/${BASE}:refs/tags/${BASE}"
+              retry git fetch -q --no-tags upstream "refs/tags/${BASE}:refs/tags/${BASE}"
               git checkout -q --detach "refs/tags/${BASE}"
               # Each pin is fetched from the repo its PR lives in (repo/number/
               # sha are machine fields, so the space-delimited read is safe;
@@ -341,8 +374,8 @@ jobs:
                 # the only copy left once an author force-pushes the reviewed
                 # commit out of the PR. That is what took the nightly down on
                 # 07-31, and it is unrecoverable without a ref of our own.
-                git fetch -q --no-tags "https://github.com/${SRC}.git" "$SHA" 2>/dev/null \
-                  || git fetch -q --no-tags origin "refs/pins/${SHA}" 2>/dev/null \
+                retry git fetch -q --no-tags "https://github.com/${SRC}.git" "$SHA" 2>/dev/null \
+                  || retry git fetch -q --no-tags origin "refs/pins/${SHA}" 2>/dev/null \
                   || { echo "could not fetch commit ${SHA} for ${SRC}#${NUM}; it is gone from ${SRC} and was never mirrored to refs/pins -- update or remove the pin in scripts/unsloth/pr-set.json" >&2; exit 1; }
                 if ! git rev-parse --verify -q "${SHA}^{commit}" >/dev/null; then
                   echo "fetched something for ${SRC}#${NUM} but ${SHA} is still missing" >&2; exit 1
@@ -373,7 +406,7 @@ jobs:
             else
               # Plain build: only the base tree is needed. Shallow is fine -- the
               # build number is baked below, so no git history is needed at build time.
-              git fetch -q --depth 1 --no-tags upstream "refs/tags/${BASE}:refs/tags/${BASE}"
+              retry git fetch -q --depth 1 --no-tags upstream "refs/tags/${BASE}:refs/tags/${BASE}"
               git checkout -q --detach "refs/tags/${BASE}"
             fi
             COMMIT="$(git rev-parse HEAD)"
@@ -420,6 +453,7 @@ jobs:
             grep -q 'Compiled by the Unsloth team' cmake/build-info.cmake \
               || { echo "failed to stamp the Unsloth fingerprint into cmake/build-info.cmake" >&2; exit 1; }
 
+            [ -z "$BASE_FALLBACK" ] || printf '%s\n' "$BASE_FALLBACK" > UNSLOTH_BASE_FALLBACK.txt
             tar -czf "${RUNNER_TEMP}/llama.cpp-source-${TAG}.tar.gz" --exclude-vcs --transform "s,^\.,llama.cpp-${TAG}," .
             echo "prepared ${TAG} (${COMMIT}, build ${COUNT})"
           else
@@ -436,7 +470,7 @@ jobs:
           # GitHub's 21000-character limit per run string, and a step that exceeds it makes
           # the whole workflow refuse to compile with no annotation anywhere. A step boundary
           # resets the budget. These are the variables the second half reads.
-          for v in BASE COMMIT EXISTS GFX GGML_TREE GGML_VERSION ONLY PRS REPO REQ SRC_ARTIFACT TAG; do
+          for v in BASE BASE_FALLBACK COMMIT EXISTS GFX GGML_TREE GGML_VERSION ONLY PRS REPO REQ SRC_ARTIFACT TAG; do
             printf "%s<<__UNSLOTH_EOF__\n%s\n__UNSLOTH_EOF__\n" "$v" "${!v}" >> "$GITHUB_ENV"
           done
 
@@ -498,6 +532,7 @@ jobs:
             echo "ggml_tree=$GGML_TREE"
             echo "ggml_version=$GGML_VERSION"
             echo "exists=$EXISTS"
+            echo "base_fallback=$BASE_FALLBACK"
             echo "cuda_matrix={\"include\":$CUDA_INCLUDE}"
             echo "win_cuda_matrix={\"include\":$WIN_CUDA_INCLUDE}"
             echo "rocm_matrix=$ROCM_MATRIX"
@@ -773,18 +808,27 @@ jobs:
           # starts, so a missing prefix is only fatal once this has passed.
           STARTUP_DEADLINE=$(( $(date +%s) + 45 * 60 ))
           API_FAILS=0
+          API_ERR="$RUNNER_TEMP/jobs-api.err"
 
           while :; do
             if ! JOBS="$(gh api --paginate \
                   "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
-                  --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>/dev/null)"; then
+                  --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>"$API_ERR")"; then
+              # A definitive 4xx (bad token or permissions, a wrong path) repeats identically, so
+              # waiting 10 polls on it only delays the failure. 403 and 429 are rate limits: retried.
+              if grep -qE 'HTTP (400|401|404|410|422)\b' "$API_ERR"; then
+                echo "ERROR: the jobs API refused the request: $(head -c 300 "$API_ERR" | tr '\n' ' ')" >&2
+                exit 1
+              fi
               # A blip in the jobs API must not throw away a finished build.
               API_FAILS=$(( API_FAILS + 1 ))
               if [ "$API_FAILS" -ge 10 ]; then
-                echo "ERROR: the jobs API failed 10 times running; cannot confirm the build matrix finished" >&2
+                # JOBS_API_OUTAGE is a stable marker: unsloth-prebuilt-retry.yml's INFRA_LOG matches
+                # it and reruns, since the builds may all be green behind an API outage.
+                echo "ERROR: JOBS_API_OUTAGE: the jobs API failed 10 times running; cannot confirm the build matrix finished" >&2
                 exit 1
               fi
-              echo "jobs API call failed (${API_FAILS}/10); retrying in ${POLL}s"
+              echo "jobs API call failed (${API_FAILS}/10): $(head -c 200 "$API_ERR" | tr '\n' ' '); retrying in ${POLL}s"
               sleep "$POLL"
               continue
             fi
@@ -1016,6 +1060,7 @@ jobs:
         # of the shell command.
         env:
           PRS_JSON: ${{ needs.resolve.outputs.prs }}
+          BASE_FALLBACK: ${{ needs.resolve.outputs.base_fallback }}
         run: |
           set -eux
           TAG='${{ needs.resolve.outputs.tag }}'
@@ -1039,13 +1084,21 @@ jobs:
             PR_LIST="$(jq -r 'map("- \(.title) ([\(if .repo == "ggml-org/llama.cpp" then "" else .repo end)#\(.number)](https://github.com/\(.repo)/pull/\(.number)), commit [\(.sha[0:7])](\(.url)))") | join("\n")' <<<"$PRS")"
             NOTES="$(printf '%s, merged with:\n\n%s' "$NOTES" "$PR_LIST")"
           fi
+          # Base-tag fallback: say the base is older than the newest aged tag, and which pins refused that one.
+          [ -z "$BASE_FALLBACK" ] || NOTES="$(printf '%s\n\n**Base-tag fallback:** %s.' "$NOTES" "$BASE_FALLBACK")"
+          # Every CUDA archive but windows-arm64 leaves the CUDA runtime to the host (BUILD_INFO.txt
+          # names the exact libraries); without it llama.cpp loads no CUDA device and runs on the CPU.
+          RUNTIME_NOTE='CUDA archives other than windows-arm64 do not include the CUDA runtime. Put libcudart, libcublas and libcublasLt of the same CUDA major as the archive (cudart64_N, cublas64_N, cublasLt64_N on Windows) on the library path, from a CUDA 12.x or 13.x toolkit or the NVIDIA CUDA runtime and cuBLAS pip wheels, or llama.cpp finds no CUDA device and runs on the CPU. Running llama-server --list-devices should list CUDA0. BUILD_INFO.txt in each archive names the libraries it needs.'
+          NOTES="$(printf '%s\n\n%s' "$NOTES" "$RUNTIME_NOTE")"
 
           # Atomic publish: upload as draft (hidden from the anon GitHub API
           # the installer uses), then flip draft=false only once every asset
           # landed. Leftover drafts from failed runs are detected as "not
           # exists" by resolve and rebuilt on the next run.
-          if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
-            gh release delete "$TAG" --repo "$REPO" --yes
+          # gh_retry: 3 retries, 15/30/60 s apart; "release not found" is answered at once.
+          . tooling/scripts/unsloth/net_retry.sh
+          if [ "$(gh_retry release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
+            gh_retry release delete "$TAG" --repo "$REPO" --yes
           fi
           # Create the draft empty, then upload through the uploader instead of
           # passing dist/* here. `gh release create` uses a fixed 5-worker pool
@@ -1070,7 +1123,7 @@ jobs:
 
           # Reached only after the uploader verified every asset is present,
           # byte-identical and in state "uploaded".
-          gh release edit "$TAG" --repo "$REPO" --draft=false
+          gh_retry release edit "$TAG" --repo "$REPO" --draft=false
 
       # Debug fallback for a failed publish. This used to upload on EVERY run,
       # ahead of the publish gate, which cost ~688 MiB of Actions artifact
@@ -1127,6 +1180,8 @@ jobs:
           fi
           PAYLOAD="$(jq -cn --arg t "$TAG" --arg g "$GGML_TREE" --arg r "$GITHUB_RUN_ID" \
             '{event_type: "llama-published", client_payload: {llama_tag: $t, ggml_tree: $g, run_id: $r}}')"
+          # lint:network-retry-allow a best-effort POST in a continue-on-error step after publish; a
+          # retried POST could double-dispatch, and the receiver's own schedule is the fallback.
           CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -1160,6 +1215,8 @@ jobs:
           fi
           PAYLOAD="$(jq -cn --arg t "$TAG" --arg r "$GITHUB_RUN_ID" \
             '{event_type: "llama-published", client_payload: {llama_tag: $t, run_id: $r}}')"
+          # lint:network-retry-allow a best-effort POST in a continue-on-error step after publish; a
+          # retried POST could double-dispatch, and the receiver's own schedule is the fallback.
           CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
@@ -1233,6 +1290,9 @@ jobs:
       actions: write   # prune caches, delete this run's artifacts, read the jobs list
       contents: read   # read the release asset list
       issues: write    # the health report
+    env:
+      # An unpublished run keeps its artifacts for `gh run rerun --failed` on attempts below this one.
+      RERUN_MAX_ATTEMPT: '3'
     steps:
       - name: Checkout build tooling (this repo)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
@@ -1254,11 +1314,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
+          . scripts/unsloth/net_retry.sh
           # --require: until assemble's record exists the visible list can be complete but partial.
           if bash scripts/unsloth/wait_for_jobs.sh --exclude 'Finalize: prune, reclaim, report' \
                --require 'Assemble metadata + publish' --deadline-min 335 --poll 120 --out "$RUNNER_TEMP/jobs.tsv"; then
             # A failed lookup is `unknown`, never `false`: false takes the unpublished delete path.
-            if steps="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100&filter=latest" \
+            if steps="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100&filter=latest" \
                   --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')"; then
               if [ "$(printf '%s\n' "$steps" | head -1)" = success ]; then published=true; else published=false; fi
             else
@@ -1272,6 +1333,29 @@ jobs:
           echo "published=$published"
           echo "published=$published" >> "$GITHUB_OUTPUT"
 
+      # Run 45410618008: a Chocolatey 504 failed one leg, this job deleted every artifact, and the
+      # automatic rerun of that leg died on the missing app-source-*. See finalize_artifacts.py.
+      - name: Decide whether a rerun of the failed jobs still needs the artifacts
+        id: keep
+        if: ${{ steps.wait.outputs.published == 'false' }}
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          KEEP_REQUESTED: ${{ inputs.keep_artifacts == true }}
+        run: |
+          set -euo pipefail
+          out="$(python3 scripts/unsloth/finalize_artifacts.py --jobs "$RUNNER_TEMP/jobs.tsv" \
+                   --attempt "$ATTEMPT" --max-attempt "$RERUN_MAX_ATTEMPT" --keep-requested "$KEEP_REQUESTED")"
+          printf '%s\n' "$out"
+          rerun="$(sed -n 's/^rerun=//p' <<<"$out")"
+          keep="$(sed -n 's/^keep=//p' <<<"$out")"
+          [ "$rerun" = true ] || [ "$rerun" = false ] || { echo "bad rerun='$rerun'" >&2; exit 1; }
+          [ "$keep" = true ] || [ "$keep" = false ] || { echo "bad keep='$keep'" >&2; exit 1; }
+          echo "rerun=$rerun" >> "$GITHUB_OUTPUT"
+          echo "keep=$keep" >> "$GITHUB_OUTPUT"
+          if [ "$keep" = true ]; then
+            echo "### Artifacts kept: $(sed -n 's/^reason=//p' <<<"$out")" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Delete artifacts already published as release assets
         if: ${{ steps.wait.outputs.published == 'true' }}
         # Never fail a published release over cleanup.
@@ -1281,6 +1365,7 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
+          . scripts/unsloth/net_retry.sh
           repo="$GITHUB_REPOSITORY"
 
           if [ -z "${TAG:-}" ]; then
@@ -1289,19 +1374,19 @@ jobs:
           fi
 
           # Gate 1: the release must exist and be published, not a draft.
-          draft="$(gh release view "$TAG" --repo "$repo" --json isDraft -q .isDraft 2>/dev/null || echo missing)"
+          draft="$(gh_retry release view "$TAG" --repo "$repo" --json isDraft -q .isDraft 2>/dev/null || echo missing)"
           if [ "$draft" != "false" ]; then
             echo "release $TAG is '$draft', not a published release; leaving artifacts untouched"
             exit 0
           fi
           assets="$RUNNER_TEMP/reclaim-assets.txt"
           arts="$RUNNER_TEMP/reclaim-arts.tsv"
-          gh release view "$TAG" --repo "$repo" --json assets -q '.assets[].name' | sort > "$assets"
+          gh_retry release view "$TAG" --repo "$repo" --json assets -q '.assets[].name' | sort > "$assets"
           echo "release $TAG has $(wc -l < "$assets") assets"
 
           # Gate 2: only THIS run's artifacts are even considered, so the step
           # cannot reach another run's -- including a concurrent build's.
-          gh api "repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+          gh_retry api "repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
             -q '.artifacts[] | select(.expired==false) | "\(.id)\t\(.size_in_bytes)\t\(.name)"' > "$arts" || true
           echo "this run has $(grep -c . "$arts" || true) live artifacts"
 
@@ -1321,7 +1406,7 @@ jobs:
             if grep -qxF -- "${name}.tar.gz" "$assets" || grep -qxF -- "${name}.zip" "$assets"; then
               # < /dev/null so the command can never consume the loop's stdin
               # and silently truncate the sweep to one artifact.
-              if err="$(gh api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
+              if err="$(gh_retry api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
                 freed=$(( freed + size )); deleted=$(( deleted + 1 ))
               else
                 # Keep the reason: a 403 from a permissions regression and a
@@ -1355,27 +1440,26 @@ jobs:
       - name: Delete artifacts of a run that published nothing
         # The other step's name-match against release assets is meaningless
         # here: either no release was written, or the tag belongs to a DIFFERENT
-        # run's release. So the rule is simply that nothing will ever consume
-        # these -- a publish:false dispatch is a test, and a cancelled or failed
-        # run is not resumable past the missing legs -- and they are deleted.
-        #
-        # Accepted: unsloth-prebuilt-retry.yml can rerun a cancelled run whose
-        # artifacts this step deleted. That rerun fails loudly at assemble's
-        # coverage gate rather than publishing a partial set, which is the
-        # failure mode this pipeline already prefers. Pass keep_artifacts:true
-        # on a dispatch whose bundles you intend to download by hand.
-        if: ${{ steps.wait.outputs.published == 'false' && inputs.keep_artifacts != true }}
+        # run's release. So this deletes outright, but only once the `keep` step
+        # has found nothing left to retry (resolve failed, no job failed or was
+        # cancelled, or the last kept attempt). A run with a failed or cancelled
+        # job keeps everything so `gh run rerun --failed` can finish it; a
+        # missing or broken decision also keeps, since `keep` must read 'false'.
+        # Pass keep_artifacts:true on a dispatch whose bundles you intend to
+        # download by hand.
+        if: ${{ steps.wait.outputs.published == 'false' && steps.keep.outputs.keep == 'false' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          . scripts/unsloth/net_retry.sh
           repo="$GITHUB_REPOSITORY"
           arts="$RUNNER_TEMP/reclaim-unpublished.tsv"
 
           # Same containment as the published path: only THIS run's artifacts
           # are listed, so the step cannot reach a concurrent build's.
-          gh api "repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
+          gh_retry api "repos/$repo/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate \
             -q '.artifacts[] | select(.expired==false) | "\(.id)\t\(.size_in_bytes)\t\(.name)"' > "$arts" || true
           n="$(grep -c . "$arts" || true)"
           echo "run published nothing; deleting its $n live artifact(s)"
@@ -1383,7 +1467,7 @@ jobs:
           freed=0; deleted=0; failed=0
           while IFS="$(printf '\t')" read -r id size name; do
             [ -z "${id:-}" ] && continue
-            if err="$(gh api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
+            if err="$(gh_retry api -X DELETE "repos/$repo/actions/artifacts/$id" --silent < /dev/null 2>&1)"; then
               freed=$(( freed + size )); deleted=$(( deleted + 1 ))
             else
               printf '  could not delete %s: %s\n' "$name" "$err"
@@ -1447,6 +1531,8 @@ jobs:
           echo "status=failure" >> "$GITHUB_OUTPUT"
 
           # Quote the actual refusal so the issue says why, not just that a job failed.
+          # lint:network-retry-allow best effort: an empty REASON only shortens the alert body; the
+          # failed-jobs list above comes from the waiter's jobs.tsv, not from this call.
           REASON="$(gh run view "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --log-failed 2>/dev/null \
             | grep -aE 'refusing |does not merge cleanly onto |could not fetch commit |ERROR: ' \
             | sed -E 's/^[0-9-]+T[0-9:.]+Z //' | cut -c1-300 | head -5 || true)"
@@ -1476,3 +1562,25 @@ jobs:
           title: 'Nightly llama.cpp prebuilt is failing'
           details: ${{ steps.s.outputs.details }}
           token: ${{ github.token }}
+
+      # Its own issue, open while resolve keeps falling back to an older base tag, closed by the first run whose newest aged tag
+      # merges. Only runs that resolved "latest" (or fell back on request) report, so an explicit-tag dispatch never closes it.
+      - name: Alert on a base-tag fallback
+        if: ${{ always() && needs.resolve.result == 'success' && (github.event_name == 'schedule' || inputs.publish) && (github.event_name == 'schedule' || inputs.tag == 'latest' || needs.resolve.outputs.base_fallback != '') }}
+        uses: ./.github/actions/prebuilt-alert
+        with:
+          status: ${{ needs.resolve.outputs.base_fallback != '' && 'failure' || 'success' }}
+          key: llama-prebuilt-base-fallback
+          title: 'Nightly llama.cpp prebuilt fell back to an older base tag'
+          headline: 'resolve fell back to an older base tag: the newest aged tag refuses a pin.'
+          details: ${{ needs.resolve.outputs.base_fallback && format('{0}. Repin the refusing pins (see the run summary) so the newest tag builds again.', needs.resolve.outputs.base_fallback) || '' }}
+          token: ${{ github.token }}
+
+      # Last, so the report above runs first. A green Finalize is not rerun by
+      # `gh run rerun --failed` (it needs only resolve), and then the rerun's
+      # publish is never reclaimed and attempt 1's alert never clears.
+      - name: Fail so a rerun of the failed jobs reruns Finalize too
+        if: ${{ always() && steps.keep.outputs.rerun == 'true' }}
+        run: |
+          echo "::error::nothing was published; this run's artifacts are kept for \`gh run rerun $GITHUB_RUN_ID --failed\` (attempt $GITHUB_RUN_ATTEMPT of $RERUN_MAX_ATTEMPT), and Finalize fails so that rerun includes it"
+          exit 1
