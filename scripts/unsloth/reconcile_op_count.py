@@ -297,9 +297,12 @@ def merged_pins(root: Path, base_ref: str) -> list[str]:
             continue
         side = [p for p in parents[1:] if not is_ancestor(root, p, base_ref)]
         if side and not is_ancestor(root, base_ref, parents[0]):
-            for p in side:
-                if past_base(root, base_ref, p):
-                    refuse_past_base(base_ref, line.split()[0], p)
+            past = [p for p in side if past_base(root, base_ref, p)]
+            for p in past:
+                check_past_base(root, base_ref, "HEAD", line.split()[0], p)
+            if past:
+                # HEAD is a pin whose op enum and RPC version match the upstream it merged: nothing of its own
+                break
         if side:
             pins += side
         else:
@@ -317,24 +320,41 @@ def past_base(root: Path, base_ref: str, commit: str) -> bool:
     return is_ancestor(root, base_ref, commit) and not is_ancestor(root, commit, base_ref)
 
 
-def refuse_past_base(base_ref: str, merge: str, parent: str) -> None:
-    # past the tag a pin's own bump cannot be told from upstream's, so refuse rather than guess
-    raise LayoutError(f"{merge[:12]} merges {parent[:12]}, upstream past base {base_ref}; repin it onto {base_ref} "
-                      "(repin.py) so its own RPC bump can be checked")
+def op_rpc_at(root: Path, ref: str) -> tuple[list[str], tuple[int, ...]]:
+    v, _ = rpc_version(git_show(root, ref, RPC_HEADER))
+    return op_entries_at(root, ref), tuple(v[p] for p in RPC_PARTS)
 
 
-def pin_before_base_merge(root: Path, base_ref: str, pin: str) -> str:
+def check_past_base(root: Path, base_ref: str, tip: str, merge: str, parent: str) -> None:
+    """A pin that merged upstream past the base tag: fine when it changes no op and no RPC version of its own.
+
+    Its own change is what the tip holds over the upstream commit it merged. When that moved the op enum or the
+    RPC version, the pin's bump cannot be told from upstream's past the tag, so refuse rather than guess.
+    """
+    if op_rpc_at(root, tip) == op_rpc_at(root, parent):
+        return
+    raise LayoutError(f"{merge[:12]} merges {parent[:12]}, upstream past base {base_ref}, and the pin's op enum or "
+                      f"RPC version differs from that upstream commit, so its own RPC bump cannot be checked against "
+                      f"{base_ref}; pin a head of this PR whose upstream merges are all at or below {base_ref} "
+                      f"(repin.py can merge {base_ref} into such a head), or keep the set on a base that contains "
+                      f"{parent[:12]}")
+
+
+def pin_before_base_merge(root: Path, base_ref: str, pin: str) -> str | None:
     """The pin, or the commit below the base merge repin.py made into it when nothing after moved the op count or RPC.
 
     Otherwise the fork point is the base, which already holds upstream's PATCH bump, so an identical bump reads as none.
+    None: the pin merged upstream past the base and changes no op and no RPC version over it, so it has nothing to check.
     """
     for line in git_lines(root, "rev-list", "--first-parent", "--parents", f"{base_ref}..{pin}"):
         commit, *parents = line.split()
         if len(parents) < 2:
             continue
-        for p in parents[1:]:
-            if past_base(root, base_ref, p):
-                refuse_past_base(base_ref, commit, p)
+        past = [p for p in parents[1:] if past_base(root, base_ref, p)]
+        for p in past:
+            check_past_base(root, base_ref, pin, commit, p)
+        if past:
+            return None
         if (all(is_ancestor(root, p, base_ref) for p in parents[1:])
                 and op_entries_at(root, pin) == op_entries_at(root, commit)
                 and rpc_version(git_show(root, pin, RPC_HEADER))[0]
@@ -349,6 +369,8 @@ def unbumped_pins(root: Path, base_ref: str) -> tuple[list[str], int]:
     bad, bumped = [], 0
     for pin in merged_pins(root, base_ref):
         pin = pin_before_base_merge(root, base_ref, pin)
+        if pin is None:
+            continue
         fork = git_lines(root, "merge-base", base_ref, pin)[0]
         ph, fh = git_show(root, pin, HEADER), git_show(root, fork, HEADER)
         pn, _ = enum_count(ph, blank_comments_and_strings(ph), "ggml_op", "GGML_OP_COUNT")

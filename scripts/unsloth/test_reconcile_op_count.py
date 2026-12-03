@@ -696,8 +696,9 @@ for patch, how in ((1, "that bumped"), (0, "that never bumped")):
     d = newer_upstream_refresh(patch)
     before = snapshot(d)
     rc, out = run(d)
-    check(f"a pin {how}, refreshed onto upstream past the tag: refused, repin onto the tag",
-          rc == 1 and "past base" in out and "repin" in out and snapshot(d) == before, out)
+    check(f"a pin {how}, refreshed onto upstream past the tag: refused, pointed at a head at or below the tag",
+          rc == 1 and "past base" in out and "at or below base" in out and "repin it onto" not in out
+          and snapshot(d) == before, out)
     git(d, "checkout", "-q", "pin0")
     before = snapshot(d)
     rc, out = run(d)
@@ -721,6 +722,47 @@ before = snapshot(d)
 rc, out = run(d)
 check("upstream's bump past the tag does not cover the pin's missing one: refused",
       rc == 1 and snapshot(d) == before, out)
+
+
+def text_only_pin_past_tag(upstream_next):
+    """A pin that adds only a text file and merges upstream past the tag (the nightly shape of a pin on a newer tag)."""
+    d = history(tree(MID, 102, 1), [])
+    git(d, "checkout", "-q", "-b", "upstream_next", "base")
+    if upstream_next:
+        commit_tree(d, "upstream past the tag", upstream_next)
+    else:
+        (d / "ggml" / "README.md").write_text("an unrelated upstream change past the tag\n")
+        git(d, "add", "-A")
+        git(d, "commit", "-qm", "upstream past the tag")
+    git(d, "checkout", "-q", "-b", "pin0", "fork")
+    (d / "NOTES.txt").write_text("a text-only pin\n")
+    git(d, "add", "-A")
+    git(d, "commit", "-qm", "pin0")
+    git(d, "merge", "-q", "--no-ff", "--no-edit", "upstream_next")
+    git(d, "checkout", "-q", "--detach", "base")
+    git(d, "merge", "-q", "--no-ff", "--no-edit", "pin0")
+    return d
+
+
+for up, how in ((None, "an unrelated upstream change"), (tree(MID + ["UP_NEXT"], 103, 2), "an upstream op and bump")):
+    d = text_only_pin_past_tag(up)
+    rc, out = run(d)
+    check(f"a text-only pin merged onto upstream past the tag ({how}): not refused",
+          rc == 0 and "past base" not in out, out)
+    git(d, "checkout", "-q", "pin0")
+    rc, out = run(d)
+    check(f"the same text-only pin checked directly ({how}): not refused",
+          rc == 0 and "past base" not in out, out)
+
+d = text_only_pin_past_tag(None)
+git(d, "checkout", "-q", "pin0")
+commit_tree(d, "pin0 adds an op after the upstream merge", tree(MID + ["PIN_NEW"], 103, 1))
+git(d, "checkout", "-q", "--detach", "base")
+git(d, "merge", "-q", "--no-ff", "--no-edit", "pin0")
+before = snapshot(d)
+rc, out = run(d)
+check("a pin that adds an op after merging upstream past the tag: refused with a fix that works",
+      rc == 1 and "past base" in out and "at or below base" in out and snapshot(d) == before, out)
 
 print()
 print(f"{len(FAILS)} failure(s)" if FAILS else "all reconcile_op_count tests passed")
