@@ -88,7 +88,7 @@ env:
   # release has time to be caught and yanked before we compile and ship it. An
   # explicit b#### tag (manual run) skips it. Per-run override via min_age_hours.
   UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS: "6"
-  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, merge_checks or
+  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, reconcile_op_count, merge_checks or
   # pin_contract), try up to this many older aged tags, newest first, never below the last published release's base.
   # "latest" only; an explicit tag stays strict unless the base_fallback input asks for it.
   UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"
@@ -150,6 +150,7 @@ jobs:
       # trialled. pick_base.py prints BASE back unchanged when BASE merges, or when nothing does (the merge loop then fails as before),
       # and fetches what it needs. The one-line note it writes goes to the summary, the release notes, the health issue and, through
       # UNSLOTH_BASE_FALLBACK.txt in the source tree, every bundle's BUILD_INFO.txt (package_bundle.py).
+      # Step r runs before the source tar, since the tar is what ships.
       - id: r
         run: |
           set -euo pipefail
@@ -402,6 +403,11 @@ jobs:
                   fi
                 fi
               done < <(jq -r '.[] | "\(.repo) \(.number) \(.sha)"' <<<"$PRS")
+              PHASE='reconcile ggml op counts'
+              python3 "${RUNNER_TEMP}/us/reconcile_op_count.py" --root . --base-ref "refs/tags/${BASE}"
+              # Commit the rewrite so HEAD:ggml below (the ABI key) is the tree that ships.
+              git diff --quiet || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -qam "Reconcile ggml op counts"
               echo "MERGED_PINS=1" >> "$GITHUB_ENV"
             else
               # Plain build: only the base tree is needed. Shallow is fine -- the

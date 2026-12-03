@@ -197,6 +197,14 @@ jobs:
 
           # Only when a pin actually merged. With no pins, or only optional closed ones, this tree is pristine upstream, and a finding there is not a pin problem to alert on. The nightly gates the same check on MERGED_PINS.
           if [ -z "$PROBLEMS" ] && [ -n "$MERGED" ]; then
+            # Runs first, as in the nightly, so the checks below see the reconciled tree. Committed like the nightly does: the Metal job builds the archive of HEAD.
+            if ! python3 ../scripts/unsloth/reconcile_op_count.py --root . --base-ref "refs/tags/${BASE}" ; then
+              PROBLEMS="${PROBLEMS}- the pins add ggml ops and either an op name table no longer matches its enum or the op count changed without an RPC_PROTO version bump. See the run log for file and line.\n"
+            elif ! git diff --quiet; then
+              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -qam "Reconcile ggml op counts"
+            fi
+
             # Merging cleanly is not the same as merging correctly. Two mistakes
             # made on 08-27 compiled fine and would have shipped: a tensor-map key
             # defined twice, which Python resolves silently by keeping the last,
