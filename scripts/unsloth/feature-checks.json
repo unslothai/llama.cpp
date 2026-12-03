@@ -121,6 +121,12 @@
         { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=iq1_m,type_b=f32,n_mats=(256|512)," }
       ]
     },
+    "qwen4-model": {
+      "owner": "ggml-org#33626",
+      "checks": [
+        { "kind": "arch", "arch": "qwen4exp" }
+      ]
+    },
     "qwen4exp-mtp": {
       "owner": "unslothai#240",
       "checks": [
