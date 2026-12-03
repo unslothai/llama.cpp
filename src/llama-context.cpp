@@ -404,6 +404,9 @@ llama_context::llama_context(
         } else if (GGML_SCHED_PREFETCH_MIN_BATCH) {
             prefetch_min_batch = std::max(1, atoi(GGML_SCHED_PREFETCH_MIN_BATCH));
         }
+
+        const char * GGML_SCHED_PREFETCH_EXPERTS = getenv("GGML_SCHED_PREFETCH_EXPERTS");
+        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr && atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -3264,6 +3267,10 @@ ggml_backend_sched_prefetch_mode llama_context::sched_prefetch_mode(const ggml_t
 }
 
 bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_tensor * ids) const {
+    // by default only the routed experts are copied (see prefetch_experts)
+    if (!prefetch_experts) {
+        return false;
+    }
     // the ubatch that seeds the MoE cache counts the experts used by the layers it caches
     if (moe_cache_seed && moe_cache && moe_cache->get_experts(src) != nullptr) {
         return false;
@@ -3445,8 +3452,9 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
         moe_cache->clear_seed_counts();
     }
 
-    // a ubatch below the prefetch threshold copies only its routed experts, so it seeds from its own ids (a stored routing could name unstaged experts)
-    const bool prefetch = ubatch.n_tokens >= prefetch_min_batch;
+    // a ubatch below the prefetch threshold, or any ubatch without GGML_SCHED_PREFETCH_EXPERTS, copies only its routed experts, so it seeds
+    // from its own ids (a stored routing could name unstaged experts)
+    const bool prefetch = prefetch_experts && ubatch.n_tokens >= prefetch_min_batch;
 
     // read the routing outputs of the previous large ubatch before this graph replaces them, unless this ubatch records newer ones without seeding
     if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch))) {
@@ -3469,7 +3477,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
 
     // the last large ubatch of the batch seeds the cache even without outputs: a caller may run the last prompt tokens as a separate small batch (e.g. server checkpoints)
     // with outputs or without an earlier routing it reads its own ids first; otherwise it seeds from the previous large ubatch, so its copies do not wait for its ids
-    moe_cache_record    = large && prefetch_min_batch != INT64_MAX;
+    moe_cache_record    = large && prefetch_experts && prefetch_min_batch != INT64_MAX;
     moe_cache_seed      = false;
     moe_cache_seed_prev = false;
     if (last_large) {

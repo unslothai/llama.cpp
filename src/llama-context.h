@@ -472,9 +472,14 @@ private:
     void moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub);
     void moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_outputs_ub);
 
-    // ubatches of at least this many tokens prefetch the host weights on the scheduler copy queue, MoE experts whole [GGML_SCHED_PREFETCH_MIN_BATCH]
+    // ubatches of at least this many tokens prefetch the host weights on the scheduler copy queue [GGML_SCHED_PREFETCH_MIN_BATCH]
     // smaller ubatches (e.g. generation) copy only the routed experts or use the MoE cache, with no staging or event work
     int64_t prefetch_min_batch = 256;
+
+    // host experts of these ubatches are copied whole ahead of their routing [GGML_SCHED_PREFETCH_EXPERTS=1], by default only the routed
+    // experts are copied once the routing is known: a prompt usually routes to far fewer than all experts, and where the host link is
+    // slower than the compute (e.g. PCIe x4 to x16 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
+    bool prefetch_experts = false;
 
     // tokens of the ubatch whose graph the scheduler is allocating, read by sched_prefetch_mode
     int64_t prefetch_n_tokens = 0;
