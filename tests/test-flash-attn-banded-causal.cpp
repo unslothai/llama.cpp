@@ -111,7 +111,7 @@ static bool run(ggml_backend_t backend, const causal_config & c, const causal_da
 
     ggml_tensor * out = ggml_flash_attn_ext_banded(ctx.get(), q, k, v, m, r, 1.0f/float(c.d), c.extent);
     if (s) {
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
     }
     if (kp) {
         ggml_flash_attn_ext_banded_set_pos(out, kp, qp);
