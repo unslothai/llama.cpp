@@ -446,9 +446,6 @@ endif()
 
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
-if (GGML_RPC)
-    llama_build_and_test(test-rpc-moe-cache-lookup.cpp LINK ggml)
-endif()
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
