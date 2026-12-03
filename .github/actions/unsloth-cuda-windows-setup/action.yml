@@ -71,6 +71,8 @@ runs:
     - name: Setup MSVC
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756  # v1
 
+    # cuda_nvml_dev: headers only (<nvml.h>, upstream #30672). nvml.dll is loaded at runtime from
+    # the driver, never linked, so the bundles gain no new dependency.
     # Toolkit from NVIDIA's redist CDN: about 1 min per job against 7 to 8 for Jimver. The 12.8.0
     # archives are the same nvcc V12.8.61 and libcublas 12.8.3.14 Jimver installed, so shipped bits are unchanged.
     - name: Install CUDA toolkit ${{ inputs.cuda }} (NVIDIA redist)
@@ -78,8 +80,8 @@ runs:
       run: |
         $ErrorActionPreference = 'Stop'
         switch ("${{ inputs.cuda }}") {
-          '12.8.0' { $components = @('cuda_cudart:12.8.57', 'cuda_nvcc:12.8.61', 'cuda_nvrtc:12.8.61', 'libcublas:12.8.3.14', 'cuda_nvtx:12.8.55', 'cuda_profiler_api:12.8.55', 'cuda_cccl:12.8.55', 'visual_studio_integration:12.8.55') }
-          '13.3'   { $components = @('cuda_crt:13.3.33', 'cuda_cudart:13.3.29', 'cuda_nvcc:13.3.33', 'cuda_nvrtc:13.3.33', 'libcublas:13.5.1.27', 'libnvvm:13.3.33', 'cuda_nvtx:13.3.29', 'cuda_profiler_api:13.3.27', 'cccl:13.3.3.3.1', 'visual_studio_integration:13.3.27') }
+          '12.8.0' { $components = @('cuda_cudart:12.8.57', 'cuda_nvcc:12.8.61', 'cuda_nvrtc:12.8.61', 'libcublas:12.8.3.14', 'cuda_nvtx:12.8.55', 'cuda_profiler_api:12.8.55', 'cuda_cccl:12.8.55', 'visual_studio_integration:12.8.55', 'cuda_nvml_dev:12.8.55') }
+          '13.3'   { $components = @('cuda_crt:13.3.33', 'cuda_cudart:13.3.29', 'cuda_nvcc:13.3.33', 'cuda_nvrtc:13.3.33', 'libcublas:13.5.1.27', 'libnvvm:13.3.33', 'cuda_nvtx:13.3.29', 'cuda_profiler_api:13.3.27', 'cccl:13.3.3.3.1', 'visual_studio_integration:13.3.27', 'cuda_nvml_dev:13.3.29') }
           default  { throw "no redist component table for CUDA ${{ inputs.cuda }}" }
         }
         $line = "${{ inputs.cuda }}" -replace '^(\d+\.\d+).*$', '$1'
@@ -90,7 +92,7 @@ runs:
           $comp, $ver = $cv.Split(':')
           $name = "$comp-windows-x86_64-$ver-archive"
           $zip = Join-Path $stage "$name.zip"
-          curl.exe -fsSL --retry 3 -o $zip "https://developer.download.nvidia.com/compute/cuda/redist/$comp/windows-x86_64/$name.zip"
+          curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o $zip "https://developer.download.nvidia.com/compute/cuda/redist/$comp/windows-x86_64/$name.zip"
           if ($LASTEXITCODE -ne 0) { throw "download failed: $name" }
           tar.exe -xf $zip -C $stage
           if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
@@ -117,7 +119,22 @@ runs:
         }
 
     # See unsloth-cuda-linux-setup for the ccache setup and why not sccache.
+    # The action downloads the ccache binary (a 92-byte reply once killed two legs): one retry.
     - name: ccache
+      id: ccache
+      continue-on-error: true
+      uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+      with:
+        key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
+        restore-keys: |
+          cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}
+        append-timestamp: false
+        variant: ccache
+        max-size: ${{ inputs.max-size }}
+        save: false
+
+    - name: ccache (retry)
+      if: steps.ccache.outcome == 'failure'
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
         key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
@@ -144,6 +161,7 @@ runs:
         # Launchers cache nvcc and cl.exe; no RPATH knobs, Windows loads sibling DLLs from the binary's dir.
         $archs = "${{ inputs.archs }}".Replace(' ', ';')
         cmake -S . -B build -G Ninja `
+          -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
           -DCMAKE_BUILD_TYPE=Release `
           -DGGML_NATIVE=OFF `
           -DGGML_BACKEND_DL=ON `
@@ -151,11 +169,13 @@ runs:
           -DGGML_RPC=ON `
           -DGGML_CUDA=ON `
           -DGGML_CUDA_CUB_3DOT2=ON `
+          "-DGGML_CUDA_CCCL_VERSION=v3.4.3" `
           -DLLAMA_BUILD_TESTS=OFF `
           -DLLAMA_BUILD_EXAMPLES=OFF `
           -DLLAMA_BUILD_TOOLS=ON `
           -DLLAMA_BUILD_SERVER=ON `
           -DLLAMA_BUILD_BORINGSSL=ON `
+          -DBORINGSSL_GIT=https://github.com/google/boringssl.git `
           -DCMAKE_CUDA_ARCHITECTURES="$archs" `
           -DCMAKE_C_COMPILER_LAUNCHER=ccache `
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `

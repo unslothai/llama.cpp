@@ -149,6 +149,8 @@ jobs:
 
       # CUDA 13.4.1 GA: x86_64 compiler tools and ARM64 runtime libraries,
       # matching ggml-org/llama.cpp#28687.
+      # cuda_nvml_dev: <nvml.h> only (upstream #30672 includes it; nvml.dll is
+      # loaded at runtime, not linked), same archive as upstream's windows-setup-cuda.
       - name: Install CUDA toolkit 13.4 (x86_64 host, ARM64 target)
         run: |
           $ErrorActionPreference = 'Stop'
@@ -159,7 +161,8 @@ jobs:
             "cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.4.59-archive",
             "libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.4.59-archive",
             "cuda_cudart/windows-arm64/cuda_cudart-windows-arm64-13.4.49-archive",
-            "libcublas/windows-arm64/libcublas-windows-arm64-13.7.0.27-archive"
+            "libcublas/windows-arm64/libcublas-windows-arm64-13.7.0.27-archive",
+            "cuda_nvml_dev/windows-arm64/cuda_nvml_dev-windows-arm64-13.4.61-archive"
           )
           $prefix = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v${{ env.CUDA }}"
           $stage = Join-Path $env:RUNNER_TEMP 'cuda-redist'
@@ -167,7 +170,7 @@ jobs:
           foreach ($component in $components) {
             $name = Split-Path $component -Leaf
             $zip = Join-Path $stage "$name.zip"
-            curl.exe -fsSL --retry 3 -o $zip "$pool/$component.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o $zip "$pool/$component.zip"
             if ($LASTEXITCODE -ne 0) { throw "download failed: $component" }
             tar.exe -xf $zip -C $stage
             if ($LASTEXITCODE -ne 0) { throw "extract failed: $name" }
@@ -204,6 +207,10 @@ jobs:
             cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}
           append-timestamp: false
           variant: ccache
+          # Force the action's ccache 4.13 binary. Its default (`detect`) skips the install when any
+          # ccache is already on PATH, and windows-2025 images ship Strawberry Perl's 4.9.1, which
+          # Configure ccache below rejects (< 4.10), so those legs built uncached every run.
+          install: binary
           max-size: 3G
           save: false
 
@@ -242,6 +249,7 @@ jobs:
         run: |
           $archs = "${{ env.ARCHS }}".Replace(' ', ';')
           cmake -S . -B build -G Ninja `
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF `
             -DCMAKE_BUILD_TYPE=Release `
             '-DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-msvc-cuda.cmake' `
             -DGGML_NATIVE=OFF `
@@ -249,6 +257,7 @@ jobs:
             -DGGML_CPU=OFF `
             -DGGML_CUDA=ON `
             -DGGML_CUDA_CUB_3DOT2=ON `
+            "-DGGML_CUDA_CCCL_VERSION=v3.4.3" `
             -DLLAMA_BUILD_TESTS=OFF `
             -DLLAMA_BUILD_EXAMPLES=OFF `
             -DLLAMA_BUILD_TOOLS=OFF `
@@ -386,6 +395,10 @@ jobs:
           ARCHS: ${{ env.ARCHS }}
         run: python tooling/scripts/unsloth/package_bundle.py
 
+      # This bundle claims a bundled runtime (BUNDLE_CUDA_RUNTIME=1), so a missing DLL fails here.
+      - name: Report the bundle's CUDA runtime
+        run: python tooling/scripts/unsloth/check_cuda_runtime.py "dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip"
+
       - name: Verify every binary in the bundle is signed
         if: ${{ steps.sign_windows.outputs.signed == 'true' }}
         run: tooling/.github/scripts/assert-windows-bundle-signed.ps1 -Path 'dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip'
@@ -396,14 +409,18 @@ jobs:
           name: app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}
           path: dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip
           if-no-files-found: error
+          # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
+          overwrite: true
 
       - name: Evict stale ccache files
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        if: ${{ always() }}
+        # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
+        # save would only re-upload the restored entry under a new key.
+        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache

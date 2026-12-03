@@ -3,10 +3,9 @@
 
 name: "Unsloth prebuilt: CPU"
 
-# Reusable child of unsloth-prebuilt.yml. Builds the CPU-only bundles for
-# Linux + Windows, each on x64 and arm64 (one matrix entry per arch). Every
-# matrix entry uploads a single app-*.{tar.gz|zip} artifact for the parent's
-# assemble step to pick up.
+# Reusable child of unsloth-prebuilt.yml. Builds the CPU-only bundles for Linux + Windows on x64
+# and arm64, plus the Linux Vulkan bundles (each Linux job builds CPU, then Vulkan on the same
+# runner). Every bundle is one app-*.{tar.gz|zip} artifact for assemble.
 #
 # The Linux build mirrors oobabooga/llama-cpp-binaries' build-wheels-cpu.yml
 # (GGML_BACKEND_DL + GGML_CPU_ALL_VARIANTS + GGML_RPC, no GPU backend). The
@@ -63,7 +62,7 @@ permissions:
 
 jobs:
   build-linux:
-    name: linux/${{ matrix.arch }}
+    name: linux/${{ matrix.arch }} + Vulkan
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -91,8 +90,8 @@ jobs:
       - name: Install build dependencies
         run: |
           set -eux
-          sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev ninja-build
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y build-essential libssl-dev ninja-build
 
       # arm64 builds on ubuntu-22.04-arm so the bundle keeps the x64 leg's
       # loader floor (a 24.04 build needs GLIBC_2.38 and fails to load on
@@ -103,10 +102,15 @@ jobs:
         if: matrix.arch == 'arm64'
         run: |
           set -eux
-          wget -q https://apt.llvm.org/llvm.sh
+          wget -q --tries=5 --waitretry=15 --retry-connrefused https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
-          sudo ./llvm.sh 19
-          sudo apt-get install -y libomp-19-dev
+          # llvm.sh runs its own apt-get update/install, so retry the whole script (it is idempotent).
+          for i in 1 2 3; do
+            sudo ./llvm.sh 19 && break
+            [ "$i" -lt 3 ] || exit 1
+            sleep $((20 * i))
+          done
+          sudo apt-get -o Acquire::Retries=5 install -y libomp-19-dev
           {
             echo "CC=clang-19"
             echo "CXX=clang++-19"
@@ -164,6 +168,7 @@ jobs:
           # this leg on 08-27 over a deprecation in code we do not own, so that
           # one diagnostic is off. Every other warning stays fatal.
           cmake -S . -B build -G Ninja \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF \
             -DGGML_BACKEND_DL=ON \
@@ -232,6 +237,8 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz
           if-no-files-found: error
+          # A rerun of this job (e.g. after a Vulkan failure) re-uploads; artifacts persist across attempts.
+          overwrite: true
 
       - name: Evict stale ccache files
         # !cancelled(), unlike the save below: on a timeout the job gets a
@@ -239,7 +246,7 @@ jobs:
         # kill), shared by every remaining step and not replenished. Evicting
         # spends that window on housekeeping; the save is what actually needs
         # it, and a 2 GB cache is not quick to write.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
@@ -253,11 +260,196 @@ jobs:
         # the CANCELLATION path, not the failure path, so !cancelled() would
         # skip the save on the single most expensive case -- a leg that
         # compiled for hours and then hit the cap.
-        if: ${{ always() }}
+        # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
+        # save would only re-upload the restored entry under a new key.
+        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # Vulkan on the same runner (same image; arm64 clang still set from the CPU half). Fresh tree
+      # and cache at the same paths, so neither bundle changes.
+      - name: Fresh source and ccache for the Vulkan build
+        id: vulkan
+        shell: bash
+        run: |
+          set -eux
+          rm -rf "${GITHUB_WORKSPACE:?}/src" "${GITHUB_WORKSPACE:?}/dist" "${GITHUB_WORKSPACE:?}/.ccache"
+          mkdir -p src
+          tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
+
+      - name: Install Vulkan SDK + build dependencies
+        run: |
+          set -eux
+          if [ "${{ matrix.arch }}" = x64 ]; then
+            wget -q --tries=5 --waitretry=15 --retry-connrefused -O - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+            sudo wget -q --tries=5 --waitretry=15 --retry-connrefused -O /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+            sudo apt-get -o Acquire::Retries=5 update -y
+            sudo apt-get -o Acquire::Retries=5 install -y build-essential mesa-vulkan-drivers vulkan-sdk libssl-dev ninja-build
+          else
+            sudo apt-get -o Acquire::Retries=5 update -y
+            sudo apt-get -o Acquire::Retries=5 install -y build-essential libvulkan-dev spirv-headers libssl-dev ninja-build
+          fi
+
+      - name: ccache (Vulkan)
+        continue-on-error: true
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        with:
+          key: vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
+          restore-keys: |
+            vulkan-linux-${{ matrix.arch }}
+          append-timestamp: false
+          variant: ccache
+          install: binary
+          max-size: 2G
+          save: false
+
+      - name: Configure ccache (Vulkan)
+        # Verify ccache positively; missing or too old -> empty CCACHE_LAUNCHER, uncached build (09-18 bad
+        # download). No apt fallback: 22.04's 4.5.1 rejects these options.
+        run: |
+          set -uo pipefail
+          need=4.10
+          have="$(ccache --version 2>/dev/null | head -1 | awk '{print $3}')"
+          if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" = "$need" ]; then
+            ccache --set-config=compiler_check=content
+            ccache --set-config=sloppiness=include_file_mtime,include_file_ctime,pch_defines,locale
+            ccache --set-config=compression_level=6
+            echo "CCACHE_LAUNCHER=ccache" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "::warning::ccache unusable (found '${have:-none}', need >= $need); building without a cache"
+          echo "- ccache unusable (found \`${have:-none}\`); this leg built without a cache" >> "$GITHUB_STEP_SUMMARY"
+          echo "CCACHE_LAUNCHER=" >> "$GITHUB_ENV"
+
+      # 22.04's arm64 Vulkan headers are too old and it has no glslc: pinned headers + the SDK's shaderc.
+      - name: Install Vulkan headers (arm64)
+        if: matrix.arch == 'arm64'
+        run: |
+          set -eux
+          package="$RUNNER_TEMP/vulkan-headers.deb"
+          staging="$RUNNER_TEMP/vulkan-headers"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 \
+            "https://packages.lunarg.com/vulkan/pool/main/v/vulkan-headers/vulkan-headers_1.4.313.0~rc1-1lunarg22.04-1_all.deb" \
+            -o "$package"
+          echo "587b2d8e79416b394170ab61557c98765570cd153730f819a917866d78f45e1a  $package" | sha256sum -c -
+          dpkg-deb -x "$package" "$staging"
+          sudo cp -a "$staging/usr/." /usr/local/
+
+      - name: Build glslc (arm64) (Vulkan)
+        if: matrix.arch == 'arm64'
+        run: |
+          set -eux
+          archive="$RUNNER_TEMP/shaderc.tar.gz"
+          source="$RUNNER_TEMP/shaderc"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 30 \
+            "https://packages.lunarg.com/vulkan/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04.orig.tar.gz" \
+            -o "$archive"
+          echo "59c0c478f2f40a076e610587d099e39ed059cb7319fe464f8ba1bd07c6bf02c5  $archive" | sha256sum -c -
+          mkdir -p "$source"
+          tar -xzf "$archive" -C "$source"
+          # ENABLE_PCH=OFF: a ccache'd clang .pch fails after an image updates system headers (run 34459747884).
+          cmake -S "$source" -B "$source/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSHADERC_SKIP_TESTS=ON \
+            -DSHADERC_SKIP_EXAMPLES=ON \
+            -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
+            -DENABLE_PCH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }} \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }}
+          cmake --build "$source/build" --target glslc_exe -j "$(nproc)"
+          sudo install -m 0755 "$source/build/glslc/glslc" /usr/local/bin/glslc
+          glslc --version
+
+      - name: Configure (Vulkan)
+        working-directory: src
+        run: |
+          set -eux
+          # Llama-cpp-binaries Vulkan wheel recipe. -Wno-deprecated-declarations: clang-19 + GCC 12 libstdc++
+          # flags get_temporary_buffer in std::stable_sort (failed 08-27); every other warning stays fatal.
+          cmake -S . -B build -G Ninja \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_RPC=ON \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_FATAL_WARNINGS=ON \
+            -DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }} \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }}
+
+      - name: Build (Vulkan)
+        working-directory: src
+        run: |
+          set -eux
+          cmake --build build --config Release -j "$(nproc)"
+          strip build/bin/llama-* || true
+
+      - name: Bundle OpenMP runtime (arm64) (Vulkan)
+        if: matrix.arch == 'arm64'
+        run: cp /usr/lib/llvm-19/lib/libomp.so.5 src/build/bin/
+
+      # Best-effort DiffusionGemma targets (#24423 mix builds); see the CUDA child.
+      - name: Build DiffusionGemma binaries (best-effort; mix builds only) (Vulkan)
+        working-directory: src
+        run: |
+          set -u
+          if [ ! -d examples/diffusion-gemma-server ]; then
+            echo "no DiffusionGemma sources in this tree; skipping"
+            exit 0
+          fi
+          cmake -S . -B build -DLLAMA_BUILD_EXAMPLES=ON \
+            || { echo "reconfigure for examples failed; skipping DiffusionGemma binaries"; exit 0; }
+          if cmake --build build --config Release -j "$(nproc)" \
+              --target llama-diffusion-gemma-visual-server llama-diffusion-cli; then
+            strip build/bin/llama-diffusion-gemma-visual-server build/bin/llama-diffusion-cli || true
+            echo "built DiffusionGemma binaries"
+          else
+            echo "warning: DiffusionGemma binaries failed to build; bundle will omit them"
+          fi
+          exit 0
+
+      - name: Package bundle (tar.gz) (Vulkan)
+        run: |
+          set -eux
+          ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz"
+          cp src/LICENSE src/build/bin/
+          mkdir -p dist
+          (cd src/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
+          ls -la dist
+
+      - name: Upload bundle artifact (Vulkan)
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan
+          path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Evict stale ccache files (Vulkan)
+        # !cancelled(), as for the CPU half: the timeout teardown window is for the save.
+        if: ${{ !cancelled() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
+        continue-on-error: true
+        run: ccache --evict-older-than 7d
+
+      - name: Save ccache (Vulkan)
+        # always(), as for the CPU half: save partial builds and timeout cancellations too.
+        # Skipped when ccache was off; only once the Vulkan half has its own cache dir.
+        if: ${{ always() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   build-windows:
     name: windows/${{ matrix.arch }}
@@ -313,6 +505,10 @@ jobs:
             cpu-windows-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
+          # Force the action's ccache 4.13 binary. Its default (`detect`) skips the install when any
+          # ccache is already on PATH, and windows-2025 images ship Strawberry Perl's 4.9.1, which
+          # Configure ccache below rejects (< 4.10), so those legs built uncached every run.
+          install: binary
           max-size: 2G
           save: false
 
@@ -341,7 +537,46 @@ jobs:
           }
 
       - name: Install Ninja
-        run: choco install ninja --no-progress
+        # Retried: the community feed has outages. The image ships a ninja too, which is only a build
+        # driver (it does not change the binaries), so it is the fallback once the feed stays down.
+        run: |
+          foreach ($i in 1..3) {
+            choco install ninja --no-progress
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Output "::warning::choco install ninja failed ($LASTEXITCODE), attempt $i of 3"
+            if ($i -lt 3) { Start-Sleep -Seconds (20 * $i) }
+          }
+          if ($LASTEXITCODE -ne 0) {
+            if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw "choco install ninja failed and the image has no ninja" }
+            Write-Output "::warning::using the image's ninja $(ninja --version)"
+          }
+          exit 0
+
+      # LLVM 22.1.8, as ggml-org release.yml windows-cpu does since #32548: the image's LLVM 20
+      # fails against the VS 18 STL from MSVC 14.52 on (yvals_core.h STL1000, "expected Clang 22
+      # or newer"). It installs over C:\Program Files\LLVM; the PATH entry puts it first.
+      # The community feed has outages (a 504 on run 45410618008), so choco is retried and then the
+      # same release is installed from LLVM's GitHub release (host installer: the arm64 leg cross-builds).
+      - name: Install LLVM
+        run: |
+          $ok = $false
+          foreach ($i in 1..3) {
+            choco install llvm --version=22.1.8 --no-progress
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+            Write-Output "::warning::choco install llvm failed ($LASTEXITCODE), attempt $i of 3"
+            Start-Sleep -Seconds (30 * $i)
+          }
+          if (-not $ok) {
+            $asset = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'woa64' } else { 'win64' }
+            $exe = Join-Path $env:RUNNER_TEMP "LLVM-22.1.8-$asset.exe"
+            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/LLVM-22.1.8-$asset.exe" -OutFile $exe -MaximumRetryCount 3 -RetryIntervalSec 15
+            $p = Start-Process -FilePath $exe -ArgumentList '/S', '/D=C:\Program Files\LLVM' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "LLVM 22.1.8 installer failed: $($p.ExitCode)" }
+          }
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $v = & "C:\Program Files\LLVM\bin\clang.exe" --version | Out-String
+          Write-Output $v
+          if ($v -notmatch 'clang version 22\.1\.8') { throw "expected clang 22.1.8" }
 
       # Build recipe copied from ggml-org/llama.cpp release.yml (windows-cpu):
       # clang via the per-arch LLVM toolchain file, "Ninja Multi-Config", OpenMP,
@@ -355,8 +590,10 @@ jobs:
         run: |
           call "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.vcvars }}
           cmake -S . -B build -G "Ninja Multi-Config" ^
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF ^
             -D CMAKE_TOOLCHAIN_FILE=cmake/${{ matrix.arch }}-windows-llvm.cmake ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
+            -DBORINGSSL_GIT=https://github.com/google/boringssl.git ^
             -DGGML_NATIVE=OFF ^
             -DGGML_BACKEND_DL=ON ^
             -DGGML_CPU_ALL_VARIANTS=${{ matrix.cpu_variants }} ^
@@ -465,6 +702,8 @@ jobs:
           name: app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu.zip
           if-no-files-found: error
+          # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
+          overwrite: true
 
       - name: Evict stale ccache files
         # !cancelled(), unlike the save below: on a timeout the job gets a
@@ -472,7 +711,7 @@ jobs:
         # kill), shared by every remaining step and not replenished. Evicting
         # spends that window on housekeeping; the save is what actually needs
         # it, and a 2 GB cache is not quick to write.
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
@@ -486,7 +725,9 @@ jobs:
         # the CANCELLATION path, not the failure path, so !cancelled() would
         # skip the save on the single most expensive case -- a leg that
         # compiled for hours and then hit the cap.
-        if: ${{ always() }}
+        # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
+        # save would only re-upload the restored entry under a new key.
+        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache

@@ -114,6 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           cmake -B build \
+            -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             ${{ matrix.defines }} \
             -DCMAKE_C_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }} \
             -DCMAKE_CXX_COMPILER_LAUNCHER=${{ env.CCACHE_LAUNCHER }} \
@@ -124,6 +125,7 @@ jobs:
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
             -DLLAMA_BUILD_BORINGSSL=ON \
+            -DBORINGSSL_GIT=https://github.com/google/boringssl.git \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF
           cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)"
@@ -208,6 +210,8 @@ jobs:
           name: app-${{ inputs.tag }}-macos-${{ matrix.build }}
           path: dist/llama-${{ inputs.tag }}-bin-macos-${{ matrix.build }}.tar.gz
           if-no-files-found: error
+          # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
+          overwrite: true
 
       - name: Evict stale ccache files
         # !cancelled(), unlike the save below: on a timeout the job gets a

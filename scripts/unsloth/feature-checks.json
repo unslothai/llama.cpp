@@ -44,11 +44,30 @@
   "schema": 1,
   "features": {
     "inkling": {
-      "owner": "ggml-org#25731",
+      "owner": "unslothai#378",
       "checks": [
         { "kind": "arch",       "arch": "inkling" },
         { "kind": "backend-op", "op": "FLASH_ATTN_EXT_BANDED" },
         { "kind": "mtmd",       "projector": "inkling" }
+      ]
+    },
+    "inkling2": {
+      "owner": null,
+      "checks": [
+        { "kind": "arch",       "arch": "inkling2" },
+        { "kind": "mtmd",       "projector": "inkling2v" }
+      ]
+    },
+    "inkling2-loop": {
+      "owner": null,
+      "checks": [
+        { "kind": "arch",       "arch": "inkling2_loop" }
+      ]
+    },
+    "inkling2-banded-attn": {
+      "owner": "unslothai#386",
+      "checks": [
+        { "kind": "backend-op", "op": "FLASH_ATTN_EXT_BANDED", "params": "sinks=" }
       ]
     },
     "glm5next": {
@@ -62,6 +81,16 @@
       "owner": "ggml-org#24423",
       "checks": [
         { "kind": "arch", "arch": "diffusion-gemma" }
+      ]
+    },
+    "muse-spark": { "owner": null, "checks": [ { "kind": "arch", "arch": "muse-spark" }, { "kind": "mtmd", "projector": "muse-spark-audio" } ] },
+    "flint": { "owner": null, "checks": [ { "kind": "arch", "arch": "flint" } ] },
+    "beam": { "owner": null, "checks": [ { "kind": "arch", "arch": "beam" } ] },
+    "nemotron-3.5": {
+      "owner": null,
+      "checks": [
+        { "kind": "arch", "arch": "nemotron_h_moe" },
+        { "kind": "mtmd", "projector": "nemotron_omni" }
       ]
     },
     "kimi-k3": {
@@ -79,6 +108,13 @@
         { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq1_xxxs" }
       ]
     },
+    "iq1m-mmq": {
+      "owner": "unslothai#304",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT",    "params": "type_a=iq1_m,type_b=f32,m=129," },
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=iq1_m,type_b=f32,n_mats=(256|512)," }
+      ]
+    },
     "qwen4exp-mtp": {
       "owner": "unslothai#240",
       "checks": [
@@ -86,21 +122,151 @@
         { "kind": "backend-op", "op": "TOPK_QSA" }
       ]
     },
+    "cuda-moe-prompt": {
+      "owner": "unslothai#264",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "^(?!.*dup=1)" },
+        { "kind": "backend-op", "op": "GET_ROWS" }
+      ]
+    },
     "projector-registry": {
       "owner": "unslothai#176",
       "checks": [
         { "kind": "mtmd", "projector": "*" }
       ]
+    },
+    "penalize-prompt": {
+      "owner": "unslothai#283",
+      "checks": [
+        { "kind": "penalize-prompt", "field": "penalize_prompt" }
+      ]
+    },
+    "deepseek41": {
+      "owner": "unslothai#332",
+      "checks": [
+        { "kind": "arch",       "arch": "deepseek41" },
+        { "kind": "backend-op", "op": "GET_ROWS", "params": "type=mxfp8" },
+        { "kind": "mtmd",       "projector": "deepseek41v" }
+      ]
+    },
+    "minimax-m31": {
+      "owner": "unslothai#320",
+      "checks": [
+        { "kind": "arch", "arch": "minimax-m3" }
+      ]
+    },
+    "cuda-mmvf-rows": {
+      "owner": "unslothai#400",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=bf16,type_b=f32" },
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f16,type_b=f32" }
+      ]
+    },
+    "cuda-clip-rows-fusion": {
+      "owner": null,
+      "checks": [
+        { "kind": "backend-op", "op": "L2_CLIP" }
+      ]
+    },
+    "cuda-situ-fusion": {
+      "owner": null,
+      "checks": [
+        { "kind": "backend-op", "op": "SITU" }
+      ]
+    },
+    "cuda-concat-flat": {
+      "owner": "unslothai#418",
+      "checks": [
+        { "kind": "backend-op", "op": "CONCAT", "params": "ne_a=\\[3,1024,8,1\\]" }
+      ]
+    },
+    "cuda-blackwell-dc-decode": {
+      "owner": "unslothai#415",
+      "checks": [
+        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "mask_heads=24" },
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "m=384,n=8,k=2304" }
+      ]
+    },
+    "cuda-moe-vec-rows": {
+      "owner": "unslothai#417",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=nvfp4,type_b=f32,n_mats=16,n_used=8,b=0,m=25[68],n=[248],k=(1152|512)," }
+      ]
+    },
+    "cuda-short-conv-fusion": {
+      "owner": "unslothai#411",
+      "checks": [
+        { "kind": "backend-op", "op": "CONV_CHAIN_FUSE" }
+      ]
+    },
+    "cuda-short-conv-in-place": {
+      "owner": "unslothai#462",
+      "checks": [
+        { "kind": "backend-op", "op": "SHORT_CONV", "params": "in_place=1" }
+      ]
+    },
+    "cuda-elem-fusions": {
+      "owner": "unslothai#412",
+      "checks": [
+        { "kind": "backend-op", "op": "TANH_MUL_ADDSUB_FUSE" },
+        { "kind": "backend-op", "op": "ROW_NORM_DIV_FUSE" },
+        { "kind": "backend-op", "op": "ADD_RMS_NORM_FUSE" }
+      ]
+    },
+    "cuda-depth-mix-fusion": {
+      "owner": "unslothai#414",
+      "checks": [
+        { "kind": "backend-op", "op": "DEPTH_MIX_FUSE" }
+      ]
+    },
+    "cuda-rel-bias-fa-fusion": {
+      "owner": null,
+      "checks": [
+        { "kind": "backend-op", "op": "FLASH_ATTN_EXT" }
+      ]
+    },
+    "cuda-q8-1-reuse": {
+      "owner": "unslothai#416",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_SHARED_SRC1" }
+      ]
+    },
+    "moe-cache-shared-experts": {
+      "owner": "unslothai#421",
+      "checks": [
+        { "kind": "arch", "arch": "inkling2_loop" }
+      ]
+    },
+    "cuda-few-channel-mm": {
+      "owner": "unslothai#460",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1|2|16),n=(1|4|8),k=2304,bs=\\[(2|3|8|9),1\\],nr=\\[1,1\\]" },
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1280|1024),n=24,k=16,bs=\\[1,1\\],nr=\\[(2|3|8),(1|2)\\]" }
+      ]
     }
   },
   "unchecked": {
+    "unslothai#447": "dist sampler softmax with the same arithmetic in fewer passes (bit-identical probabilities and sampled tokens); behaviour is covered by test-sampling, and there is no feature surface of its own to probe",
+    "unslothai#448": "batch-1 Q8_0 x F32 mat-vec on NVIDIA cc >= 10.0 only; covered by test-backend-ops MUL_MAT on a Blackwell device, and no pipeline runner has one",
+    "unslothai#431": "Metal FLASH_ATTN_EXT_BANDED (prefill, vec and split-KV decode) and inline-dequant quantized and mixed K/V FA kernels; needs a Metal device, and no runner in the pipeline has one. Covered by the macOS CI job (macos-15 and macos-26: test-backend-ops FLASH_ATTN_EXT_BANDED and FLASH_ATTN_EXT, a tiny Inkling 2 KLD against CPU on every cache type, banded engaged in the pinned tree only). The CPU and CUDA paths of the op belong to #386, so a backend-op check here would pass without this pin",
     "unslothai#95": "sampling penalties indexed by token id; behaviour is covered by test-sampling, and there is no feature surface of its own to probe",
     "unslothai#149": "once-per-process HIP warning when GGML_CUDA_ENABLE_UNIFIED_MEMORY is on (=0 parsing is upstream since ggml-org#30327); needs a HIP host, and no runner in the pipeline has one",
     "unslothai#157": "cudaMemcpyDefault in the ggml_cuda_cpy 2D fast path; needs a CUDA host",
+    "unslothai#328": "Vulkan top_k on a view off minStorageBufferOffsetAlignment (backend draft sampling over an odd vocab); covered by test-backend-ops TOP_K row cases, which need a Vulkan device, and no runner in the pipeline has one",
+    "unslothai#335": "backend sampling chains of inactive sequences are flagged as outputs so the graph allocator cannot alias their buffers; only observable with a block draft (DFlash / DSpark) on a multi-slot server, which needs a draft model and a GPU host the pipeline does not have",
+    "unslothai#376": "Windows only: unmap_fragment releases offloaded weight pages from the working set with VirtualUnlock; needs a Windows host, and no runner in the pipeline has one",
     "unslothai#158": "ROCm_Host compute buffer type on HIP integrated GPUs; needs a ROCm host",
     "unslothai#241": "CUDA graph cache keyed by shape with no count cap (tensor split keeps replaying its 2 * n_layers + 1 graphs per device), macOS row prefetch and the F16 glm5-next indexer cache under a quantized -ctk (the NextN draft graph is upstream since ggml-org#29928); the first needs a CUDA host (multi-GPU for the cap), the second has no observable output difference, the last needs a real GLM-5-Next model",
     "unslothai#243": "glm5-next compute buffer size; a memory-layout change with no observable output difference, and the size only shows on a CUDA host with a GLM-5-Next model",
     "unslothai#251": "--moe-cache-mib auto sizes the ggml-org#29887 MoE expert cache from the fit; it only acts when a MoE model spills on a single GPU, the flag is off by default, and no runner in the pipeline has a GPU",
-    "unslothai#270": "two-subgroup coopmat1 FA tile, chosen only where the four-subgroup tile does not fit shared memory (32 KiB, e.g. the AMD proprietary driver); needs such a Vulkan device, and no runner in the pipeline has one"
+    "unslothai#266": "MADV_POPULATE_READ on the non-lazy ranges when MAP_POPULATE is skipped; a page-fault and load-time change with no observable output difference, so there is no feature surface to probe",
+    "unslothai#311": "harmony-xml parser ends a Beam analysis message on <|constrain|> header variants; covered by test-chat, and there is no feature surface of its own to probe",
+    "unslothai#405": "Inkling 2 DSpark draft, both layouts (ggml-org#32218 head e4b1cb531 plus the 0a9105de4 fused path for the published padded-vocab drafters) (DFLASH arch with the Inkling 2 backbone and recurrent Markov head); test-llama-archs has no DFlash case because a draft needs a target context, and an end-to-end check needs the Inkling-2-Small DSpark draft GGUF and a GPU host the pipeline does not have",
+    "unslothai#395": "earlier looped inkling2 layout loaded as inkling2_loop; the legacy looped config in test-llama-archs runs in the CPU gate build, and an end-to-end check needs a looped GGUF the pipeline does not have",
+    "unslothai#396": "looped layers placed by the layers that hold weights, with per-visit host weight views; it only differs with partial offload or several GPUs on a looped GGUF, which the pipeline does not have",
+    "unslothai#397": "llama-quantize keeps the DSpark fuse weights F32; needs a DSpark draft GGUF the pipeline does not have",
+    "unslothai#385": "Inkling 2 attention chunked over query rows once the dense relative bias for a full cache passes 2^29 elements; it only engages with a large context window (a cache above about 21K cells at -ub 512 for 48 heads), which the small synthetic test-llama-archs context never reaches, and below that budget the graph is unchanged",
+    "unslothai#429": "llama-server --cache-ram auto: sizes the host prompt cache from the RAM left after the model and context load; a server option with no arch, backend-op or mtmd surface, covered by test-arg-parser and the tools/server tests on the merged tree",
+    "unslothai#459": "ggml-cpu runs CPY, DUP and CONT below 4096 elements as one task instead of waking every thread (scheduling only, the copied bytes are the same); covered by test-backend-ops CPY, DUP and CONT on a GPU device, whose CPU reference runs this rule, and there is no feature surface of its own to probe"
   }
 }

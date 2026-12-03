@@ -17,37 +17,65 @@ on:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
       - scripts/unsloth/pin_merge.py
+      - scripts/unsloth/pick_base.py
       - scripts/unsloth/merge_checks.py
       - scripts/unsloth/reconcile_op_count.py
       - scripts/unsloth/pin_contract.py
       - scripts/unsloth/repin.py
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
+      - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/slice_*.sh
+      - scripts/unsloth/slim_source_archive.sh
+      - scripts/unsloth/link_bundle_copies.sh
+      - scripts/unsloth/wait_for_jobs.sh
+      - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
       - scripts/unsloth/check_workflow_outputs.py
+      - scripts/unsloth/check_workflow_network_retries.py
+      - scripts/unsloth/check_workflow_no_ui.py
+      # The retry helper, and every script the network lint scans (check_workflow_network_retries.py).
+      - scripts/unsloth/net_retry.sh
+      - scripts/unsloth/*.sh
       # Every workflow, not just this one: the size guard only guards a file if editing it runs the guard.
       - .github/workflows/*.yml
       - .github/workflows/*.yaml
+      # The composite actions the prebuilt calls download toolkits too (check_workflow_network_retries.py).
+      - .github/actions/*/action.yml
   pull_request:
     paths:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
       - scripts/unsloth/pin_merge.py
+      - scripts/unsloth/pick_base.py
       - scripts/unsloth/merge_checks.py
       - scripts/unsloth/reconcile_op_count.py
       - scripts/unsloth/pin_contract.py
       - scripts/unsloth/repin.py
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
+      - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/slice_*.sh
+      - scripts/unsloth/slim_source_archive.sh
+      - scripts/unsloth/link_bundle_copies.sh
+      - scripts/unsloth/wait_for_jobs.sh
+      - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
       - scripts/unsloth/check_workflow_outputs.py
+      - scripts/unsloth/check_workflow_network_retries.py
+      - scripts/unsloth/check_workflow_no_ui.py
+      # The retry helper, and every script the network lint scans (check_workflow_network_retries.py).
+      - scripts/unsloth/net_retry.sh
+      - scripts/unsloth/*.sh
       # Every workflow, not just this one: the size guard only guards a file if editing it runs the guard.
       - .github/workflows/*.yml
       - .github/workflows/*.yaml
+      # The composite actions the prebuilt calls download toolkits too (check_workflow_network_retries.py).
+      - .github/actions/*/action.yml
 
 # Latest-only on a pull request, and per-commit on master.
 #
@@ -81,6 +109,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
       - run: |
           set -euo pipefail
+          . scripts/unsloth/net_retry.sh   # gh_retry: 3 retries, 15/30/60 s apart; a 404 fails at once
           FILE=scripts/unsloth/pr-set.json
           # Mirrors the resolve step's schema: a bare url string (required),
           # or {"url": ..., "required": false} for a pin the release may ship
@@ -100,7 +129,7 @@ jobs:
             fi
             SRC="${BASH_REMATCH[1]}/llama.cpp"; NUM="${BASH_REMATCH[2]}"; PIN="${BASH_REMATCH[3]}"
             # Don't let a 404 under set -e kill the collect-all-errors loop.
-            if ! PR_JSON="$(gh api "repos/${SRC}/pulls/${NUM}" --jq '{state: .state, commits: .commits, head: .head.sha}')"; then
+            if ! PR_JSON="$(gh_retry api "repos/${SRC}/pulls/${NUM}" --jq '{state: .state, commits: .commits, head: .head.sha}')"; then
               echo "::error file=$FILE::could not fetch ${SRC}#${NUM} (nonexistent PR number in '$url', or a transient API failure)"
               fail=1
               continue
@@ -120,7 +149,12 @@ jobs:
             # false-fail a legitimate giant PR.
             if [ "$COMMITS" -gt 250 ]; then
               echo "::notice::${SRC}#${NUM} has ${COMMITS} commits (over the API listing cap); skipping pin membership check"
-            elif ! gh api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha' | grep -qx "$PIN"; then
+            # Listed into a variable, not piped, for the same SIGPIPE reason as unsloth-prebuilt.yml.
+            elif ! PR_SHAS="$(gh_retry api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha')"; then
+              echo "::error file=$FILE::could not list the commits of ${SRC}#${NUM} (transient API failure); retry"
+              fail=1
+              continue
+            elif ! grep -qxF -- "$PIN" <<<"$PR_SHAS"; then
               echo "::error file=$FILE::pinned commit ${PIN} is not a commit of ${SRC}#${NUM}"
               fail=1
               continue
@@ -146,6 +180,7 @@ jobs:
           fail=0
           for t in scripts/unsloth/test_additive_merge.py \
                    scripts/unsloth/test_pin_merge.py \
+                   scripts/unsloth/test_pick_base.py \
                    scripts/unsloth/test_merge_checks.py \
                    scripts/unsloth/test_reconcile_op_count.py \
                    scripts/unsloth/test_sync_deletes.py \
@@ -153,7 +188,15 @@ jobs:
                    scripts/unsloth/test_pin_contract.py \
                    scripts/unsloth/test_repin.py \
                    scripts/unsloth/test_feature_matrix.py \
-                   scripts/unsloth/test_check_workflow_triggers.py; do
+                   scripts/unsloth/test_check_workflow_triggers.py \
+                   scripts/unsloth/test_check_workflow_network_retries.py \
+                   scripts/unsloth/test_check_workflow_no_ui.py \
+                   scripts/unsloth/test_finalize_artifacts.py \
+                   scripts/unsloth/test_relocate_kpack.py \
+                   scripts/unsloth/test_slim_source_archive.py \
+                   scripts/unsloth/test_link_bundle_copies.py \
+                   scripts/unsloth/test_check_cuda_runtime.py \
+                   scripts/unsloth/test_slicing.py; do
             echo "::group::$t"
             python3 "$t" || fail=1
             echo "::endgroup::"
@@ -206,4 +249,14 @@ jobs:
       # as a JSONDecodeError inside pin_contract.py. See check_workflow_outputs.py.
       - name: Check every steps.*.outputs reference is actually produced
         run: python3 scripts/unsloth/check_workflow_outputs.py .
+
+      # ~60 prebuilt legs and publish needs every one, so one feed or API 5xx used to cost the release
+      # (run 45410618008: a Chocolatey 504 on `choco install llvm`). See check_workflow_network_retries.py.
+      - name: Every network step retries (workflows, their actions and scripts)
+        run: python3 scripts/unsloth/check_workflow_network_retries.py --root .
+
+      # Studio has its own UI, so llama-server ships without the embedded one; that also drops a configure-time
+      # download from the release (b12372's UI asset was missing upstream). See check_workflow_no_ui.py.
+      - name: Every prebuilt configure turns the llama-server web UI off
+        run: python3 scripts/unsloth/check_workflow_no_ui.py --root .
 
