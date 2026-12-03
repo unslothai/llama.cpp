@@ -10520,6 +10520,62 @@ struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     }
 };
 
+enum test_fa_mask_pattern {
+    TEST_FA_MASK_SWA,
+    TEST_FA_MASK_PAD,
+    TEST_FA_MASK_BLOCKS,
+};
+
+struct test_flash_attn_ext_masked_kv : public test_flash_attn_ext {
+    const test_fa_mask_pattern pattern;
+    const int64_t n_live; // SWA: window size, PAD: live KV length, BLOCKS: block size
+
+    test_flash_attn_ext_masked_kv(test_fa_mask_pattern pattern, int64_t n_live, int64_t hs, int64_t nh, std::array<int64_t, 2> nr23,
+                                  int64_t kv, int64_t nb, ggml_type type_KV)
+        : test_flash_attn_ext(hs, hs, nh, nr23, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, type_KV, type_KV),
+          pattern(pattern), n_live(n_live) {}
+
+    std::string vars() override {
+        static const char * names[] = {"swa", "pad", "blocks"};
+        return test_flash_attn_ext::vars() + ",masked_kv=" + names[pattern] + ",n_live=" + std::to_string(n_live);
+    }
+
+    bool visible(int64_t k, int64_t q) const {
+        switch (pattern) {
+            case TEST_FA_MASK_SWA:
+                {
+                    const int64_t pos = kv - nb + q;
+                    return k <= pos && k > pos - n_live;
+                }
+            case TEST_FA_MASK_PAD:
+                return k < n_live - nb + q + 1;
+            case TEST_FA_MASK_BLOCKS:
+                {
+                    const int64_t pos    = kv - nb + q;
+                    const int64_t stride = std::max<int64_t>(3, kv/2048);
+                    return k <= pos && ((k / n_live) % stride == 0 || k / n_live == pos / n_live);
+                }
+        }
+        return true;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> data(ggml_nelements(m));
+        for (int64_t i3 = 0; i3 < m->ne[3]; ++i3) {
+            for (int64_t i1 = 0; i1 < m->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < m->ne[0]; ++i0) {
+                    const float bias = 0.125f*((i0 + 3*i1 + 7*i3) % 17 - 8);
+                    data[(i3*m->ne[1] + i1)*m->ne[0] + i0] = ggml_fp32_to_fp16(visible(i0, i1) ? bias : -INFINITY);
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // mask with 2 heads and 2 batches, broadcast over the Q heads and batches
 struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     using test_flash_attn_ext::test_flash_attn_ext;
@@ -15214,6 +15270,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t nb : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_SWA,     512, 128, 4, {1, 1}, 2048, nb, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_SWA,     100,  64, 2, {4, 1}, 1024, nb, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_PAD,     700, 256, 2, {2, 1}, 1024, nb, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_PAD,       5, 128, 4, {1, 2},  256, nb, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_BLOCKS,   64, 128, 2, {4, 1}, 4096, nb, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_BLOCKS,   48, 256, 2, {1, 1}, 1024, nb, type_KV));
+        }
+    }
+
     // flash attention over a list of K/V rows per slice (unified KV cache)
     for (int64_t nb : {1, 3, 8, 64, 512}) {
         for (int64_t n_slices : {1, 4}) {
@@ -16243,6 +16310,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_BF16, GGML_TYPE_BF16, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    for (int64_t kv : {8192, 32768}) {
+        for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_SWA,    1024, 128, 8, { 4, 1}, kv, 1, type_KV));
+            test_cases.emplace_back(new test_flash_attn_ext_masked_kv(TEST_FA_MASK_BLOCKS,   64, 256, 2, {12, 1}, kv, 1, type_KV));
+        }
     }
 
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {8, 1}, 7680, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
