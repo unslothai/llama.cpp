@@ -275,8 +275,7 @@ public:
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
 
-    // Chunks of new_pool_idxs for the chunked re-pooling, built once per graph: the scheduler copies every
-    // view of a host input to the device on its own, so a per-layer view of an input costs a copy per layer.
+    // Built once per graph: the scheduler copies every view of a host input to device on its own, so per-layer views cost a copy per layer.
     std::vector<ggml_tensor *> new_pool_idxs_chunks;
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -923,14 +922,12 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const int64_t n_kv = mctx_lid->get_n_kv();
 
     // Pool the entries completed by this ubatch. The last one is a dummy when the ubatch completes none.
-    // Chunked: re-pooling every pool (the full-context reserve, or a shared cache) would otherwise hold
-    // several f32 [head_dim, kpool] copies per pool at once, GiBs at long contexts.
+    // Chunked: unchunked, every new pool's f32 [head_dim, kpool] intermediates are live at once (GiBs at long context).
     const int64_t n_new_chunk = 16384;
     ggml_tensor * pooled_new = nullptr;
     if (inp_kpool->new_pool_idxs_chunks.empty()) {
         for (int64_t i0 = 0; i0 < n_new; i0 += n_new_chunk) {
             const int64_t nc = std::min(n_new_chunk, n_new - i0);
-            // a single chunk is the whole input: use it directly
             inp_kpool->new_pool_idxs_chunks.push_back(nc == n_new ? inp_kpool->new_pool_idxs :
                     ggml_view_1d(ctx0, inp_kpool->new_pool_idxs, kpool*nc, i0*kpool*ggml_element_size(inp_kpool->new_pool_idxs)));
         }
@@ -945,13 +942,13 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
         ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, nc, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
 
         ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
-        logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, nc]
+        logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3));
         // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
         ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*nc));
         probs = ggml_reshape_3d(ctx0, probs, kpool, n_embd_indexer, nc);
 
         pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
-        ggml_tensor * chunk = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk)); // [1, head_dim, nc]
+        ggml_tensor * chunk = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk));
         chunk = ggml_reshape_2d(ctx0, chunk, n_embd_indexer, nc);
 
         pooled_new = pooled_new ? ggml_concat(ctx0, pooled_new, chunk, 1) : chunk;
