@@ -4882,14 +4882,6 @@ GGML_VDM_DISPATCH(ggml_vec_dot_q5_0_q8_0_multi)
 #undef GGML_VDM_DISPATCH
 
 ggml_vec_dot_multi_t ggml_cpu_vec_dot_multi(enum ggml_type type) {
-    static int on = -1;
-    if (on < 0) {
-        const char * e = getenv("GGML_CPU_MMID_MULTI");
-        on = e == NULL || atoi(e) != 0;
-    }
-    if (!on) {
-        return NULL;
-    }
     switch (type) {
         case GGML_TYPE_IQ3_S:   return ggml_vec_dot_iq3_s_q8_K_multi;
         case GGML_TYPE_IQ4_NL: return ggml_vec_dot_iq4_nl_q8_0_multi;

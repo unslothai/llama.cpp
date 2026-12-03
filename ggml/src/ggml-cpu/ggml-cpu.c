@@ -1572,6 +1572,9 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+// GGML_CPU_MMID_MULTI=0 turns the multi-row path off; read once in ggml_cpu_init()
+static bool ggml_cpu_mmid_multi = true;
+
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -1605,7 +1608,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
 
 #if defined(__AVX2__)
     // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
-    const ggml_vec_dot_multi_t vdm = !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
+    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
     if (vdm != NULL) {
         for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
             const int nc = (int) MIN(8, ir1_end - iir1);
@@ -4125,6 +4128,10 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+        {
+            const char * env = getenv("GGML_CPU_MMID_MULTI");
+            ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
         }
 
         is_first_call = false;
