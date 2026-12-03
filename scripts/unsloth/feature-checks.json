@@ -64,6 +64,12 @@
         { "kind": "arch",       "arch": "inkling2_loop" }
       ]
     },
+    "inkling2-expert-scales": {
+      "owner": null,
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "scale_gran=[12]" }
+      ]
+    },
     "inkling2-banded-attn": {
       "owner": "unslothai#386",
       "checks": [
@@ -113,6 +119,12 @@
       "checks": [
         { "kind": "backend-op", "op": "MUL_MAT",    "params": "type_a=iq1_m,type_b=f32,m=129," },
         { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=iq1_m,type_b=f32,n_mats=(256|512)," }
+      ]
+    },
+    "qwen4-model": {
+      "owner": "ggml-org#33626",
+      "checks": [
+        { "kind": "arch", "arch": "qwen4exp" }
       ]
     },
     "qwen4exp-mtp": {
@@ -200,7 +212,7 @@
       ]
     },
     "cuda-short-conv-in-place": {
-      "owner": "unslothai#462",
+      "owner": null,
       "checks": [
         { "kind": "backend-op", "op": "SHORT_CONV", "params": "in_place=1" }
       ]
@@ -267,6 +279,9 @@
     "unslothai#397": "llama-quantize keeps the DSpark fuse weights F32; needs a DSpark draft GGUF the pipeline does not have",
     "unslothai#385": "Inkling 2 attention chunked over query rows once the dense relative bias for a full cache passes 2^29 elements; it only engages with a large context window (a cache above about 21K cells at -ub 512 for 48 heads), which the small synthetic test-llama-archs context never reaches, and below that budget the graph is unchanged",
     "unslothai#429": "llama-server --cache-ram auto: sizes the host prompt cache from the RAM left after the model and context load; a server option with no arch, backend-op or mtmd surface, covered by test-arg-parser and the tools/server tests on the merged tree",
-    "unslothai#459": "ggml-cpu runs CPY, DUP and CONT below 4096 elements as one task instead of waking every thread (scheduling only, the copied bytes are the same); covered by test-backend-ops CPY, DUP and CONT on a GPU device, whose CPU reference runs this rule, and there is no feature surface of its own to probe"
+    "unslothai#459": "ggml-cpu runs CPY, DUP and CONT below 4096 elements as one task instead of waking every thread (scheduling only, the copied bytes are the same); covered by test-backend-ops CPY, DUP and CONT on a GPU device, whose CPU reference runs this rule, and there is no feature surface of its own to probe",
+    "unslothai#464": "loader only: an NVFP4 / F8_E4M3 weight whose GGUF has no .scale tensor gets a scalar scale of 1.0 instead of failing to load; test-llama-archs builds its models from metadata, where upstream's error is kept, so there is no arch, backend-op or mtmd surface to probe. Covered by a tiny NVFP4 GGUF without scales loaded on the merged tree, with logits identical to the same file with .scale = 1.0",
+    "unslothai#469": "greedy chains take the argmax of the logits row instead of building the n_vocab candidate array; identical tokens, covered by the ctest test-sampling-greedy-argmax (default and both kill switches LLAMA_SAMPLE_GREEDY_FAST=0 / LLAMA_SAMPLE_GREEDY_PENALTY=0), no feature surface of its own to probe",
+    "unslothai#470": "CPU multi-row MUL_MAT_ID kernels for few-row experts on AVX2, bit-identical to the per-row path; covered by the ctest test-mmid-multi and test-backend-ops -b CPU MUL_MAT_ID (a CPU kernel has no second backend to compare against in the feature matrix), no feature surface of its own"
   }
 }
