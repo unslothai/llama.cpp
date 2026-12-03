@@ -7,8 +7,36 @@
 #include <vector>
 
 struct llama_model;
+struct llm_graph_context;
 
-// keeps the most recently used experts of host-resident MoE layers in a device buffer
+// the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
+struct llama_moe_cache_layer {
+    int32_t       il;
+    ggml_tensor * up_exps;
+    ggml_tensor * gate_exps;
+    ggml_tensor * down_exps;
+    ggml_tensor * gate_up_exps;
+    bool          weight_before_ffn; // the router weights scale the expert input
+};
+
+// the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
+struct llama_moe_cache_lookup {
+    int32_t       il      = -1;
+    ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
+    ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+};
+
+// builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
+// cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
+using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
+
+enum llama_moe_cache_scale {
+    LLAMA_MOE_CACHE_SCALE_WEIGHT,
+    LLAMA_MOE_CACHE_SCALE_INPUT,
+    LLAMA_MOE_CACHE_SCALE_COUNT,
+};
+
+// keeps recently and repeatedly used experts of host-resident MoE layers in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 class llama_moe_cache {
 public:
@@ -16,24 +44,18 @@ public:
     static constexpr int64_t n_small_max = 32;
 
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
-    llama_moe_cache(const llama_model & model, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size);
+    // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
     // the device that caches layer il
     ggml_backend_t backend(int32_t il) const;
 
-    // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
-    // n_ubatch is the size of the ubatch (n_tokens the rows of the layer, fewer for an output-only last layer)
-    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, int64_t n_ubatch) const;
-
-    // for small batches: the slots of the experts selected by ids [n_expert_used, n_tokens] in layer il, looked up on the device (which also copies the misses)
-    // n_ubatch is the ubatch size, the same for all layers; nullptr if the device lookup is not used, then use get_slot_map
-    ggml_tensor * lookup(ggml_context * ctx, int32_t il, ggml_tensor * ids, int64_t n_ubatch) const;
-
-    // before computing a ubatch: moves the state of the cache between the host and the devices if the other side uses it
+    // before computing a ubatch of n_tokens tokens: moves the state of the cache between the host and the devices if the other side uses it
+    // (small ubatches of the groups with the device lookup look up their slots on the device, see build_lookup)
     void prepare(int64_t n_tokens);
 
-    // device copy of a small per-expert host tensor (scale or bias) of a cached layer, nullptr if there is none
+    // device copy of a small per-expert host tensor (bias) of a cached layer, nullptr if there is none
     ggml_tensor * get_resident(const ggml_tensor * t) const;
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -41,6 +63,25 @@ public:
 
     // true if t is a slot map (host memory that changes between graph computations)
     bool is_slot_map(const ggml_tensor * t) const;
+
+    // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
+
+    // 0. for large ubatches of a cached layer: the selected experts as a graph output, so that the end of a prompt can seed the cache
+    //    with the experts most used by the last large ubatch; returns selected_experts otherwise (LLAMA_MOE_CACHE_SEED=0: always)
+    ggml_tensor * build_seed_ids(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+
+    // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
+    //    returns no slots if the layer does not read its experts from the cache for this ubatch
+    //    small ubatches of the layers whose device can map the host experts look up their slots on the device (LLAMA_MOE_CACHE_DEVICE=0: never)
+    llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
+
+    // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
+    // calls build synchronously; does not retain user_data
+    ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
+            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+
+    // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
