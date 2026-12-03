@@ -5013,9 +5013,11 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     GGML_UNUSED(n_regions);
     return false;
 #else
+    // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_COPY_BATCH");
-        return env == nullptr || atoi(env) != 0;
+        int driver = 0;
+        return (env == nullptr || atoi(env) != 0) && cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
     }();
     if (!enabled || !ggml_backend_is_cuda(backend)) {
         return false;
