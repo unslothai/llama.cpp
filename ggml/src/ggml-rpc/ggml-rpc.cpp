@@ -2935,6 +2935,13 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         return;
     }
 
+    // the server refuses a graph holding a MoE cache lookup (its op params are local pointers), so such a graph asks op by op
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (graph->nodes[i]->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            return;
+        }
+    }
+
     std::vector<uint64_t> keys(graph->n_nodes);
     bool all_cached = true;
     {
@@ -2960,9 +2967,17 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
 
 // cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
-    // its op params hold process-local pointers, which cannot cross the RPC boundary
+    // its op params hold process-local pointers, which cannot cross the RPC boundary: neither the op nor its consumers
+    // (the slots are a view of it, read by MUL_MAT_ID) are sent to the server
     if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
         return false;
+    }
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        for (const ggml_tensor * s = op->src[j]; s != nullptr; s = s->view_src) {
+            if (s->op == GGML_OP_MOE_CACHE_LOOKUP) {
+                return false;
+            }
+        }
     }
 
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
