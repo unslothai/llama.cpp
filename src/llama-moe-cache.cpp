@@ -902,6 +902,9 @@ struct llama_moe_cache::impl {
             const int32_t n_expert  = g.ref[0]->ne[2];
             const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
             const int32_t max_slots = g.layers.size()*n_expert;
+            while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
+                g.n_slots++;
+            }
 
             // the budget also holds the device copies of the biases and the state of the device lookup
             const size_t alignment = ggml_backend_buft_get_alignment(d.buft);
@@ -920,8 +923,8 @@ struct llama_moe_cache::impl {
             auto total_size = [&](int32_t n_slots) {
                 return alloc_size(g, n_slots) + fixed + (g.dev_ok ? GGML_PAD((8 + 3*(size_t) n_slots)*sizeof(int32_t), alignment) : 0);
             };
-            while (g.n_slots < max_slots && total_size(g.n_slots + 1) <= budget) {
-                g.n_slots++;
+            while (g.n_slots > 0 && total_size(g.n_slots) > budget) {
+                g.n_slots--;
             }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
