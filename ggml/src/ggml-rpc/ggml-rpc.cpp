@@ -2927,6 +2927,26 @@ static uint64_t supports_op_key(const ggml_tensor * op) {
     return fnv_hash((const uint8_t *)key, sizeof(key));
 }
 
+// whether t or any tensor it is computed from is a MoE cache lookup; serialize_graph sends all of them
+static bool rpc_reaches_moe_cache_lookup(const ggml_tensor * t, std::unordered_set<const ggml_tensor *> & seen) {
+    std::vector<const ggml_tensor *> stack = { t };
+    while (!stack.empty()) {
+        const ggml_tensor * cur = stack.back();
+        stack.pop_back();
+        if (cur == nullptr || !seen.insert(cur).second) {
+            continue;
+        }
+        if (cur->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            return true;
+        }
+        stack.push_back(cur->view_src);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            stack.push_back(cur->src[j]);
+        }
+    }
+    return false;
+}
+
 // ask the server about the whole graph in a single round trip, unless every node already has an answer
 static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
@@ -2935,10 +2955,13 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         return;
     }
 
-    // the server refuses a graph holding a MoE cache lookup (its op params are local pointers), so such a graph asks op by op
-    for (int i = 0; i < graph->n_nodes; i++) {
-        if (graph->nodes[i]->op == GGML_OP_MOE_CACHE_LOOKUP) {
-            return;
+    // the server refuses a MoE cache lookup (its op params are local pointers), so such a graph asks op by op
+    {
+        std::unordered_set<const ggml_tensor *> seen;
+        for (int i = 0; i < graph->n_nodes; i++) {
+            if (rpc_reaches_moe_cache_lookup(graph->nodes[i], seen)) {
+                return;
+            }
         }
     }
 
@@ -3000,6 +3023,25 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         return false;
     }
     ggml_cgraph * graph = ggml_new_graph_custom(ctx_ptr.get(), 1, false);
+    // downstream of a lookup, send only the op and the layout of its sources (the answer is keyed on just these)
+    ggml_tensor shallow;
+    ggml_tensor shallow_src[GGML_MAX_SRC];
+    std::unordered_set<const ggml_tensor *> seen;
+    if (rpc_reaches_moe_cache_lookup(op, seen)) {
+        shallow = *op;
+        shallow.view_src = nullptr;
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (op->src[j] == nullptr) {
+                continue;
+            }
+            shallow_src[j] = *op->src[j];
+            shallow_src[j].op = GGML_OP_NONE;
+            shallow_src[j].view_src = nullptr;
+            memset(shallow_src[j].src, 0, sizeof(shallow_src[j].src));
+            shallow.src[j] = &shallow_src[j];
+        }
+        op = &shallow;
+    }
     // TODO: consider adding a dedicated single-op command to avoid the const_cast here
     ggml_graph_add_node(graph, const_cast<ggml_tensor *>(op));
     ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
