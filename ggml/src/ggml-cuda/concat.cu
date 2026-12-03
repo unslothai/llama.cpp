@@ -156,7 +156,7 @@ static bool concat_flat_cc_ok() {
 // one block per row leaves most threads idle for short rows (e.g. a convolution window per channel) and most SMs idle for few long rows (e.g. one token of a view)
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
-    concat_non_cont_flat(
+    concat_non_cont_flat_bw(
         const char * src0,
         const char * src1,
               T    * dst,
@@ -228,7 +228,7 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
         const int num_blocks = (int) ((ggml_nelements(dst) + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
         auto launch_kernel = [&](auto dim) {
-            ggml_cuda_kernel_launch(concat_non_cont_flat<T, dim>, launch_params,
+            ggml_cuda_kernel_launch(concat_non_cont_flat_bw<T, dim>, launch_params,
                 (const char *) src0->data, (const char *) src1->data, (T *) dst->data,
                 init_fastdiv_values(dst->ne[0]), init_fastdiv_values(dst->ne[1]), init_fastdiv_values(dst->ne[2]), n,
                 (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2], (int) src0->ne[3],
