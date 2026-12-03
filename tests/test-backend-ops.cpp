@@ -10655,7 +10655,7 @@ struct test_flash_attn_ext_banded_sinks : public test_flash_attn_ext_banded {
         ggml_tensor * out = test_flash_attn_ext_banded::build_graph(ctx);
         ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, sinks == 2 ? n_q : 1);
         ggml_set_name(s, "sinks");
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
         return out;
     }
 
@@ -11041,7 +11041,7 @@ struct test_flash_attn_ext_banded_pos : public test_case {
         ggml_set_name(qp, "q_pos");
 
         ggml_tensor * out = ggml_flash_attn_ext_banded(ctx, q, k, v, m, r, 1.0f/float(d), rel_extent);
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
         ggml_flash_attn_ext_banded_set_pos(out, kp, qp);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
@@ -12815,7 +12815,7 @@ struct test_flash_attn_ext_banded_causal_pos : public test_flash_attn_ext_banded
         ggml_set_name(qp, "q_pos");
 
         ggml_tensor * out = ggml_flash_attn_ext_banded(ctx, q, k, v, nullptr, r, 1.0f/float(d), rel_extent);
-        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_sinks(out, s);
         ggml_flash_attn_ext_banded_set_pos(out, kp, qp);
         ggml_flash_attn_ext_banded_set_causal(out, true);
         ggml_prec_set_acc(out, GGML_PREC_F32);
