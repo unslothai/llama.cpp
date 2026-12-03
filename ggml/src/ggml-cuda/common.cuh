@@ -1416,14 +1416,7 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
-    // Map from graph key to cuda_graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g., with --n-cpu-moe), and when the same
-    // split is called with different tensor shapes (e.g. a speculative verify batch)
-    // a cuda graph instance is only valid for the shapes it captured, so a caller that
-    // alternates shapes needs one instance per shape to stay on the graph path. the map is
-    // bounded only by the time based sweep below, as upstream does: tensor split mode alone
-    // needs about 2 * n_layers + 1 graphs per device and shape, so any count cap small enough
-    // to matter evicts graphs that are still in use and re-captures them on every token
+    // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
