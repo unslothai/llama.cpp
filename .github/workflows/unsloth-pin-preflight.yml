@@ -245,6 +245,36 @@ jobs:
               PROBLEMS="${PROBLEMS}- the pins merge cleanly and the merged tree does not compile. See the run log for the file and line; this is the failure that only shows up in the CUDA leg once the nightly has fanned out.\n"
             fi
 
+            # The gate above compiles without -Werror, natively, with the runner's gcc 13 and only a few
+            # targets. The nightly's Linux CPU leg (unsloth-prebuilt-cpu.yml) runs gcc 11 on ubuntu-22.04 with
+            # -Werror, no native flags and every CPU variant. On 12-03 that leg failed on a maybe-uninitialized
+            # warning in #470's AVX2 variants that gcc 13 does not emit, after this preflight had passed. Same
+            # configure as that leg, same compiler, full default build; kept separate from the feature-matrix
+            # build above, which needs tests and must not be -Werror.
+            if [ -n "$GATE_OK" ]; then
+              if ! { command -v g++-11 >/dev/null && command -v ninja >/dev/null; } \
+                 && ! { sudo apt-get -o Acquire::Retries=5 -qq update \
+                        && sudo apt-get -o Acquire::Retries=5 -qq install -y gcc-11 g++-11 ninja-build; } > /dev/null 2>&1; then
+                PROBLEMS="${PROBLEMS}- could not install gcc 11 for the -Werror compile gate, so the nightly's Linux CPU flags were not checked. See the run log.\n"
+              elif ! cmake -S . -B "${RUNNER_TEMP}/werror" -G Ninja \
+                       -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 \
+                       -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
+                       -DCMAKE_BUILD_TYPE=Release \
+                       -DGGML_NATIVE=OFF \
+                       -DGGML_BACKEND_DL=ON \
+                       -DGGML_CPU_ALL_VARIANTS=ON \
+                       -DGGML_RPC=ON \
+                       -DLLAMA_FATAL_WARNINGS=ON \
+                       -DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations \
+                       -DLLAMA_BUILD_TESTS=OFF \
+                       -DLLAMA_BUILD_EXAMPLES=OFF \
+                       -DLLAMA_BUILD_TOOLS=ON \
+                       -DLLAMA_BUILD_SERVER=ON > /dev/null \
+                   || ! cmake --build "${RUNNER_TEMP}/werror" -j "$(nproc)" -- -k 0 ; then
+                PROBLEMS="${PROBLEMS}- the merged tree does not compile with the nightly's Linux CPU flags (gcc 11, -Werror, every CPU variant). See the run log for the file and line; the nightly's CPU and Vulkan legs fail the same way.\n"
+              fi
+            fi
+
             # The last question, and the only one that needs a binary: does each
             # feature we ship still work. Everything above is about the source.
             # CPU only, because no runner in this pipeline has a GPU -- see the
@@ -316,12 +346,14 @@ jobs:
   # Everything above runs on Linux, so it cannot see the Metal backend. On 11-25
   # #431 shipped an unused local in ggml-metal-device.m that only the nightly's
   # macOS leg caught, under -Werror, after the schedule had fanned out. This
-  # builds just the ggml-metal target of the tree the preflight merged, with the
-  # flags the nightly's arm64 leg passes (unsloth-prebuilt-macos.yml). macOS
+  # builds the ggml-metal and llama targets of the tree the preflight merged, with
+  # the flags the nightly's arm64 leg passes (unsloth-prebuilt-macos.yml). llama
+  # too since 12-03: a pin's call to a deprecated ggml function in src/models/
+  # failed that leg under clang -Werror while only ggml-metal was built here. macOS
   # runners are scarce, so not on the schedule: only when pr-set.json changes
   # (a push to any branch, which covers pin-set PR branches) or on dispatch.
   metal:
-    name: Build ggml-metal with -Werror
+    name: Build ggml-metal and llama with -Werror
     needs: preflight
     if: ${{ github.event_name != 'schedule' && needs.preflight.outputs.status == 'success' }}
     runs-on: macos-15
@@ -334,7 +366,7 @@ jobs:
           name: pin-preflight-merged-tree
           path: merged
 
-      - name: Build ggml-metal
+      - name: Build ggml-metal and llama
         run: |
           set -euo pipefail
           mkdir -p src
@@ -345,4 +377,4 @@ jobs:
             -DLLAMA_FATAL_WARNINGS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF \
             -DLLAMA_BUILD_SERVER=OFF -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF
-          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" --target ggml-metal
+          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" --target ggml-metal llama
