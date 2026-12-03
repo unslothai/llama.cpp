@@ -88,7 +88,7 @@ env:
   # release has time to be caught and yanked before we compile and ship it. An
   # explicit b#### tag (manual run) skips it. Per-run override via min_age_hours.
   UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS: "6"
-  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, merge_checks or
+  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, reconcile_op_count, merge_checks or
   # pin_contract), try up to this many older aged tags, newest first, never below the last published release's base.
   # "latest" only; an explicit tag stays strict unless the base_fallback input asks for it.
   UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"
