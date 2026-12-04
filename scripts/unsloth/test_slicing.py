@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for slice_objects.sh, slice_costs.sh, wait_for_jobs.sh, run_jobs.sh and release_draft.sh. Run: python3 scripts/unsloth/test_slicing.py
+"""Tests for slice_objects.sh, slice_costs.sh, wait_for_jobs.sh, run_jobs.sh, release_draft.sh and prune_ccache.sh. Run: python3 scripts/unsloth/test_slicing.py
 
 ninja and gh are stand-in scripts on PATH; everything else (bash, awk, sort, xargs) is the real tool.
 """
@@ -247,6 +247,46 @@ esac
     r = run([rd, "b1-mix-x", "100", 0, 0], denv)
     check("release_draft: release lookup 502 -> 1 after retries",
           r.returncode == 1 and r.stdout == "" and (t / "calls").read_text().count("release view") >= 4, r.stdout + r.stderr)
+
+# prune_ccache.sh: gh answers the cache list from caches.tsv and records each DELETE.
+with tempfile.TemporaryDirectory(prefix="prune_") as t:
+    t = Path(t)
+    (t / "bin").mkdir()
+    stub(t / "bin", "gh", f"""case "$*" in
+  *"-X DELETE"*) echo "${{4##*/}}" >> "{t}/deleted" ;;
+  *actions/caches*) cat "{t}/caches.tsv" ;;
+esac
+""")
+    penv = dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r", NET_RETRY_SLEEP="0")
+    penv.pop("GITHUB_STEP_SUMMARY", None)
+    P = "ccache-cuda-12.8.0-x64-cuda12-portable"
+    MB = 1048576
+
+    def prune(rows):
+        """rows: (id, created, size, key) on refs/heads/master; returns the deleted ids."""
+        (t / "caches.tsv").write_text("".join(f"{i}\t{c}\t{sz}\trefs/heads/master\tv1\t{k}\n" for i, c, sz, k in rows))
+        (t / "deleted").write_text("")
+        r = run([HERE / "prune_ccache.sh", "--keep", 1, "--limit-gb", 100], penv)
+        return r, sorted((t / "deleted").read_text().split())
+
+    # 12-04: run 47230734467's complete save, then the cancelled hedge's partial one a minute later.
+    r, gone = prune([("1", "2026-12-04T01:55:00Z", 1381 * MB, f"{P}-ok-b12966-mix-e49c75f-47230734467-1"),
+                     ("2", "2026-12-04T01:56:00Z", 300 * MB, f"{P}-b12966-mix-e49c75f-47240660588-1")])
+    check("prune: a complete -ok save survives a newer partial; the partial goes", r.returncode == 0 and gone == ["2"],
+          r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-03T01:00:00Z", MB, f"{P}-ok-b12960-mix-aaaaaaa-100-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, f"{P}-ok-b12966-mix-e49c75f-200-1"),
+                     ("3", "2026-12-04T02:00:00Z", MB, f"{P}-b12966-mix-e49c75f-300-2")])
+    check("prune: newest -ok kept, older -ok and newer legacy deleted", gone == ["1", "3"], r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-03T01:00:00Z", MB, f"{P}-b12960-mix-aaaaaaa-100-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, f"{P}-b12966-mix-e49c75f-200-1"),
+                     ("3", "2026-12-04T01:00:00Z", MB, "sccache-other-key")])
+    check("prune: legacy only -> newest kept as before, non-ccache untouched", gone == ["1"], r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-04T01:55:00Z", MB, f"{P}-ok-b12966-mix-e49c75f-1-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, "ccache-cpu-linux-x64-b12966-mix-e49c75f-1-1"),
+                     ("3", "2026-12-04T01:56:00Z", MB, "ccache-shard1-cuda-12.8.0-x64-cuda12-portable-b12966-mix-e49c75f-1-1")])
+    check("prune: families are independent (an -ok one never removes another family's legacy)", gone == [],
+          r.stdout + r.stderr + str(gone))
 
 print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)

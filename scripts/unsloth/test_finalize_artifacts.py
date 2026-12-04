@@ -340,6 +340,26 @@ saves = [(f.name, st.get("if", "")) for f in sorted(WF.glob("unsloth-prebuilt-*.
          if str(st.get("uses", "")).startswith("actions/cache/save@")]
 check("every ccache save runs on success only", len(saves) >= 14 and all(c.startswith("${{ success()") for _, c in saves),
       [x for x in saves if not x[1].startswith("${{ success()")] or len(saves))
+main_saves = [st["with"]["key"] for f in sorted(WF.glob("unsloth-prebuilt-*.yml"))
+              for j in load(f.name)["jobs"].values() for st in j.get("steps", [])
+              if str(st.get("uses", "")).startswith("actions/cache/save@") and "shard" not in st["with"]["key"]]
+check("every main ccache save carries the -ok marker ahead of the tag",
+      len(main_saves) == 11 and all("-ok-${{ inputs.tag }}-${{ github.run_id }}" in k for k in main_saves), main_saves)
+restores = []
+for f in [*sorted(WF.glob("unsloth-prebuilt-*.yml")), *sorted((REPO / ".github" / "actions").glob("unsloth-cuda-*/action.yml"))]:
+    doc = yaml.safe_load(f.read_text())
+    steps = [st for j in doc.get("jobs", {}).values() for st in j.get("steps", [])] + doc.get("runs", {}).get("steps", [])
+    restores += [st["with"] for st in steps if str(st.get("uses", "")).startswith("hendrikmuhs/ccache-action@")]
+
+
+def ok_first(w: dict) -> bool:
+    fam = w["key"][: -len("-ok-${{ inputs.tag }}")]
+    lines = [x.strip() for x in w["restore-keys"].splitlines() if x.strip()]
+    return w["key"].endswith("-ok-${{ inputs.tag }}") and lines == [f"{fam}-ok", f"{fam}-${{{{ inputs.tag }}}}", fam]
+
+
+check("every ccache restore tries -ok first, then the legacy prefixes", len(restores) == 13 and all(map(ok_first, restores)),
+      [w["key"] for w in restores if not ok_first(w)] or len(restores))
 legs = [j for j in MAIN["jobs"] if j.startswith("build-")]
 check("publish_from_run skips every build leg",
       len(legs) == 7 and all(MAIN["jobs"][j]["if"].endswith("&& !inputs.publish_from_run }}") for j in legs), legs)

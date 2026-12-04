@@ -125,8 +125,11 @@ runs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
+        # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+        key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-ok-${{ inputs.tag }}
         restore-keys: |
+          cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-ok
+          cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
           cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}
         append-timestamp: false
         variant: ccache
@@ -137,8 +140,11 @@ runs:
       if: steps.ccache.outcome == 'failure'
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
+        # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+        key: cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-ok-${{ inputs.tag }}
         restore-keys: |
+          cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-ok
+          cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}-${{ inputs.tag }}
           cuda-${{ inputs.cuda }}-windows-${{ inputs.profile }}
         append-timestamp: false
         variant: ccache

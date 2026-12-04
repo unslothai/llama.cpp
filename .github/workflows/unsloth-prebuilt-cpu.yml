@@ -121,8 +121,11 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
+          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+          key: cpu-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            cpu-linux-${{ matrix.arch }}-ok
+            cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
             cpu-linux-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -258,7 +261,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cpu-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Vulkan on the same runner (same image; arm64 clang still set from the CPU half). Fresh tree
       # and cache at the same paths, so neither bundle changes.
@@ -288,8 +291,11 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
+          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+          key: vulkan-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            vulkan-linux-${{ matrix.arch }}-ok
+            vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
             vulkan-linux-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -443,7 +449,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-vulkan-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   build-windows:
     name: windows/${{ matrix.arch }}
@@ -494,8 +500,11 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
+          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+          key: cpu-windows-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            cpu-windows-${{ matrix.arch }}-ok
+            cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
             cpu-windows-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -717,4 +726,4 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache
-          key: ccache-cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cpu-windows-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}

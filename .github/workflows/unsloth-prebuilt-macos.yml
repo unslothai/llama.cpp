@@ -78,8 +78,11 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}
+          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
+          key: macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok-${{ inputs.tag }}
           restore-keys: |
+            macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok
+            macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}
             macos-${{ matrix.build }}-${{ matrix.deploy_target }}
           append-timestamp: false
           variant: ccache
@@ -229,4 +232,4 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
