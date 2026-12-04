@@ -2432,24 +2432,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_status status;
 
         // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
-        bool    pf_timed = false;
-        int     pf_mode  = 0;
-        int64_t pf_t0    = 0;
-        if (ubatch.n_tokens >= prefetch_min_batch) {
-            if (prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0) {
-                pf_mode = prefetch_pick.next(cparams.n_ubatch, &pf_timed);
+        llama_prefetch_pick::step pf_step;
+        {
+            const bool large    = ubatch.n_tokens >= prefetch_min_batch;
+            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0;
+            if (timeable) {
+                pf_step = prefetch_pick.next(cparams.n_ubatch);
             } else {
-                pf_mode = prefetch_pick.current(cparams.n_ubatch);
+                pf_step.mode = large ? prefetch_pick.current(cparams.n_ubatch) : (prefetch_pick.forced == 1 ? 1 : 0);
             }
-        } else {
-            pf_mode = prefetch_pick.forced == 1 ? 1 : 0;
+            // a timed span only covers consecutive ubatches
+            if (pf_span.open && (!timeable || pf_step.start)) {
+                prefetch_pick.abort(cparams.n_ubatch);
+                pf_span.open = false;
+                if (!timeable) {
+                    pf_step = llama_prefetch_pick::step();
+                    pf_step.mode = large ? prefetch_pick.current(cparams.n_ubatch) : (prefetch_pick.forced == 1 ? 1 : 0);
+                }
+            }
+            if (pf_step.start) {
+                // the work queued before the span is not part of its time
+                ggml_backend_sched_synchronize(sched.get());
+                pf_span.open = true;
+                pf_span.mode = pf_step.mode;
+                pf_span.n    = 0;
+                pf_span.t0   = ggml_time_us();
+            }
         }
-        prefetch_experts = pf_mode == 1;
-        if (pf_timed) {
-            // the work queued before this ubatch is not part of its time
-            ggml_backend_sched_synchronize(sched.get());
-            pf_t0 = ggml_time_us();
-        }
+        prefetch_experts = pf_step.mode == 1;
 
         // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
         if (moe_cache) {
@@ -2467,14 +2477,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
         }
 
-        if (pf_timed && res) {
-            ggml_backend_sched_synchronize(sched.get());
-            const double t = (ggml_time_us() - pf_t0)/1e6;
-            if (prefetch_pick.report(cparams.n_ubatch, pf_mode, t)) {
-                const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
-                LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s copying the routed experts, %.3f s copying whole experts ahead "
-                    "(%d ubatches each) -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
-                    b.t[0], b.t[1], b.n[0], b.choice == 1 ? "whole experts" : "routed experts");
+        if (pf_span.open) {
+            if (!res) {
+                prefetch_pick.abort(cparams.n_ubatch);
+                pf_span.open = false;
+            } else {
+                pf_span.n++;
+                if (pf_step.end) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    pf_span.open = false;
+                    if (prefetch_pick.report(cparams.n_ubatch, pf_span.mode, (ggml_time_us() - pf_span.t0)/1e6, pf_span.n)) {
+                        const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
+                        LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s per ubatch copying the routed experts, %.3f s copying whole "
+                            "experts ahead -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
+                            b.t[0]/b.n[0], b.t[1]/b.n[1], b.choice == 1 ? "whole experts" : "routed experts");
+                    }
+                }
             }
         }
 

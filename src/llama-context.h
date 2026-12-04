@@ -490,6 +490,14 @@ private:
     // a copy of host experts was seen (sched_copy_experts): only then are large ubatches measured
     bool prefetch_host_experts = false;
 
+    // the timed span of llama_prefetch_pick in progress
+    struct {
+        bool    open = false;
+        int     mode = 0;
+        int     n    = 0;
+        int64_t t0   = 0;
+    } pf_span;
+
     // tokens of the ubatch whose graph the scheduler is allocating, read by sched_prefetch_mode
     int64_t prefetch_n_tokens = 0;
 
