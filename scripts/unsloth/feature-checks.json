@@ -122,7 +122,7 @@
       ]
     },
     "qwen4-model": {
-      "owner": "ggml-org#33626",
+      "owner": null,
       "checks": [
         { "kind": "arch", "arch": "qwen4exp" }
       ]
