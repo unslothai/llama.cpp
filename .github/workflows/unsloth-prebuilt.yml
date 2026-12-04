@@ -648,6 +648,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda.yml
     with:
@@ -664,6 +665,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows.yml
     with:
@@ -689,6 +691,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows-arm64.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -705,6 +708,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-rocm.yml
     with:
@@ -781,6 +785,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      checks: read    # the waiter reads check runs when the jobs API fails
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -822,6 +827,7 @@ jobs:
           # it is the fallback. Filtered to this run by details_url; a rerun leaves the
           # earlier attempt's check run in place, so keep the newest (highest id) per name.
           check_runs() {
+            # lint:network-retry-allow called from the poll loop below, which retries every POLL seconds
             gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
               --jq ".check_runs[] | select((.details_url // \"\") | contains(\"/actions/runs/${GITHUB_RUN_ID}/job/\"))
                     | [.name, .status, (.conclusion // \"none\"), (.id | tostring)] | @tsv" \
@@ -1311,6 +1317,7 @@ jobs:
     timeout-minutes: 360
     permissions:
       actions: write   # prune caches, delete this run's artifacts, read the jobs list
+      checks: read    # run_jobs.sh check-runs fallback
       contents: read   # read the release asset list
       issues: write    # the health report
     env:
@@ -1342,8 +1349,13 @@ jobs:
           if bash scripts/unsloth/wait_for_jobs.sh --exclude 'Finalize: prune, reclaim, report' \
                --require 'Assemble metadata + publish' --deadline-min 335 --poll 120 --out "$RUNNER_TEMP/jobs.tsv"; then
             # A failed lookup is `unknown`, never `false`: false takes the unpublished delete path.
+            # Fallback for a failing jobs list: assemble's id from run_jobs.sh (check runs), then its own job record.
             if steps="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100&filter=latest" \
-                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')"; then
+                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')" \
+               || { aid="$(bash scripts/unsloth/run_jobs.sh "$GITHUB_RUN_ID" "$GITHUB_SHA" | awk -F'\t' '$1 == "Assemble metadata + publish" { print $4; exit }')" \
+                    && [ -n "$aid" ] \
+                    && steps="$(gh_retry api "repos/$GITHUB_REPOSITORY/actions/jobs/$aid" \
+                         --jq '.steps[] | select(.name == "Publish GitHub release") | .conclusion')"; }; then
               if [ "$(printf '%s\n' "$steps" | head -1)" = success ]; then published=true; else published=false; fi
             else
               published=unknown

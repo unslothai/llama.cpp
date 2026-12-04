@@ -45,6 +45,7 @@ on:
 permissions:
   contents: read
   actions: read
+  checks: read    # wait_for_jobs.sh falls back to check runs
 
 jobs:
   warm:
