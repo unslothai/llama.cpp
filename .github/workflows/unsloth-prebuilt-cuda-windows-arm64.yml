@@ -409,18 +409,20 @@ jobs:
           name: app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}
           path: dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip
           if-no-files-found: error
+          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
+          retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
-        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache

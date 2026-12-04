@@ -139,7 +139,7 @@ def evaluate(expr: str, ctx: dict) -> bool:
         e = e[3:-2]
     e = e.replace("&&", " and ").replace("||", " or ")
     e = re.sub(r"!(?!=)", " not ", e)
-    e = e.replace("always()", "True")
+    e = e.replace("always()", "True").replace("cancelled()", repr(bool(ctx.get("cancelled()", False))))
 
     def ref(m: re.Match) -> str:
         key = m.group(0)
@@ -151,9 +151,10 @@ def evaluate(expr: str, ctx: dict) -> bool:
     return bool(eval(e, {}))  # noqa: S307 - our own workflow text, not input
 
 
-def finalize(published: str, attempt: int, tsv: str, event: str = "schedule", keep_req: bool = False) -> dict:
+def finalize(published: str, attempt: int, tsv: str, event: str = "schedule", keep_req: bool = False,
+             cancelled: bool = False) -> dict:
     """Which Finalize steps run, and whether the job ends red."""
-    ctx = {"steps.wait.outputs.published": published, "needs.resolve.outputs.exists": "false",
+    ctx = {"cancelled()": cancelled, "steps.wait.outputs.published": published, "needs.resolve.outputs.exists": "false",
            "github.event_name": event, "inputs.publish": event != "schedule", "inputs.keep_artifacts": keep_req,
            # The base-tag fallback alert's condition; it only reports, so it never changes what Finalize deletes.
            "needs.resolve.result": "success", "inputs.tag": "" if event == "schedule" else "latest",
@@ -184,6 +185,12 @@ check("an unknown publish state deletes nothing and stays green",
       not f["deleted_unpublished"] and not f["deleted_published"] and not f["red"], f)
 f = finalize("false", 1, jobs_tsv({"Resolve tag": "failure"}))
 check("a resolve failure deletes", f["deleted_unpublished"] and not f["red"], f)
+f = finalize("false", 1, jobs_tsv({"CPU / windows/x64": "cancelled"}), event="workflow_dispatch", cancelled=True)
+check("a hand-cancelled publish dispatch files no alert", "Alert" not in f["ran"] and "Summarise run" not in f["ran"], f)
+f = finalize("false", 1, jobs_tsv({"CPU / windows/x64": "cancelled"}), cancelled=True)
+check("a cancelled scheduled run still alerts", "Alert" in f["ran"] and "Summarise run" in f["ran"], f)
+f = finalize("false", 1, jobs_tsv({"CPU / windows/x64": "failure"}), event="workflow_dispatch")
+check("a failed publish dispatch still alerts", "Alert" in f["ran"] and "Summarise run" in f["ran"], f)
 
 # ── 4. Failed leg, then rerun of the failed jobs, then publish ──
 print("failed leg -> rerun --failed -> publish")
@@ -267,6 +274,85 @@ got = failed_of(rows)
 check("Finalize is filtered out of the retry's failed set", FINALIZE not in got and "CPU / windows/x64" in got, got)
 got = failed_of([("macOS / arm64", "cancelled", ""), (FINALIZE, "failure", ""), ("CPU / windows/x64", "success", "")])
 check("a cancelled run whose only failure is Finalize still has no failed job (08-05 retry path)", got == "", got)
+
+# Retry budget: one retry for a cancel, two for an infrastructure failure, none for a hand-cancelled dispatch.
+RETRY_IF = " ".join(load("unsloth-prebuilt-retry.yml")["jobs"]["retry"]["if"].split())
+
+
+def retries(conclusion: str, attempt: int, event: str = "schedule") -> bool:
+    return evaluate(RETRY_IF, {"github.event.workflow_run.conclusion": conclusion,
+                               "github.event.workflow_run.run_attempt": attempt,
+                               "github.event.workflow_run.event": event})
+
+
+check("retry: failure on attempts 1 and 2, not 3",
+      retries("failure", 1) and retries("failure", 2) and not retries("failure", 3))
+check("retry: a cancel only on attempt 1", retries("cancelled", 1) and not retries("cancelled", 2))
+check("retry: never a hand-cancelled dispatch, always a failed one",
+      not retries("cancelled", 1, "workflow_dispatch") and retries("failure", 2, "workflow_dispatch"))
+check("retry: a success is never rerun", not retries("success", 1))
+
+# JOBS_API_OUTAGE: the step waits 15 minutes, then reruns; another infra cause reruns at once.
+with tempfile.TemporaryDirectory(prefix="retry_") as t:
+    t = Path(t)
+    (t / "bin").mkdir()
+    for name, body in {
+        "gh": f"""echo "gh $*" >> "{t}/calls"
+case "$*" in
+  *"/jobs?"*) printf 'Resolve tag\\tcompleted\\tsuccess\\t1\\nAssemble metadata + publish\\tcompleted\\tfailure\\t2\\n' ;;
+  *annotations*) ;;
+  *"/jobs/2/logs"*) cat "{t}/log" ;;
+  *rerun-failed-jobs*) ;;
+esac
+""",
+        "sleep": f'echo "sleep $*" >> "{t}/calls"\n',
+    }.items():
+        (t / "bin" / name).write_text("#!/usr/bin/env bash\n" + body)
+        (t / "bin" / name).chmod(0o755)
+    step = next(s for s in RETRY if "run" in s and "FAILED=" in s["run"])
+    env = dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r", NET_RETRY_SLEEP="0",
+               GITHUB_STEP_SUMMARY=str(t / "summary"), RUN_ID="9", RUN_URL="u", HEAD_SHA="abc", CONCLUSION="failure")
+    for label, log, waits in (
+            ("JOBS_API_OUTAGE -> wait 15 min, then rerun",
+             "ERROR: JOBS_API_OUTAGE: the jobs and check-runs APIs failed 30 times running", True),
+            ("PUBLISH_DEFERRED_WAITER_DEADLINE -> rerun at once", "PUBLISH_DEFERRED_WAITER_DEADLINE: timed out", False)):
+        (t / "log").write_text(log + "\n")
+        (t / "calls").write_text("")
+        p = subprocess.run(["bash", "-c", step["run"]], cwd=REPO, env=env, capture_output=True, text=True)
+        calls = (t / "calls").read_text()
+        rerun_at = calls.find("rerun-failed-jobs")
+        waited = "sleep 900" in calls and -1 < calls.find("sleep 900") < rerun_at
+        check(f"retry: {label}", p.returncode == 0 and rerun_at > -1 and waited == waits, p.stdout + p.stderr + calls)
+
+# ── 6. Same-tag publishes, cache saves, publish-only path ──
+print("publish serialisation, cache saves, publish_from_run")
+MAIN = load("unsloth-prebuilt.yml")
+ASM = MAIN["jobs"]["assemble"]
+check("assemble is serialised per resolved tag, never cancelled",
+      ASM.get("concurrency") == {"group": "prebuilt-publish-${{ needs.resolve.outputs.tag }}", "cancel-in-progress": False},
+      ASM.get("concurrency"))
+pub = next(x for x in ASM["steps"] if x.get("id") == "publish")["run"]
+check("publish marks its draft and deletes only through release_draft.sh",
+      "unsloth-prebuilt-run: %s" in pub and "release_draft.sh" in pub
+      and pub.count("release delete") == 1 and "delete) gh_retry release delete" in pub)
+saves = [(f.name, st.get("if", "")) for f in sorted(WF.glob("unsloth-prebuilt-*.yml"))
+         for j in load(f.name)["jobs"].values() for st in j.get("steps", [])
+         if str(st.get("uses", "")).startswith("actions/cache/save@")]
+check("every ccache save runs on success only", len(saves) >= 14 and all(c.startswith("${{ success()") for _, c in saves),
+      [x for x in saves if not x[1].startswith("${{ success()")] or len(saves))
+legs = [j for j in MAIN["jobs"] if j.startswith("build-")]
+check("publish_from_run skips every build leg",
+      len(legs) == 7 and all(MAIN["jobs"][j]["if"].endswith("&& !inputs.publish_from_run }}") for j in legs), legs)
+wait = next(x for x in ASM["steps"] if x.get("name") == "Wait for the build matrix")
+downloads = [x for x in ASM["steps"] if str(x.get("uses", "")).startswith("actions/download-artifact@")]
+check("publish_from_run skips the waiter and downloads that run's bundles",
+      wait.get("if") == "${{ !inputs.publish_from_run }}" and len(downloads) == 2
+      and all(d["with"].get("run-id") == "${{ inputs.publish_from_run || github.run_id }}"
+              and d["with"].get("github-token") == "${{ inputs.publish_from_run && github.token || '' }}" for d in downloads))
+gates = [x for x in ASM["steps"] if x.get("name") in ("Verify Unsloth fingerprint in every bundle",
+                                                       "Verify full bundle coverage before publish")]
+check("the verify gates do not depend on publish_from_run",
+      len(gates) == 2 and all("publish_from_run" not in str(g.get("if", "")) for g in gates))
 
 lint = (WF / "unsloth-pr-set-lint.yml").read_text()
 check("the lint workflow runs this test", "scripts/unsloth/test_finalize_artifacts.py" in lint)
