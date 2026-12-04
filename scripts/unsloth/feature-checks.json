@@ -122,7 +122,7 @@
       ]
     },
     "qwen4-model": {
-      "owner": "ggml-org#33626",
+      "owner": null,
       "checks": [
         { "kind": "arch", "arch": "qwen4exp" }
       ]
@@ -254,6 +254,12 @@
       "checks": [
         { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1|2|16),n=(1|4|8),k=2304,bs=\\[(2|3|8|9),1\\],nr=\\[1,1\\]" },
         { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=f32,type_b=f32,m=(1280|1024),n=24,k=16,bs=\\[1,1\\],nr=\\[(2|3|8),(1|2)\\]" }
+      ]
+    },
+    "cuda-fa-vec-masked-skip": {
+      "owner": "unslothai#471",
+      "checks": [
+        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "masked_kv=" }
       ]
     }
   },

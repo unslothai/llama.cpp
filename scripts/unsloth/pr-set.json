@@ -19,7 +19,6 @@
   ],
   "prs": [
     "https://github.com/ggml-org/llama.cpp/pull/24423/commits/1093adc1d29917ea740f5bd21cde3e0d6bda3909",
-    "https://github.com/ggml-org/llama.cpp/pull/33626/commits/c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06",
     "https://github.com/unslothai/llama.cpp/pull/378/commits/4f4442d5fe316292947abf3398173d288b591a65",
     "https://github.com/unslothai/llama.cpp/pull/405/commits/d01a4ebffc1862a3fa71cd87beb82abebef05a50",
     "https://github.com/unslothai/llama.cpp/pull/395/commits/d4914d3e02202b7556b4aa905e50d2c476b5f9a0",
@@ -67,6 +66,7 @@
     "https://github.com/unslothai/llama.cpp/pull/464/commits/f08da2662f278e4159a6720f4643265f899f04d5",
     "https://github.com/unslothai/llama.cpp/pull/469/commits/248dccb8faca60babff4a99abf09c4c5a10c13ac",
     "https://github.com/unslothai/llama.cpp/pull/470/commits/fb5d0fb885c9455563a767073b6f89ad2ad88212",
-    "https://github.com/unslothai/llama.cpp/pull/268/commits/85ca63fd41fce4f91c813cc0e3e3fbaf7a25d5cb"
+    "https://github.com/unslothai/llama.cpp/pull/268/commits/85ca63fd41fce4f91c813cc0e3e3fbaf7a25d5cb",
+    "https://github.com/unslothai/llama.cpp/pull/471/commits/94e8c9498f03602e4a8e9554df489850ed418418"
   ]
 }
