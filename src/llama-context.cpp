@@ -2434,8 +2434,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
         llama_prefetch_pick::step pf_step;
         {
+            // the ubatch that seeds the MoE cache reads its routing first in both modes, so it is not timed
+            const bool seeds    = moe_cache && ubatch.n_tokens > llama_moe_cache::n_small_max &&
+                n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
             const bool large    = ubatch.n_tokens >= prefetch_min_batch;
-            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0;
+            const bool timeable = large && prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0 && !seeds;
             if (timeable) {
                 pf_step = prefetch_pick.next(cparams.n_ubatch);
             } else {
