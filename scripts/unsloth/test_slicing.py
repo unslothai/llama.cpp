@@ -153,7 +153,38 @@ with tempfile.TemporaryDirectory(prefix="slice_") as t:
     check("wait: all completed but a required job absent -> deadline exit 3", r.returncode == 3, r.stdout)
     (t / "fail").write_text("")
     r = run([wj, "--poll", 0], wenv)
-    check("wait: 10 API failures in a row -> 4", r.returncode == 4, r.stdout)
+    check("wait: 30 API failures in a row -> 4", r.returncode == 4, r.stdout)
+    (t / "fail").unlink()
+
+    # run_jobs.sh: the jobs endpoint answers 502, the head commit's check runs answer (run 47230734467).
+    cr = t / "cr.tsv"
+    cr.write_text("CUDA / x64/p\tcompleted\tfailure\t10\n"     # the first attempt of a rerun leg
+                  "CUDA / x64/p\tcompleted\tsuccess\t20\n"
+                  "Assemble metadata + publish\tin_progress\tnone\t30\n")
+    for b in ("bin2", "bin3", "bin4"):
+        (t / b).mkdir(exist_ok=True)
+    stub(t / "bin2", "gh", 'case "$*" in *"/jobs?"*) echo "HTTP 502: Server Error" >&2; exit 1 ;; '
+         '*"/jobs/"*) echo "HTTP 404: Not Found" >&2; exit 1 ;; '
+         f'*check-runs*) [ -f "{t}/crfail" ] && exit 1; cat "{cr}" ;; esac\n')
+    renv = dict(wenv, PATH=f"{t / 'bin2'}:{env['PATH']}", GITHUB_SHA="abc")
+    rj = HERE / "run_jobs.sh"
+    r = run([rj, "1", "abc"], renv)
+    check("run_jobs: jobs 502 -> check runs, newest per name",
+          r.returncode == 0 and r.stdout.splitlines() == ["Assemble metadata + publish\tin_progress\tnone\t30",
+                                                          "CUDA / x64/p\tcompleted\tsuccess\t20"], r.stdout + r.stderr)
+    r = run([rj, "1"], renv)
+    check("run_jobs: jobs 502 and no head sha -> 1", r.returncode == 1, r.stdout + r.stderr)
+    r = run([wj, "--exclude", "Assemble", "--poll", 1], renv)
+    check("wait: jobs 502, check runs complete -> 0", r.returncode == 0, r.stdout + r.stderr)
+    (t / "crfail").write_text("")
+    r = run([rj, "1", "abc"], renv)
+    check("run_jobs: both endpoints fail -> 1", r.returncode == 1, r.stdout + r.stderr)
+    stub(t / "bin3", "gh", 'echo "HTTP 403: Resource not accessible" >&2; exit 1\n')
+    r = run([rj, "1", "abc"], dict(renv, PATH=f"{t / 'bin3'}:{env['PATH']}"))
+    check("run_jobs: a 403 on the jobs endpoint is retried through check runs, not refused", r.returncode == 1, r.stderr)
+    stub(t / "bin4", "gh", 'echo "HTTP 404: Not Found" >&2; exit 1\n')
+    r = run([rj, "1", "abc"], dict(renv, PATH=f"{t / 'bin4'}:{env['PATH']}"))
+    check("run_jobs: a 404 on the jobs endpoint -> 3", r.returncode == 3, r.stderr)
     r = run([wj, "--expect", "x"], wenv)
     check("wait: bad integer argument -> 2", r.returncode == 2, r.stderr)
 

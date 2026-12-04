@@ -648,6 +648,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda.yml
     with:
@@ -664,6 +665,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows.yml
     with:
@@ -689,6 +691,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows-arm64.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -705,6 +708,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-rocm.yml
     with:
@@ -781,6 +785,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      checks: read    # the waiter reads check runs when the jobs API fails
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -816,27 +821,45 @@ jobs:
           API_FAILS=0
           API_ERR="$RUNNER_TEMP/jobs-api.err"
 
+          # The run's check runs on its head commit carry the same names, statuses and
+          # conclusions as its jobs. On 12-04 the jobs endpoint of a 61-job run answered
+          # HTTP 502 for over an hour while this one kept working (run 47230734467), so
+          # it is the fallback. Filtered to this run by details_url; a rerun leaves the
+          # earlier attempt's check run in place, so keep the newest (highest id) per name.
+          check_runs() {
+            # lint:network-retry-allow called from the poll loop below, which retries every POLL seconds
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
+              --jq ".check_runs[] | select((.details_url // \"\") | contains(\"/actions/runs/${GITHUB_RUN_ID}/job/\"))
+                    | [.name, .status, (.conclusion // \"none\"), (.id | tostring)] | @tsv" \
+              | sort -t$'\t' -k1,1 -k4,4nr | awk -F'\t' '!seen[$1]++ { print $1 "\t" $2 "\t" $3 }'
+          }
+
           while :; do
             if ! JOBS="$(gh api --paginate \
                   "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
                   --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>"$API_ERR")"; then
               # A definitive 4xx (bad token or permissions, a wrong path) repeats identically, so
-              # waiting 10 polls on it only delays the failure. 403 and 429 are rate limits: retried.
+              # waiting on it only delays the failure. 403 and 429 are rate limits: retried.
               if grep -qE 'HTTP (400|401|404|410|422)\b' "$API_ERR"; then
                 echo "ERROR: the jobs API refused the request: $(head -c 300 "$API_ERR" | tr '\n' ' ')" >&2
                 exit 1
               fi
-              # A blip in the jobs API must not throw away a finished build.
-              API_FAILS=$(( API_FAILS + 1 ))
-              if [ "$API_FAILS" -ge 10 ]; then
-                # JOBS_API_OUTAGE is a stable marker: unsloth-prebuilt-retry.yml's INFRA_LOG matches
-                # it and reruns, since the builds may all be green behind an API outage.
-                echo "ERROR: JOBS_API_OUTAGE: the jobs API failed 10 times running; cannot confirm the build matrix finished" >&2
-                exit 1
+              if CR="$(check_runs 2>>"$API_ERR")" && [ -n "$CR" ]; then
+                echo "jobs API call failed ($(head -c 120 "$API_ERR" | tr '\n' ' ')); using this run's check runs instead"
+                JOBS="$CR"
+              else
+                # A blip in both APIs must not throw away a finished build.
+                API_FAILS=$(( API_FAILS + 1 ))
+                if [ "$API_FAILS" -ge 30 ]; then
+                  # JOBS_API_OUTAGE is a stable marker: unsloth-prebuilt-retry.yml's INFRA_LOG matches
+                  # it and reruns, since the builds may all be green behind an API outage.
+                  echo "ERROR: JOBS_API_OUTAGE: the jobs and check-runs APIs failed 30 times running; cannot confirm the build matrix finished" >&2
+                  exit 1
+                fi
+                echo "jobs and check-runs API calls failed (${API_FAILS}/30): $(head -c 200 "$API_ERR" | tr '\n' ' '); retrying in ${POLL}s"
+                sleep "$POLL"
+                continue
               fi
-              echo "jobs API call failed (${API_FAILS}/10): $(head -c 200 "$API_ERR" | tr '\n' ' '); retrying in ${POLL}s"
-              sleep "$POLL"
-              continue
             fi
             API_FAILS=0
 
@@ -1294,6 +1317,7 @@ jobs:
     timeout-minutes: 360
     permissions:
       actions: write   # prune caches, delete this run's artifacts, read the jobs list
+      checks: read    # run_jobs.sh check-runs fallback
       contents: read   # read the release asset list
       issues: write    # the health report
     env:
@@ -1325,8 +1349,13 @@ jobs:
           if bash scripts/unsloth/wait_for_jobs.sh --exclude 'Finalize: prune, reclaim, report' \
                --require 'Assemble metadata + publish' --deadline-min 335 --poll 120 --out "$RUNNER_TEMP/jobs.tsv"; then
             # A failed lookup is `unknown`, never `false`: false takes the unpublished delete path.
+            # Fallback for a failing jobs list: assemble's id from run_jobs.sh (check runs), then its own job record.
             if steps="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100&filter=latest" \
-                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')"; then
+                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')" \
+               || { aid="$(bash scripts/unsloth/run_jobs.sh "$GITHUB_RUN_ID" "$GITHUB_SHA" | awk -F'\t' '$1 == "Assemble metadata + publish" { print $4; exit }')" \
+                    && [ -n "$aid" ] \
+                    && steps="$(gh_retry api "repos/$GITHUB_REPOSITORY/actions/jobs/$aid" \
+                         --jq '.steps[] | select(.name == "Publish GitHub release") | .conclusion')"; }; then
               if [ "$(printf '%s\n' "$steps" | head -1)" = success ]; then published=true; else published=false; fi
             else
               published=unknown
