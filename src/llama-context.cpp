@@ -405,8 +405,15 @@ llama_context::llama_context(
             prefetch_min_batch = std::max(1, atoi(GGML_SCHED_PREFETCH_MIN_BATCH));
         }
 
+        // unset: measured (see llama_prefetch_pick), 0: only the routed experts, 1: whole experts ahead
         const char * GGML_SCHED_PREFETCH_EXPERTS = getenv("GGML_SCHED_PREFETCH_EXPERTS");
-        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr && atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0;
+        if (GGML_SCHED_PREFETCH_EXPERTS != nullptr && *GGML_SCHED_PREFETCH_EXPERTS != '\0') {
+            prefetch_pick.forced = atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0 ? 1 : 0;
+        }
+        const char * GGML_SCHED_PREFETCH_RECHECK = getenv("GGML_SCHED_PREFETCH_RECHECK");
+        if (GGML_SCHED_PREFETCH_RECHECK != nullptr) {
+            prefetch_pick.recheck = std::max(0, atoi(GGML_SCHED_PREFETCH_RECHECK));
+        }
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -1860,7 +1867,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
+            prefetch_experts_graph == prefetch_experts) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1890,8 +1898,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        gf_res_prev_active   = res;
-        moe_cache_seed_graph = moe_cache_seed;
+        gf_res_prev_active     = res;
+        moe_cache_seed_graph   = moe_cache_seed;
+        prefetch_experts_graph = prefetch_experts;
     }
 
     // set the input data for the input tensors
@@ -2422,6 +2431,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // how the host experts of a large ubatch are copied: measured on the first full ubatches without outputs (see llama_prefetch_pick)
+        bool    pf_timed = false;
+        int     pf_mode  = 0;
+        int64_t pf_t0    = 0;
+        if (ubatch.n_tokens >= prefetch_min_batch) {
+            if (prefetch_host_experts && ubatch.n_tokens == cparams.n_ubatch && n_outputs == 0) {
+                pf_mode = prefetch_pick.next(cparams.n_ubatch, &pf_timed);
+            } else {
+                pf_mode = prefetch_pick.current(cparams.n_ubatch);
+            }
+        } else {
+            pf_mode = prefetch_pick.forced == 1 ? 1 : 0;
+        }
+        prefetch_experts = pf_mode == 1;
+        if (pf_timed) {
+            // the work queued before this ubatch is not part of its time
+            ggml_backend_sched_synchronize(sched.get());
+            pf_t0 = ggml_time_us();
+        }
+
         // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
         if (moe_cache) {
             const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
@@ -2436,6 +2465,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         if (moe_cache) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
+        }
+
+        if (pf_timed && res) {
+            ggml_backend_sched_synchronize(sched.get());
+            const double t = (ggml_time_us() - pf_t0)/1e6;
+            if (prefetch_pick.report(cparams.n_ubatch, pf_mode, t)) {
+                const auto & b = prefetch_pick.buckets[cparams.n_ubatch];
+                LLAMA_LOG_INFO("%s: host experts of %u-token ubatches: %.3f s copying the routed experts, %.3f s copying whole experts ahead "
+                    "(%d ubatches each) -> %s (GGML_SCHED_PREFETCH_EXPERTS=0/1 forces either)\n", __func__, cparams.n_ubatch,
+                    b.t[0], b.t[1], b.n[0], b.choice == 1 ? "whole experts" : "routed experts");
+            }
         }
 
         if (!res) {
@@ -3297,6 +3337,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
         return false;
     }
+    lctx->prefetch_host_experts = true;
 
     // Later loop passes can select different experts from the same device copy.
     // TODO: copy only the experts needed by each pass (see #32807 and #32809).

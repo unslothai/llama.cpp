@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-prefetch-pick.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
@@ -476,10 +477,18 @@ private:
     // smaller ubatches (e.g. generation) copy only the routed experts or use the MoE cache, with no staging or event work
     int64_t prefetch_min_batch = 256;
 
-    // host experts of these ubatches are copied whole ahead of their routing [GGML_SCHED_PREFETCH_EXPERTS=1], by default only the routed
-    // experts are copied once the routing is known: a prompt usually routes to far fewer than all experts, and where the host link is
-    // slower than the compute (e.g. PCIe x4 to x16 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
-    bool prefetch_experts = false;
+    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known
+    // (upstream's path): a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy
+    // call per run of routed experts and a routing readback per layer, and it overlaps the compute; which one is faster depends on the
+    // platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
+    llama_prefetch_pick prefetch_pick;
+
+    // mode of the ubatch being processed (true: whole), and of the allocated graph (the copies are planned when it is allocated)
+    bool prefetch_experts       = false;
+    bool prefetch_experts_graph = false;
+
+    // a copy of host experts was seen (sched_copy_experts): only then are large ubatches measured
+    bool prefetch_host_experts = false;
 
     // tokens of the ubatch whose graph the scheduler is allocating, read by sched_prefetch_mode
     int64_t prefetch_n_tokens = 0;
