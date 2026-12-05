@@ -1771,6 +1771,84 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// GGUFs written by converters that predate an upstream arch name use the old name as general.architecture and KV prefix.
+// Such a file must still load, and give the same CPU logits as the canonical fixture.
+static gguf_context_ptr rename_arch_kv(const gguf_context * src, const char * canonical, const char * legacy) {
+    gguf_context_ptr ret(gguf_init_empty());
+    const std::string prefix = std::string(canonical) + ".";
+    for (int64_t i = 0; i < gguf_get_n_kv(src); i++) {
+        std::string key = gguf_get_key(src, i);
+        if (key.compare(0, prefix.size(), prefix) == 0) {
+            key = std::string(legacy) + "." + key.substr(prefix.size());
+        }
+        const gguf_type type = gguf_get_kv_type(src, i);
+        if (key == "general.architecture") {
+            gguf_set_val_str(ret.get(), key.c_str(), legacy);
+        } else if (type == GGUF_TYPE_STRING) {
+            gguf_set_val_str(ret.get(), key.c_str(), gguf_get_val_str(src, i));
+        } else if (type == GGUF_TYPE_ARRAY && gguf_get_arr_type(src, i) == GGUF_TYPE_STRING) {
+            std::vector<const char *> tmp(gguf_get_arr_n(src, i));
+            for (size_t j = 0; j < tmp.size(); j++) {
+                tmp[j] = gguf_get_arr_str(src, i, j);
+            }
+            gguf_set_arr_str(ret.get(), key.c_str(), tmp.data(), tmp.size());
+        } else if (type == GGUF_TYPE_ARRAY) {
+            gguf_set_arr_data(ret.get(), key.c_str(), gguf_get_arr_type(src, i), gguf_get_arr_data(src, i), gguf_get_arr_n(src, i));
+        } else {
+            switch (type) {
+                case GGUF_TYPE_UINT8:   gguf_set_val_u8  (ret.get(), key.c_str(), gguf_get_val_u8  (src, i)); break;
+                case GGUF_TYPE_INT8:    gguf_set_val_i8  (ret.get(), key.c_str(), gguf_get_val_i8  (src, i)); break;
+                case GGUF_TYPE_UINT16:  gguf_set_val_u16 (ret.get(), key.c_str(), gguf_get_val_u16 (src, i)); break;
+                case GGUF_TYPE_INT16:   gguf_set_val_i16 (ret.get(), key.c_str(), gguf_get_val_i16 (src, i)); break;
+                case GGUF_TYPE_UINT32:  gguf_set_val_u32 (ret.get(), key.c_str(), gguf_get_val_u32 (src, i)); break;
+                case GGUF_TYPE_INT32:   gguf_set_val_i32 (ret.get(), key.c_str(), gguf_get_val_i32 (src, i)); break;
+                case GGUF_TYPE_FLOAT32: gguf_set_val_f32 (ret.get(), key.c_str(), gguf_get_val_f32 (src, i)); break;
+                case GGUF_TYPE_UINT64:  gguf_set_val_u64 (ret.get(), key.c_str(), gguf_get_val_u64 (src, i)); break;
+                case GGUF_TYPE_INT64:   gguf_set_val_i64 (ret.get(), key.c_str(), gguf_get_val_i64 (src, i)); break;
+                case GGUF_TYPE_FLOAT64: gguf_set_val_f64 (ret.get(), key.c_str(), gguf_get_val_f64 (src, i)); break;
+                case GGUF_TYPE_BOOL:    gguf_set_val_bool(ret.get(), key.c_str(), gguf_get_val_bool(src, i)); break;
+                default: GGML_ABORT("unexpected gguf type");
+            }
+        }
+    }
+    return ret;
+}
+
+static int test_legacy_arch_names(const std::string & arch_filter, const size_t seed, const float stdev) {
+    const struct {
+        llm_arch     arch;
+        const char * legacy;
+    } cases[] = {
+        { LLM_ARCH_GLM5_NEXT, "glm5next" },
+    };
+    const std::regex re(arch_filter.empty() ? std::string(".*") : arch_filter);
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+    const std::vector<ggml_backend_dev_t> cpu = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+    int n_failed = 0;
+    for (const auto & c : cases) {
+        const char * canonical = llama_arch_name(c.arch);
+        if (!std::regex_search(canonical, re)) {
+            continue;
+        }
+        const bool moe = moe_mandatory(c.arch);
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, moe);
+            gguf_context_ptr gguf_legacy = rename_arch_kv(gguf_ctx.get(), canonical, c.legacy);
+            auto mc_ref = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, cpu);
+            auto mc_old = get_model_and_ctx(gguf_legacy.get(), nullptr, seed, stdev, cpu);
+            const double err = nmse(get_logits(mc_ref.first.get(), mc_ref.second.get(), tokens),
+                                    get_logits(mc_old.first.get(), mc_old.second.get(), tokens));
+            const bool ok = err <= 1e-4;
+            LOG_INF("%s: %s loaded as %s on CPU: NMSE %.2e %s\n", __func__, c.legacy, canonical, err, ok ? "OK" : "FAIL");
+            n_failed += ok ? 0 : 1;
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: %s: %s\n", __func__, c.legacy, err.what());
+            n_failed++;
+        }
+    }
+    return n_failed;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -1796,8 +1874,8 @@ int main(int argc, char ** argv) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
                 if (llama_arch_from_string(arch_name) != LLM_ARCH_UNKNOWN) {
-                    // exact architecture name
-                    arch_filter = "^" + arch_name + "$";
+                    // exact architecture name, by its canonical name so a legacy alias selects the same cases
+                    arch_filter = "^" + std::string(llama_arch_name(llama_arch_from_string(arch_name))) + "$";
                 } else {
                     try {
                         std::regex re(arch_name);
@@ -1874,6 +1952,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (target_backend == nullptr && test_legacy_arch_names(arch_filter, seed, stdev) != 0) {
+            return 1;
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {
