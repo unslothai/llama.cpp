@@ -548,6 +548,23 @@ struct llama_moe_cache::impl {
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
+            // Each bank is one tensor and must fit in one buffer of the device (Vulkan limits single allocations to a few GiB).
+            // LLAMA_MOE_CACHE_BANK_MAX_MIB sets a lower limit, to test this.
+            {
+                size_t max_size = ggml_backend_buft_get_max_size(d.buft);
+                if (const char * env = getenv("LLAMA_MOE_CACHE_BANK_MAX_MIB"); env != nullptr && atoll(env) > 0) {
+                    max_size = std::min(max_size, (size_t) atoll(env)*1024*1024);
+                }
+                const int32_t n_slots_req = g.n_slots;
+                for (const ggml_tensor * t : g.ref) {
+                    const int64_t fit = (int64_t) (max_size/t->nb[2]) - n_zero - 1;
+                    g.n_slots = (int32_t) std::max<int64_t>(0, std::min<int64_t>(g.n_slots, fit));
+                }
+                if (g.n_slots < n_slots_req) {
+                    LLAMA_LOG_WARN("%s: MoE cache: %d of %d slots for %zu layers, so each bank fits one %s buffer (max %.0f MiB)\n", __func__,
+                        g.n_slots, n_slots_req, g.layers.size(), ggml_backend_buft_name(d.buft), max_size/1024.0/1024.0);
+                }
+            }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
                 g.n_slots = 0;
