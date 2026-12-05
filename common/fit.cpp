@@ -1121,9 +1121,22 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
+            // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
+            bool mapped = llama_supports_mmap() &&
+                (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
+            for (ggml_backend_dev_t dev : devs) {
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                mapped = mapped && (mparams->load_mode != LLAMA_LOAD_MODE_AUTO || props.caps.mmap_support);
+            }
+            const llama_memory_breakdown_data & host = dmds.back().mb;
+            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model));
+
             for (size_t id = 0; id < devs.size(); id++) {
                 const llama_device_memory_data & dmd = dmds[id];
-                const int64_t projected_free = dmd.free - int64_t(dmd.mb.total());
+                // an integrated GPU reports free system memory, which the host buffers take from too
+                const bool uma = ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                const int64_t projected_free = dmd.free - int64_t(dmd.mb.total()) - (uma ? host_used : 0);
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
                     __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
                 if (projected_free < int64_t(margins[id])) {
@@ -1131,19 +1144,7 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
-            // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
             if (host_free >= 0) {
-                bool mapped = llama_supports_mmap() &&
-                    (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
-                if (mapped && mparams->load_mode == LLAMA_LOAD_MODE_AUTO) {
-                    for (ggml_backend_dev_t dev : devs) {
-                        ggml_backend_dev_props props;
-                        ggml_backend_dev_get_props(dev, &props);
-                        mapped = mapped && props.caps.mmap_support;
-                    }
-                }
-                const llama_memory_breakdown_data & host = dmds.back().mb;
-                const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model));
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", host: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
                     __func__, cparams->n_ubatch, (host_free - host_used)/MiB, host_margin/MiB);
                 if (host_free - host_used < host_margin) {

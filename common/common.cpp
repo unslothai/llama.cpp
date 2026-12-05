@@ -1288,7 +1288,8 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         common_host_memory_available(),
         log_level);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
-        params.n_ubatch = cparams.n_ubatch; // the draft context follows params.n_ubatch
+        params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
+        params.n_ubatch_grown = true;
         COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
     }
 }
@@ -1296,6 +1297,13 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
+    }
+
+    if (params.n_ubatch_grown) {
+        // e.g. a server waking from sleep: fit at the default ubatch again, then grow into what is free now
+        params.n_ubatch        = common_params().n_ubatch;
+        params.n_ubatch_grown  = false;
+        cparams.n_ubatch       = params.n_ubatch;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");

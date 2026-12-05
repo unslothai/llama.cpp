@@ -480,6 +480,7 @@ struct common_params {
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
+    bool    n_ubatch_grown        = false; // --fit grew n_ubatch from the default, a refit starts again from the default
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
