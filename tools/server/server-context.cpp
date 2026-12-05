@@ -3464,6 +3464,17 @@ private:
     // MoE cache totals of the contexts destroyed by sleep
     server_metrics moe_carry;
 
+    // /metrics can run on the queue worker during a decode, so it reads this copy, not the live counters
+    void update_moe_metrics() {
+        if (!params_base.endpoint_metrics) {
+            return;
+        }
+        const auto perf = llama_perf_context(ctx_tgt);
+        metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
+        metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
+        metrics.moe_cache_bytes    = moe_carry.moe_cache_bytes    + perf.moe_cache_bytes;
+    }
+
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
@@ -3610,6 +3621,9 @@ private:
         }
 
         // note: TTS slots bypass the shared batch entirely
+        const bool has_aux_slots = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.is_processing() && (slot.rt || slot.task->type == SERVER_TASK_TYPE_TTS);
+        });
         try {
             process_tts_slots();
         } catch (const std::exception & e) {
@@ -3623,6 +3637,10 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
+        }
+
+        if (has_aux_slots) {
+            update_moe_metrics();
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -4708,13 +4726,7 @@ private:
             }
         });
 
-        // /metrics can run on the queue worker during the decode, so it reads this copy, not the live counters
-        if (params_base.endpoint_metrics) {
-            const auto perf = llama_perf_context(ctx_tgt);
-            metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
-            metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
-            metrics.moe_cache_bytes    = moe_carry.moe_cache_bytes    + perf.moe_cache_bytes;
-        }
+        update_moe_metrics();
 
         if (ret != 0) {
             {
