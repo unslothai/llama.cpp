@@ -568,6 +568,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            return false; // a device cache, only implemented by the GPU backends
         default:
             return true;
     }
