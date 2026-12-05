@@ -5,6 +5,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -137,7 +138,15 @@ class common_chat_schema_builder {
         auto node = std::make_unique<T>();
         size_t i = 0;
         for (const auto & alt : alts) {
+            if (alt == false && std::is_same<T, common_chat_schema_any_of>::value) {
+                // a false alternative matches nothing, so it adds nothing to the union
+                i++;
+                continue;
+            }
             node->children.push_back(build_node(alt, path + "/" + std::to_string(i++)));
+        }
+        if (node->children.empty()) {
+            fail(path, "false schema is not supported");
         }
         return node;
     }
@@ -160,6 +169,10 @@ class common_chat_schema_builder {
                 fail(path, "properties must be an object");
             }
             for (const auto & [name, prop] : properties.items()) {
+                if (prop == false) {
+                    // a false property matches no value, so it must be absent
+                    continue;
+                }
                 node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
             }
         }
@@ -185,6 +198,17 @@ class common_chat_schema_builder {
 
     common_chat_schema_ptr build_array(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_array>();
+        if (schema.contains("items") && schema.at("items") == false) {
+            // "items": false allows no items past "prefixItems", the tuple it holds or none at all
+            auto tuple = std::make_unique<common_chat_schema_tuple>();
+            if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
+                size_t i = 0;
+                for (const auto & item : schema.at("prefixItems")) {
+                    tuple->items.push_back(build_node(item, path + "/prefixItems/" + std::to_string(i++)));
+                }
+            }
+            return tuple;
+        }
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
             const std::string key = schema.contains("items") ? "items" : "prefixItems";
