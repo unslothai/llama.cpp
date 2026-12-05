@@ -130,6 +130,31 @@ jobs:
             -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DGGML_RPC_RDMA=OFF
           cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)"
 
+      # DiffusionGemma binaries (examples present only in #24423 mix builds).
+      # The examples call llama_batch_init / llama_decode, which upstream marks
+      # deprecated, so under LLAMA_FATAL_WARNINGS every macOS bundle shipped
+      # without them (b12966-mix-e49c75f). The pin stays on that API to remain
+      # mergeable upstream, so only this reconfigure demotes the warning. The new
+      # CMAKE_*_FLAGS rebuild the shipped dylibs, so this runs before the RDMA
+      # and load gates: they must check the tree that gets packaged.
+      - name: Build DiffusionGemma binaries (mix builds only)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ ! -d examples/diffusion-gemma-server ]; then
+            echo "no DiffusionGemma sources in this tree; skipping"
+            exit 0
+          fi
+          cmake -B build -DLLAMA_BUILD_EXAMPLES=ON \
+            -DCMAKE_C_FLAGS=-Wno-error=deprecated-declarations \
+            -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations
+          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" \
+            --target llama-diffusion-gemma-visual-server llama-diffusion-cli
+          for b in llama-diffusion-gemma-visual-server llama-diffusion-cli; do
+            [ -x "build/bin/$b" ] || { echo "::error::DiffusionGemma binary $b missing from build/bin"; exit 1; }
+          done
+          ls -l build/bin/llama-diffusion-gemma-visual-server build/bin/llama-diffusion-cli
+
       # ggml-rpc AUTO-DETECTS RDMA: on Apple it find_library(rdma)s and, when the
       # runner has one, defaults GGML_RPC_RDMA to ON and links /usr/lib/librdma.dylib
       # into libggml-rpc. That library ships with the runner image, not with macOS,
@@ -168,35 +193,6 @@ jobs:
 
       - name: Load gate (minos <= ${{ matrix.deploy_target }}, arch, launch)
         run: bash tooling/scripts/unsloth/assert_macho_minos.sh src/build/bin "${{ matrix.expect_arch }}" "${{ matrix.deploy_target }}"
-
-      # DiffusionGemma binaries (example targets present only in #24423 mix
-      # builds). Built after the load gate so they do not affect the
-      # required-binary minos check; the same cached deployment target applies.
-      # The bundle tars all of build/bin, so anything produced here is shipped.
-      # This leg builds with LLAMA_FATAL_WARNINGS=ON, and the DiffusionGemma
-      # examples call llama_batch_init / llama_decode, which upstream marks
-      # deprecated, so -Werror stopped them and every macOS bundle shipped
-      # without them (b12966-mix-e49c75f). The examples stay on that API so the
-      # pin stays mergeable upstream: only this configure demotes
-      # deprecated-declarations back to a warning. When the sources are present
-      # the binaries are required, so a missing one fails the job.
-      - name: Build DiffusionGemma binaries (mix builds only)
-        working-directory: src
-        run: |
-          set -euo pipefail
-          if [ ! -d examples/diffusion-gemma-server ]; then
-            echo "no DiffusionGemma sources in this tree; skipping"
-            exit 0
-          fi
-          cmake -B build -DLLAMA_BUILD_EXAMPLES=ON \
-            -DCMAKE_C_FLAGS=-Wno-error=deprecated-declarations \
-            -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations
-          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" \
-            --target llama-diffusion-gemma-visual-server llama-diffusion-cli
-          for b in llama-diffusion-gemma-visual-server llama-diffusion-cli; do
-            [ -x "build/bin/$b" ] || { echo "::error::DiffusionGemma binary $b missing from build/bin"; exit 1; }
-          done
-          ls -l build/bin/llama-diffusion-gemma-visual-server build/bin/llama-diffusion-cli
 
       - name: Package bundle
         working-directory: src
