@@ -561,8 +561,9 @@ struct llama_moe_cache::impl {
                     g.n_slots = (int32_t) std::max<int64_t>(0, std::min<int64_t>(g.n_slots, fit));
                 }
                 if (g.n_slots < n_slots_req) {
-                    LLAMA_LOG_WARN("%s: MoE cache: %d of %d slots for %zu layers, so each bank fits one %s buffer (max %.0f MiB)\n", __func__,
-                        g.n_slots, n_slots_req, g.layers.size(), ggml_backend_buft_name(d.buft), max_size/1024.0/1024.0);
+                    LLAMA_LOG_WARN("%s: MoE cache: %d of %d slots for %zu layers (%.0f of %.0f MiB), so each bank fits one %s buffer (max %.0f MiB)\n", __func__,
+                        g.n_slots, n_slots_req, g.layers.size(), alloc_size(g, g.n_slots)/1024.0/1024.0, alloc_size(g, n_slots_req)/1024.0/1024.0,
+                        ggml_backend_buft_name(d.buft), max_size/1024.0/1024.0);
                 }
             }
             if (g.n_slots < n_expert_used) {
