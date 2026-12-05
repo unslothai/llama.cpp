@@ -1305,6 +1305,9 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
     if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch != common_params().n_ubatch || params.n_ubatch >= params.n_batch) {
         return; // -ub, a preset or a tool chose the ubatch
     }
+    if (!params.lora_adapters.empty()) {
+        return; // adapters load into the memory the fit left, which the growth would take
+    }
 
     bool has_gpu = false;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
