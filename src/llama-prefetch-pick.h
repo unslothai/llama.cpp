@@ -10,7 +10,7 @@
 // one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order cancels the cost that grows with the KV position)
 // the two whole ubatches are timed as one span without a sync between them: the copies of a whole ubatch overlap the end of the one before, which a sync would hide
 // whole is kept only if it is at least 3% faster (the span still starts after a sync, which only penalizes whole)
-// an undecided size uses routed
+// an undecided size uses routed, and so does a size whose whole span is interrupted max_abort times (e.g. one eligible ubatch per decode call)
 
 #include <cstdint>
 #include <map>
@@ -19,6 +19,7 @@ struct llama_prefetch_pick {
     static constexpr int    n_warmup = 1;
     static constexpr int    n_probe  = 4;
     static constexpr double margin   = 0.97;
+    static constexpr int    max_abort = 3;
 
     int     forced  = -1; // GGML_SCHED_PREFETCH_EXPERTS: -1 measure, 0 routed, 1 whole
     int64_t recheck = 0;  // GGML_SCHED_PREFETCH_RECHECK: measure again after this many ubatches of a decided size (0: never)
@@ -36,6 +37,7 @@ struct llama_prefetch_pick {
         int     n[2]   = { 0, 0 };     // timed ubatches per mode
         int     choice = -1;           // -1 undecided
         int64_t since  = 0;            // ubatches since the decision
+        int     n_abort = 0;           // interrupted whole spans since the measurement (re)started
     };
     std::map<int64_t, bucket> buckets;
 
@@ -84,9 +86,19 @@ struct llama_prefetch_pick {
     // the whole span was interrupted (another ubatch ran between its two ubatches): measure again from the first timed ubatch
     void abort(int64_t n_ubatch) {
         auto it = buckets.find(n_ubatch);
-        if (it != buckets.end() && it->second.choice < 0 && it->second.n_seen > n_warmup) {
-            restart(it->second);
+        if (it == buckets.end() || it->second.choice >= 0 || it->second.n_seen <= n_warmup) {
+            return;
         }
+        bucket & b = it->second;
+        const int n_abort = b.n_abort + 1;
+        if (n_abort >= max_abort) {
+            // the whole span cannot complete for this workload: keep routed instead of probing whole forever
+            b.choice = 0;
+            b.since  = 0;
+            return;
+        }
+        restart(b);
+        b.n_abort = n_abort;
     }
 
     // time of a timed span of n ubatches in one mode; returns true when this decided the size
