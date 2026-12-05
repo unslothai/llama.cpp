@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for slice_objects.sh, slice_costs.sh and wait_for_jobs.sh. Run: python3 scripts/unsloth/test_slicing.py
+"""Tests for slice_objects.sh, slice_costs.sh, wait_for_jobs.sh, run_jobs.sh, release_draft.sh and prune_ccache.sh. Run: python3 scripts/unsloth/test_slicing.py
 
 ninja and gh are stand-in scripts on PATH; everything else (bash, awk, sort, xargs) is the real tool.
 """
+import json
 import os
 import stat
 import subprocess
@@ -187,6 +188,101 @@ with tempfile.TemporaryDirectory(prefix="slice_") as t:
     check("run_jobs: a 404 on the jobs endpoint -> 3", r.returncode == 3, r.stderr)
     r = run([wj, "--expect", "x"], wenv)
     check("wait: bad integer argument -> 2", r.returncode == 2, r.stderr)
+
+with tempfile.TemporaryDirectory(prefix="draft_") as t:
+    t = Path(t)
+    (t / "bin").mkdir()
+    (t / "runs").mkdir()
+    stub(t / "bin", "gh", f"""
+jqf=""; prev=""; for a in "$@"; do [ "$prev" = --jq ] && jqf="$a"; prev="$a"; done
+echo "$*" >> "{t}/calls"
+case "$1 $2" in
+  "release view")
+    [ -f "{t}/view_err" ] && {{ cat "{t}/view_err" >&2; exit 1; }}
+    [ -f "{t}/release.json" ] || {{ echo "release not found" >&2; exit 1; }}
+    jq -r "$jqf" "{t}/release.json" ;;
+  "api repos/"*)
+    n="${{2##*/}}"
+    [ -f "{t}/runs/$n" ] || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }}
+    head -1 "{t}/runs/$n"; tail -n +2 "{t}/runs/$n" > "{t}/runs/$n.next"; [ -s "{t}/runs/$n.next" ] && mv "{t}/runs/$n.next" "{t}/runs/$n" || rm -f "{t}/runs/$n.next" ;;
+esac
+""")
+    denv = dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r", NET_RETRY_SLEEP="0")
+    rd = HERE / "release_draft.sh"
+    notes = "Automated build.\n\nCUDA note."
+
+    def release(draft, owner=None):
+        body = notes + (f"\n\n<!-- unsloth-prebuilt-run: {owner} -->" if owner else "")
+        (t / "release.json").write_text(json.dumps({"isDraft": draft, "body": body}))
+
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: no release -> create", r.returncode == 0 and r.stdout == "create\n", r.stdout + r.stderr)
+    release(False, 99)
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: published release -> published", r.returncode == 0 and r.stdout == "published\n", r.stdout + r.stderr)
+    release(True)
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: unmarked draft -> delete", r.returncode == 0 and r.stdout == "delete\n", r.stdout + r.stderr)
+    release(True, 100)
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: this run's draft -> delete", r.returncode == 0 and r.stdout == "delete\n", r.stdout + r.stderr)
+    release(True, 99)
+    (t / "runs" / "99").write_text("completed\n")
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: draft of a finished run -> delete", r.returncode == 0 and r.stdout == "delete\n", r.stdout + r.stderr)
+    (t / "runs" / "99").write_text("in_progress\n")
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: draft of a live run -> 1, never delete",
+          r.returncode == 1 and "delete" not in r.stdout and "not deleting" in r.stderr, r.stdout + r.stderr)
+    (t / "runs" / "99").write_text("in_progress\nqueued\ncompleted\n")
+    r = run([rd, "b1-mix-x", "100", 1, 0], denv)
+    check("release_draft: waits for the draft's run to finish -> delete", r.returncode == 0 and r.stdout == "delete\n",
+          r.stdout + r.stderr)
+    (t / "runs" / "99").unlink()
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: draft of a deleted run (404) -> delete", r.returncode == 0 and r.stdout == "delete\n", r.stdout + r.stderr)
+    (t / "view_err").write_text("HTTP 502: Bad Gateway\n")
+    r = run([rd, "b1-mix-x", "100", 0, 0], denv)
+    check("release_draft: release lookup 502 -> 1 after retries",
+          r.returncode == 1 and r.stdout == "" and (t / "calls").read_text().count("release view") >= 4, r.stdout + r.stderr)
+
+with tempfile.TemporaryDirectory(prefix="prune_") as t:
+    t = Path(t)
+    (t / "bin").mkdir()
+    stub(t / "bin", "gh", f"""case "$*" in
+  *"-X DELETE"*) echo "${{4##*/}}" >> "{t}/deleted" ;;
+  *actions/caches*) cat "{t}/caches.tsv" ;;
+esac
+""")
+    penv = dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r", NET_RETRY_SLEEP="0")
+    penv.pop("GITHUB_STEP_SUMMARY", None)
+    P = "ccache-cuda-12.8.0-x64-cuda12-portable"
+    MB = 1048576
+
+    def prune(rows):
+        (t / "caches.tsv").write_text("".join(f"{i}\t{c}\t{sz}\trefs/heads/master\tv1\t{k}\n" for i, c, sz, k in rows))
+        (t / "deleted").write_text("")
+        r = run([HERE / "prune_ccache.sh", "--keep", 1, "--limit-gb", 100], penv)
+        return r, sorted((t / "deleted").read_text().split())
+
+    # 12-04: run 47230734467's complete save, then the cancelled hedge's partial one a minute later.
+    r, gone = prune([("1", "2026-12-04T01:55:00Z", 1381 * MB, f"{P}-ok-b12966-mix-e49c75f-47230734467-1"),
+                     ("2", "2026-12-04T01:56:00Z", 300 * MB, f"{P}-b12966-mix-e49c75f-47240660588-1")])
+    check("prune: a complete -ok save survives a newer partial; the partial goes", r.returncode == 0 and gone == ["2"],
+          r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-03T01:00:00Z", MB, f"{P}-ok-b12960-mix-aaaaaaa-100-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, f"{P}-ok-b12966-mix-e49c75f-200-1"),
+                     ("3", "2026-12-04T02:00:00Z", MB, f"{P}-b12966-mix-e49c75f-300-2")])
+    check("prune: newest -ok kept, older -ok and newer legacy deleted", gone == ["1", "3"], r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-03T01:00:00Z", MB, f"{P}-b12960-mix-aaaaaaa-100-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, f"{P}-b12966-mix-e49c75f-200-1"),
+                     ("3", "2026-12-04T01:00:00Z", MB, "sccache-other-key")])
+    check("prune: legacy only -> newest kept as before, non-ccache untouched", gone == ["1"], r.stdout + r.stderr + str(gone))
+    r, gone = prune([("1", "2026-12-04T01:55:00Z", MB, f"{P}-ok-b12966-mix-e49c75f-1-1"),
+                     ("2", "2026-12-04T01:00:00Z", MB, "ccache-cpu-linux-x64-b12966-mix-e49c75f-1-1"),
+                     ("3", "2026-12-04T01:56:00Z", MB, "ccache-shard1-cuda-12.8.0-x64-cuda12-portable-b12966-mix-e49c75f-1-1")])
+    check("prune: families are independent (an -ok one never removes another family's legacy)", gone == [],
+          r.stdout + r.stderr + str(gone))
 
 print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nall passed")
 sys.exit(1 if FAILS else 0)
