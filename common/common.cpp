@@ -1270,14 +1270,17 @@ static int64_t common_host_memory_available() {
         if (line.rfind("0::", 0) != 0) {
             continue;
         }
-        // the limit can sit on any ancestor
-        for (std::string rel = line.substr(3); !rel.empty(); rel = rel.substr(0, rel.find_last_of('/'))) {
+        // the limit can sit on any ancestor, up to the mount root (the root of a namespaced container)
+        for (std::string rel = line.substr(3);; rel = rel.substr(0, rel.find_last_of('/'))) {
             std::ifstream max_file("/sys/fs/cgroup" + rel + "/memory.max");
             std::ifstream cur_file("/sys/fs/cgroup" + rel + "/memory.current");
             std::string max_str;
             int64_t cur = 0;
             if (max_file >> max_str && max_str != "max" && cur_file >> cur) {
                 avail = std::min(avail, std::max<int64_t>(0, std::stoll(max_str) - cur));
+            }
+            if (rel.empty() || rel == "/") {
+                break;
             }
         }
     }
