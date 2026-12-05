@@ -3462,9 +3462,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                // an MTP block without a QSA layer (Qwen3.8-Flash-Next: the nextn layer's compress ratio is 0)
-                                // never reads or writes an indexer cache, so it gets none instead of a plane of n_ctx cells
-                                // (LLAMA_MTP_IDX_DENSE=1: the plane as before)
+                                // an MTP block with no QSA layer (nextn compress ratio 0) never touches the indexer cache
                                 static const bool idx_dense = getenv("LLAMA_MTP_IDX_DENSE") != nullptr && atoi(getenv("LLAMA_MTP_IDX_DENSE")) != 0;
                                 bool mtp_qsa = false;
                                 for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all && il < LLAMA_MAX_LAYERS; ++il) {
