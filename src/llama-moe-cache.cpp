@@ -2026,7 +2026,8 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (device_lookup && !no_alloc) {
-            log("device lookups (ubatch <= 32)", device_stats());
+            const stats st = device_stats();
+            log("device lookups (ubatch <= 32)", st);
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
