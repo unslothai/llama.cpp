@@ -38,8 +38,8 @@ common_params_fit_status common_fit_params(
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
-// to call after common_fit_params: grows cparams->n_ubatch in powers of 2 up to n_ubatch_max while every device keeps its margin,
-// without changing the weights or the context; returns the new n_ubatch
+// to call after common_fit_params: grows cparams->n_ubatch in powers of 2 up to n_ubatch_max while every device keeps its margin
+// and system memory keeps 1 GiB, without changing the weights or the context; returns the new n_ubatch
 uint32_t common_fit_n_ubatch(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -48,6 +48,7 @@ uint32_t common_fit_n_ubatch(
                            uint32_t   n_ubatch_max,  // largest n_ubatch to try
        const common_fit_extra_model * extra,         // model to fit alongside the main one, nullptr if there is none
                                bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
+                            int64_t   host_free,     // available system memory in bytes, -1 if unknown
                      ggml_log_level   log_level);
 
 // print estimated memory to stdout

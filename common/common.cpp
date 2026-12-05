@@ -1238,18 +1238,56 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
     }
 
+    const int64_t swa_id = gguf_find_key(gguf_ctx.get(), (arch + ".attention.sliding_window").c_str());
+    if (swa_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), swa_id) == GGUF_TYPE_UINT32) {
+        info.n_swa = gguf_get_val_u32(gguf_ctx.get(), swa_id);
+    }
+
     return info;
+}
+
+// bytes of system memory available to new allocations, -1 if unknown
+static int64_t common_host_memory_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (int64_t) status.ullAvailPhys;
+    }
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    int64_t value = 0;
+    std::string unit;
+    while (meminfo >> key >> value >> unit) {
+        if (key == "MemAvailable:") {
+            return value * 1024;
+        }
+    }
+#endif
+    return -1;
 }
 
 // a MoE ubatch reads (with experts in host memory: uploads) nearly every expert, so a prompt costs one pass over all experts per
 // ubatch: grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
 static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
         const common_fit_extra_model * extra, ggml_log_level log_level) {
-    if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch >= params.n_batch) {
-        return;
+    if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch != common_params().n_ubatch || params.n_ubatch >= params.n_batch) {
+        return; // -ub, a preset or a tool chose the ubatch
     }
 
-    if (common_get_gguf_info(params.model.path).n_expert == 0) {
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    const common_gguf_info info = has_gpu ? common_get_gguf_info(params.model.path) : common_gguf_info{};
+    if (info.n_expert == 0) {
+        return;
+    }
+    // the SWA cache holds n_swa + n_ubatch cells and every decode step attends over all of them
+    if (info.n_swa > 0 && !params.swa_full) {
+        COM_INF("MoE model with sliding-window attention, n_ubatch stays %d (a larger one slows decoding)\n", params.n_ubatch);
         return;
     }
 
@@ -1258,6 +1296,7 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         std::min(params.n_batch, 4096),
         extra,
         params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+        common_host_memory_available(),
         log_level);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch = cparams.n_ubatch; // the draft context follows params.n_ubatch

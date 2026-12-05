@@ -1043,8 +1043,10 @@ uint32_t common_fit_n_ubatch(
         uint32_t n_ubatch_max,
         const common_fit_extra_model * extra,
         bool extra_follows,
+        int64_t host_free,
         ggml_log_level log_level) {
     constexpr int64_t MiB = 1024*1024;
+    constexpr int64_t host_margin = 1024*MiB;
 
     extra_follows = extra_follows && extra != nullptr;
 
@@ -1074,11 +1076,13 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
-            // without devices the fit targets system memory
-            const size_t nd = std::max<size_t>(devs.size(), 1);
-            for (size_t id = 0; id < nd; id++) {
-                const llama_device_memory_data & dmd = devs.empty() ? dmds.back() : dmds[id];
-                const int64_t projected_free = (devs.empty() ? dmd.total : dmd.free) - int64_t(dmd.mb.total());
+            // the gain is fewer expert passes and uploads on a GPU, CPU-only keeps its ubatch
+            if (devs.empty()) {
+                fits = false;
+            }
+            for (size_t id = 0; id < devs.size(); id++) {
+                const llama_device_memory_data & dmd = dmds[id];
+                const int64_t projected_free = dmd.free - int64_t(dmd.mb.total());
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
                     __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
                 if (projected_free < int64_t(margins[id])) {
@@ -1086,6 +1090,17 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
+            // the host compute buffer (pinned with a GPU) grows with the ubatch too; mmapped weights stay reclaimable page cache
+            if (host_free >= 0) {
+                const llama_memory_breakdown_data & host = dmds.back().mb;
+                const bool mapped = mparams->load_mode == LLAMA_LOAD_MODE_AUTO || mparams->load_mode == LLAMA_LOAD_MODE_MMAP;
+                const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model));
+                LOG_TRC("%s: n_ubatch=%" PRIu32 ", host: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
+                    __func__, cparams->n_ubatch, (host_free - host_used)/MiB, host_margin/MiB);
+                if (host_free - host_used < host_margin) {
+                    fits = false;
+                }
+            }
         } catch (const std::runtime_error & e) {
             LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cparams->n_ubatch, e.what());
             fits = false;
