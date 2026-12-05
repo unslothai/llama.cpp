@@ -427,12 +427,26 @@ struct server_slot {
 
     server_slot_stats stats;
 
+    llama_perf_context_data perf_start = {};
+    bool perf_shared = false; // another slot decoded in the same batch, so the context counters are not ours alone
+
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+
+    // with_moe: reading the counters waits for the device, so prompt progress updates (no sync yet) skip them
+    server_slot_stats get_stats(bool with_moe = true) const {
+        server_slot_stats res = stats;
+        if (with_moe && res.is_set() && !perf_shared) {
+            const auto perf = llama_perf_context(ctx_tgt);
+            res.n_moe_cache_hits   = perf.n_moe_cache_hits   - perf_start.n_moe_cache_hits;
+            res.n_moe_cache_misses = perf.n_moe_cache_misses - perf_start.n_moe_cache_misses;
+        }
+        return res;
+    }
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
@@ -1192,6 +1206,9 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            moe_carry.n_moe_cache_hits   = metrics.n_moe_cache_hits;
+            moe_carry.n_moe_cache_misses = metrics.n_moe_cache_misses;
+            moe_carry.moe_cache_bytes    = metrics.moe_cache_bytes;
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -2382,7 +2399,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
-            res->stats = slot.stats;
+            res->stats = slot.get_stats(!is_progress);
         }
 
         queue_results.send(std::move(res));
@@ -2421,7 +2438,7 @@ private:
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
-        res->stats           = slot.stats;
+        res->stats           = slot.get_stats();
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
@@ -3445,6 +3462,22 @@ private:
         }
     }
 
+    // MoE cache totals of the contexts destroyed by sleep
+    server_metrics moe_carry;
+    bool moe_metrics_stale = false;
+
+    // /metrics can run on the queue worker during a decode, so it reads this copy, not the live counters
+    void update_moe_metrics() {
+        if (!params_base.endpoint_metrics) {
+            return;
+        }
+        moe_metrics_stale = false;
+        const auto perf = llama_perf_context(ctx_tgt);
+        metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
+        metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
+        metrics.moe_cache_bytes    = moe_carry.moe_cache_bytes    + perf.moe_cache_bytes;
+    }
+
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
@@ -3591,6 +3624,9 @@ private:
         }
 
         // note: TTS slots bypass the shared batch entirely
+        const bool has_aux_slots = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.is_processing() && (slot.rt || slot.task->type == SERVER_TASK_TYPE_TTS);
+        });
         try {
             process_tts_slots();
         } catch (const std::exception & e) {
@@ -3604,6 +3640,10 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
+        }
+
+        if (has_aux_slots) {
+            update_moe_metrics();
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -4015,6 +4055,13 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
+                        // another active slot makes the counts shared anyway, so skip the snapshot (it waits for the device)
+                        slot.perf_shared = std::any_of(slots.begin(), slots.end(), [&](const server_slot & o) {
+                            return &o != &slot && o.is_processing();
+                        });
+                        if (!slot.perf_shared) {
+                            slot.perf_start = llama_perf_context(ctx_tgt);
+                        }
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
@@ -4665,6 +4712,18 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        {
+            int n_active = 0;
+            for (const auto & slot : slots) {
+                n_active += slot.is_processing();
+            }
+            if (n_active > 1) {
+                for (auto & slot : slots) {
+                    slot.perf_shared |= slot.is_processing();
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -4674,6 +4733,13 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        // the device counters are read only after a sync, an unsynced batch is caught up at the next one or at idle
+        if (has_output) {
+            update_moe_metrics();
+        } else {
+            moe_metrics_stale = true;
+        }
 
         if (ret != 0) {
             {
@@ -5136,12 +5202,13 @@ private:
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
-        if (n_prompt_queued == 0) {
+        if (n_prompt_queued == 0 && !moe_metrics_stale) {
             return;
         }
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
+        update_moe_metrics();
     }
 
     void metrics_on_prediction(const server_slot & slot) {
