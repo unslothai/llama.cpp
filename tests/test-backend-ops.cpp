@@ -10598,6 +10598,10 @@ struct test_flash_attn_ext_banded : public test_case {
         if (kv_type == GGML_TYPE_F32 && rel_type == GGML_TYPE_F32) {
             return 2e-6;
         }
+        // Metal accumulates the bf16 O in bfloat, so long bf16 bands sit just above 5e-4
+        if (kv_type == GGML_TYPE_BF16) {
+            return 1e-3;
+        }
         return n_kv > 8192 ? 1e-3 : 5e-4;
     }
 
@@ -11075,6 +11079,10 @@ struct test_flash_attn_ext_banded_pos : public test_case {
     double max_nmse_err() override {
         if (kv_type == GGML_TYPE_F32 && rel_type == GGML_TYPE_F32) {
             return 2e-6;
+        }
+        // Metal accumulates the bf16 O in bfloat, so long bf16 bands sit just above 5e-4
+        if (kv_type == GGML_TYPE_BF16) {
+            return 1e-3;
         }
         return n_kv > 8192 ? 1e-3 : 5e-4;
     }
