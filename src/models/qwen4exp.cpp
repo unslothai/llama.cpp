@@ -209,11 +209,11 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // 256-block types (K-quants, most IQ) store the table row-paired: stored row r = rows 2r, 2r+1
         int64_t ple_dim = hparams.ple_head_dim;
-        if (const auto * ple_w = ml.get_weight(ple_name.c_str()); ple_w && ple_w->tensor->ne[0] == 2*ple_dim) {
-            ple_dim  *= 2;
-            ple_rows  = (ple_rows + 1) / 2;
-        }
         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+            if (ple_w->tensor->ne[0] == 2*ple_dim) {
+                ple_dim  *= 2;
+                ple_rows  = (ple_rows + 1) / 2;
+            }
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
