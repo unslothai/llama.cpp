@@ -1995,6 +1995,27 @@ struct llama_moe_cache::impl {
         return std::any_of(seed_counts.begin(), seed_counts.end(), [](const std::vector<int32_t> & c) { return !c.empty(); });
     }
 
+    // the lookups done on the device count in each group's state tensor
+    stats device_stats() const {
+        stats st;
+        if (!device_lookup || no_alloc) {
+            return st;
+        }
+        for (const group & g : groups) {
+            if (!g.dev_lookup || g.n_slots == 0 || g.state == nullptr) {
+                continue;
+            }
+            // the getter of some backends (CUDA) does not wait for the compute stream
+            ggml_backend_synchronize(devices[g.id].backend);
+            uint64_t cnt[2] = { 0, 0 };
+            ggml_backend_tensor_get(g.state, cnt, 2*sizeof(int32_t), sizeof(cnt));
+            st.hits   += cnt[0];
+            st.misses += cnt[1];
+            st.bytes  += cnt[1]*g.expert_bytes;
+        }
+        return st;
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -2007,17 +2028,7 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (device_lookup && !no_alloc) {
-            stats st;
-            for (const group & g : groups) {
-                if (!g.dev_lookup || g.n_slots == 0 || g.state == nullptr) {
-                    continue;
-                }
-                uint64_t cnt[2] = { 0, 0 };
-                ggml_backend_tensor_get(g.state, cnt, 2*sizeof(int32_t), sizeof(cnt));
-                st.hits   += cnt[0];
-                st.misses += cnt[1];
-                st.bytes  += cnt[1]*g.expert_bytes;
-            }
+            const stats st = device_stats();
             log("device lookups (ubatch <= 32)", st);
         }
         if (stats_copy.hits > 0) {
@@ -2229,6 +2240,13 @@ void llama_moe_cache::clear_seed_counts() {
 
 bool llama_moe_cache::has_seed_counts() const {
     return pimpl->has_seed_counts();
+}
+
+llama_moe_cache_stats llama_moe_cache::get_stats() const {
+    const auto & s = pimpl->stats_small;
+    const auto & l = pimpl->stats_large;
+    const auto   d = pimpl->device_stats();
+    return { s.hits + l.hits + d.hits, s.misses + l.misses + d.misses, s.bytes + l.bytes + d.bytes };
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -30,6 +31,12 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
     LLAMA_MOE_CACHE_SCALE_INPUT,
     LLAMA_MOE_CACHE_SCALE_COUNT,
+};
+
+struct llama_moe_cache_stats {
+    uint64_t hits   = 0;
+    uint64_t misses = 0;
+    uint64_t bytes  = 0; // uploaded on misses
 };
 
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
@@ -89,6 +96,9 @@ public:
     bool has_seed_counts() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // cumulative lookups of ubatches up to n_small_max tokens (host and device), the large batch copies are not included
+    llama_moe_cache_stats get_stats() const;
 
 private:
     struct impl;
