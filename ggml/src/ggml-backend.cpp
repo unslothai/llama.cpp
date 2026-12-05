@@ -2534,6 +2534,33 @@ static void ggml_backend_sched_prefetch_bind(ggml_backend_sched_t sched, bool dr
     // arena size: two consecutive splits are live at once with depth = 2 (the copy of k + 1 overlaps the compute of k)
     for (int b = 0; b < sched->n_backends; b++) {
         struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
+        if (pf->n_async > 0 && pf->n_async < pf->n_bound) {
+            // next to prefetched splits, a SYNC split gains nothing from a staging slot (its copies are made when it starts), while the graph
+            // allocator can reuse the memory of its copies: only the prefetched splits keep slots, so the arena is sized for them alone
+            int    n    = 0;
+            size_t need = 0;
+            for (int k = 0; k < pf->n_bound; k++) {
+                struct ggml_backend_sched_split * split = &sched->splits[pf->split_ids[k]];
+                if (!split->pf_async) {
+                    split->pf_ordinal = -1;
+                    continue;
+                }
+                split->pf_ordinal  = n;
+                pf->split_ids[n++] = pf->split_ids[k];
+                need = std::max(need, split->pf_size);
+            }
+            pf->n_bound = n;
+            pf->need    = need;
+        }
+        if (pf->n_async == 0 && !dry && pf->arena != NULL && pf->need > pf->arena_size) {
+            // SYNC copies reuse the arena of an earlier graph only if they fit in it, else the graph allocator holds them like when there is no arena
+            for (int k = 0; k < pf->n_bound; k++) {
+                sched->splits[pf->split_ids[k]].pf_ordinal = -1;
+            }
+            pf->n_bound = 0;
+            pf->need    = 0;
+            continue;
+        }
         if (pf->n_async == 0 && (dry || pf->arena == NULL)) {
             // only SYNC copies and no arena to reuse: the graph allocator holds them (e.g. prefetch disabled by the threshold), no arena is created for them
             for (int k = 0; k < pf->n_bound; k++) {

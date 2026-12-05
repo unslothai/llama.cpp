@@ -4963,16 +4963,21 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
 // host memory that device can read in stream order: registered by ggml_backend_cuda_host_map, or pinned by someone else (which
 // ggml_cuda_host_map maps without registering it), for that device or for all of them (portable)
-static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size) {
+// *same_addr: the device reads the memory at its host address; else (e.g. registered memory on WSL2, where
+// cudaDevAttrCanUseHostPointerForRegisteredMem is 0) only cudaMemcpyAsync translates the host address, cudaMemcpyBatchAsync faults
+static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size, bool * same_addr) {
+    *same_addr = false;
     {
         std::lock_guard<std::mutex> lock(ggml_cuda_host_mappings_mutex());
         for (const auto & [base, m] : ggml_cuda_host_mappings()) {
             if ((const char *) ptr >= (const char *) base && (const char *) ptr + size <= (const char *) base + m.size) {
+                *same_addr = m.dev_ptr[device] == base;
                 return true;
             }
         }
     }
     // both ends of the range in page-locked memory
+    bool same = true;
     for (const char * p : { (const char *) ptr, (const char *) ptr + (size > 0 ? size - 1 : 0) }) {
         cudaPointerAttributes attr;
         unsigned int flags = 0;
@@ -4981,7 +4986,9 @@ static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size) 
             (void)cudaGetLastError();
             return false;
         }
+        same = same && attr.device == device && attr.devicePointer == (const void *) p;
     }
+    *same_addr = same;
     return true;
 }
 #endif
@@ -5039,6 +5046,9 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     std::vector<void *>       d2d_dsts;
     std::vector<const void *> d2d_srcs;
     std::vector<size_t>       d2d_sizes;
+    std::vector<void *>       h2d_dsts;
+    std::vector<const void *> h2d_srcs;
+    std::vector<size_t>       h2d_sizes;
     dsts.reserve(n_regions);
     srcs.reserve(n_regions);
     sizes.reserve(n_regions);
@@ -5053,9 +5063,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         // device memory of the same device, or pinned host memory (pageable memory cannot be read in stream order)
         const bool src_dev  = buf_src != nullptr && ggml_backend_buffer_is_cuda(buf_src) &&
             ((ggml_backend_cuda_buffer_context *) buf_src->context)->device == cuda_ctx->device;
+        bool src_same_addr = true;
         const bool src_host = buf_src != nullptr && !src_dev &&
             (ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src)) ||
-             (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_mapped(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size)));
+             (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_mapped(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size, &src_same_addr)));
         if (!src_dev && !src_host) {
             return false;
         }
@@ -5070,6 +5081,11 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
             d2d_dsts.push_back(d);
             d2d_srcs.push_back(s);
             d2d_sizes.push_back(r.size);
+        } else if (!src_same_addr) {
+            // registered host memory the device reads at another address: the batch would read the host address
+            h2d_dsts.push_back(d);
+            h2d_srcs.push_back(s);
+            h2d_sizes.push_back(r.size);
         } else {
             dsts.push_back(d);
             srcs.push_back(s);
@@ -5094,6 +5110,9 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         size_t fail_idx = 0;
         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
+    }
+    for (size_t i = 0; i < h2d_dsts.size(); i++) {
+        CUDA_CHECK(cudaMemcpyAsync(h2d_dsts[i], h2d_srcs[i], h2d_sizes[i], cudaMemcpyHostToDevice, cuda_ctx->stream()));
     }
     return true;
 #endif
