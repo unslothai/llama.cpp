@@ -398,9 +398,10 @@ static __global__ void mm_ids_expert_prefix(
 
     if (threadIdx.x == 0) {
         // the histogram skips out of range ids, and every consumer of the sort needs a complete permutation:
-        // stop here, as the host checks of the other paths do, instead of handing on unwritten entries
+        // stop here, as the host checks of the other paths do, instead of handing on unwritten entries.
+        // No device printf: on HIP it is a hostcall that needs PCIe atomics, and a kernel that has one fails to
+        // launch on a GPU whose link lacks them, even when the branch is never taken
         if (int64_t(carry) != n_assignments) {
-            printf("mm_ids: expert id out of range\n");
             __trap();
         }
         expert_bounds[n_experts] = carry;
