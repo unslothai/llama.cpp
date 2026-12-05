@@ -104,6 +104,7 @@ endif()
 if (GGML_HIP_MMVQ_VDR4)
     add_compile_definitions(GGML_HIP_MMVQ_VDR4)
 endif()
+message(STATUS "HIP MMVQ 32-element k-quant dot products (GGML_HIP_MMVQ_VDR4): ${GGML_HIP_MMVQ_VDR4} (targets: ${GPU_TARGETS})")
 
 if (NOT GGML_HIP_MMQ_MFMA)
     add_compile_definitions(GGML_HIP_NO_MMQ_MFMA)
