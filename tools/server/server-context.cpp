@@ -437,9 +437,10 @@ struct server_slot {
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
 
-    server_slot_stats get_stats() const {
+    // with_moe: reading the counters waits for the device, so prompt progress updates (no sync yet) skip them
+    server_slot_stats get_stats(bool with_moe = true) const {
         server_slot_stats res = stats;
-        if (res.is_set() && !perf_shared) {
+        if (with_moe && res.is_set() && !perf_shared) {
             const auto perf = llama_perf_context(ctx_tgt);
             res.n_moe_cache_hits   = perf.n_moe_cache_hits   - perf_start.n_moe_cache_hits;
             res.n_moe_cache_misses = perf.n_moe_cache_misses - perf_start.n_moe_cache_misses;
@@ -2398,7 +2399,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
-            res->stats = slot.get_stats();
+            res->stats = slot.get_stats(!is_progress);
         }
 
         queue_results.send(std::move(res));
