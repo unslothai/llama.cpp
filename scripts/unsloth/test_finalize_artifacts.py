@@ -374,6 +374,81 @@ gates = [x for x in ASM["steps"] if x.get("name") in ("Verify Unsloth fingerprin
 check("the verify gates do not depend on publish_from_run",
       len(gates) == 2 and all("publish_from_run" not in str(g.get("if", "")) for g in gates))
 
+# The publish_from_run check holds the source run's build jobs to the waiter's bar and reads back
+# the commit that run built from, which metadata and the exact-source archive then use.
+FROM = next(x for x in ASM["steps"] if x.get("name") == "Check the run to publish from")
+SHA_A = "a" * 40
+GREEN = ["Resolve tag", "CUDA / warm x64/cuda12-portable 0/3", "CUDA / x64/cuda12-older", "CUDA / x64/cuda13-older",
+         "CUDA Windows / x64/cuda12-older", "CUDA Windows ARM64 / cuda13", "ROCm / linux gfx1151", "macOS / arm64",
+         "CPU / linux x64", "Vulkan / linux x64"]
+
+
+def run_from(jobs: list[tuple[str, str]], log: str, intent: str = "true") -> tuple[int, str, str]:
+    with tempfile.TemporaryDirectory(prefix="from_") as t:
+        t = Path(t)
+        (t / "bin").mkdir()
+        rows = "".join(f"{n}\\tcompleted\\t{c}\\t{i + 1}\\n" for i, (n, c) in enumerate(jobs))
+        (t / "log").write_text(log)
+        (t / "bin" / "gh").write_text(f"""#!/usr/bin/env bash
+case "$*" in
+  *"/jobs?"*) printf '{rows}' ;;
+  *"/jobs/1/logs"*) cat "{t}/log" ;;
+  *"/runs/"*) printf 'completed\\t.github/workflows/unsloth-prebuilt.yml\\n' ;;
+esac
+""")
+        (t / "bin" / "gh").chmod(0o755)
+        (t / "tooling").symlink_to(REPO)
+        (t / "out").write_text("")
+        env = dict(os.environ, PATH=f"{t / 'bin'}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r", NET_RETRY_SLEEP="0",
+                   GITHUB_OUTPUT=str(t / "out"), FROM_RUN="7", TAG="b1-mix-abc", PUBLISH_INTENT=intent)
+        p = subprocess.run(["bash", "-c", FROM["run"]], cwd=t, env=env, capture_output=True, text=True)
+        return p.returncode, (t / "out").read_text(), p.stdout + p.stderr
+
+
+LOG = f"2026-12-04T01:00:00Z Resolved latest -> b1-mix-abc ({SHA_A}); prs=[]\n"
+rc, out, log = run_from([(n, "success") for n in GREEN], LOG)
+check("publish_from_run: an all-green source run passes and yields its own commit", rc == 0 and out == f"commit={SHA_A}\n", log)
+rc, out, log = run_from([(n, "failure" if n.endswith("cuda12-older") or n.endswith("cuda13-older") else "success")
+                         for n in GREEN], LOG)
+check("publish_from_run: failed cuda12-older/cuda13-older legs refuse", rc != 0 and "cuda13-older (failure)" in log and not out, log)
+rc, out, log = run_from([(n, "success") for n in GREEN] + [(ASSEMBLE, "failure"), (FINALIZE, "failure"),
+                                                          ("CUDA / warm x64/cuda13-portable 1/3", "failure")], LOG)
+check("publish_from_run: failed publish, finalize and warm jobs do not count", rc == 0, log)
+rc, out, log = run_from([(n, "success") for n in GREEN if not n.startswith("ROCm")], LOG)
+check("publish_from_run: a missing build child refuses", rc != 0 and "no 'ROCm / ' job" in log, log)
+rc, out, log = run_from([(n, "skipped" if n.startswith("Vulkan") else "success") for n in GREEN], LOG)
+check("publish_from_run: a skipped leg refuses a publish", rc != 0, log)
+rc, out, log = run_from([(n, "skipped" if n.startswith("Vulkan") else "success") for n in GREEN], LOG, "false")
+check("publish_from_run: a skipped leg is fine without publish", rc == 0, log)
+rc, out, log = run_from([(n, "success") for n in GREEN], LOG.replace("b1-mix-abc", "b2-mix-def"))
+check("publish_from_run: a resolve log for another tag refuses", rc != 0 and not out, log)
+FETCH = next(x for x in ASM["steps"] if x.get("name") == "Fetch source archives")["run"]
+META = next(x for x in ASM["steps"] if x.get("name") == "Generate manifest + sha256 index")["run"]
+EXPR = "${{ steps.from.outputs.commit || needs.resolve.outputs.commit }}"
+check("metadata and the exact-source archive use the source run's commit",
+      EXPR in FETCH and EXPR in META and "outputs.commit" not in (FETCH + META).replace(EXPR, ""))
+
+
+def run_fetch(sha: str, baked: str) -> tuple[int, str]:
+    with tempfile.TemporaryDirectory(prefix="fetch_") as t:
+        t = Path(t)
+        src = t / "src" / "llama.cpp-b1" / "cmake"
+        src.mkdir(parents=True)
+        (src / "build-info.cmake").write_text(f'set(BUILD_NUMBER 1)\nset(BUILD_COMMIT "{baked}")\n')
+        (t / "dist").mkdir()
+        subprocess.run(["tar", "-czf", str(t / "dist" / "llama.cpp-source-b1.tar.gz"), "-C", str(t / "src"), "llama.cpp-b1"], check=True)
+        (t / "tooling" / "scripts" / "unsloth").mkdir(parents=True)
+        (t / "tooling" / "scripts" / "unsloth" / "slim_source_archive.sh").write_text("true\n")
+        body = FETCH.replace("${{ needs.resolve.outputs.tag }}", "b1").replace(EXPR, sha)
+        p = subprocess.run(["bash", "-c", body], cwd=t, capture_output=True, text=True)
+        return p.returncode, p.stdout + p.stderr
+
+
+rc, log = run_fetch(SHA_A, "aaaaaaa")
+check("the exact-source copy is named after the commit baked into the archive", rc == 0, log)
+rc, log = run_fetch("b" * 40, "aaaaaaa")
+check("a commit other than the archive's BUILD_COMMIT refuses", rc != 0 and "is not commit" in log, log)
+
 lint = (WF / "unsloth-pr-set-lint.yml").read_text()
 check("the lint workflow runs this test", "scripts/unsloth/test_finalize_artifacts.py" in lint)
 
