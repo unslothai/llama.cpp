@@ -170,27 +170,33 @@ jobs:
         run: bash tooling/scripts/unsloth/assert_macho_minos.sh src/build/bin "${{ matrix.expect_arch }}" "${{ matrix.deploy_target }}"
 
       # DiffusionGemma binaries (example targets present only in #24423 mix
-      # builds): best-effort, never fail the job. Built after the load gate so
-      # they do not affect the required-binary minos check; the same cached
-      # deployment target applies. The bundle tars all of build/bin, so anything
-      # produced here is shipped automatically.
-      - name: Build DiffusionGemma binaries (best-effort; mix builds only)
+      # builds). Built after the load gate so they do not affect the
+      # required-binary minos check; the same cached deployment target applies.
+      # The bundle tars all of build/bin, so anything produced here is shipped.
+      # This leg builds with LLAMA_FATAL_WARNINGS=ON, and the DiffusionGemma
+      # examples call llama_batch_init / llama_decode, which upstream marks
+      # deprecated, so -Werror stopped them and every macOS bundle shipped
+      # without them (b12966-mix-e49c75f). The examples stay on that API so the
+      # pin stays mergeable upstream: only this configure demotes
+      # deprecated-declarations back to a warning. When the sources are present
+      # the binaries are required, so a missing one fails the job.
+      - name: Build DiffusionGemma binaries (mix builds only)
         working-directory: src
         run: |
-          set -u
+          set -euo pipefail
           if [ ! -d examples/diffusion-gemma-server ]; then
             echo "no DiffusionGemma sources in this tree; skipping"
             exit 0
           fi
           cmake -B build -DLLAMA_BUILD_EXAMPLES=ON \
-            || { echo "reconfigure for examples failed; skipping DiffusionGemma binaries"; exit 0; }
-          if cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" \
-              --target llama-diffusion-gemma-visual-server llama-diffusion-cli; then
-            echo "built DiffusionGemma binaries"
-          else
-            echo "warning: DiffusionGemma binaries failed to build; bundle will omit them"
-          fi
-          exit 0
+            -DCMAKE_C_FLAGS=-Wno-error=deprecated-declarations \
+            -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations
+          cmake --build build --config Release -j "$(sysctl -n hw.logicalcpu)" \
+            --target llama-diffusion-gemma-visual-server llama-diffusion-cli
+          for b in llama-diffusion-gemma-visual-server llama-diffusion-cli; do
+            [ -x "build/bin/$b" ] || { echo "::error::DiffusionGemma binary $b missing from build/bin"; exit 1; }
+          done
+          ls -l build/bin/llama-diffusion-gemma-visual-server build/bin/llama-diffusion-cli
 
       - name: Package bundle
         working-directory: src
