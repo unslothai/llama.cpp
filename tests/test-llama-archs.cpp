@@ -201,15 +201,25 @@ static bool host_experts_test(const llm_arch arch) {
 struct kv_writer {
     struct gguf_context * gguf_ctx;
     const llm_arch        arch;
+    const char *          prefix; // KV prefix to write instead of the arch name, for files with a legacy arch name
 
-    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx, const char * prefix = nullptr) : gguf_ctx(gguf_ctx), arch(arch), prefix(prefix) {}
 
-    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
-    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
-    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
-    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
-    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
-    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    std::string name(enum llm_kv key) const {
+        std::string ret = llama_arch_kv_name(arch, key);
+        const std::string canonical = std::string(llama_arch_name(arch)) + ".";
+        if (prefix != nullptr && ret.compare(0, canonical.size(), canonical) == 0) {
+            ret = std::string(prefix) + "." + ret.substr(canonical.size());
+        }
+        return ret;
+    }
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, name(key).c_str(), value); }
+    void add_kv(enum llm_kv key, int32_t      value) { gguf_set_val_i32 (gguf_ctx, name(key).c_str(), value); }
+    void add_kv(enum llm_kv key, uint64_t     value) { gguf_set_val_u64 (gguf_ctx, name(key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, name(key).c_str(), value); }
+    void add_kv(enum llm_kv key, bool         value) { gguf_set_val_bool(gguf_ctx, name(key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, name(key).c_str(), value); }
 
     template <typename T>
     void add_kv(enum llm_kv key, const std::vector<T> & value) {
@@ -217,13 +227,13 @@ struct kv_writer {
             return;
         }
         if (std::is_same<T, uint32_t>::value) {
-            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+            gguf_set_arr_data(gguf_ctx, name(key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
         } else if (std::is_same<T, int32_t>::value) {
-            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
+            gguf_set_arr_data(gguf_ctx, name(key).c_str(), GGUF_TYPE_INT32, value.data(), value.size());
         } else if (std::is_same<T, uint64_t>::value) {
-            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
+            gguf_set_arr_data(gguf_ctx, name(key).c_str(), GGUF_TYPE_UINT64, value.data(), value.size());
         } else if (std::is_same<T, float>::value) {
-            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+            gguf_set_arr_data(gguf_ctx, name(key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
         } else {
             GGML_ABORT("fatal error");
         }
@@ -234,13 +244,13 @@ struct kv_writer {
         for (size_t i = 0; i < value.size(); ++i) {
             tmp[i] = value[i].c_str();
         }
-        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
+        gguf_set_arr_str(gguf_ctx, name(key).c_str(), tmp.data(), tmp.size());
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const char * legacy_name = nullptr) {
     gguf_context_ptr ret(gguf_init_empty());
-    kv_writer ms(arch, ret.get());
+    kv_writer ms(arch, ret.get(), legacy_name);
     const uint32_t n_ctx = 256;
 
     uint32_t n_vocab = 128;
@@ -334,7 +344,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     n_layer = std::max(n_layer, n_layer_min);
     const uint32_t n_embd_head = n_embd / n_head;
 
-    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      legacy_name ? legacy_name : llama_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
     ms.add_kv(LLM_KV_CONTEXT_LENGTH,            n_ctx);
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
@@ -1063,6 +1073,16 @@ static bool moe_implemented(const llm_arch arch) {
     }
 }
 
+// arch name written by converters that predate the upstream name, loaded as an alias
+static const char * legacy_arch_name(const llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_GLM5_NEXT:
+            return "glm5next";
+        default:
+            return nullptr;
+    }
+}
+
 static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_CLIP || arch == LLM_ARCH_GPTJ || arch == LLM_ARCH_UNKNOWN) {
         return false; // These models don't have usable implementations.
@@ -1443,6 +1463,35 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 // log the results for this test case
                 LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, status_roundtrip.c_str(), status_mixed.c_str(), mixed_str);
             }
+
+            // a file with the legacy arch name as general.architecture and KV prefix must load and match the CPU logits
+            const char * legacy_name = legacy_arch_name(arch);
+            if (legacy_name != nullptr && !logits_cpu.empty()) {
+                LOG(template_row_cfg.c_str(), legacy_name, "CPU", config_name.c_str());
+                fflush(stdout);
+
+                std::string status_nmse = "\033[1;32mOK\033[0m";
+                char nmse_str[12] = {0};
+                try {
+                    gguf_context_ptr gguf_ctx_legacy = get_gguf_ctx(arch, moe, 0, legacy_name);
+                    auto model_and_ctx_legacy = get_model_and_ctx(gguf_ctx_legacy.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                    const std::vector<float> logits_legacy = get_logits(model_and_ctx_legacy.first.get(), model_and_ctx_legacy.second.get(), tokens, encode);
+                    const double nmse_val = nmse(logits_cpu, logits_legacy);
+                    snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
+                    if (nmse_val > 1e-4) {
+                        status_nmse = "\033[1;31mFAIL\033[0m";
+                    }
+                } catch (const std::exception & err) {
+                    LOG_ERR("%s: legacy arch name %s: %s\n", __func__, legacy_name, err.what());
+                    status_nmse = "\033[1;31mFAIL\033[0m";
+                }
+                n_tests++;
+                if (status_nmse.find("FAIL") != std::string::npos) {
+                    n_failed++;
+                    all_ok = false;
+                }
+                LOG(template_row_res.c_str(), status_nmse.c_str(), nmse_str, "\033[1;33mSKIP\033[0m", "\033[1;33mSKIP\033[0m", "");
+            }
         }
     }
 
@@ -1795,9 +1844,10 @@ int main(int argc, char ** argv) {
         } else if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
-                if (llama_arch_from_string(arch_name) != LLM_ARCH_UNKNOWN) {
-                    // exact architecture name
-                    arch_filter = "^" + arch_name + "$";
+                const llm_arch arch = llama_arch_from_string(arch_name);
+                if (arch != LLM_ARCH_UNKNOWN) {
+                    // exact architecture name, matched by its canonical name so that a legacy alias selects the same cases
+                    arch_filter = "^" + std::string(llama_arch_name(arch)) + "$";
                 } else {
                     try {
                         std::regex re(arch_name);
