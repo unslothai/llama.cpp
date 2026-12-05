@@ -375,26 +375,32 @@ static void common_params_fit_impl(
         }
     };
 
-    // largest MoE cache that keeps device 0 at or below target with every routed expert in host RAM, mem_base is the
-    // device memory used without a cache; sets cparams->moe_cache_size and returns true if one fits
-    auto fit_moe_cache = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
+    // largest MoE cache keeping device 0 <= target with all routed experts in host RAM; mem_base = usage without a cache
+    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
         // a cache with the slots for the experts of only one token thrashes and is slower than no cache
         const int64_t cache_min = 2*int64_t(min_size);
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
-        int64_t cache_tested = cache; // last size that was measured, for the log
-        // on an integrated GPU the host experts and the cache share the same RAM, so count both against the target
+        int64_t cache_tested = cache;
+        // on an integrated GPU the host experts and the cache share the same RAM
         const bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
         for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
             cparams->moe_cache_size = cache;
             cache_tested = cache;
             LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
-            dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            add_extra_memory(dmds, mparams);
+            dmds_t dmds;
+            try {
+                dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                add_extra_memory(dmds, mparams);
+            } catch (...) {
+                // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
+                cparams->moe_cache_size = 0;
+                throw;
+            }
             const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
             const int64_t overshoot = used - target;
             if (overshoot <= 0) {
-                // the cache allocates at most the host expert size, so this is the budget, not the size it ends up with
+                // the cache caps itself at the host expert size, so this is a budget
                 LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
                     __func__, cache/MiB, (int64_t(dmds[0].free) - used)/MiB);
                 return true;
@@ -435,13 +441,12 @@ static void common_params_fit_impl(
         LOG_WRN("%s: --moe-cache-mib auto needs a MoE model on a single GPU, not using a MoE cache\n", __func__);
         moe_cache_auto = false;
     }
-    // --cpu-moe alone keeps every routed expert in host RAM, the placement auto would choose, so auto sizes the cache for it;
-    // any other override (-ot, --n-cpu-moe) makes the fit abort or return early with no cache, so say so instead
-    const llama_model_tensor_buft_override * tbo_user = mparams->tensor_buft_overrides;
-    const bool has_tbo_user = tbo_user && tbo_user[0].pattern;
-    const bool user_cpu_moe = moe_cache_auto && has_tbo_user && !tbo_user[1].pattern &&
-        strcmp(tbo_user[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_user[0].buft == ggml_backend_cpu_buffer_type();
-    if (moe_cache_auto && has_tbo_user && !user_cpu_moe) {
+    // a lone --cpu-moe is the placement auto would choose; any other override would silently give no cache
+    const llama_model_tensor_buft_override * tbo_cli = mparams->tensor_buft_overrides;
+    const bool has_tbo_cli = tbo_cli && tbo_cli[0].pattern;
+    const bool user_cpu_moe = moe_cache_auto && has_tbo_cli && !tbo_cli[1].pattern &&
+        strcmp(tbo_cli[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_cli[0].buft == ggml_backend_cpu_buffer_type();
+    if (moe_cache_auto && has_tbo_cli && !user_cpu_moe) {
         LOG_WRN("%s: --moe-cache-mib auto places the tensors itself, drop -ot/--n-cpu-moe or give a size, not using a MoE cache\n", __func__);
         moe_cache_auto = false;
     }
@@ -520,7 +525,7 @@ static void common_params_fit_impl(
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
                 if (user_cpu_moe) {
-                    fit_moe_cache(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
+                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
                 }
                 return;
             }
@@ -605,7 +610,7 @@ static void common_params_fit_impl(
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                             if (user_cpu_moe && nd == 1) {
-                                fit_moe_cache(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
+                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
                             }
                             return;
                         }
@@ -868,7 +873,7 @@ static void common_params_fit_impl(
         tensor_buft_overrides[1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
-        if (fit_moe_cache(target, mem_cpu_moe, moe_cache_min_size)) {
+        if (fit_moe_cache_auto(target, mem_cpu_moe, moe_cache_min_size)) {
             rollback.active = false;
             return;
         }
