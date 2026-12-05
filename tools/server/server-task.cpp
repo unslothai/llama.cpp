@@ -1627,7 +1627,7 @@ std::string server_task_result_metrics::to_metrics() {
             (double) perf.n_moe_cache_hits
         }, {
             "moe_cache_misses_total",
-            "MoE cache: Total experts uploaded to the cache",
+            "MoE cache: Total experts not found in the cache (uploaded or computed on the CPU)",
             (double) perf.n_moe_cache_misses
         }, {
             "moe_cache_uploaded_bytes_total",

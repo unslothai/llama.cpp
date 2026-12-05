@@ -97,7 +97,7 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    // cumulative stats of the cache lookups, the large batch copies are not included
+    // cumulative lookups of ubatches up to n_small_max tokens (host and device), the large batch copies are not included
     llama_moe_cache_stats get_stats() const;
 
 private:
