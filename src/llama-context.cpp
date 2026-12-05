@@ -3446,8 +3446,8 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
         return;
     }
 
-    // the stored routing ids are read only while the prompt continues: same single sequence at the next position
-    // the counts outlive the prompt, so the first seeding ubatch of the next one can seed from them without reading its own ids
+    // the stored routing is used only while the prompt continues: same single sequence at the next position
+    // its counts outlive the prompt: the next prompt's first seeding ubatch seeds from them
     const bool cont = ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == moe_cache_seq && ubatch.pos[0] == moe_cache_pos_next;
     if (!cont) {
         moe_cache_seed_cur = false;
