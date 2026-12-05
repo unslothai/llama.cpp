@@ -4706,7 +4706,9 @@ private:
             }
         });
 
-        perf_last = llama_perf_context(ctx_tgt);
+        if (params_base.endpoint_metrics) {
+            perf_last = llama_perf_context(ctx_tgt);
+        }
 
         if (ret != 0) {
             {
