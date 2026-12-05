@@ -214,12 +214,10 @@ common_memory_reports common_measure_memory(common_params & params) {
     auto cparams = common_context_params_to_llama(params);
 
     // max: what --fit picks now, no-op with -fit off
-    {
-        auto mparams_fit = mparams;
-        auto cparams_fit = cparams;
-        common_fit_apply(params, mparams_fit, cparams_fit);
-        res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
-    }
+    auto mparams_fit = mparams;
+    auto cparams_fit = cparams;
+    common_fit_apply(params, mparams_fit, cparams_fit);
+    res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
 
     // min: the smallest context --fit may pick (--fit only changes n_ctx when it is 0)
     uint32_t n_ctx_min = cparams.n_ctx;
@@ -230,7 +228,11 @@ common_memory_reports common_measure_memory(common_params & params) {
             uint64_t(params.fit_params_min_ctx) * n_streams,
             uint64_t(res.n_ctx_train) * n_streams);
     }
-    if (n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) {
+    if ((n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) && cparams_fit.n_ubatch != cparams.n_ubatch) {
+        // same context, but the minimum is a refit that keeps the default ubatch
+        cparams_fit.n_ubatch = cparams.n_ubatch;
+        res.info_min = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, nullptr, &res.n_ctx_min, log_level);
+    } else if (n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) {
         // nothing to reduce, or -fit off with the trained context
         res.n_ctx_min = res.n_ctx_max;
         res.info_min  = res.info_max;
@@ -1150,8 +1152,8 @@ uint32_t common_fit_n_ubatch(
                     dmds[id].mb.context += dmds_extra[id].mb.context;
                     dmds[id].mb.compute += dmds_extra[id].mb.compute;
                 }
-                // a draft that grows with the main ubatch on a device of its own has no margin checked here
-                if (extra_follows && outside) {
+                // a draft device outside the main model's (possibly the same GPU through another backend) has no margin checked here
+                if (outside) {
                     fits = false;
                 }
             }
