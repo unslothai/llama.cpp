@@ -548,22 +548,42 @@ struct llama_moe_cache::impl {
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
-            // Each bank is one tensor and must fit in one buffer of the device (Vulkan limits single allocations to a few GiB).
+            // Each bank is one tensor and must fit in one allocation of the device (Vulkan limits single allocations to a few GiB).
+            // The buffer type's max size is only where its allocator starts a new buffer (Vulkan reports its suballocation block), so a larger bank is probed with a real allocation and its slots are cut until one fits.
             // LLAMA_MOE_CACHE_BANK_MAX_MIB sets a lower limit, to test this.
             {
-                size_t max_size = ggml_backend_buft_get_max_size(d.buft);
+                size_t bank_bytes = 0;
+                for (const ggml_tensor * t : g.ref) {
+                    bank_bytes = std::max(bank_bytes, t->nb[2]*(size_t) (g.n_slots + n_zero + 1));
+                }
+                size_t limit = SIZE_MAX;
                 if (const char * env = getenv("LLAMA_MOE_CACHE_BANK_MAX_MIB"); env != nullptr && atoll(env) > 0) {
-                    max_size = std::min(max_size, (size_t) atoll(env)*1024*1024);
+                    limit = (size_t) atoll(env)*1024*1024;
+                }
+                const size_t block = ggml_backend_buft_get_max_size(d.buft);
+                if (!no_alloc && bank_bytes > block && bank_bytes <= limit) {
+                    size_t probe = bank_bytes;
+                    while (probe > block) {
+                        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(d.buft, probe);
+                        if (buf != nullptr) {
+                            ggml_backend_buffer_free(buf);
+                            break;
+                        }
+                        probe = std::max(block, probe/4*3);
+                    }
+                    limit = probe;
                 }
                 const int32_t n_slots_req = g.n_slots;
-                for (const ggml_tensor * t : g.ref) {
-                    const int64_t fit = (int64_t) (max_size/t->nb[2]) - n_zero - 1;
-                    g.n_slots = (int32_t) std::max<int64_t>(0, std::min<int64_t>(g.n_slots, fit));
+                if (bank_bytes > limit) {
+                    for (const ggml_tensor * t : g.ref) {
+                        const int64_t fit = (int64_t) (limit/t->nb[2]) - n_zero - 1;
+                        g.n_slots = (int32_t) std::max<int64_t>(0, std::min<int64_t>(g.n_slots, fit));
+                    }
                 }
                 if (g.n_slots < n_slots_req) {
-                    LLAMA_LOG_WARN("%s: MoE cache: %d of %d slots for %zu layers (%.0f of %.0f MiB), so each bank fits one %s buffer (max %.0f MiB)\n", __func__,
+                    LLAMA_LOG_WARN("%s: MoE cache: %d of %d slots for %zu layers (%.0f of %.0f MiB), so each bank fits one %s allocation (%.0f MiB)\n", __func__,
                         g.n_slots, n_slots_req, g.layers.size(), alloc_size(g, g.n_slots)/1024.0/1024.0, alloc_size(g, n_slots_req)/1024.0/1024.0,
-                        ggml_backend_buft_name(d.buft), max_size/1024.0/1024.0);
+                        ggml_backend_buft_name(d.buft), limit/1024.0/1024.0);
                 }
             }
             if (g.n_slots < n_expert_used) {
