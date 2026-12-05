@@ -47,9 +47,8 @@ permissions:
 jobs:
   retry:
     name: Rerun an externally broken run
-    # run_attempt caps retries: one for a cancel, two for an infrastructure
-    # failure (attempt 3 no longer matches; Finalize's RERUN_MAX_ATTEMPT keeps
-    # the artifacts through attempt 2 for it). A hand-cancelled workflow_dispatch
+    # run_attempt caps retries: one for a cancel, two for an infrastructure failure
+    # (Finalize keeps the artifacts through attempt 2). A hand-cancelled workflow_dispatch
     # is someone stopping their own build, so leave it stopped -- but only when
     # it was cancelled. A dispatched run that FAILED on infrastructure is no
     # different from a scheduled one, and excluding the whole event left run
@@ -147,7 +146,7 @@ jobs:
           # sees them all green immediately and publishes. Before this, run 34538187859 had
           # all 42 builds pass and published nothing, because macOS/arm64 sat in the runner
           # queue for 6h25m and the waiter had already exited. JOBS_API_OUTAGE is the same
-          # waiter giving up after 30 failed jobs-API polls in a row: an outage, not a build.
+          # waiter giving up after 30 failed jobs-API polls in a row.
           INFRA_LOG='PUBLISH_DEFERRED_WAITER_DEADLINE|JOBS_API_OUTAGE|Restoring cache failed|429 Too Many Requests|Connection reset by peer|TLS handshake timeout|Could not resolve host|The operation was canceled by the server'
 
           OUTAGE=""
@@ -179,8 +178,7 @@ jobs:
             done <<<"$FAILED"
           fi
 
-          # An API outage outlasts a 30-minute waiter (12-04: over an hour of 502s), so an immediate rerun
-          # mostly meets the same outage; give it time to clear.
+          # An outage outlasts a 30-minute waiter (12-04: over an hour of 502s), so wait 900 s before rerunning.
           if [ -n "$OUTAGE" ]; then
             echo "JOBS_API_OUTAGE: waiting 15 min before the rerun" | tee -a "$GITHUB_STEP_SUMMARY"
             sleep 900

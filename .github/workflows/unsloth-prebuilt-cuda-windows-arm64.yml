@@ -202,7 +202,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-ok-${{ inputs.tag }}
           restore-keys: |
             cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-ok
@@ -412,7 +411,6 @@ jobs:
           name: app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}
           path: dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true

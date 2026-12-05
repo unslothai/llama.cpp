@@ -189,8 +189,6 @@ with tempfile.TemporaryDirectory(prefix="slice_") as t:
     r = run([wj, "--expect", "x"], wenv)
     check("wait: bad integer argument -> 2", r.returncode == 2, r.stderr)
 
-# release_draft.sh: gh is a stub that answers `release view` from release.json through the real jq
-# (the --jq filter included) and `api .../runs/N` from runs/N; a missing runs/N file is a 404.
 with tempfile.TemporaryDirectory(prefix="draft_") as t:
     t = Path(t)
     (t / "bin").mkdir()
@@ -248,7 +246,6 @@ esac
     check("release_draft: release lookup 502 -> 1 after retries",
           r.returncode == 1 and r.stdout == "" and (t / "calls").read_text().count("release view") >= 4, r.stdout + r.stderr)
 
-# prune_ccache.sh: gh answers the cache list from caches.tsv and records each DELETE.
 with tempfile.TemporaryDirectory(prefix="prune_") as t:
     t = Path(t)
     (t / "bin").mkdir()
@@ -263,7 +260,6 @@ esac
     MB = 1048576
 
     def prune(rows):
-        """rows: (id, created, size, key) on refs/heads/master; returns the deleted ids."""
         (t / "caches.tsv").write_text("".join(f"{i}\t{c}\t{sz}\trefs/heads/master\tv1\t{k}\n" for i, c, sz, k in rows))
         (t / "deleted").write_text("")
         r = run([HERE / "prune_ccache.sh", "--keep", 1, "--limit-gb", 100], penv)

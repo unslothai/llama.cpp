@@ -363,7 +363,6 @@ jobs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
         key: rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}
         restore-keys: |
           rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok
@@ -556,7 +555,6 @@ jobs:
         "{0} files, {1:N0} MB" -f $n, ($bytes / 1MB)
 
     - name: Save shard ccache
-      # A failed or cancelled shard saves nothing: a partial delta would shadow a complete one.
       if: ${{ success() && (matrix.slice || 0) > 0 }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
@@ -802,7 +800,6 @@ jobs:
         name: app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}
         path: dist/app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}.zip
         if-no-files-found: error
-        # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
         retention-days: 3
         # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
         overwrite: true
@@ -816,15 +813,11 @@ jobs:
       run: ccache --show-stats -v
 
     - name: Evict stale ccache files
-      # Only ahead of a save, which runs on success only.
       if: ${{ success() && (matrix.slice || 0) == 0 }}
       continue-on-error: true
       run: ccache --evict-older-than 7d
 
     - name: Save ccache
-      # success() only: a restore-keys prefix takes the newest entry, so a partial
-      # save from a failed, cancelled or timed-out leg shadows the last complete
-      # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
       if: ${{ success() && (matrix.slice || 0) == 0 }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
@@ -986,7 +979,6 @@ jobs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
         key: rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}
         restore-keys: |
           rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok
@@ -1354,7 +1346,6 @@ jobs:
         name: app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}
         path: dist/app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}.tar.gz
         if-no-files-found: error
-        # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
         retention-days: 3
         # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
         overwrite: true
@@ -1365,15 +1356,11 @@ jobs:
       run: ccache --show-stats -v
 
     - name: Evict stale ccache files
-      # Only ahead of a save, which runs on success only.
       if: ${{ success() }}
       continue-on-error: true
       run: ccache --evict-older-than 7d
 
     - name: Save ccache
-      # success() only: a restore-keys prefix takes the newest entry, so a partial
-      # save from a failed, cancelled or timed-out leg shadows the last complete
-      # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
       if: ${{ success() }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:

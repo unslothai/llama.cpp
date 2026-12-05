@@ -12,12 +12,7 @@
 # because the prefix restore only returns the newest entry; peak usage during a run is
 # old + new. Keys that are not ccache-* are reported, never touched.
 #
-# Completion marker: a leg saves `ccache-<family>-ok-<tag>-<run>-<attempt>` only after its build
-# succeeded, and restores try the -ok prefixes first. Per family, the newest -ok generations are
-# kept and every legacy (unmarked) one goes once an -ok one exists: on 12-04 a cancelled run's
-# partial save, one minute newer, made --keep 1 delete run 47230734467's complete 1381 MB cache.
-# A family with no -ok generation yet keeps its newest legacy ones as before.
-#
+# Completion marker: a leg saves `ccache-<family>-ok-<tag>-<run>-<attempt>` only after its build succeeded; legacy keys go once an -ok one exists.
 # Usage: prune_ccache.sh [--keep N] [--limit-gb N] [--dry-run]
 #   GH_TOKEN with actions:write on GITHUB_REPOSITORY; writes GITHUB_STEP_SUMMARY if set.
 set -euo pipefail
@@ -63,7 +58,6 @@ while IFS=$'\t' read -r id created size ref ver key; do
   ok=0; case "$pre" in *-ok) ok=1; pre="${pre%-ok}" ;; esac
   printf '%s\t%s\t%s\t%s\t%s\n' "$ref|$ver|$pre" "$ok" "$created" "$id" "$size" >> "$grouped"
 done < "$all"
-# -ok first within a family, then newest first.
 sort -t"$(printf '\t')" -k1,1 -k2,2r -k3,3r -o "$grouped" "$grouped"
 
 prev=""; n=0; has_ok=0; freed=0; deleted=0

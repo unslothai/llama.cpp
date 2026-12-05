@@ -775,8 +775,6 @@ jobs:
     # exits non-zero unless all of them succeeded, so a failed leg still
     # publishes nothing. The installer needs the full bundle set or it'll fail.
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
-    # One publish per tag at a time: the workflow-level group is keyed on the input, so two runs can
-    # resolve the same tag (12-04: 47230734467 and hedge 47240660588, both b12966-mix-e49c75f).
     # Never cancel: a later run of the tag waits, then finds it published (release_draft.sh).
     concurrency:
       group: prebuilt-publish-${{ needs.resolve.outputs.tag }}
@@ -804,7 +802,6 @@ jobs:
       # above gave away. It has to be at least as strict as `needs:` was --
       # publishing a partial release is far worse than publishing late.
       - name: Wait for the build matrix
-        # A publish_from_run dispatch has no build legs; the run it publishes from is checked below.
         if: ${{ !inputs.publish_from_run }}
         env:
           # Same expression that gates the verify/publish steps below.
@@ -954,13 +951,8 @@ jobs:
         with:
           path: tooling
 
-      # publish_from_run publishes a finished run's bundles with this run's workflow code: a rerun of
-      # the failed publish job reuses that run's old code (12-04, attempt 2 of 47230734467). Bundle names
-      # carry the tag, so the coverage gate below refuses a set built for another tag than resolve's.
-      # The waiter is skipped, so this holds that run's build jobs to the same bar (its publish and
-      # finalize jobs may have failed; that is why it is being published from). Resolve makes fresh
-      # merge commits, so the commit those bundles were built from is read back from that run's
-      # resolve log; the source archive's baked BUILD_COMMIT is checked against it below.
+      # publish_from_run publishes another run's bundles with this run's workflow code; the check below stands in for the waiter.
+      # Resolve makes fresh merge commits, so the commit comes from that run's resolve log.
       - name: Check the run to publish from
         id: from
         if: ${{ inputs.publish_from_run }}
@@ -980,7 +972,6 @@ jobs:
           # Latest attempt of every job: a leg that failed and was rerun green counts as green.
           JOBS="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN/jobs?per_page=100" \
             --jq '.jobs[] | [.name, .status, (.conclusion // "none"), (.id | tostring)] | @tsv')"
-          # Same build children as the waiter; warm shards never gate a publish.
           fail=0
           for p in 'Resolve tag' 'CUDA / ' 'CUDA Windows / ' 'CUDA Windows ARM64 / ' 'ROCm / ' 'macOS / ' 'CPU / ' 'Vulkan / '; do
             legs="$(printf '%s\n' "$JOBS" | awk -F'\t' -v p="$p" 'NF && index($1, p) == 1 && index($1, " / warm ") == 0')"
@@ -1023,7 +1014,6 @@ jobs:
           path: dist
           pattern: app-*
           merge-multiple: true
-          # publish_from_run: that run's artifacts; run-id applies only with a token. Empty: this run's.
           run-id: ${{ inputs.publish_from_run || github.run_id }}
           github-token: ${{ inputs.publish_from_run && github.token || '' }}
 
@@ -1073,8 +1063,6 @@ jobs:
           set -eux
           TAG='${{ needs.resolve.outputs.tag }}'
           SHA='${{ steps.from.outputs.commit || needs.resolve.outputs.commit }}'
-          # The commit-named copy must be the commit the bundles were built from (publish_from_run: the
-          # source run's), which resolve baked into the archive as BUILD_COMMIT.
           baked="$(tar -xzOf "dist/llama.cpp-source-${TAG}.tar.gz" "llama.cpp-${TAG}/cmake/build-info.cmake" \
             | sed -nE 's/^set\(BUILD_COMMIT "([0-9a-f]+)"\)$/\1/p')"
           [ -n "$baked" ] && [ "${SHA#"$baked"}" != "$SHA" ] \
@@ -1191,7 +1179,6 @@ jobs:
           # names the exact libraries); without it llama.cpp loads no CUDA device and runs on the CPU.
           RUNTIME_NOTE='CUDA archives other than windows-arm64 do not include the CUDA runtime. Put libcudart, libcublas and libcublasLt of the same CUDA major as the archive (cudart64_N, cublas64_N, cublasLt64_N on Windows) on the library path, from a CUDA 12.x or 13.x toolkit or the NVIDIA CUDA runtime and cuBLAS pip wheels, or llama.cpp finds no CUDA device and runs on the CPU. Running llama-server --list-devices should list CUDA0. BUILD_INFO.txt in each archive names the libraries it needs.'
           NOTES="$(printf '%s\n\n%s' "$NOTES" "$RUNTIME_NOTE")"
-          # Owner marker (hidden when rendered): release_draft.sh lets another run delete this draft only once this run ends.
           NOTES="$(printf '%s\n\n<!-- unsloth-prebuilt-run: %s -->' "$NOTES" "$GITHUB_RUN_ID")"
 
           # Atomic publish: upload as draft (hidden from the anon GitHub API
@@ -1200,8 +1187,6 @@ jobs:
           # exists" by resolve and rebuilt on the next run.
           # gh_retry: 3 retries, 15/30/60 s apart; "release not found" is answered at once.
           . tooling/scripts/unsloth/net_retry.sh
-          # Deletes only this run's draft, an unmarked one, or one whose run has ended; waits up to
-          # 30 min on a live one, then fails. A tag another run already published is left as it is.
           case "$(bash tooling/scripts/unsloth/release_draft.sh "$TAG" "$GITHUB_RUN_ID")" in
             published) echo "::notice::release $TAG is already published by another run; nothing to publish"; exit 0 ;;
             delete) gh_retry release delete "$TAG" --repo "$REPO" --yes ;;
@@ -1371,12 +1356,7 @@ jobs:
   # names are keyed only on the tag.
   #
   # Residual, accepted: `published` proves THIS run's publish step succeeded, not
-  # that the release object is this run's. Same-tag runs publish one at a time
-  # (assemble's prebuilt-publish-<tag> group) and never delete a live run's draft
-  # (release_draft.sh), but a run that finds the tag already published succeeds
-  # without uploading. The payloads are equivalent -- the resolve guard pins
-  # every publish run to the full default matrix, and the tag encodes base plus
-  # pr-set hash -- so the assets match whichever run wrote them.
+  # that the release object is this run's. A run that finds the tag already published succeeds without uploading (same payloads: resolve pins the full matrix).
   reclaim:
     name: 'Finalize: prune, reclaim, report'
     # Waits for EVERY other job, not just assemble: assemble fails on the first failed leg, and deleting

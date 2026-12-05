@@ -185,7 +185,6 @@ jobs:
           echo "$(find "$W/shards/${{ matrix.shard }}" -type f | wc -l) files, $(du -sh "$W/shards/${{ matrix.shard }}" | cut -f1)"
 
       - name: Save shard ccache
-        # A failed or cancelled shard saves nothing: a partial delta would shadow a complete one.
         if: ${{ success() }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
@@ -392,22 +391,18 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-${{ matrix.profile }}
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-${{ matrix.profile }}.tar.gz
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # Only ahead of a save, which runs on success only. 7 days: with a daily base bump an
+        # 7 days: with a daily base bump an
         # object idle for a week is dead, and the smaller dir keeps restore and save near a minute.
         if: ${{ success() }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # success() only: a restore-keys prefix takes the newest entry, so a partial
-        # save from a failed, cancelled or timed-out leg shadows the last complete
-        # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
         #
         # Run id and attempt on the key: entries are immutable, so a same-tag retry could
         # otherwise never save. The restore prefix ignores the suffix.

@@ -1,18 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-# What the publish step does with an existing release of TAG before it creates its own draft.
 # Usage: release_draft.sh TAG RUN_ID [WAIT_MIN [POLL_SEC]]   (needs GITHUB_REPOSITORY and GH_TOKEN)
-# Prints one word:
-#   create     no release carries TAG
-#   published  a published release already carries TAG (another run of the same tag): nothing to do
-#   delete     a draft this run may delete: it carries RUN_ID's marker, carries no marker (made before
-#              markers existed), or its run has finished or no longer exists
-# The publish step writes `<!-- unsloth-prebuilt-run: RUN_ID -->` into the draft body. A draft whose run
-# is still going is that run's live publish: wait up to WAIT_MIN (default 30) for the run to finish,
-# then exit 1 rather than delete it. On 12-04 runs 47230734467 and 47240660588 resolved the same tag,
-# and each publish deleted any draft of that tag before creating its own.
-# Exit 0 with the word, 1 when the release lookup failed or the draft's run is still live.
+# A draft is owned by the run in its body marker (the publish step writes it); a live owner's draft is waited on, not deleted (12-04: two runs of one tag each deleted the other's).
 set -uo pipefail
 
 tag="${1:?usage: release_draft.sh TAG RUN_ID [WAIT_MIN [POLL_SEC]]}"; run="${2:?usage: release_draft.sh TAG RUN_ID}"

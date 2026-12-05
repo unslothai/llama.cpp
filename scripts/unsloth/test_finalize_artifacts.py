@@ -275,7 +275,6 @@ check("Finalize is filtered out of the retry's failed set", FINALIZE not in got 
 got = failed_of([("macOS / arm64", "cancelled", ""), (FINALIZE, "failure", ""), ("CPU / windows/x64", "success", "")])
 check("a cancelled run whose only failure is Finalize still has no failed job (08-05 retry path)", got == "", got)
 
-# Retry budget: one retry for a cancel, two for an infrastructure failure, none for a hand-cancelled dispatch.
 RETRY_IF = " ".join(load("unsloth-prebuilt-retry.yml")["jobs"]["retry"]["if"].split())
 
 
@@ -292,7 +291,6 @@ check("retry: never a hand-cancelled dispatch, always a failed one",
       not retries("cancelled", 1, "workflow_dispatch") and retries("failure", 2, "workflow_dispatch"))
 check("retry: a success is never rerun", not retries("success", 1))
 
-# JOBS_API_OUTAGE: the step waits 15 minutes, then reruns; another infra cause reruns at once.
 with tempfile.TemporaryDirectory(prefix="retry_") as t:
     t = Path(t)
     (t / "bin").mkdir()
@@ -324,7 +322,6 @@ esac
         waited = "sleep 900" in calls and -1 < calls.find("sleep 900") < rerun_at
         check(f"retry: {label}", p.returncode == 0 and rerun_at > -1 and waited == waits, p.stdout + p.stderr + calls)
 
-# ── 6. Same-tag publishes, cache saves, publish-only path ──
 print("publish serialisation, cache saves, publish_from_run")
 MAIN = load("unsloth-prebuilt.yml")
 ASM = MAIN["jobs"]["assemble"]
@@ -374,8 +371,6 @@ gates = [x for x in ASM["steps"] if x.get("name") in ("Verify Unsloth fingerprin
 check("the verify gates do not depend on publish_from_run",
       len(gates) == 2 and all("publish_from_run" not in str(g.get("if", "")) for g in gates))
 
-# The publish_from_run check holds the source run's build jobs to the waiter's bar and reads back
-# the commit that run built from, which metadata and the exact-source archive then use.
 FROM = next(x for x in ASM["steps"] if x.get("name") == "Check the run to publish from")
 SHA_A = "a" * 40
 GREEN = ["Resolve tag", "CUDA / warm x64/cuda12-portable 0/3", "CUDA / x64/cuda12-older", "CUDA / x64/cuda13-older",

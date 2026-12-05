@@ -100,7 +100,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: vulkan-windows-x64-ok-${{ inputs.tag }}
           restore-keys: |
             vulkan-windows-x64-ok
@@ -278,21 +277,16 @@ jobs:
           name: app-${{ inputs.tag }}-windows-x64-vulkan
           path: dist/app-${{ inputs.tag }}-windows-x64-vulkan.zip
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # Only ahead of a save, which runs on success only.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # success() only: a restore-keys prefix takes the newest entry, so a partial
-        # save from a failed, cancelled or timed-out leg shadows the last complete
-        # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
@@ -335,7 +329,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: vulkan-windows-arm64-ok-${{ inputs.tag }}
           restore-keys: |
             vulkan-windows-arm64-ok
@@ -528,7 +521,6 @@ jobs:
           name: app-${{ inputs.tag }}-windows-arm64-vulkan
           path: dist/app-${{ inputs.tag }}-windows-arm64-vulkan.zip
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true

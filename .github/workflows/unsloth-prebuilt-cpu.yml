@@ -121,7 +121,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: cpu-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
             cpu-linux-${{ matrix.arch }}-ok
@@ -240,21 +239,16 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # A rerun of this job (e.g. after a Vulkan failure) re-uploads; artifacts persist across attempts.
           overwrite: true
 
       - name: Evict stale ccache files
-        # Only ahead of a save, which runs on success only.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # success() only: a restore-keys prefix takes the newest entry, so a partial
-        # save from a failed, cancelled or timed-out leg shadows the last complete
-        # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
@@ -291,7 +285,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: vulkan-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
             vulkan-linux-${{ matrix.arch }}-ok
@@ -432,18 +425,15 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           overwrite: true
 
       - name: Evict stale ccache files (Vulkan)
-        # success(), as for the CPU half.
         if: ${{ success() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache (Vulkan)
-        # success(), as for the CPU half: never a partial build.
         # Skipped when ccache was off; only once the Vulkan half has its own cache dir.
         if: ${{ success() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -500,7 +490,6 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          # -ok: saved after a successful build only, so tried first; the plain prefixes are legacy keys.
           key: cpu-windows-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
             cpu-windows-${{ matrix.arch }}-ok
@@ -705,21 +694,16 @@ jobs:
           name: app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu.zip
           if-no-files-found: error
-          # Room for a publish_from_run dispatch; capped by the repository's artifact retention setting.
           retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # Only ahead of a save, which runs on success only.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # success() only: a restore-keys prefix takes the newest entry, so a partial
-        # save from a failed, cancelled or timed-out leg shadows the last complete
-        # one (12-04: a cancelled same-tag run's partial caches cost the next ~40 min).
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
         if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
