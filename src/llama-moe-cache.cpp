@@ -1995,7 +1995,7 @@ struct llama_moe_cache::impl {
         return std::any_of(seed_counts.begin(), seed_counts.end(), [](const std::vector<int32_t> & c) { return !c.empty(); });
     }
 
-    // the lookups done on the device count in each group's state tensor: reading them synchronizes with the device
+    // the lookups done on the device count in each group's state tensor
     stats device_stats() const {
         stats st;
         if (!device_lookup || no_alloc) {
@@ -2005,6 +2005,8 @@ struct llama_moe_cache::impl {
             if (!g.dev_lookup || g.n_slots == 0 || g.state == nullptr) {
                 continue;
             }
+            // the getter of some backends (CUDA) does not wait for the compute stream
+            ggml_backend_synchronize(devices[g.id].backend);
             uint64_t cnt[2] = { 0, 0 };
             ggml_backend_tensor_get(g.state, cnt, 2*sizeof(int32_t), sizeof(cnt));
             st.hits   += cnt[0];

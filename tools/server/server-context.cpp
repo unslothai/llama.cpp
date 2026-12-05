@@ -3463,12 +3463,14 @@ private:
 
     // MoE cache totals of the contexts destroyed by sleep
     server_metrics moe_carry;
+    bool moe_metrics_stale = false;
 
     // /metrics can run on the queue worker during a decode, so it reads this copy, not the live counters
     void update_moe_metrics() {
         if (!params_base.endpoint_metrics) {
             return;
         }
+        moe_metrics_stale = false;
         const auto perf = llama_perf_context(ctx_tgt);
         metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
         metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
@@ -4726,7 +4728,12 @@ private:
             }
         });
 
-        update_moe_metrics();
+        // the device counters are read only after a sync, an unsynced batch is caught up at the next one or at idle
+        if (has_output) {
+            update_moe_metrics();
+        } else {
+            moe_metrics_stale = true;
+        }
 
         if (ret != 0) {
             {
@@ -5189,12 +5196,13 @@ private:
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
-        if (n_prompt_queued == 0) {
+        if (n_prompt_queued == 0 && !moe_metrics_stale) {
             return;
         }
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
+        update_moe_metrics();
     }
 
     void metrics_on_prediction(const server_slot & slot) {
