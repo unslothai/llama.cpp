@@ -64,7 +64,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        size_t * cpu_extra = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -98,6 +99,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
+        }
+        // CPU extra buffers (e.g. repacked weights) are host RAM that is neither a host buffer nor a model device
+        if (cpu_extra && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            *cpu_extra += mb.model + mb.context + mb.compute;
         }
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model, i)) {
@@ -1010,6 +1015,18 @@ static bool common_fit_dev_shares_host_memory(ggml_backend_dev_t dev) {
         std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "OpenCL";
 }
 
+// whether the loader will mmap the weights instead of copying them into host RAM
+static bool common_fit_loads_mapped(const llama_model_params * mparams, const std::vector<ggml_backend_dev_t> & devs) {
+    bool mapped = llama_supports_mmap() &&
+        (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        mapped = mapped && (mparams->load_mode != LLAMA_LOAD_MODE_AUTO || props.caps.mmap_support);
+    }
+    return mapped;
+}
+
 // memory of the extra model, laid out on the devices of the main model (as in common_params_fit_impl)
 // outside is set if the extra model also uses a device the main model does not
 static std::vector<llama_device_memory_data> common_fit_extra_memory(
@@ -1019,12 +1036,20 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     uint32_t nsk_extra = 0;
     uint32_t nct_extra = 0;
     uint32_t nex_extra = 0;
+    size_t cpu_extra = 0;
     const std::vector<llama_device_memory_data> measured = common_get_device_memory_data_impl(
-        extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+        extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
+        &cpu_extra);
 
     outside = false;
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
     ret.back().mb = measured.back().mb;
+    // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies
+    ret.back().mb.context += cpu_extra;
+    if (!extra->shares_model && !common_fit_loads_mapped(extra->mparams, devs_extra)) {
+        ret.back().mb.context += ret.back().mb.model;
+        ret.back().mb.model    = 0;
+    }
     for (size_t je = 0; je < devs_extra.size(); je++) {
         bool found = false;
         for (size_t id = 0; id < devs.size(); id++) {
@@ -1105,8 +1130,9 @@ uint32_t common_fit_n_ubatch(
             uint32_t hp_nsk = 0;
             uint32_t hp_nct = 0;
             uint32_t hp_nex = 0;
+            size_t cpu_extra = 0;
             std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
-                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &cpu_extra);
 
             // a cache that grows with the ubatch is a sliding-window cache (n_swa + n_ubatch cells), which every decode step reads
             if (context_bytes(dmds) > context_ref) {
@@ -1131,15 +1157,9 @@ uint32_t common_fit_n_ubatch(
             }
 
             // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
-            bool mapped = llama_supports_mmap() &&
-                (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
-            for (ggml_backend_dev_t dev : devs) {
-                ggml_backend_dev_props props;
-                ggml_backend_dev_get_props(dev, &props);
-                mapped = mapped && (mparams->load_mode != LLAMA_LOAD_MODE_AUTO || props.caps.mmap_support);
-            }
+            const bool mapped = common_fit_loads_mapped(mparams, devs);
             const llama_memory_breakdown_data & host = dmds.back().mb;
-            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model));
+            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra);
 
             // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
             int64_t uma_used = 0;
