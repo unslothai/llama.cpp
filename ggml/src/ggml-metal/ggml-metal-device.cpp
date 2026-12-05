@@ -1054,6 +1054,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+// simdgroups for the Q8_0 mat-vec kernel: N_SG_Q8_0, or fewer when a row has fewer than 8*N_SG_Q8_0 blocks
+// GGML_METAL_Q8_0_NSG_LEGACY=1 keeps N_SG_Q8_0 for every row length (A/B only, to be removed)
+static int ggml_metal_mv_q8_0_nsg(int64_t ne00) {
+    static const bool legacy = getenv("GGML_METAL_Q8_0_NSG_LEGACY") != nullptr;
+    if (legacy) {
+        return N_SG_Q8_0;
+    }
+    const int64_t nb = ne00/32; // QK8_0
+    return (int) std::max<int64_t>(1, std::min<int64_t>(N_SG_Q8_0, (nb + 7)/8));
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1125,7 +1136,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                // the simdgroups split a row: each one takes 8 blocks per step, so a short row (the qwen4exp
+                // hyper-connection up projection has 256 columns, 8 blocks) leaves the others idle; drop them,
+                // the idle ones only add zeros to the reduction
+                nsg = ggml_metal_mv_q8_0_nsg(ne00);
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
@@ -1437,7 +1451,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                // the simdgroups split a row: each one takes 8 blocks per step, so a short row (the qwen4exp
+                // hyper-connection up projection has 256 columns, 8 blocks) leaves the others idle; drop them,
+                // the idle ones only add zeros to the reduction
+                nsg = ggml_metal_mv_q8_0_nsg(ne00);
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
