@@ -382,9 +382,12 @@ static void common_params_fit_impl(
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
         int64_t cache_tested = cache;
-        // on an integrated GPU or Metal (reports GPU, its free memory ignores host buffers) the host experts and the cache share the same RAM
-        const bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
-            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "MTL") == 0;
+        // on an integrated GPU the host experts and the cache share the same RAM; Apple Silicon Metal reports a GPU, but is
+        // always unified and its free memory ignores host buffers (Intel Macs can have discrete Metal GPUs)
+        bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#if defined(__APPLE__) && defined(__aarch64__)
+        unified = unified || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "MTL") == 0;
+#endif
         for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
             cparams->moe_cache_size = cache;
             cache_tested = cache;
