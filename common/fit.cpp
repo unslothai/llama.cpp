@@ -1004,6 +1004,12 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
+// device buffers that come from host RAM; OpenCL only supports Adreno and Intel GPUs, which it reports as discrete
+static bool common_fit_dev_shares_host_memory(ggml_backend_dev_t dev) {
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+        std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "OpenCL";
+}
+
 // memory of the extra model, laid out on the devices of the main model (as in common_params_fit_impl)
 // outside is set if the extra model also uses a device the main model does not
 static std::vector<llama_device_memory_data> common_fit_extra_memory(
@@ -1031,8 +1037,8 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
             }
         }
         outside = outside || (!found && measured[je].mb.total() > 0);
-        if (!found && ggml_backend_dev_type(devs_extra[je]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
-            ret.back().mb.context += measured[je].mb.total(); // integrated GPU buffers come from host RAM
+        if (!found && common_fit_dev_shares_host_memory(devs_extra[je])) {
+            ret.back().mb.context += measured[je].mb.total();
         }
     }
     if (extra->shares_model) {
@@ -1139,7 +1145,7 @@ uint32_t common_fit_n_ubatch(
             int64_t uma_used = 0;
             for (size_t id = 0; id < devs.size(); id++) {
                 const llama_device_memory_data & dmd = dmds[id];
-                const bool uma = ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                const bool uma = common_fit_dev_shares_host_memory(devs[id]);
                 uma_used += uma ? int64_t(dmd.mb.total()) : 0;
                 const int64_t projected_free = dmd.free - int64_t(dmd.mb.total()) - (uma ? host_used : 0);
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",

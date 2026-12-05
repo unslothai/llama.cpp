@@ -1263,17 +1263,25 @@ static int64_t common_host_memory_available() {
         }
     }
 
-    // a memory-limited cgroup v2 (e.g. a container) has less headroom than the host
+    // a memory-limited cgroup (e.g. a container) has less headroom than the host; lines are id:controllers:path
     std::ifstream self_cgroup("/proc/self/cgroup");
     std::string line;
     while (avail >= 0 && std::getline(self_cgroup, line)) {
-        if (line.rfind("0::", 0) != 0) {
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
             continue;
         }
+        const std::string ctrl = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
+        const bool v2 = ctrl == ",,";
+        if (!v2 && ctrl.find(",memory,") == std::string::npos) {
+            continue;
+        }
+        const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
         // the limit can sit on any ancestor, up to the mount root (the root of a namespaced container)
-        for (std::string rel = line.substr(3);; rel = rel.substr(0, rel.find_last_of('/'))) {
-            std::ifstream max_file("/sys/fs/cgroup" + rel + "/memory.max");
-            std::ifstream cur_file("/sys/fs/cgroup" + rel + "/memory.current");
+        for (std::string rel = line.substr(c2 + 1);; rel = rel.substr(0, rel.find_last_of('/'))) {
+            std::ifstream max_file(root + rel + (v2 ? "/memory.max" : "/memory.limit_in_bytes"));
+            std::ifstream cur_file(root + rel + (v2 ? "/memory.current" : "/memory.usage_in_bytes"));
             std::string max_str;
             int64_t cur = 0;
             if (max_file >> max_str && max_str != "max" && cur_file >> cur) {
