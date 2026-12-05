@@ -49,7 +49,7 @@ uint32_t common_fit_n_ubatch(
                            uint32_t   n_ubatch_max,  // largest n_ubatch to try
        const common_fit_extra_model * extra,         // model to fit alongside the main one, nullptr if there is none
                                bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
-                            int64_t   host_free,     // available system memory in bytes, -1 if unknown
+                            int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
                      ggml_log_level   log_level);
 
 // print estimated memory to stdout

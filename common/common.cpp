@@ -1303,7 +1303,9 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
         has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
-    if (!has_gpu || common_get_gguf_info(params.model.path).n_expert == 0) {
+    // without a host memory reading (e.g. macOS) the host buffers it adds cannot be budgeted
+    const int64_t host_free = has_gpu ? common_host_memory_available() : -1;
+    if (host_free < 0 || common_get_gguf_info(params.model.path).n_expert == 0) {
         return;
     }
 
@@ -1312,7 +1314,7 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         std::min(params.n_batch, 4096),
         extra,
         params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
-        common_host_memory_available(),
+        host_free,
         log_level);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
