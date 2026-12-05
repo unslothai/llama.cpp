@@ -382,8 +382,9 @@ static void common_params_fit_impl(
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
         int64_t cache_tested = cache;
-        // on an integrated GPU the host experts and the cache share the same RAM
-        const bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        // on an integrated GPU or Metal (reports GPU, its free memory ignores host buffers) the host experts and the cache share the same RAM
+        const bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "MTL") == 0;
         for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
             cparams->moe_cache_size = cache;
             cache_tested = cache;
@@ -406,6 +407,11 @@ static void common_params_fit_impl(
                 return true;
             }
             cache -= GGML_PAD(overshoot, MiB);
+            if (unified) {
+                // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
+                cache = std::min(cache, target - mem_base - int64_t(dmds.back().mb.total()));
+                cache -= cache % MiB;
+            }
         }
         cparams->moe_cache_size = 0;
         LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
