@@ -1205,6 +1205,9 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            moe_carry.n_moe_cache_hits   = metrics.n_moe_cache_hits;
+            moe_carry.n_moe_cache_misses = metrics.n_moe_cache_misses;
+            moe_carry.moe_cache_bytes    = metrics.moe_cache_bytes;
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -3190,7 +3193,6 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
-                    res->perf                = perf_last;
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3459,8 +3461,8 @@ private:
         }
     }
 
-    // perf counters as of the last decode, /metrics can run on the queue worker while a decode updates the live ones
-    llama_perf_context_data perf_last = {};
+    // MoE cache totals of the contexts destroyed by sleep
+    server_metrics moe_carry;
 
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
@@ -4706,8 +4708,12 @@ private:
             }
         });
 
+        // /metrics can run on the queue worker during the decode, so it reads this copy, not the live counters
         if (params_base.endpoint_metrics) {
-            perf_last = llama_perf_context(ctx_tgt);
+            const auto perf = llama_perf_context(ctx_tgt);
+            metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
+            metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
+            metrics.moe_cache_bytes    = moe_carry.moe_cache_bytes    + perf.moe_cache_bytes;
         }
 
         if (ret != 0) {
