@@ -615,6 +615,32 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+// One-row decode with a sparse index list (n_kv_max) over a q8_0 / q4_0 K/V cache: the sparse MMA kernel reads only the selected
+// rows and launch_fattn converts only those to f16, while the vec kernel would read every cell. Same shapes as the f16 sparse decode.
+static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);
+    return false;
+#else
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    auto type_ok = [](const ggml_type type) {
+        return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
+    };
+
+    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] != 1 ||
+            !type_ok(K->type) || !type_ok(V->type) || !ggml_cuda_fattn_kv_is_cell_rows(K) || !ggml_cuda_fattn_kv_is_cell_rows(V)) {
+        return false;
+    }
+
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    return gqa_ratio > 4 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
@@ -801,6 +827,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
+                if (ggml_cuda_fattn_sparse_qkv_decode(cc, dst, gqa_opt_applies)) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
