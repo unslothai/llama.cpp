@@ -1011,10 +1011,11 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
-// device buffers that come from host RAM; OpenCL (Adreno, Intel) and Hexagon (HTP) report such devices as discrete GPUs
+// device buffers that come from host RAM; OpenCL (Adreno, Intel), Hexagon (HTP) and OpenVINO (NPU, iGPU) report such
+// devices as discrete GPUs (an OpenVINO dGPU is counted too, which only makes its check stricter)
 static bool common_fit_dev_shares_host_memory(ggml_backend_dev_t dev) {
     const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU || reg == "OpenCL" || reg == "HTP";
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU || reg == "OpenCL" || reg == "HTP" || reg == "OPENVINO";
 }
 
 // whether the loader will mmap the weights instead of copying them into host RAM
