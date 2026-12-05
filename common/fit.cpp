@@ -55,6 +55,28 @@ private:
     ggml_log_level min_level;
 };
 
+// CPU extra buffers (e.g. repacked weights): host RAM that is neither a host buffer nor a model device
+struct common_fit_cpu_extra {
+    size_t total = 0;
+    size_t model = 0;
+};
+
+// RAII: common_get_device_memory_data_impl adds the CPU extra buffers it measures in this scope to out
+static thread_local common_fit_cpu_extra * common_fit_cpu_extra_out = nullptr;
+struct common_fit_cpu_extra_scope {
+    common_fit_cpu_extra_scope(common_fit_cpu_extra & out) : prev(common_fit_cpu_extra_out) {
+        common_fit_cpu_extra_out = &out;
+    }
+    ~common_fit_cpu_extra_scope() {
+        common_fit_cpu_extra_out = prev;
+    }
+    common_fit_cpu_extra_scope(const common_fit_cpu_extra_scope &) = delete;
+    common_fit_cpu_extra_scope & operator=(const common_fit_cpu_extra_scope &) = delete;
+
+private:
+    common_fit_cpu_extra * prev;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -64,9 +86,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level,
-        size_t * cpu_extra = nullptr,
-        size_t * cpu_extra_model = nullptr) {
+        ggml_log_level log_level) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -101,12 +121,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         if (!dev) {
             continue;
         }
-        // CPU extra buffers (e.g. repacked weights) are host RAM that is neither a host buffer nor a model device
-        if (cpu_extra && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            *cpu_extra += mb.model + mb.context + mb.compute;
-            if (cpu_extra_model) {
-                *cpu_extra_model += mb.model;
-            }
+        if (common_fit_cpu_extra_out && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            common_fit_cpu_extra_out->total += mb.model + mb.context + mb.compute;
+            common_fit_cpu_extra_out->model += mb.model;
         }
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model, i)) {
@@ -1043,18 +1060,20 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     uint32_t nsk_extra = 0;
     uint32_t nct_extra = 0;
     uint32_t nex_extra = 0;
-    size_t cpu_extra = 0;
-    size_t cpu_extra_model = 0;
-    const std::vector<llama_device_memory_data> measured = common_get_device_memory_data_impl(
-        extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
-        &cpu_extra, &cpu_extra_model);
+    common_fit_cpu_extra cpu_extra;
+    std::vector<llama_device_memory_data> measured;
+    {
+        common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+        measured = common_get_device_memory_data_impl(
+            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+    }
 
     outside = false;
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
     ret.back().mb = measured.back().mb;
     // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
     // An MTP head shares the target's repacked weights, which the main measurement already charges.
-    ret.back().mb.context += extra->shares_model ? cpu_extra - cpu_extra_model : cpu_extra;
+    ret.back().mb.context += extra->shares_model ? cpu_extra.total - cpu_extra.model : cpu_extra.total;
     if (!extra->shares_model && !common_fit_loads_mapped(extra->mparams, devs_extra)) {
         ret.back().mb.context += ret.back().mb.model;
         ret.back().mb.model    = 0;
@@ -1139,9 +1158,12 @@ uint32_t common_fit_n_ubatch(
             uint32_t hp_nsk = 0;
             uint32_t hp_nct = 0;
             uint32_t hp_nex = 0;
-            size_t cpu_extra = 0;
-            std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
-                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &cpu_extra);
+            common_fit_cpu_extra cpu_extra;
+            std::vector<llama_device_memory_data> dmds;
+            {
+                common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+                dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            }
 
             // a cache that grows with the ubatch is a sliding-window cache (n_swa + n_ubatch cells), which every decode step reads
             if (context_bytes(dmds) > context_ref) {
@@ -1168,7 +1190,7 @@ uint32_t common_fit_n_ubatch(
             // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
             const bool mapped = common_fit_loads_mapped(mparams, devs);
             const llama_memory_breakdown_data & host = dmds.back().mb;
-            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra);
+            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
 
             // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
             int64_t uma_used = 0;
