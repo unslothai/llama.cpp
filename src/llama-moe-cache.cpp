@@ -1996,7 +1996,8 @@ struct llama_moe_cache::impl {
     }
 
     // the lookups done on the device count in each group's state tensor
-    stats device_stats() const {
+    // sync: wait for the device first; not from the destructor, where the backends are already freed
+    stats device_stats(bool sync) const {
         stats st;
         if (!device_lookup || no_alloc) {
             return st;
@@ -2006,7 +2007,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             // the getter of some backends (CUDA) does not wait for the compute stream
-            ggml_backend_synchronize(devices[g.id].backend);
+            if (sync) {
+                ggml_backend_synchronize(devices[g.id].backend);
+            }
             uint64_t cnt[2] = { 0, 0 };
             ggml_backend_tensor_get(g.state, cnt, 2*sizeof(int32_t), sizeof(cnt));
             st.hits   += cnt[0];
@@ -2028,7 +2031,7 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (device_lookup && !no_alloc) {
-            const stats st = device_stats();
+            const stats st = device_stats(false);
             log("device lookups (ubatch <= 32)", st);
         }
         if (stats_copy.hits > 0) {
@@ -2245,7 +2248,7 @@ bool llama_moe_cache::has_seed_counts() const {
 llama_moe_cache_stats llama_moe_cache::get_stats() const {
     const auto & s = pimpl->stats_small;
     const auto & l = pimpl->stats_large;
-    const auto   d = pimpl->device_stats();
+    const auto   d = pimpl->device_stats(true);
     return { s.hits + l.hits + d.hits, s.misses + l.misses + d.misses, s.bytes + l.bytes + d.bytes };
 }
 
