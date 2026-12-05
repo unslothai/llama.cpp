@@ -1031,6 +1031,9 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
             }
         }
         outside = outside || (!found && measured[je].mb.total() > 0);
+        if (!found && ggml_backend_dev_type(devs_extra[je]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            ret.back().mb.context += measured[je].mb.total(); // integrated GPU buffers come from host RAM
+        }
     }
     if (extra->shares_model) {
         for (llama_device_memory_data & dmd : ret) {
