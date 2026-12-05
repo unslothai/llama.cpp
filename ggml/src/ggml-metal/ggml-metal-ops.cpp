@@ -3178,8 +3178,87 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// Q8_0 mat-vec of one row + SCALE + silu of a leading view of the scaled rows, see GGML_METAL_FUSION_MUL_MV_SCALE_SILU
+static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_tensor * mm = ctx->node(idx);
+    ggml_tensor * sc = ctx->node(idx + 1);
+    ggml_tensor * un = ctx->node(idx + n_fuse - 1);
+
+    GGML_ASSERT(n_fuse == 3 && sc->op == GGML_OP_SCALE && un->op == GGML_OP_UNARY);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    // the encoder checked the first and the last node of the group for concurrency; the scale node is a second output
+    if (!ggml_metal_op_concurrency_check(ctx, sc)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, mm->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, mm->src[0], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne1, mm->src[1], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb1, mm->src[1], nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  mm,         ne);
+
+    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(lib, mm);
+
+    const int nr0 = pipeline.nr0;
+    const int nsg = pipeline.nsg;
+
+    ggml_metal_kargs_mul_mv args = {
+        /*.ne00 =*/ ne00,
+        /*.ne01 =*/ ne01,
+        /*.ne02 =*/ ne02,
+        /*.nb00 =*/ nb00,
+        /*.nb01 =*/ nb01,
+        /*.nb02 =*/ nb02,
+        /*.nb03 =*/ nb03,
+        /*.ne10 =*/ ne10,
+        /*.ne11 =*/ ne11,
+        /*.ne12 =*/ ne12,
+        /*.nb10 =*/ nb10,
+        /*.nb11 =*/ nb11,
+        /*.nb12 =*/ nb12,
+        /*.nb13 =*/ nb13,
+        /*.ne0  =*/ ne0,
+        /*.ne1  =*/ ne1,
+        /*.nr0  =*/ nr0,
+        /*.r2   =*/ 1,
+        /*.r3   =*/ 1,
+    };
+
+    ggml_metal_kargs_mul_mv_scale_silu epi = {
+        /*.scale  =*/ ggml_get_op_params_f32(sc, 0),
+        /*.bias   =*/ ggml_get_op_params_f32(sc, 1),
+        /*.n_silu =*/ (int32_t) un->ne[0],
+    };
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sc),         3);
+    ggml_metal_encoder_set_bytes   (enc, &epi, sizeof(epi), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(un),         5);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/nr0, 1, 1, 32, nsg, 1);
+
+    return n_fuse;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
+
+    // GGML_METAL_FUSE_MV_SCALE_SILU=0 turns the fusion off (A/B only, to be removed)
+    static const bool fuse_mv_scale_silu = getenv("GGML_METAL_FUSE_MV_SCALE_SILU") == nullptr || atoi(getenv("GGML_METAL_FUSE_MV_SCALE_SILU")) != 0;
+    if (fuse_mv_scale_silu && op->src[0]->type == GGML_TYPE_Q8_0) {
+        const int n = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MV_SCALE_SILU);
+        if (n > 1) {
+            return ggml_metal_op_mul_mv_scale_silu(ctx, idx, n);
+        }
+    }
 
     const int n_fuse = ggml_metal_op_mul_mat_impl(ctx, idx);
 

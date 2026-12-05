@@ -574,6 +574,13 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv;
 
+// epilogue of the fused Q8_0 mat-vec + SCALE + SILU (see GGML_METAL_FUSION_MUL_MV_SCALE_SILU)
+typedef struct {
+    float    scale;
+    float    bias;
+    int32_t  n_silu; // rows [0, n_silu) also get silu(scaled) in the second output
+} ggml_metal_kargs_mul_mv_scale_silu;
+
 typedef struct {
     int32_t  ne00;
     int32_t  ne01;

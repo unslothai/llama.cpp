@@ -9566,6 +9566,49 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
+// the qwen4exp hyper-connection down projection: silu of the leading rows of a scaled one-row mat-vec, with the scaled
+// tail read by another op (Metal fuses MUL_MAT + SCALE + VIEW + SILU for Q8_0)
+struct test_mul_mv_scale_silu : public test_case {
+    const ggml_type type_a;
+    const int64_t m;
+    const int64_t k;
+    const int64_t n_lo;
+    const float   s;
+
+    test_mul_mv_scale_silu(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 260, int64_t k = 8192, int64_t n_lo = 256, float s = 0.25f)
+        : type_a(type_a), m(m), k(k), n_lo(n_lo), s(s) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_a, m, k, n_lo, s);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MV_SCALE_SILU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), s);
+        ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, 1, lo_inject->nb[1], 0);
+        ggml_tensor * y         = ggml_silu(ctx, lo);
+        ggml_tensor * inject    = ggml_view_2d(ctx, lo_inject, m - n_lo, 1, lo_inject->nb[1], ggml_row_size(GGML_TYPE_F32, n_lo));
+
+        ggml_tensor * out = ggml_concat(ctx, y, ggml_sigmoid(ctx, inject), 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -14021,6 +14064,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
+
+    // qwen4exp hyper-connection down projection (fused on Metal for Q8_0), plus short and odd shapes and a non-Q8_0 fallback
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 260, 8192, 256, 0.25f));
+        test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 260, 256,  256, 0.25f));
+        test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 67,  2048, 60,  0.5f));
+        test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 64,  512,  64,  1.0f));
+    }
 
 #if 0
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 16, 8400000, 32, {1, 1}, {1, 1}));
