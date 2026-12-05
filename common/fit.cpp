@@ -1009,10 +1009,10 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
-// device buffers that come from host RAM; OpenCL only supports Adreno and Intel GPUs, which it reports as discrete
+// device buffers that come from host RAM; OpenCL (Adreno, Intel) and Hexagon (HTP) report such devices as discrete GPUs
 static bool common_fit_dev_shares_host_memory(ggml_backend_dev_t dev) {
-    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
-        std::string(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev))) == "OpenCL";
+    const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU || reg == "OpenCL" || reg == "HTP";
 }
 
 // whether the loader will mmap the weights instead of copying them into host RAM
