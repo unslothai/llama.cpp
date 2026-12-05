@@ -82,7 +82,6 @@ public:
 
     void set_seed_counts(const ggml_tensor * w, const std::vector<int32_t> & counts);
     const std::vector<int32_t> * get_seed_counts(const ggml_tensor * w) const;
-    void clear_seed_counts();
     bool has_seed_counts() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;

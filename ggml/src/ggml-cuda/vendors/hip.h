@@ -78,6 +78,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define cudaGetLastError hipGetLastError
 #define cudaHostAlloc hipHostMalloc
 #define cudaHostAllocPortable hipHostMallocPortable
+#define cudaHostGetFlags hipHostGetFlags
 #define cudaHostAllocMapped hipHostMallocMapped
 #define cudaHostGetDevicePointer hipHostGetDevicePointer
 #define cudaHostRegister hipHostRegister
