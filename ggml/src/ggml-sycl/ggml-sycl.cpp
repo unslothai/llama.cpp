@@ -7310,6 +7310,16 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
     ggml_backend_sycl_device_context *sycl_ctx =
         (ggml_backend_sycl_device_context *)dev->context;
     int device = sycl_ctx->device;
+
+    // IQ1_XS/IQ1_XXS/IQ1_XXXS have no SYCL dequantize, MMVQ or row rounding paths.
+    // Report them unsupported so the scheduler keeps these ops on the CPU instead of aborting.
+    for (int i = -1; i < GGML_MAX_SRC; ++i) {
+        const ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (t != nullptr && (t->type == GGML_TYPE_IQ1_XS || t->type == GGML_TYPE_IQ1_XXS || t->type == GGML_TYPE_IQ1_XXXS)) {
+            return false;
+        }
+    }
+
     switch (op->op) {
         case GGML_OP_CONV_TRANSPOSE_1D:
             {
