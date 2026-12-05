@@ -665,8 +665,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
-// cuMemSetAccess on a range that was just mapped can fail with a transient CUDA_ERROR_NOT_READY when the device is close to
-// full (seen with Windows / WSL2 drivers): retry it a few times, with a short sleep, before returning the result
+// cuMemSetAccess on a just-mapped range can return a transient CUDA_ERROR_NOT_READY on a nearly full device (Windows / WSL2): retry with a short sleep
 static CUresult ggml_cuda_mem_set_access(CUdeviceptr ptr, size_t size, const CUmemAccessDesc * desc, size_t count) {
     CUresult r = cuMemSetAccess(ptr, size, desc, count);
 #if !defined(GGML_USE_MUSA)
