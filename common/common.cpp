@@ -203,7 +203,94 @@ static int cpu_count_math_cpus(int n_cpu) {
 /**
  * Returns number of CPUs on system that are useful for math.
  */
+static int32_t common_cpu_get_num_math_uncapped();
+
+#if defined(__linux__)
+#include <sched.h>
+#include <cstdlib>
+
+// CPUs a cgroup CPU quota allows: cpu.max ("quota period", v2) or cpu.cfs_quota_us / cpu.cfs_period_us (v1), the tightest of the
+// process's cgroup and its parents, rounded down (at least 1); 0 when there is no quota
+static int32_t common_cgroup_quota_cpus() {
+    int32_t res = 0;
+    std::ifstream f("/proc/self/cgroup");
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t a = line.find(':');
+        const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
+        if (b == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = line.substr(a + 1, b - a - 1);
+        std::string path = line.substr(b + 1);
+        const bool v2 = line.compare(0, a, "0") == 0 && ctrl.empty();
+        if (!v2 && ("," + ctrl + ",").find(",cpu,") == std::string::npos) {
+            continue;
+        }
+        const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/cpu";
+        while (true) {
+            const std::string dir = root + (path == "/" ? "" : path);
+            long long quota  = -1;
+            long long period = 0;
+            if (v2) {
+                std::ifstream fm(dir + "/cpu.max");
+                std::string q;
+                if (fm >> q >> period && q != "max") {
+                    quota = std::atoll(q.c_str());
+                }
+            } else {
+                std::ifstream fq(dir + "/cpu.cfs_quota_us");
+                std::ifstream fp(dir + "/cpu.cfs_period_us");
+                if (!(fq >> quota) || !(fp >> period)) {
+                    quota = -1;
+                }
+            }
+            if (quota > 0 && period > 0) {
+                const int32_t n = (int32_t) std::max<long long>(1, quota / period);
+                res = res == 0 ? n : std::min(res, n);
+            }
+            if (path.empty() || path == "/") {
+                break;
+            }
+            const size_t p = path.find_last_of('/');
+            path = p == 0 || p == std::string::npos ? "/" : path.substr(0, p);
+        }
+    }
+    return res;
+}
+#endif
+
+// The physical-core count reads sysfs / cpuinfo, which a container shares with the host, so a container limited by a cgroup CPU quota
+// (or a narrowed affinity mask) got one thread per host core, and the quota then throttled the whole process (every thread, also the
+// one that drives the GPU) for the rest of each 100 ms period. Vast RTX 5060 Ti, EPYC 7542 container with cpu.max 768000 / 100000
+// (7.68 CPUs of 64 visible): 32 default threads, Qwen4-35B-A3B Q4_K_XL, --load-mode none --moe-cache-mib auto, 4 slots, in-file MTP 1:
+// decode 44.9 tok/s (33% of the periods throttled) vs 77.2 with -t 8 (none). The default is now capped by the CPUs the process may use
+// (affinity mask, cgroup quota rounded down). An explicit -t is unchanged; LLAMA_CPU_QUOTA_CAP=0 restores the uncapped default
 int32_t common_cpu_get_num_math() {
+    const int32_t n = common_cpu_get_num_math_uncapped();
+#if defined(__linux__)
+    const char * e = getenv("LLAMA_CPU_QUOTA_CAP");
+    if (e != nullptr && atoi(e) == 0) {
+        return n;
+    }
+    int32_t usable = 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        usable = CPU_COUNT(&set);
+    }
+    const int32_t q = common_cgroup_quota_cpus();
+    if (q > 0) {
+        usable = usable > 0 ? std::min(usable, q) : q;
+    }
+    if (usable > 0 && usable < n) {
+        return usable;
+    }
+#endif
+    return n;
+}
+
+static int32_t common_cpu_get_num_math_uncapped() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpu < 1) {
