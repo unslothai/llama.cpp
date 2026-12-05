@@ -9,15 +9,18 @@
 
 namespace fs = std::filesystem;
 
+static int n_fail = 0;
+
+#ifdef __linux__
+// only the cgroup checks below use these, and they are Linux only
 static const size_t GiB  = 1024ull*1024*1024;
 static const size_t HOST = 64*GiB; // the budget from /proc/meminfo
-
-static int n_fail = 0;
 
 static void put(const fs::path & p, const std::string & s) {
     fs::create_directories(p.parent_path());
     std::ofstream(p) << s;
 }
+#endif
 
 static void check(const char * name, size_t got, size_t want) {
     const bool ok = got == want;
