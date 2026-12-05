@@ -34,8 +34,7 @@ static __global__ void moe_cache_assign(
     int32_t * miss_e = smem;         // [n_ids] missing experts, in the order of their first use
     int32_t * victim = smem + n_ids; // [n_ids] slots given to them
 
-    const int      lane = threadIdx.x;
-    const unsigned full = 0xffffffffu;
+    const int lane = threadIdx.x;
 
     int32_t * key_of = state + MOE_CACHE_HDR;
     int32_t * ref    = key_of + n_slots;
@@ -81,7 +80,7 @@ static __global__ void moe_cache_assign(
         const int32_t e = i < n_ids && slots[i] < 0 ? moe_cache_id(ids, i, n_expert) : -1;
         bool first = e >= 0;
         for (int k = 0; k < MOE_CACHE_LANES; ++k) {
-            const int32_t ek = __shfl_sync(full, e, k, MOE_CACHE_LANES);
+            const int32_t ek = ggml_cuda_shfl(e, k, MOE_CACHE_LANES);
             if (k < lane && ek == e) {
                 first = false;
             }
@@ -160,7 +159,7 @@ static __global__ void moe_cache_assign(
     }
 
     for (int off = MOE_CACHE_LANES/2; off > 0; off >>= 1) {
-        n_hit += __shfl_xor_sync(full, n_hit, off, MOE_CACHE_LANES);
+        n_hit += ggml_cuda_shfl_xor(n_hit, off, MOE_CACHE_LANES);
     }
     if (lane == 0) {
         state[0] = h;

@@ -95,6 +95,9 @@ int main() {
     // the copies do not overlap
     CHECK((const uint8_t *) a->data + ggml_nbytes(a) <= (const uint8_t *) b->data || (const uint8_t *) b->data + ggml_nbytes(b) <= (const uint8_t *) a->data);
 
+    // the resident pages of the source were released, a file mapping still reads the same bytes
+    CHECK(memcmp(region, content.data(), size) == 0);
+
     // the source can go away, the tensors keep their bytes
     mapped.reset();
 #ifdef TEST_HAVE_MMAP
