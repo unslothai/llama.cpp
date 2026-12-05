@@ -256,6 +256,48 @@ llama_context::llama_context(
         }
     }
 
+    // not via ctx_other: for draft-mtp that means the draft shares the target's memory
+    cparams.model_tgt    = nullptr;
+    cparams.tok_embd_tgt = nullptr;
+    cparams.output_tgt   = nullptr;
+    // a vocab-only model has no tensors at all
+    if (!hparams.vocab_only && model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
+        const llama_model * tgt = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && tgt == nullptr && model.no_alloc()) {
+            // memory fitting measures the head without a live target
+            // the borrowed tensors get placeholders in an empty buffer on the output device, so they count as zero here
+            // the target already counts their memory, while the KV cache and compute buffers of the head are measured as usual
+            const int64_t n_embd  = model.hparams.n_embd;
+            const int64_t n_vocab = model.vocab.n_tokens();
+            ggml_init_params ip = {
+                /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_tgt_placeholder.reset(ggml_init(ip));
+            ggml_tensor * tok_embd = ggml_new_tensor_2d(ctx_tgt_placeholder.get(), GGML_TYPE_F16, n_embd, n_vocab);
+            ggml_tensor * output   = ggml_new_tensor_2d(ctx_tgt_placeholder.get(), GGML_TYPE_F16, n_embd, n_vocab);
+            ggml_set_name(tok_embd, "token_embd_tgt");
+            ggml_set_name(output,   "output_tgt");
+            buf_tgt_placeholder.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(model.dev_output()), 0));
+            if (!buf_tgt_placeholder) {
+                throw std::runtime_error("failed to allocate the placeholder buffer for the target tensors");
+            }
+            tok_embd->buffer = buf_tgt_placeholder.get();
+            output->buffer   = buf_tgt_placeholder.get();
+            cparams.tok_embd_tgt = tok_embd;
+            cparams.output_tgt   = output;
+        } else {
+            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !tgt || !tgt->tok_embd || !tgt->output ||
+                tgt->hparams.n_embd != model.hparams.n_embd || tgt->vocab.n_tokens() != model.vocab.n_tokens()) {
+                throw std::runtime_error(model.arch_name() + " head without token_embd/output only works as an MTP draft (--spec-type draft-mtp) of a matching target");
+            }
+            cparams.model_tgt    = tgt;
+            cparams.tok_embd_tgt = tgt->tok_embd;
+            cparams.output_tgt   = tgt->output;
+        }
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -494,6 +536,23 @@ llama_context::llama_context(
                 ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                }
+                backends.emplace_back(backend);
+            }
+        }
+
+        // a draft head that borrows the target's token_embd/output reads them where the target placed them,
+        // so the target's devices need a backend here even when the draft runs on other devices
+        if (cparams.model_tgt) {
+            for (const auto & dev : cparams.model_tgt->devices) {
+                const bool have = std::any_of(backends.begin(), backends.end(),
+                        [&](const ggml_backend_ptr & b) { return ggml_backend_get_device(b.get()) == dev.dev; });
+                if (have) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
                 }
                 backends.emplace_back(backend);
             }
