@@ -2410,6 +2410,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // a timed span does not reach across decode calls, the time of the caller between them is not part of it
+    if (pf_span.open) {
+        prefetch_pick.abort(cparams.n_ubatch);
+        pf_span.open = false;
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 

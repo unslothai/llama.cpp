@@ -111,6 +111,19 @@ int main() {
         const auto m = run(p, 512, 5, 2.0, 1.0);
         CHECK((m == std::vector<int>{ 0, 1, 1, 0, 1 }));
     }
+    // one ubatch per decode call: the whole span is aborted at each call boundary, so nothing is decided and routed stays
+    {
+        llama_prefetch_pick p;
+        for (int i = 0; i < 20; ++i) {
+            const auto s = p.next(512);
+            if (s.start && s.end) {
+                p.report(512, s.mode, 2.0, 1);
+            }
+            p.abort(512); // decode boundary
+        }
+        CHECK(p.buckets[512].choice == -1);
+        CHECK(p.current(512) == 0);
+    }
     // a timed ubatch that is never reported: after the probe the measurement starts over
     {
         llama_prefetch_pick p;
