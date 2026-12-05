@@ -1787,6 +1787,7 @@ enum common_expert_tensor : uint8_t {
     COMMON_EXPERT_GATE_UP = 2, // fused ffn_gate_up_exps
     COMMON_EXPERT_GATE    = 4, // ffn_gate_exps
     COMMON_EXPERT_UP      = 8, // ffn_up_exps
+    COMMON_EXPERT_SCALED  = 16, // a weight or input scale of an expert tensor (<family>.scale or <family>.input_scale)
 };
 
 // number of repeating layers of the model (the <arch>.block_count key the loader reads into n_layer_all), -1 if unknown, and the expert tensors of each layer (common_expert_tensor bits)
@@ -1840,6 +1841,14 @@ static int64_t common_model_n_layer(const std::string & path, std::vector<uint8_
             char * end = nullptr;
             const long il = strtol(name + 4, &end, 10);
             if (end == name + 4 || *end != '.' || il < 0 || il >= n_layer) {
+                continue;
+            }
+            const size_t len = strlen(end);
+            const bool is_scale = (len > 6 && strcmp(end + len - 6, ".scale") == 0) || (len > 12 && strcmp(end + len - 12, ".input_scale") == 0);
+            if (is_scale && (strstr(end, ".ffn_down_exps.") != nullptr || strstr(end, ".ffn_gate_up_exps.") != nullptr ||
+                    strstr(end, ".ffn_gate_exps.") != nullptr || strstr(end, ".ffn_up_exps.") != nullptr)) {
+                // the MoE cache keeps the host lookup for a layer whose experts have scales, which mmap serves as well
+                found[il] |= COMMON_EXPERT_SCALED;
                 continue;
             }
             if (strstr(end, ".ffn_down_exps.") != nullptr) {
@@ -1910,7 +1919,8 @@ static bool common_overrides_put_experts_on_host(const llama_model_tensor_buft_o
     for (int64_t il = std::max<int64_t>(il_begin, 0); il < il_end; ++il) {
         const uint8_t has = experts.empty() ? (COMMON_EXPERT_DOWN | COMMON_EXPERT_GATE_UP | COMMON_EXPERT_GATE | COMMON_EXPERT_UP) :
                             il < (int64_t) experts.size() ? experts[il] : 0;
-        if (!(has & COMMON_EXPERT_DOWN) || !is_host((int) il, "ffn_down_exps")) {
+        // a layer whose experts have scales keeps the host lookup of the MoE cache, so it never needs the device lookup that loading without mmap is for
+        if ((has & COMMON_EXPERT_SCALED) || !(has & COMMON_EXPERT_DOWN) || !is_host((int) il, "ffn_down_exps")) {
             continue;
         }
         const bool fused    = (has & COMMON_EXPERT_GATE_UP) && is_host((int) il, "ffn_gate_up_exps");
