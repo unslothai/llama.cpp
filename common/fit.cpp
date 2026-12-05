@@ -934,7 +934,7 @@ static void common_params_fit_impl(
             if (keep) {
                 // every layer in device memory with all experts in system memory and the cache: the placement of --cpu-moe
                 LOG_TRC("%s: all layers in device memory, MoE tensors in system memory, MoE cache of %zu MiB\n",
-                    __func__, cparams->moe_cache_size/MiB);
+                    __func__, size_t(cparams->moe_cache_size/MiB));
                 for (size_t id = 0; id < nd; id++) {
                     LOG_TRC("%s:   - %s: %6" PRId64 " MiB used, %6" PRId64 " MiB free\n", __func__, dev_names[id].c_str(),
                         int64_t(dmds_cpu_moe[id].mb.total())/MiB, (int64_t(dmds_cpu_moe[id].free) - int64_t(dmds_cpu_moe[id].mb.total()))/MiB);
@@ -1055,7 +1055,7 @@ static void common_params_fit_impl(
         }
         LOG_TRC("%s: %" PRIu32 " of %" PRIu32 " layers in device memory with experts next to the MoE cache: "
             "all layers in device memory, MoE tensors in system memory, MoE cache of %zu MiB instead\n",
-            __func__, n_layer, hp_ngl + 1, cparams->moe_cache_size/MiB);
+            __func__, n_layer, hp_ngl + 1, size_t(cparams->moe_cache_size/MiB));
         std::copy(tbo_cpu_moe.begin(), tbo_cpu_moe.end(), tensor_buft_overrides);
         mparams->tensor_buft_overrides = tensor_buft_overrides;
         mparams->n_gpu_layers = ngl_cpu_moe;
