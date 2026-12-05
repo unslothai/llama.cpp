@@ -1914,8 +1914,12 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mapped_ranges.push_back({ weight->idx, weight->offs, n_size });
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                if (use_mmap && !lazy.has(cur) && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer)) {
+                    device_ranges.push_back({ weight->idx, weight->offs, n_size });
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2051,6 +2055,35 @@ bool llama_model_loader::load_all_data(
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
             }
+
+            // The trim above only drops the bytes before the first and after the last tensor that stays in the mapping.
+            // With experts kept on the CPU (--n-cpu-moe, -ot exps=CPU, a --fit spill) most of the file lies between those, so the tensors already copied to a device would stay mapped.
+            // Those pages count as mapped, recently used memory, and the kernel keeps them over the host experts the CPU reads at every token.
+            // Unmap the whole pages inside each such tensor so the page cache can reclaim them first; pages shared with a tensor that stays mapped are kept.
+            // LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped.
+            const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
+            if (unmap_env == nullptr || atoi(unmap_env) != 0) {
+                size_t n_bytes = 0;
+                for (const auto & r : device_ranges) {
+                    const auto & mmap_used = mmaps_used.at(r.idx);
+                    // ranges outside [first, second) were unmapped by the trim above
+                    const size_t first = std::max(r.offs, mmap_used.first);
+                    const size_t last  = std::min(r.offs + r.size, mmap_used.second);
+                    // a tensor that stays mapped can read the same bytes (tied token_embd / output weights): keep those
+                    const bool shared = std::any_of(mapped_ranges.begin(), mapped_ranges.end(), [&](const device_range & m) {
+                        return m.idx == r.idx && m.offs < last && first < m.offs + m.size;
+                    });
+                    if (first < last && !shared) {
+                        mappings.at(r.idx)->unmap_fragment(first, last);
+                        n_bytes += last - first;
+                    }
+                }
+                if (n_bytes > 0) {
+                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied to a device (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
+                }
+            }
+            device_ranges.clear();
+            mapped_ranges.clear();
         }
         if (progress_callback) {
             // Even though the model is done loading, we still honor
