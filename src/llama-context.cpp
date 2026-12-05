@@ -3484,7 +3484,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     moe_cache_seed      = false;
     moe_cache_seed_prev = false;
     // last prompt's counts only for long ubatches: a short one leaves many experts unrouted and has little compute to hide the copies
-    const bool counts_ok = moe_cache_seed_cur || ubatch.n_tokens >= 4*prefetch_min_batch;
+    const bool counts_ok = moe_cache_seed_cur || (int64_t) ubatch.n_tokens / 4 >= prefetch_min_batch; // no 4*m: m may be INT64_MAX
     if (last_large) {
         if (n_outputs_ub == 0 && prefetch && counts_ok && moe_cache->has_seed_counts()) {
             moe_cache_seed_prev = true;
