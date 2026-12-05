@@ -5011,21 +5011,33 @@ static bool ggml_cuda_copy_queue_kernel(int device) {
 }
 #endif
 
-// many small copies in two calls: uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8), device copies with one kernel
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#define GGML_CUDA_COPY_BATCH_API
+#endif
+
+// many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
+// Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
 // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
 static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const ggml_backend_copy_region * regions, size_t n_regions) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || !defined(CUDART_VERSION) || CUDART_VERSION < 12080
+#if defined(GGML_USE_MUSA)
     GGML_UNUSED(backend);
     GGML_UNUSED(regions);
     GGML_UNUSED(n_regions);
     return false;
 #else
-    // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_COPY_BATCH");
-        int driver = 0;
-        return (env == nullptr || atoi(env) != 0) && cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
+        return env == nullptr || atoi(env) != 0;
     }();
+#ifdef GGML_CUDA_COPY_BATCH_API
+    // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
+    static const bool batch_api = [] {
+        int driver = 0;
+        return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
+    }();
+#else
+    static const bool batch_api = false;
+#endif
     if (!enabled || !ggml_backend_is_cuda(backend)) {
         return false;
     }
@@ -5046,6 +5058,9 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     std::vector<void *>       d2d_dsts;
     std::vector<const void *> d2d_srcs;
     std::vector<size_t>       d2d_sizes;
+    std::vector<void *>       d2d_dsts_engine; // device copies without the kernel or the batch API
+    std::vector<const void *> d2d_srcs_engine;
+    std::vector<size_t>       d2d_sizes_engine;
     std::vector<void *>       h2d_dsts;
     std::vector<const void *> h2d_srcs;
     std::vector<size_t>       h2d_sizes;
@@ -5064,9 +5079,13 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         const bool src_dev  = buf_src != nullptr && ggml_backend_buffer_is_cuda(buf_src) &&
             ((ggml_backend_cuda_buffer_context *) buf_src->context)->device == cuda_ctx->device;
         bool src_same_addr = true;
+#ifdef GGML_CUDA_COPY_BATCH_API
         const bool src_host = buf_src != nullptr && !src_dev &&
             (ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src)) ||
              (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_mapped(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size, &src_same_addr)));
+#else
+        const bool src_host = buf_src != nullptr && !src_dev && ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src));
+#endif
         if (!src_dev && !src_host) {
             return false;
         }
@@ -5077,11 +5096,20 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         void       * d = (char *) r.dst->data + r.dst_offset;
         const void * s = (const char *) r.src->data + r.src_offset;
         // a copy-only instance uses the kernel only where the copy engines are slow for device copies (see above)
-        if (src_dev && d2d_kernel && (cuda_ctx->computes || ggml_cuda_copy_queue_kernel(cuda_ctx->device))) {
+#ifdef GGML_CUDA_COPY_BATCH_API
+        const bool queue_kernel = ggml_cuda_copy_queue_kernel(cuda_ctx->device);
+#else
+        const bool queue_kernel = true;
+#endif
+        if (src_dev && d2d_kernel && (cuda_ctx->computes || queue_kernel)) {
             d2d_dsts.push_back(d);
             d2d_srcs.push_back(s);
             d2d_sizes.push_back(r.size);
-        } else if (!src_same_addr) {
+        } else if (src_dev && !batch_api) {
+            d2d_dsts_engine.push_back(d);
+            d2d_srcs_engine.push_back(s);
+            d2d_sizes_engine.push_back(r.size);
+        } else if (!src_same_addr || !batch_api) {
             // registered host memory the device reads at another address: the batch would read the host address
             h2d_dsts.push_back(d);
             h2d_srcs.push_back(s);
@@ -5093,16 +5121,17 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         }
     }
 
-    cudaMemcpyAttributes attr = {};
-    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    attr.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
-    size_t attr_idx = 0;
-
     ggml_cuda_set_device(cuda_ctx->device);
     if (!d2d_dsts.empty()) {
         ggml_cuda_copy_regions_d2d(cuda_ctx->stream(), ggml_cuda_info().devices[cuda_ctx->device].nsm,
             d2d_dsts.data(), d2d_srcs.data(), d2d_sizes.data(), (int) d2d_dsts.size());
     }
+#ifdef GGML_CUDA_COPY_BATCH_API
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attr.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
+    size_t attr_idx = 0;
+
     if (!dsts.empty()) {
 #if CUDART_VERSION >= 13000
         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
@@ -5110,6 +5139,12 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         size_t fail_idx = 0;
         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
+    }
+#else
+    GGML_ASSERT(dsts.empty());
+#endif
+    for (size_t i = 0; i < d2d_dsts_engine.size(); i++) {
+        CUDA_CHECK(cudaMemcpyAsync(d2d_dsts_engine[i], d2d_srcs_engine[i], d2d_sizes_engine[i], cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
     }
     for (size_t i = 0; i < h2d_dsts.size(); i++) {
         CUDA_CHECK(cudaMemcpyAsync(h2d_dsts[i], h2d_srcs[i], h2d_sizes[i], cudaMemcpyHostToDevice, cuda_ctx->stream()));

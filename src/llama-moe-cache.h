@@ -56,13 +56,10 @@ public:
 
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
-    // true if t is a slot map (host memory that changes between graph computations)
     bool is_slot_map(const ggml_tensor * t) const;
 
-    // for large ubatches of a cached layer, the selected experts as a graph output, which seeds the cache at the end of the prompt (LLAMA_MOE_CACHE_SEED=0: never)
     ggml_tensor * build_seed_ids(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
-    // small ubatches of the layers whose device can map the host experts look up their slots on the device (LLAMA_MOE_CACHE_DEVICE=0: never)
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
     // calls build synchronously; does not retain user_data
