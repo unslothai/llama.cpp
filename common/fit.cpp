@@ -1132,10 +1132,12 @@ uint32_t common_fit_n_ubatch(
             const llama_memory_breakdown_data & host = dmds.back().mb;
             const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model));
 
+            // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
+            int64_t uma_used = 0;
             for (size_t id = 0; id < devs.size(); id++) {
                 const llama_device_memory_data & dmd = dmds[id];
-                // an integrated GPU reports free system memory, which the host buffers take from too
                 const bool uma = ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+                uma_used += uma ? int64_t(dmd.mb.total()) : 0;
                 const int64_t projected_free = dmd.free - int64_t(dmd.mb.total()) - (uma ? host_used : 0);
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
                     __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
@@ -1146,8 +1148,8 @@ uint32_t common_fit_n_ubatch(
 
             if (host_free >= 0) {
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", host: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
-                    __func__, cparams->n_ubatch, (host_free - host_used)/MiB, host_margin/MiB);
-                if (host_free - host_used < host_margin) {
+                    __func__, cparams->n_ubatch, (host_free - host_used - uma_used)/MiB, host_margin/MiB);
+                if (host_free - host_used - uma_used < host_margin) {
                     fits = false;
                 }
             }
