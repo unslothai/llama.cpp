@@ -206,7 +206,14 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
 
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
+
+        // 256-block types (K-quants, most IQ) store the table row-paired: stored row r = rows 2r, 2r+1
+        int64_t ple_dim = hparams.ple_head_dim;
         if (const auto * ple_w = ml.get_weight(ple_name.c_str())) {
+            if (ple_w->tensor->ne[0] == 2*ple_dim) {
+                ple_dim  *= 2;
+                ple_rows  = (ple_rows + 1) / 2;
+            }
             if (ple_w->tensor->ne[1] < ple_rows) {
                 throw std::runtime_error(format("%s has %" PRId64 " rows, too few for the PLE head ranges (%" PRId64 ")",
                                                 ple_name.c_str(), ple_w->tensor->ne[1], ple_rows));
@@ -215,7 +222,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"),
-                                           { hparams.ple_head_dim, ple_rows }, TENSOR_READ_LAZY);
+                                           { ple_dim, ple_rows }, TENSOR_READ_LAZY);
         // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
         per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
         if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
@@ -1301,6 +1308,7 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * sel  = nullptr;   // I32 [ple_n_heads * n_tokens], row-paired table only
 
     const llama_model & model;
 
@@ -1372,6 +1380,16 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    // row-paired table: gather stored row id/2, then keep half id%2 of each gathered pair
+    if (sel) {
+        std::vector<int32_t> half(idx.size());
+        for (size_t k = 0; k < idx.size(); ++k) {
+            half[k] = 2*(int32_t) k + (idx[k] & 1);
+            idx[k] >>= 1;
+        }
+        ggml_backend_tensor_set(sel, half.data(), 0, half.size()*ggml_element_size(sel));
+    }
+
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
@@ -1429,10 +1447,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+    ggml_tensor * sel  = nullptr;
+    if (model.per_layer_tok_embd->ne[0] == 2*hparams.ple_head_dim) {
+        ple_inp->sel = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->sel);
+        sel = ple_inp->sel;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
     ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    if (sel) {
+        emb = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim, 2*emb->ne[1]), sel);
+    }
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }
