@@ -1233,12 +1233,77 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
+    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
+        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
+    }
+
     return info;
+}
+
+// bytes of system memory available to new allocations, -1 if unknown
+static int64_t common_host_memory_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (int64_t) status.ullAvailPhys;
+    }
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    int64_t value = 0;
+    std::string unit;
+    while (meminfo >> key >> value >> unit) {
+        if (key == "MemAvailable:") {
+            return value * 1024;
+        }
+    }
+#endif
+    return -1;
+}
+
+// a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
+// grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
+static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch != common_params().n_ubatch || params.n_ubatch >= params.n_batch) {
+        return; // -ub, a preset or a tool chose the ubatch
+    }
+
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    if (!has_gpu || common_get_gguf_info(params.model.path).n_expert == 0) {
+        return;
+    }
+
+    common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
+        params.fit_params_target.data(),
+        std::min(params.n_batch, 4096),
+        extra,
+        params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+        common_host_memory_available(),
+        log_level);
+    if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
+        params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
+        params.n_ubatch_grown = true;
+        COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
+    }
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
+    }
+
+    if (params.n_ubatch_grown) {
+        // e.g. a server waking from sleep: fit at the default ubatch again, then grow into what is free now
+        params.n_ubatch        = common_params().n_ubatch;
+        params.n_ubatch_grown  = false;
+        cparams.n_ubatch       = params.n_ubatch;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1265,13 +1330,18 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+
+    if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr,
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
