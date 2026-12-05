@@ -257,6 +257,43 @@ static void test_penalties_duplicate_ids(
     GGML_ASSERT(cur_p.data[0].logit == cur_p.data[cur_p.size - 1].logit);
 }
 
+// history ids outside [0, n_vocab) must not be used as indices into cur_p on the by-index path
+// cur_p sits between two guard entries, so a write through data[-1] or data[n_vocab] shows up as a changed guard
+static void test_penalties_out_of_range_history(size_t n_vocab) {
+    auto run = [&](const std::vector<llama_token> & last_tokens) {
+        const llama_token_data guard = { 12345, 7.0f, 0.5f };
+
+        std::vector<llama_token_data> buf(n_vocab + 2, guard);
+        for (size_t i = 0; i < n_vocab; i++) {
+            buf[i + 1] = llama_token_data{ (llama_token) i, 0.5f, 0.0f };
+        }
+
+        llama_token_data_array cur_p = { buf.data() + 1, n_vocab, -1, false };
+
+        auto * sampler = llama_sampler_init_penalties((int32_t) n_vocab, (int32_t) last_tokens.size(), 2.0f, 0.5f, 0.5f);
+        for (llama_token token : last_tokens) {
+            llama_sampler_accept(sampler, token);
+        }
+
+        llama_sampler_apply(sampler, &cur_p);
+        llama_sampler_free(sampler);
+
+        GGML_ASSERT(buf.front().id == guard.id && buf.front().logit == guard.logit && buf.front().p == guard.p);
+        GGML_ASSERT(buf.back().id  == guard.id && buf.back().logit  == guard.logit && buf.back().p  == guard.p);
+
+        std::vector<float> logits(n_vocab);
+        for (size_t i = 0; i < n_vocab; i++) {
+            logits[i] = cur_p.data[i].logit;
+        }
+        return logits;
+    };
+
+    const std::vector<float> with_junk = run({ LLAMA_TOKEN_NULL, (llama_token) n_vocab, 0, LLAMA_TOKEN_NULL });
+    const std::vector<float> clean     = run({ 0 });
+
+    GGML_ASSERT(with_junk == clean);
+}
+
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
     const std::vector<float> & expected_probs, float dry_multiplier, float dry_base,
@@ -453,6 +490,8 @@ int main(void) {
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0},             {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2},       {0.000023f, 0.000023f, 0.000023f, 0.499966f, 0.499966f}, 1.0f, 5.0f, 5.0f);
     test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, {0.000000f, 0.000023f, 0.000023f, 0.499977f, 0.499977f}, 1.0f, 5.0f, 5.0f);
+    // LLAMA_TOKEN_NULL and an id past the vocab in the history must be ignored, giving the same result as {0}
+    test_penalties({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {LLAMA_TOKEN_NULL, 5, 0}, {0.000011f, 0.249997f, 0.249997f, 0.249997f, 0.249997f}, 1.0f, 5.0f, 5.0f);
 
     test_penalties_reordered({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, 50.0f, 0.0f, 0.0f);
     test_penalties_reordered({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, 1.0f, 0.0f, 1.5f);
@@ -462,6 +501,8 @@ int main(void) {
 
     test_penalties_duplicate_ids({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, 50.0f, 0.0f, 0.0f);
     test_penalties_duplicate_ids({0.2f, 0.2f, 0.2f, 0.2f, 0.2f}, {0, 1, 2, 0, 0}, 1.0f, 0.0f, 1.5f);
+
+    test_penalties_out_of_range_history(5);
 
 
     test_dry({0.25f, 0.25f, 0.25f, 0.25f}, {0, 1}, {0.25f, 0.25f, 0.25f, 0.25f}, 1.0f, 1.1f, 2, 4, {});
