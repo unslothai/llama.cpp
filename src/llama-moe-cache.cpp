@@ -54,8 +54,6 @@ static bool llama_moe_cache_is_mapped_file(ggml_backend_buffer_t buf) {
     return buf != nullptr && strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(buf)), "CPU_Mapped") == 0;
 }
 
-// drop the whole pages of [data, data + size) of a read-only file mapping from the resident memory of the process, the bytes stay in the file:
-// once the experts are copied, their mapped pages would otherwise stay resident next to the copy and double the memory they take
 static void llama_moe_cache_release_mapped(const void * data, size_t size) {
 #if defined(_WIN32)
     SYSTEM_INFO si;
@@ -158,7 +156,6 @@ uint64_t llama_moe_cache_available_memory_linux(const char * root_c) {
     std::ifstream fc(root + "/proc/self/cgroup");
     std::string line;
     while (std::getline(fc, line)) {
-        // "0::<path>" (v2) or "<id>:<controllers>:<path>" (v1)
         const size_t a = line.find(':');
         const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
         if (b == std::string::npos) {
@@ -181,7 +178,6 @@ uint64_t llama_moe_cache_available_memory_linux(const char * root_c) {
         } else {
             continue;
         }
-        // the limit of every ancestor applies too
         while (true) {
             const std::string dir = dir_root + (path == "/" ? "" : path);
             uint64_t lim = 0;
@@ -203,7 +199,7 @@ uint64_t llama_moe_cache_available_memory_linux(const char * root_c) {
             path = p == 0 || p == std::string::npos ? "/" : path.substr(0, p);
         }
     }
-    return known ? std::max<uint64_t>(1, res) : 0; // 0 means unknown, 1 exhausted
+    return known ? std::max<uint64_t>(1, res) : 0;
 }
 
 uint64_t llama_moe_cache_available_memory(void) {
@@ -496,9 +492,7 @@ struct moe_cache_lru {
         return true;
     }
 
-    // dev_key_of: key of each slot, -1 if empty; dev_ref: CLOCK reference bits, set for the slots used since the hand last passed
     // the device admits experts without use(): each cached key gets a CRF of at least 1, so class_of() and victim() see a valid key
-    // empty slots go to list 0; the other slots go to their class lists by last use, referenced ones at the most recently used end
     void load(const std::vector<int32_t> & layers, const int32_t * dev_key_of, const int32_t * dev_ref, int64_t n_tokens) {
         for (int32_t il : layers) {
             clock[il] += n_tokens;
@@ -586,7 +580,6 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
-// per-expert biases of the experts kept in host memory, a tiny fraction of the experts, so a copy is kept on the device
 static std::vector<ggml_tensor *> llama_moe_cache_layer_biases(const llama_layer & layer) {
     std::vector<ggml_tensor *> res;
     for (ggml_tensor * t : { layer.ffn_gate_exps_b, layer.ffn_up_exps_b, layer.ffn_down_exps_b, layer.ffn_gate_up_exps_b }) {
@@ -623,7 +616,7 @@ struct llama_moe_cache::impl {
     // the layer being seeded from a large batch, per group: with several devices the copies of their splits can interleave
     struct seed_state {
         int32_t il = -1;
-        std::vector<int32_t> old_slots; // slot map before the seed, the copies of the other expert tensors of the layer read it
+        std::vector<int32_t> old_slots;
         std::vector<moe_cache_lru::fill> fills;
         uint32_t done = 0;
         std::vector<seed_rec> pending;
@@ -640,7 +633,7 @@ struct llama_moe_cache::impl {
             int64_t last_use;
         };
         std::vector<use_rec> old_use;
-        uint64_t gen = 0; // generation of the LRU after the plan, the snapshot is only valid while it is unchanged
+        uint64_t gen = 0;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -655,7 +648,7 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
-        uint64_t gen = 0; // incremented by each change of the slots by the host, so the device copy of the state can be refreshed
+        uint64_t gen = 0;
         seed_state sd;
 
         ggml_tensor * map   = nullptr;
@@ -749,7 +742,7 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    bool device_lookup = false; // requested, see LLAMA_MOE_CACHE_DEVICE; each group then checks its device
+    bool device_lookup = false;
     std::vector<std::pair<void (*)(void *), void *>> mapped;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -893,7 +886,6 @@ struct llama_moe_cache::impl {
             write_trace_header(split_sum);
         }
 
-        // the device lookup computes no misses on the CPU, fetches no scales and records no trace: such groups keep the host lookups
         if (device_lookup) {
             const char * reason = nullptr;
             if (n_zero > 0) {
@@ -1126,7 +1118,6 @@ struct llama_moe_cache::impl {
         if (device_lookup && !no_alloc) {
             init_device_lookup(model);
         } else if (device_lookup) {
-            // memory measurement: build the graphs of the device lookup for the groups whose device can run it (mapping is only known after loading)
             for (group & g : groups) {
                 g.dev_lookup = g.dev_ok && g.n_slots > 0 && lookup_capable(g);
             }
@@ -1290,7 +1281,6 @@ struct llama_moe_cache::impl {
             if (!lookup_capable(g)) {
                 continue;
             }
-            // the device lookup keeps one slot map row per layer: layers that read the same experts (looped layers) keep the host lookups
             {
                 std::vector<const void *> data;
                 for (int32_t il : g.layers) {
@@ -1307,7 +1297,6 @@ struct llama_moe_cache::impl {
             auto host_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_unmap");
 
             std::vector<std::vector<const void *>> host_dev;
-            // on failure the mappings added for this group are released, so host experts are not left page-locked
             auto map_group = [&]() -> bool {
                 const size_t n_mapped = mapped.size();
                 std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>> added;
@@ -1510,7 +1499,6 @@ struct llama_moe_cache::impl {
         }
         const binding & b = it->second;
         const group & g = groups[layers[b.il].ig];
-        // the scheduler may copy on another backend of the device (its copy queue)
         if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend)) {
             return 0;
         }
@@ -1539,7 +1527,6 @@ struct llama_moe_cache::impl {
             return n;
         }
 
-        // a short run is uploaded with its neighbors: many small uploads are slower than the bytes they save
         if (n*w->nb[2] < min_copy_bytes) {
             return -n;
         }
@@ -1569,7 +1556,6 @@ struct llama_moe_cache::impl {
         group & g = groups[l.ig];
 
         GGML_ASSERT(backend == devices[g.id].backend);
-        // a ubatch that looks up on the host gets the device state back first (see prepare)
         GGML_ASSERT(!g.dev_newer);
 
         // the get_rows that looks up the slots of the selected experts
@@ -1706,7 +1692,6 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    // like moe_cache_lru::plan() for 0 tokens with no CPU share: the clock of layer il does not advance
     static bool seed_plan(moe_cache_lru & lru, int32_t il, const std::vector<int32_t> & ids, std::vector<moe_cache_lru::fill> & fills, size_t & n_hit) {
         fills.clear();
         n_hit = 0;
@@ -1774,7 +1759,6 @@ struct llama_moe_cache::impl {
             const int32_t n_expert = lru.n_expert;
             size_t n_seed = g.n_slots / g.layers.size();
             if (n_seed == 0) {
-                // fewer slots than layers: one expert for each of the first layers of the group, instead of none
                 const size_t pos = std::find(g.layers.begin(), g.layers.end(), b.il) - g.layers.begin();
                 n_seed = pos < (size_t) g.n_slots ? 1 : 0;
             }
@@ -1947,7 +1931,6 @@ struct llama_moe_cache::impl {
         size_t n_bad     = 0;
         size_t n_checked = 0;
         for (const auto & r : seed_committed) {
-            // a later lookup may have evicted the seeded expert (or the device state replaced the host slots): nothing to compare
             const binding & b = bindings.at(r.w);
             const group   & g = groups[layers[b.il].ig];
             if (g.dev_newer || g.lru.key_of[r.slot] != g.lru.make_key(b.il, r.expert)) {
@@ -2078,7 +2061,6 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
 
-    // the state of the cache stays on the device for the whole ubatch (see prepare), so such a ubatch never reads the slot maps
     const bool dev = pimpl->use_device(il, g.n_tokens);
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts

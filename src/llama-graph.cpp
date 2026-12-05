@@ -2592,7 +2592,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    // large batches: the selected experts are a graph output, so the end of a prompt can seed the cache with the experts most used by the last large ubatch
     const llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn };
     if (moe_cache != nullptr) {
         selected_experts = moe_cache->build_seed_ids(*this, cache_layer, selected_experts);
@@ -2600,7 +2599,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, cache_layer, selected_experts);
     if (cache.slots != nullptr && cache.cpu_ids == nullptr) {
-        // the per-expert biases are read from their device copies, so the layer does not go back to the host
+        // biases are read from their device copies, so the layer does not go back to the host
         for (ggml_tensor ** t : { &up_exps_b, &gate_exps_b, &down_exps_b, &gate_up_exps_b }) {
             if (ggml_tensor * dev = moe_cache->get_resident(*t)) {
                 *t = dev;

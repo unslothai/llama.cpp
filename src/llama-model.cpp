@@ -1466,7 +1466,6 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
-    // buffers that model tensors were moved into after loading, see adopt_buffer
     std::vector<ggml_backend_buffer_ptr> adopted_bufs;
 
     buft_list_t cpu_buft_list;
@@ -2630,7 +2629,6 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             }
         }
     }
-    // copies the MoE cache made of memory-mapped experts are resident on top of the mapping
     for (const auto & buf : pimpl->adopted_bufs) {
         ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
     }
