@@ -207,8 +207,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         // the converter pads the table; a model synthesised from metadata has no tensor to ask
         const std::string ple_name = tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str();
 
-        // a table in a type with 256-wide blocks (K-quants, most IQ types) is stored row-paired:
-        // stored row r holds table rows 2r and 2r+1, so the tensor is [2*ple_head_dim, n_rows/2]
+        // 256-block types (K-quants, most IQ) store the table row-paired: stored row r = rows 2r, 2r+1
         int64_t ple_dim = hparams.ple_head_dim;
         if (const auto * ple_w = ml.get_weight(ple_name.c_str()); ple_w && ple_w->tensor->ne[0] == 2*ple_dim) {
             ple_dim  *= 2;
@@ -1459,7 +1458,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
     ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
     if (sel) {
-        // [2*ple_head_dim, n] pairs -> [ple_head_dim, 2*n] halves -> the selected half of each pair
         emb = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim, 2*emb->ne[1]), sel);
     }
     if (model.per_layer_tok_embd_s) {
