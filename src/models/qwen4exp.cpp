@@ -603,12 +603,14 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
 
-    const llama_model & emb  = model.tok_embd ? model : *cparams.model_tgt;
-    const llama_model & head = model.output   ? model : *cparams.model_tgt;
+    // a shared head borrows these from the target, see llama_context
+    ggml_tensor * tok_embd_w = model.tok_embd ? model.tok_embd : cparams.tok_embd_tgt;
+    ggml_tensor * output_w   = model.output   ? model.output   : cparams.output_tgt;
+    GGML_ASSERT(tok_embd_w && output_w);
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, emb.tok_embd, inp->tokens);
+        tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }
@@ -668,7 +670,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(head.output, cur);
+    cur = build_lora_mm(output_w, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
