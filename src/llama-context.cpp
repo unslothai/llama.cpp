@@ -410,6 +410,7 @@ llama_context::llama_context(
         if (GGML_SCHED_PREFETCH_EXPERTS != nullptr && *GGML_SCHED_PREFETCH_EXPERTS != '\0') {
             prefetch_pick.forced = atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0 ? 1 : 0;
         }
+        prefetch_experts = prefetch_pick.forced == 1;
         const char * GGML_SCHED_PREFETCH_RECHECK = getenv("GGML_SCHED_PREFETCH_RECHECK");
         if (GGML_SCHED_PREFETCH_RECHECK != nullptr) {
             prefetch_pick.recheck = std::max(0, atoi(GGML_SCHED_PREFETCH_RECHECK));
@@ -2013,6 +2014,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // TODO: this is a tmp solution until we have a proper way to support enc-dec models
     //       ref: https://github.com/ggml-org/llama.cpp/pull/12181#issuecomment-2730451223
     cparams.causal_attn = false;
+
+    // encoder ubatches are not measured: only GGML_SCHED_PREFETCH_EXPERTS=1 copies whole experts
+    prefetch_experts = prefetch_pick.forced == 1;
 
     ggml_status status;
     const auto * res = process_ubatch(ubatch, LLM_GRAPH_TYPE_ENCODER, nullptr, status);
