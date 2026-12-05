@@ -27,7 +27,6 @@ import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
 import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
@@ -55,6 +54,7 @@ import {
 	filterByLeafNodeId,
 	findMessageById,
 	formatCwdMessage,
+	generateConversationTitle,
 	getConversationModel,
 	isAbortError,
 	normalizeModelName,
@@ -782,6 +782,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const activeConv = conversationsStore.activeConversation;
 
+		// writing in a filed-away chat brings it back to the sidebar, with or without its tab
+		if (activeConv?.archived)
+			await conversationsStore.setConversationArchived(activeConv.id, false);
+
 		// If agentic loop is running, inject as a steering message instead of starting a new flow
 		if (activeConv && agenticStore.isRunning(activeConv.id)) {
 			agenticStore.injectSteeringMessage(activeConv.id, content, extras);
@@ -1292,8 +1296,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		};
 		const toolPolicy = this.toolPolicy();
 
-		// a plain chat sends the classic request below
-		if (agenticMode.enabled) {
+		// a chat without tools sends the classic request below
+		if (toolsStore.isAvailable) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1484,9 +1488,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			.trim();
 
 		if (!cleanTitle || cleanTitle.length < TITLE_GENERATION.MIN_LENGTH) {
-			const firstLine = userContent.split('\n').find((l) => l.trim().length > 0);
+			// the fallback title is the user's own text, so `@`-mentions collapse there too
+			const firstLine = generateConversationTitle(userContent, true);
 
-			cleanTitle = firstLine ? firstLine.trim() : TITLE_GENERATION.FALLBACK;
+			cleanTitle = firstLine || TITLE_GENERATION.FALLBACK;
 		}
 
 		if (cleanTitle && cleanTitle.length >= TITLE_GENERATION.MIN_LENGTH) {
