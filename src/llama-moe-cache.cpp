@@ -548,9 +548,8 @@ struct llama_moe_cache::impl {
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
-            // Each bank is one tensor and must fit in one allocation of the device (Vulkan limits single allocations to a few GiB).
-            // The buffer type's max size is only where its allocator starts a new buffer (Vulkan reports its suballocation block), so a larger bank is probed with a real allocation and its slots are cut until one fits.
-            // LLAMA_MOE_CACHE_BANK_MAX_MIB sets a lower limit, to test this.
+            // a bank is one tensor, so it must fit one device allocation; the buft max size is only the allocator's split point
+            // (Vulkan: its 1 GiB suballocation block), so larger banks are probed. LLAMA_MOE_CACHE_BANK_MAX_MIB forces a lower limit.
             {
                 size_t bank_bytes = 0;
                 for (const ggml_tensor * t : g.ref) {
