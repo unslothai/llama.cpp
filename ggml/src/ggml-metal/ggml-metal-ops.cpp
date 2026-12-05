@@ -12,8 +12,168 @@
 
 #include <cassert>
 #include <algorithm>
-#include <limits>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+// decode profiling helpers, all off unless their env var is set
+//   GGML_METAL_PROF_SKIP=op:NAME,name:SUBSTR,src0:SUBSTR,all  skip encoding the matching nodes (wrong results, timing ablation only)
+//   GGML_METAL_PROF=1 (see ggml-metal-context.m) times every fusable group on its own command buffer and
+//   accumulates the GPU time here, keyed by the encoded ops and the weight they read
+namespace {
+
+struct metal_prof_skip_rule {
+    int         kind; // 0 = op desc, 1 = node name substring, 2 = src0 name substring, 3 = every node ("all")
+    std::string val;
+};
+
+struct metal_prof_skip {
+    std::vector<metal_prof_skip_rule> rules;
+    std::atomic<int64_t> n_skipped{0};
+
+    metal_prof_skip() {
+        const char * env = getenv("GGML_METAL_PROF_SKIP");
+        if (env == nullptr) {
+            return;
+        }
+        const std::string s(env);
+        size_t p = 0;
+        while (p <= s.size()) {
+            size_t q = s.find(',', p);
+            if (q == std::string::npos) {
+                q = s.size();
+            }
+            const std::string tok = s.substr(p, q - p);
+            if (!tok.empty()) {
+                metal_prof_skip_rule r = { 1, tok };
+                if (tok == "all") {
+                    r = { 3, tok };
+                } else if (tok.rfind("op:", 0) == 0) {
+                    r = { 0, tok.substr(3) };
+                } else if (tok.rfind("name:", 0) == 0) {
+                    r = { 1, tok.substr(5) };
+                } else if (tok.rfind("src0:", 0) == 0) {
+                    r = { 2, tok.substr(5) };
+                }
+                GGML_LOG_WARN("ggml_metal_prof: GGML_METAL_PROF_SKIP rule kind=%d '%s' (outputs are wrong, timing ablation only)\n", r.kind, r.val.c_str());
+                rules.push_back(r);
+            }
+            p = q + 1;
+        }
+    }
+
+    bool match(const ggml_tensor * t) const {
+        for (const auto & r : rules) {
+            switch (r.kind) {
+                case 0: if (r.val == ggml_op_desc(t)) { return true; } break;
+                case 1: if (strstr(t->name, r.val.c_str()) != nullptr) { return true; } break;
+                case 2: if (t->src[0] && strstr(t->src[0]->name, r.val.c_str()) != nullptr) { return true; } break;
+                case 3: return true;
+                default: break;
+            }
+        }
+        return false;
+    }
+};
+
+metal_prof_skip & metal_prof_skip_get() {
+    static metal_prof_skip s;
+    return s;
+}
+
+struct metal_prof_entry {
+    double  t_s = 0.0;
+    int64_t n   = 0;
+};
+
+std::mutex                              g_metal_prof_mtx;
+std::map<std::string, metal_prof_entry> g_metal_prof;
+int64_t                                 g_metal_prof_graphs = 0;
+
+// "blk.12.ffn_up_exps.weight" -> "blk.*.ffn_up_exps.weight"
+std::string metal_prof_norm_name(const char * name) {
+    std::string s(name);
+    if (s.rfind("blk.", 0) == 0) {
+        size_t i = 4;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            ++i;
+        }
+        if (i > 4) {
+            s = "blk.*" + s.substr(i);
+        }
+    }
+    return s;
+}
+
+} // namespace
+
+extern "C" void ggml_metal_prof_key(const struct ggml_cgraph * gf, int i0, int i1, char * buf, size_t n_buf) {
+    std::string key;
+    std::string extra;
+    for (int i = i0; i < i1 && i < gf->n_nodes; ++i) {
+        const ggml_tensor * t = gf->nodes[i];
+        if (ggml_op_is_empty(t->op) || ggml_is_empty(t)) {
+            continue;
+        }
+        if (!key.empty()) {
+            key += "+";
+        }
+        key += ggml_op_desc(t);
+        if (extra.empty()) {
+            char tmp[256];
+            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_GET_ROWS) && t->src[0]) {
+                snprintf(tmp, sizeof(tmp), " [%s %s %lldx%lld n=%lld]", ggml_type_name(t->src[0]->type),
+                        metal_prof_norm_name(t->src[0]->name).c_str(),
+                        (long long) t->src[0]->ne[0], (long long) t->src[0]->ne[1], (long long) t->src[1]->ne[1]);
+            } else {
+                snprintf(tmp, sizeof(tmp), " [%lldx%lldx%lld]", (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2]);
+            }
+            extra = tmp;
+        }
+    }
+    if (key.empty()) {
+        key = "(empty)";
+    }
+    key += extra;
+    snprintf(buf, n_buf, "%s", key.c_str());
+}
+
+extern "C" void ggml_metal_prof_add(const char * key, double t_s) {
+    std::lock_guard<std::mutex> lock(g_metal_prof_mtx);
+    auto & e = g_metal_prof[key];
+    e.t_s += t_s;
+    e.n   += 1;
+}
+
+extern "C" void ggml_metal_prof_graph_done(int n_dump) {
+    std::lock_guard<std::mutex> lock(g_metal_prof_mtx);
+    g_metal_prof_graphs++;
+    if (n_dump <= 0 || g_metal_prof_graphs % n_dump != 0) {
+        return;
+    }
+    std::vector<std::pair<std::string, metal_prof_entry>> v(g_metal_prof.begin(), g_metal_prof.end());
+    std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.t_s > b.second.t_s; });
+    double tot = 0.0;
+    int64_t n_tot = 0;
+    for (const auto & e : v) {
+        tot   += e.second.t_s;
+        n_tot += e.second.n;
+    }
+    const double ng = (double) g_metal_prof_graphs;
+    GGML_LOG_INFO("ggml_metal_prof: === per-group GPU time, %lld graphs: %.3f ms/graph over %.1f command buffers/graph ===\n",
+            (long long) g_metal_prof_graphs, 1e3*tot/ng, n_tot/ng);
+    for (const auto & e : v) {
+        GGML_LOG_INFO("ggml_metal_prof: %9.1f us/graph %6.1f%% %7.2f calls/graph %8.2f us/call  %s\n",
+                1e6*e.second.t_s/ng, 100.0*e.second.t_s/std::max(tot, 1e-12), e.second.n/ng, 1e6*e.second.t_s/std::max<int64_t>(e.second.n, 1),
+                e.first.c_str());
+    }
+}
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -217,6 +377,17 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
 
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return 1;
+    }
+
+    {
+        auto & sk = metal_prof_skip_get();
+        if (!sk.rules.empty() && sk.match(node)) {
+            const int64_t n = sk.n_skipped.fetch_add(1) + 1;
+            if ((n & (n - 1)) == 0) {
+                GGML_LOG_WARN("ggml_metal_prof: skipped %lld nodes so far (this one: %s '%s')\n", (long long) n, ggml_op_desc(node), node->name);
+            }
+            return 1;
+        }
     }
 
     int n_fuse = 1;
