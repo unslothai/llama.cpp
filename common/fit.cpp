@@ -65,7 +65,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
         ggml_log_level log_level,
-        size_t * cpu_extra = nullptr) {
+        size_t * cpu_extra = nullptr,
+        size_t * cpu_extra_model = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -103,6 +104,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         // CPU extra buffers (e.g. repacked weights) are host RAM that is neither a host buffer nor a model device
         if (cpu_extra && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             *cpu_extra += mb.model + mb.context + mb.compute;
+            if (cpu_extra_model) {
+                *cpu_extra_model += mb.model;
+            }
         }
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model, i)) {
@@ -1040,15 +1044,17 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     uint32_t nct_extra = 0;
     uint32_t nex_extra = 0;
     size_t cpu_extra = 0;
+    size_t cpu_extra_model = 0;
     const std::vector<llama_device_memory_data> measured = common_get_device_memory_data_impl(
         extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level,
-        &cpu_extra);
+        &cpu_extra, &cpu_extra_model);
 
     outside = false;
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
     ret.back().mb = measured.back().mb;
-    // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies
-    ret.back().mb.context += cpu_extra;
+    // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
+    // An MTP head shares the target's repacked weights, which the main measurement already charges.
+    ret.back().mb.context += extra->shares_model ? cpu_extra - cpu_extra_model : cpu_extra;
     if (!extra->shares_model && !common_fit_loads_mapped(extra->mparams, devs_extra)) {
         ret.back().mb.context += ret.back().mb.model;
         ret.back().mb.model    = 0;
