@@ -1,6 +1,3 @@
-// llama_moe_cache_materialize_mapped: tensors in memory-mapped file buffers (CPU_Mapped) are copied into one anonymous host buffer
-// and repointed, the other tensors are left untouched (CPU only)
-
 #include "../src/llama-ext.h"
 
 #include "ggml.h"
@@ -26,13 +23,12 @@ int main() {
     ggml_init_params params = { 16*ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr ctx(ggml_init(params));
 
-    // two "expert" tensors of a quantized type and an f32 one, laid out like a model file region
     ggml_tensor * a = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q4_0, 64, 3, 4);
     ggml_tensor * b = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32,  7, 5, 4);
-    ggml_tensor * c = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 2); // in an anonymous buffer, must stay
+    ggml_tensor * c = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 2);
     const size_t align = 64;
     const size_t off_a = 0;
-    const size_t off_b = GGML_PAD(off_a + ggml_nbytes(a), align) + 4096; // a gap like the bytes of other tensors in the file
+    const size_t off_b = GGML_PAD(off_a + ggml_nbytes(a), align) + 4096;
     const size_t size  = GGML_PAD(off_b + ggml_nbytes(b), align);
 
     std::vector<uint8_t> content(size);
@@ -66,14 +62,13 @@ int main() {
     CHECK(ggml_backend_tensor_alloc(anon.get(), c, ggml_backend_buffer_get_base(anon.get())) == GGML_STATUS_SUCCESS);
     void * c_data = c->data;
 
-    // nothing to move
     {
         ggml_tensor * only_c[] = { c };
         CHECK(llama_moe_cache_materialize_mapped(only_c, 1) == nullptr);
         CHECK(c->data == c_data && c->buffer == anon.get());
     }
 
-    ggml_tensor * tensors[] = { a, b, c, a, nullptr }; // duplicates and nullptr are skipped
+    ggml_tensor * tensors[] = { a, b, c, a, nullptr };
     ggml_backend_buffer_ptr moved(llama_moe_cache_materialize_mapped(tensors, 5));
     CHECK(moved != nullptr);
     CHECK(ggml_backend_buffer_is_host(moved.get()));
@@ -92,13 +87,10 @@ int main() {
     }
     CHECK(memcmp(a->data, content.data() + off_a, ggml_nbytes(a)) == 0);
     CHECK(memcmp(b->data, content.data() + off_b, ggml_nbytes(b)) == 0);
-    // the copies do not overlap
     CHECK((const uint8_t *) a->data + ggml_nbytes(a) <= (const uint8_t *) b->data || (const uint8_t *) b->data + ggml_nbytes(b) <= (const uint8_t *) a->data);
 
-    // the resident pages of the source were released, a file mapping still reads the same bytes
     CHECK(memcmp(region, content.data(), size) == 0);
 
-    // the source can go away, the tensors keep their bytes
     mapped.reset();
 #ifdef TEST_HAVE_MMAP
     munmap(region, size);
@@ -108,7 +100,6 @@ int main() {
     CHECK(memcmp(a->data, content.data() + off_a, ggml_nbytes(a)) == 0);
     CHECK(memcmp(b->data, content.data() + off_b, ggml_nbytes(b)) == 0);
 
-    // already moved: nothing left to do
     CHECK(llama_moe_cache_materialize_mapped(tensors, 5) == nullptr);
 
     printf("OK\n");

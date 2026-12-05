@@ -19,7 +19,7 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
-    size_t alloc_limit     = SIZE_MAX; // larger buffers fail to allocate
+    size_t alloc_limit     = SIZE_MAX;
 
     ggml_backend_buffer_i              buffer_interface;
     ggml_backend_device                device;
@@ -677,14 +677,12 @@ static void test_failed_reserve() {
         check_all_allocated(graph);
     }
     {
-        // the same graph with larger tensors does not fit
         backend_a.context->alloc_limit = 64;
         auto [ctx, graph, ctx_ptr] = make_context();
         build(ctx, graph, 64);
         GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, ids, ids));
         GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
 
-        // with more memory the next reserve succeeds
         backend_a.context->alloc_limit = SIZE_MAX;
         GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids, ids));
         GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
@@ -693,16 +691,15 @@ static void test_failed_reserve() {
 }
 
 //
-// host weight prefetch with a device of limited memory: a mock GPU device whose buffers live in host memory (not marked host) and whose
-// graph_compute needs `workspace` free bytes, like the CUDA pool
+// host weight prefetch on a mock GPU: buffers in host memory (not marked host), graph_compute needs `workspace` free bytes, like the CUDA pool
 //
 
 struct mock_gpu {
     size_t total     = 0;
     size_t used      = 0;
     size_t workspace = 0;
-    int    n_pf_log  = 0; // staging arenas allocated
-    int    n_copy_wait = 0; // event waits of the copy queues (backends other than `compute`)
+    int    n_pf_log  = 0;
+    int    n_copy_wait = 0;
     int    n_realloc_unexpected = 0; // graph reallocations with unchanged backend ids and graph size (GGML_SCHED_DEBUG_REALLOC aborts on them)
     ggml_backend_t compute = nullptr;
     ggml_backend_buffer_type buft;
@@ -805,7 +802,6 @@ static void mock_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * 
     props->caps.events = true;
 }
 static ggml_backend_buffer_type_t mock_dev_get_buffer_type(ggml_backend_dev_t) { return &mock.buft; }
-// GGML_OP_SCALE runs on the CPU, so that the graph has several splits
 static bool mock_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op != GGML_OP_SCALE; }
 static bool mock_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) { return buft == &mock.buft; }
 static bool mock_dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op == GGML_OP_MUL_MAT; }
@@ -823,7 +819,6 @@ static void mock_log(enum ggml_log_level level, const char * text, void * user_d
     }
 }
 
-// like GGML_SCHED_DEBUG_REALLOC, which CI sets: a reallocation of a graph whose size did not change means that the reservation was not sufficient
 static void mock_realloc(ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void *) {
     if (!backend_ids_changed && !graph_size_changed) {
         mock.n_realloc_unexpected++;
@@ -835,20 +830,17 @@ static enum ggml_backend_sched_prefetch_mode mock_prefetch_none(const ggml_tenso
 }
 
 enum mock_alloc {
-    MOCK_ALLOC_DIRECT,               // alloc_graph without a reserve
-    MOCK_ALLOC_RESERVE,              // reserve the same graph first
-    MOCK_ALLOC_RESERVE_UNPREFETCHED, // reserve without the prefetch: the graph fits the buffers, the arena is allocated by alloc_graph
-    MOCK_ALLOC_RESERVE_SMALL,        // reserve a smaller batch of a smaller graph: alloc_graph reserves larger graph buffers next to the arena
+    MOCK_ALLOC_DIRECT,
+    MOCK_ALLOC_RESERVE,
+    MOCK_ALLOC_RESERVE_UNPREFETCHED,
+    MOCK_ALLOC_RESERVE_SMALL,
 };
 
-// two splits on the device with 1 MiB of host weights each: without prefetch the graph allocator reuses one 1 MiB copy,
-// the depth = 2 staging arena holds both copies. Returns the device memory used by the graph buffers and the staging arena.
 static enum ggml_backend_sched_prefetch_mode mock_prefetch_async(const ggml_tensor *, const ggml_tensor *, ggml_cgraph *, void *) {
     return GGML_BACKEND_SCHED_PREFETCH_ASYNC;
 }
 
-// invalidate: after the first computation, change the prefetch callback (the copies of the allocated graph then go through the
-// regular path) and compute the allocated graph again, which must not use the copy queue
+// returns the device bytes used after alloc_graph; invalidate: recompute with a changed prefetch callback, which must not use the copy queue
 static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headroom, bool prefetch, mock_alloc mode, int * n_pf_log, int batch = 4,
         bool invalidate = false) {
     mock.total     = total;
@@ -904,8 +896,7 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
         ggml_backend_tensor_set(t, ident.data(), 0, ggml_nbytes(t));
     }
 
-    // extra: one more device node, so that the graph size differs (a reserve of the same graph with a smaller batch is not sufficient for
-    // a larger one, which the scheduler counts as an unexpected reallocation: llama.cpp reserves the largest batch of each graph)
+    // extra: one more node, so the graph size differs (a reserve with a smaller batch is not sufficient for a larger one: llama.cpp reserves the largest batch)
     auto build = [&](ggml_context * ctx, int n_batch, bool extra) {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_batch);
         ggml_set_input(x);
@@ -925,7 +916,6 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
 
     if (mode != MOCK_ALLOC_DIRECT) {
         if (mode == MOCK_ALLOC_RESERVE_UNPREFETCHED) {
-            // reserve without the prefetch, so that the graph buffers already hold the copies when the staging arena is allocated
             ggml_backend_sched_set_prefetch_callback(sched, mock_prefetch_none, nullptr);
         }
         ggml_context * rctx = ggml_init(gparams);
@@ -962,7 +952,7 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
     }
 
     if (invalidate) {
-        GGML_ASSERT(mock.n_copy_wait > 0); // the copies were made on the copy queue
+        GGML_ASSERT(mock.n_copy_wait > 0);
         ggml_backend_sched_set_prefetch_callback(sched, mock_prefetch_async, nullptr);
         mock.n_copy_wait = 0;
         for (size_t i = 0; i < xv.size(); i++) {
@@ -980,7 +970,6 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
         GGML_ASSERT(mock.n_copy_wait == 0);
     }
 
-    // dropping the prefetch (headroom, failed allocation) and the invalidation never reallocate a graph whose size did not change
     if (mock.n_realloc_unexpected != 0) {
         fprintf(stderr, "\n%s: %d unexpected graph reallocations (mode %d, prefetch %d)\n", __func__, mock.n_realloc_unexpected, (int) mode, (int) prefetch);
     }
@@ -1018,7 +1007,6 @@ static void test_prefetch_headroom() {
     ggml_log_set(mock_log, prev_user_data);
     int n_pf_log = 0;
 
-    // enough memory: the prefetch is used and takes more memory than the graph allocator alone
     const size_t used_off = run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, false, MOCK_ALLOC_DIRECT, &n_pf_log);
     GGML_ASSERT(n_pf_log == 0);
     const mock_alloc modes[] = { MOCK_ALLOC_DIRECT, MOCK_ALLOC_RESERVE, MOCK_ALLOC_RESERVE_UNPREFETCHED };
@@ -1028,18 +1016,15 @@ static void test_prefetch_headroom() {
         GGML_ASSERT(used_on > used_off + MiB/2);
     }
 
-    // 4 MiB device: the 2.5 MiB workspace fits next to the graph buffers but not next to the staging arena
     for (mock_alloc mode : modes) {
         GGML_ASSERT(run_prefetch_headroom(4*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, false, mode, &n_pf_log) == used_off);
         GGML_ASSERT(run_prefetch_headroom(4*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true,  mode, &n_pf_log) == used_off);
     }
 
-    // 6 MiB device, 3.5 MiB workspace: the reserve of a small batch leaves it next to the arena, the graph buffers of a 256 batch do not
     const size_t used_big = run_prefetch_headroom(6*MiB, 3*MiB + MiB/2, 3*MiB + MiB/2, false, MOCK_ALLOC_RESERVE_SMALL, &n_pf_log, 256);
     GGML_ASSERT(run_prefetch_headroom(6*MiB, 3*MiB + MiB/2, 3*MiB + MiB/2, true, MOCK_ALLOC_RESERVE_SMALL, &n_pf_log, 256) == used_big);
     GGML_ASSERT(n_pf_log == 1);
 
-    // a new prefetch callback invalidates the copies of the allocated graph: computing it again uses no copy queue
     run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true, MOCK_ALLOC_DIRECT, &n_pf_log, 4, true);
     GGML_ASSERT(n_pf_log == 1);
 

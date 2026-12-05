@@ -177,19 +177,13 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
 
-// the backend of the device can map host memory for the device lookup of the MoE cache (moe_cache_size)
 LLAMA_API bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev);
 
-// copies the tensors that live in memory-mapped file buffers (CPU_Mapped) into one new anonymous host buffer and points them at it
-// the other tensors are left untouched; the new buffer has usage WEIGHTS and is returned (the caller owns it), nullptr if no tensor was moved
-// used by the MoE cache when the device lookup cannot map memory-mapped experts (for example hipHostRegister on a read-only file mapping)
+// copies the CPU_Mapped tensors into one new anonymous host buffer and points them at it; the caller owns the buffer, nullptr if none was moved
+// used by the MoE cache when the device lookup cannot map memory-mapped experts (hipHostRegister on a read-only file mapping)
 LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_tensor ** tensors, size_t n_tensors);
 
-// Linux system memory the MoE cache may still allocate when it copies memory-mapped experts: MemAvailable capped by the memory left under the
-// cgroup v2 and v1 limits of this process and of all its ancestors, with the non-shmem page cache of each cgroup counted as reclaimable
-// root prefixes /proc and /sys/fs/cgroup (tests feed a fake hierarchy, "" reads the system); 0 if unknown, at least 1 if known (1 = exhausted)
+// MemAvailable capped by the cgroup v1/v2 limits of this process and its ancestors, non-shmem page cache counted as reclaimable; 0 if unknown, at least 1 if known (1 when exhausted)
 LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
 
-// system memory that can still be allocated: llama_moe_cache_available_memory_linux("") on Linux, the available physical memory on Windows,
-// the free, inactive and purgeable pages on macOS; 0 if unknown
 LLAMA_API uint64_t llama_moe_cache_available_memory(void);

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-// RPC supports_op on a graph with a MoE cache lookup: the lookup and its direct consumer stay local, and the nodes
-// computed from them are still answered by the server instead of the server dropping the connection (client abort)
+// RPC supports_op on a MoE cache lookup graph: the lookup and its consumer stay local, and the nodes computed from them are still answered (the server must not drop the connection)
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -59,6 +58,5 @@ int main() {
 
     printf("OK\n");
     fflush(stdout);
-    // the server thread never returns
     std::_Exit(0);
 }
