@@ -1450,6 +1450,10 @@ struct llama_model::impl {
 
     uint64_t n_elements = 0;
 
+    // see llama_model_host_fixed_weights
+    size_t host_bytes_input = 0;
+    size_t host_bytes_lazy  = 0;
+
     size_t n_bytes = 0;
 
     std::string desc_str;
@@ -2127,6 +2131,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
 
+    pimpl->host_bytes_input = ml.host_bytes_input;
+    pimpl->host_bytes_lazy  = ml.host_bytes_lazy;
+
     // print memory requirements per buffer type
     for (auto & [_, bufs] : pimpl->ctxs_bufs) {
         for (auto & buf: bufs) {
@@ -2628,6 +2635,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
         }
     }
     return ret;
+}
+
+void llama_model::host_fixed_weights(size_t & input, size_t & lazy) const {
+    input = pimpl->host_bytes_input;
+    lazy  = pimpl->host_bytes_lazy;
 }
 
 uint64_t llama_model::n_elements() const {
@@ -4155,6 +4167,18 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy) {
+    size_t i = 0;
+    size_t l = 0;
+    model->host_fixed_weights(i, l);
+    if (input != nullptr) {
+        *input = i;
+    }
+    if (lazy != nullptr) {
+        *lazy = l;
+    }
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

@@ -14,6 +14,19 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
 // enum to identify part of a layer for distributing its tensors:
@@ -54,6 +67,44 @@ private:
     } original_logger;
     ggml_log_level min_level;
 };
+
+// free host memory as seen by the OS in bytes, -1 if unknown
+static int64_t common_fit_host_avail() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return int64_t(status.ullAvailPhys);
+    }
+#elif defined(__linux__)
+    // the CPU device reports free == total on Linux, MemAvailable is what can still be allocated
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        long long kb = -1;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        if (kb >= 0) {
+            return int64_t(kb) * 1024;
+        }
+    }
+#endif
+    return -1;
+}
+
+int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident) {
+    if (host_resident <= 0) {
+        return dev_free;
+    }
+    if (host_avail < 0) {
+        return std::max<int64_t>(dev_free - host_resident, 0);
+    }
+    return std::min(dev_free, std::max<int64_t>(host_avail - host_resident, 0));
+}
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
@@ -142,6 +193,44 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         }
         ret[i].free  = free;
         ret[i].total = total;
+    }
+
+    // unified memory (every device of the model an integrated GPU): the input-layer weights stay on the host (a per-layer embedding
+    // table of 11-20 GB), and unless the load maps them or reads them lazily they are resident in the memory the GPU allocates from,
+    // which the GPU's reported free memory does not show. Cap the free memory at the host memory left after them, split over the
+    // integrated GPUs by their free memory. LLAMA_FIT_UMA_INPUT=0: the reported free memory, as before
+    {
+        static const bool uma_input = getenv("LLAMA_FIT_UMA_INPUT") == nullptr || atoi(getenv("LLAMA_FIT_UMA_INPUT")) != 0;
+        bool    all_igpu = nd > 0;
+        bool    all_mmap = true;
+        int64_t sum_free = 0;
+        for (size_t i = 0; i < nd; i++) {
+            ggml_backend_dev_t dev = llama_model_get_device(model, i);
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            all_igpu = all_igpu && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            all_mmap = all_mmap && props.caps.mmap_support;
+            sum_free += int64_t(ret[i].free);
+        }
+        // load mode auto maps the model only where every device supports mmap (an integrated GPU does not)
+        const bool mapped = mparams->load_mode == LLAMA_LOAD_MODE_MMAP ||
+            (mparams->load_mode == LLAMA_LOAD_MODE_AUTO && all_mmap && llama_supports_mmap());
+        size_t input = 0;
+        size_t lazy  = 0;
+        llama_model_host_fixed_weights(model, &input, &lazy);
+        if (uma_input && all_igpu && !mapped && input > 0 && sum_free > 0) {
+            const int64_t host_avail = common_fit_host_avail();
+            for (size_t i = 0; i < nd; i++) {
+                const double  share = double(ret[i].free) / double(sum_free);
+                const int64_t avail = host_avail < 0 ? -1 : int64_t(double(host_avail) * share);
+                const int64_t cap   = common_fit_uma_free(int64_t(ret[i].free), avail, int64_t(double(input) * share));
+                LOG_DBG("%s: unified memory: %s reports %" PRId64 " MiB free, %zu MiB of input-layer weights resident on the host "
+                        "(%zu MiB lazy), host memory available %" PRId64 " MiB -> %" PRId64 " MiB\n", __func__,
+                        ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].free)/(1024*1024), input/(1024*1024),
+                        lazy/(1024*1024), host_avail < 0 ? int64_t(-1) : host_avail/(1024*1024), cap/(1024*1024));
+                ret[i].free = size_t(std::max<int64_t>(cap, 0));
+            }
+        }
     }
 
     devs.clear();
