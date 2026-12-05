@@ -1105,6 +1105,190 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
 
+// HIP opt-in (GGML_HIP_MMVQ_VDR4, a build option): the k-quant mul_mat_vec_q dot products take 32 elements per call
+// (VDR 4) instead of 16 (Q4_K/Q5_K) or 8+8 (Q6_K). Each 16-value sub-block's products are summed in one exact integer
+// dp4a chain before the single scale multiply, so the per-weight float work and the per-row unpacking halve. The
+// integers are exact in both forms but the float association of the sub-block partials changes, so outputs move by
+// rounding (judge with KLD, not bitwise). get_vdr_mmvq() reads the same macro, so host and device agree on the K
+// split. Every launch of these types takes it (dense and MoE), so decode and the verify batch stay on one kernel.
+#if defined(GGML_HIP_MMVQ_VDR4)
+#define GGML_CUDA_MMVQ_KQ_VDR4
+
+static __device__ __forceinline__ int ggml_cuda_mul_small(const int a, const int b) {
+#if defined(GGML_USE_HIP)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif // defined(GGML_USE_HIP)
+}
+
+// iqs is in 0,4..28: the two 16-element halves of a call share bq8_offset and the scale/min pair
+static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q4_K * bq4_K = (const block_q4_K *) vbq + kbx;
+
+    const int bq8_offset = QR4_K * ((iqs/2) / (QI8_1/2));
+    const int i8 = (iqs/2) % 4;
+
+    const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * i8);
+    const int v0 = q4[0];
+    const int v1 = q4[4];
+    const int v2 = q4[1];
+    const int v3 = q4[5];
+
+    const uint16_t * scales = (const uint16_t *)bq4_K->scales;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+
+    const uint32_t s02 = scales[jm + 0] | ((uint32_t) scales[jm + 2] << 16);
+    const uint32_t s4  = scales[jm + 4];
+
+    const uint32_t scm_lo = s02 & 0x3f3f3f3f;
+    const uint32_t scm_hi = ((s4 | (s4 << 12)) & 0x0f0f0f0f) | ((s02 & 0xc0c0c0c0) >> 2);
+    const uint32_t scm    = j >= 2 ? scm_hi : scm_lo;
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+        const int * q8 = (const int *)bq8i->qs + i8;
+        const float d8 = __low2float(bq8i->ds);
+
+        int dot1 = ggml_cuda_dp4a((v0 >> (4*i)) & 0x0F0F0F0F, q8[0], 0);
+        dot1     = ggml_cuda_dp4a((v1 >> (4*i)) & 0x0F0F0F0F, q8[4], dot1);
+        dot1     = ggml_cuda_dp4a((v2 >> (4*i)) & 0x0F0F0F0F, q8[1], dot1);
+        dot1     = ggml_cuda_dp4a((v3 >> (4*i)) & 0x0F0F0F0F, q8[5], dot1);
+
+        int dot2 = ggml_cuda_dp4a(0x01010101, q8[0], 0);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[4], dot2);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[1], dot2);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[5], dot2);
+
+        sumf_d += d8 * ggml_cuda_mul_small(dot1, (scm >> (8*i)) & 0xFF);
+        sumf_m += (d8 * (float) dot2) * (float) ((scm >> (8*i + 16)) & 0xFF);
+    }
+
+    const float2 dm4f = __half22float2(bq4_K->dm);
+
+    return dm4f.x*sumf_d - dm4f.y*sumf_m;
+}
+
+// Q4_K plus the fifth bit: Q5_K shares Q4_K's 6-bit scale/min layout
+static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q5_K * bq5_K = (const block_q5_K *) vbq + kbx;
+
+    const int bq8_offset = QR5_K * ((iqs/2) / (QI8_1/2));
+    const int i8 = (iqs/2) % 4;
+
+    const int * ql = (const int *)(bq5_K->qs + 16 * bq8_offset + 4 * i8);
+    const int * qh = (const int *)(bq5_K->qh + 4 * i8);
+    const int v0 = ql[0];
+    const int v1 = ql[4];
+    const int v2 = ql[1];
+    const int v3 = ql[5];
+    const int h0 = qh[0] >> bq8_offset;
+    const int h1 = qh[4] >> bq8_offset;
+    const int h2 = qh[1] >> bq8_offset;
+    const int h3 = qh[5] >> bq8_offset;
+
+    const uint16_t * scales = (const uint16_t *)bq5_K->scales;
+    const int j  = bq8_offset/2;
+    const int jm = j & 1;
+
+    const uint32_t s02 = scales[jm + 0] | ((uint32_t) scales[jm + 2] << 16);
+    const uint32_t s4  = scales[jm + 4];
+
+    const uint32_t scm_lo = s02 & 0x3f3f3f3f;
+    const uint32_t scm_hi = ((s4 | (s4 << 12)) & 0x0f0f0f0f) | ((s02 & 0xc0c0c0c0) >> 2);
+    const uint32_t scm    = j >= 2 ? scm_hi : scm_lo;
+
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR5_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + i;
+        const int * q8 = (const int *)bq8i->qs + i8;
+        const float d8 = __low2float(bq8i->ds);
+
+        const int vi0 = ((v0 >> (4*i)) & 0x0F0F0F0F) | (((h0 >> i) << 4) & 0x10101010);
+        const int vi1 = ((v1 >> (4*i)) & 0x0F0F0F0F) | (((h1 >> i) << 4) & 0x10101010);
+        const int vi2 = ((v2 >> (4*i)) & 0x0F0F0F0F) | (((h2 >> i) << 4) & 0x10101010);
+        const int vi3 = ((v3 >> (4*i)) & 0x0F0F0F0F) | (((h3 >> i) << 4) & 0x10101010);
+
+        int dot1 = ggml_cuda_dp4a(vi0, q8[0], 0);
+        dot1     = ggml_cuda_dp4a(vi1, q8[4], dot1);
+        dot1     = ggml_cuda_dp4a(vi2, q8[1], dot1);
+        dot1     = ggml_cuda_dp4a(vi3, q8[5], dot1);
+
+        int dot2 = ggml_cuda_dp4a(0x01010101, q8[0], 0);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[4], dot2);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[1], dot2);
+        dot2     = ggml_cuda_dp4a(0x01010101, q8[5], dot2);
+
+        sumf_d += d8 * ggml_cuda_mul_small(dot1, (scm >> (8*i)) & 0xFF);
+        sumf_m += (d8 * (float) dot2) * (float) ((scm >> (8*i + 16)) & 0xFF);
+    }
+
+    const float2 dm5f = __half22float2(bq5_K->dm);
+
+    return dm5f.x*sumf_d - dm5f.y*sumf_m;
+}
+
+// iqs is in 0,4..28: ql ints iqs..iqs+3 are 16 consecutive bytes, so the low nibbles are one 16-value sub-block (one
+// int8 scale) and the high nibbles another; |dot| <= 16*32*127, times |scale| <= 128, stays exact in int32
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr4(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+    const int vh_idx       = (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4);
+    const int i8           = iqs % QI8_1;
+
+    int vl[4];
+    int vh[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b2(bq6_K->qh, vh_idx + j) >> vh_shift;
+    }
+
+    const int8_t * scales = bq6_K->scales + scale_offset;
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const block_q8_1 * bq8i = bq8_1 + bq8_offset + 2*i;
+
+        int dot = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
+            // (vil | 16*h) - 32 per byte: 16*h - 32 is one of 0xE0, 0xF0, 0x00, 0x10, so one byte permute and an OR
+#if defined(GGML_USE_HIP)
+            const int vi  = vil | __builtin_amdgcn_perm(0, 0x1000F0E0, (vh[j] >> (4*i)) & 0x03030303);
+#else
+            const int vi  = __vsubss4(vil | (((vh[j] >> (4*i)) << 4) & 0x30303030), 0x20202020);
+#endif // defined(GGML_USE_HIP)
+            dot = ggml_cuda_dp4a(vi, get_int_b4(bq8i->qs, i8 + j), dot);
+        }
+
+        sumf += __low2float(bq8i->ds) * ggml_cuda_mul_small(dot, scales[4*i]);
+    }
+
+    return __half2float(bq6_K->d) * sumf;
+}
+#endif // defined(GGML_HIP_MMVQ_VDR4)
+
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
 #define VDR_IQ2_XXS_Q8_1_MMQ  2
 
