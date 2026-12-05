@@ -1920,7 +1920,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+namespace {
+struct compute_guard {
+    std::atomic<bool> & flag;
+    explicit compute_guard(std::atomic<bool> & f) : flag(f) { flag = true; }
+    ~compute_guard() { flag = false; }
+};
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    const compute_guard guard(in_compute);
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2183,6 +2193,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const compute_guard guard(in_compute);
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -4405,7 +4417,7 @@ llama_perf_context_data llama_context::perf_get_data() const {
     data.n_reallocs_diff = n_reallocs_diff;
 
     if (moe_cache) {
-        const auto st = moe_cache->get_stats();
+        const auto st = moe_cache->get_stats(!in_compute);
         data.n_moe_cache_hits   = st.hits   - moe_stats_base.hits;
         data.n_moe_cache_misses = st.misses - moe_stats_base.misses;
         data.moe_cache_bytes    = st.bytes  - moe_stats_base.bytes;
@@ -4423,7 +4435,7 @@ void llama_context::perf_reset() {
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
 
     if (moe_cache) {
-        moe_stats_base = moe_cache->get_stats();
+        moe_stats_base = moe_cache->get_stats(!in_compute);
     }
 }
 

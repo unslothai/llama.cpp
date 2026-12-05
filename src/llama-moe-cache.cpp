@@ -1978,6 +1978,8 @@ struct llama_moe_cache::impl {
         return std::any_of(seed_counts.begin(), seed_counts.end(), [](const std::vector<int32_t> & c) { return !c.empty(); });
     }
 
+    mutable stats device_last; // last device read, served while a graph is being computed
+
     // the lookups done on the device count in each group's state tensor
     // sync: wait for the device first; not from the destructor, where the backends are already freed
     stats device_stats(bool sync) const {
@@ -1999,6 +2001,7 @@ struct llama_moe_cache::impl {
             st.misses += cnt[1];
             st.bytes  += cnt[1]*g.expert_bytes;
         }
+        device_last = st;
         return st;
     }
 
@@ -2227,10 +2230,10 @@ bool llama_moe_cache::has_seed_counts() const {
     return pimpl->has_seed_counts();
 }
 
-llama_moe_cache_stats llama_moe_cache::get_stats() const {
+llama_moe_cache_stats llama_moe_cache::get_stats(bool read_device) const {
     const auto & s = pimpl->stats_small;
     const auto & l = pimpl->stats_large;
-    const auto   d = pimpl->device_stats(true);
+    const auto   d = read_device ? pimpl->device_stats(true) : pimpl->device_last;
     return { s.hits + l.hits + d.hits, s.misses + l.misses + d.misses, s.bytes + l.bytes + d.bytes };
 }
 
