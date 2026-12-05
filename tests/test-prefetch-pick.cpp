@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-// llama_prefetch_pick: one warm-up, then routed, whole + whole (one span), routed timed; whole only when at least 3% faster per
-// ubatch; forced modes; interrupted spans; re-check
+// llama_prefetch_pick: one warm-up, then routed, whole + whole (one span), routed timed; whole only when at least 3% faster per ubatch; forced modes; interrupted spans; re-check
 
 #include "../src/llama-prefetch-pick.h"
 

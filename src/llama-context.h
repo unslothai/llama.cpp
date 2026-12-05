@@ -477,10 +477,9 @@ private:
     // smaller ubatches (e.g. generation) copy only the routed experts or use the MoE cache, with no staging or event work
     int64_t prefetch_min_batch = 256;
 
-    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known
-    // (upstream's path): a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy
-    // call per run of routed experts and a routing readback per layer, and it overlaps the compute; which one is faster depends on the
-    // platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
+    // host experts of these ubatches are copied whole ahead of their routing, or only the routed experts once the routing is known (upstream's path)
+    // a prompt usually routes to far fewer than all experts, so the whole copy moves more bytes, but it saves a copy call per run of routed experts and a routing readback per layer, and it overlaps the compute
+    // which one is faster depends on the platform and the ubatch size, so it is measured (see llama_prefetch_pick), GGML_SCHED_PREFETCH_EXPERTS=0 / 1 forces either
     llama_prefetch_pick prefetch_pick;
 
     // mode of the ubatch being processed (true: whole), and of the allocated graph (the copies are planned when it is allocated)

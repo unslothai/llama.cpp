@@ -6,11 +6,11 @@
 // picks how the host experts of large ubatches are copied to the device, from the time the first such ubatches take:
 //   routed (0): only the experts the ubatch routes to, once its routing is known (upstream's path)
 //   whole  (1): every expert of the weight, ahead of the routing on the scheduler copy queue
-// which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes),
-// so it is measured per ubatch size: one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order
-// cancels the cost that grows with the KV position). The two whole ubatches are timed as one span without a sync between them: the
-// copies of a whole ubatch overlap the end of the one before, which a sync would hide. Whole is kept only if it is at least 3% faster
-// (the span still starts after a sync, which only penalizes whole); an undecided size uses routed.
+// which one is faster depends on the platform and the ubatch size (the cost of a copy call and of a sync against the extra bytes), so it is measured per ubatch size
+// one warm-up ubatch, then 4 timed ones in the order routed, whole, whole, routed (the order cancels the cost that grows with the KV position)
+// the two whole ubatches are timed as one span without a sync between them: the copies of a whole ubatch overlap the end of the one before, which a sync would hide
+// whole is kept only if it is at least 3% faster (the span still starts after a sync, which only penalizes whole)
+// an undecided size uses routed
 
 #include <cstdint>
 #include <map>
