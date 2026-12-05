@@ -4055,8 +4055,13 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
-                        slot.perf_start = llama_perf_context(ctx_tgt);
-                        slot.perf_shared = false;
+                        // another active slot makes the counts shared anyway, so skip the snapshot (it waits for the device)
+                        slot.perf_shared = std::any_of(slots.begin(), slots.end(), [&](const server_slot & o) {
+                            return &o != &slot && o.is_processing();
+                        });
+                        if (!slot.perf_shared) {
+                            slot.perf_start = llama_perf_context(ctx_tgt);
+                        }
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
 
