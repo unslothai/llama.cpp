@@ -669,6 +669,16 @@ MAKE_TEST(test_audio_log_mel_blocks) {
 // main
 //
 
+//
+// projector type names
+//
+
+MAKE_TEST(test_projector_type_legacy_names) {
+    // mmproj files from converters that predate the upstream name use glm5next as the projector type
+    t.assert_equal("glm5next", (int) PROJECTOR_TYPE_GLM5V, (int) projector_type_from_string("glm5next"));
+    t.assert_equal("unknown",  (int) PROJECTOR_TYPE_UNKNOWN, (int) projector_type_from_string("not-a-projector"));
+}
+
 int main(int argc, char ** argv) {
     testing t(std::cout);
     t.verbose = true;
