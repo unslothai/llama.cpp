@@ -615,8 +615,7 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
-// One-row decode with a sparse index list (n_kv_max) over a q8_0 / q4_0 K/V cache: the sparse MMA kernel reads only the selected
-// rows and launch_fattn converts only those to f16, while the vec kernel would read every cell. Same shapes as the f16 sparse decode.
+// sparse one-row decode over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
 static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);

@@ -115,8 +115,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
-// With a sparse index list the MMA kernel reads only the listed K/V rows (and row 0 for padding), so a q8_0 / q4_0 cache
-// needs only those rows converted to f16. GGML_CUDA_FATTN_SPARSE_QKV=0 restores the full conversion and the vec decode route.
+// GGML_CUDA_FATTN_SPARSE_QKV=0 restores the base route: vec decode and full f16 conversion of q8_0 / q4_0 K/V
 static inline bool ggml_cuda_fattn_sparse_qkv_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_FATTN_SPARSE_QKV");
@@ -129,6 +128,11 @@ static inline bool ggml_cuda_fattn_sparse_qkv_enabled() {
 static inline bool ggml_cuda_fattn_kv_is_cell_rows(const ggml_tensor * t) {
     return t->ne[3] == 1 && ggml_is_contiguously_allocated(t) &&
         t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
+}
+
+// the q4_0 rows converter is new with this route, so GGML_CUDA_FATTN_SPARSE_QKV=0 also keeps q4_0 kv_rows on the full conversion
+static inline to_fp16_rows_cuda_t ggml_cuda_fattn_get_to_fp16_rows(const ggml_type type) {
+    return type == GGML_TYPE_Q4_0 && !ggml_cuda_fattn_sparse_qkv_enabled() ? nullptr : ggml_get_to_fp16_rows_cuda(type);
 }
 
 template <int D, int nthreads>
@@ -1417,7 +1421,7 @@ void launch_fattn(
         if (ggml_is_contiguously_allocated(K)) {
             // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
             const to_fp16_rows_cuda_t to_fp16_rows = rows_f16 && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-                ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+                ggml_cuda_fattn_get_to_fp16_rows(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows_f16, n_rows_f16, main_stream);
                 sparse_rows_f16 = use_sparse;
@@ -1458,7 +1462,7 @@ void launch_fattn(
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
                 const to_fp16_rows_cuda_t to_fp16_rows = rows_f16 && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
-                    ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                    ggml_cuda_fattn_get_to_fp16_rows(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows_f16, n_rows_f16, main_stream);
                     sparse_rows_f16 = use_sparse;
