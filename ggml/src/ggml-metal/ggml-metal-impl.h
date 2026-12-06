@@ -581,14 +581,6 @@ typedef struct {
     int32_t  n_silu; // rows [0, n_silu) also get silu(scaled) in the second output
 } ggml_metal_kargs_mul_mv_scale_silu;
 
-// epilogue of the fused Q8_0 mat-vec + gated DSV4_HC_PRE (see GGML_METAL_FUSION_MUL_MV_HC_PRE)
-typedef struct {
-    int32_t  n_embd;
-    float    scale;
-    uint64_t nb_x0;  // the hc_pre x (normalized streams) [n_embd, hc]
-    uint64_t nb_x1;
-} ggml_metal_kargs_mul_mv_hc_pre;
-
 // DSV4_HC_POST (no comb) + RMS_NORM + MUL (see GGML_METAL_FUSION_HC_POST_NORM_MUL)
 typedef struct {
     int32_t  n_embd;
