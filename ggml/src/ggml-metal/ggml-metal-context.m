@@ -93,7 +93,7 @@ struct ggml_metal {
     int     prof_min_nodes; // profile only graphs with at least this many nodes (GGML_METAL_PROF_MIN_NODES, default 200)
     int     n_nodes_chunk;  // nodes per command buffer of the chunked path (GGML_METAL_CHUNK_NODES, default 256)
     double  prof_prev_ret;  // host time when the previous profiled graph returned
-    double  prof_acc[8];
+    double  prof_acc[10];
     int64_t prof_n;
 };
 
@@ -207,7 +207,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             res->n_nodes_chunk = val ? MAX(1, atoi(val)) : 256;
             res->prof_prev_ret = 0.0;
             res->prof_n = 0;
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < 10; ++i) {
                 res->prof_acc[i] = 0.0;
             }
             if (res->prof_mode != 0 || val != NULL) {
@@ -626,6 +626,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                         ctx->use_concurrency, false, ctx->debug_graph);
 
                 const int n_enc = ggml_metal_op_n_nodes(ctx_op);
+                const int64_t n_disp0 = ggml_metal_encoder_n_dispatch();
 
                 for (int idx = 0; idx < n_enc; ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -649,7 +650,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 if (record && n_enc > 0) {
                     ggml_metal_prof_key(gf, i0, i1, key, sizeof(key));
-                    ggml_metal_prof_add(key, [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime]);
+                    ggml_metal_prof_add(key, [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime], ggml_metal_encoder_n_dispatch() - n_disp0);
                 }
 
                 i0 = i1;
@@ -669,6 +670,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             const double t_prof_0 = prof ? ggml_metal_host_time_s() : 0.0;
             double t_prof_enc = 0.0;
+            const int64_t n_disp_0 = ggml_metal_encoder_n_dispatch();
+            const int64_t n_bar_0  = ggml_metal_encoder_n_barrier();
 
             enum { PROF_MAX_CB = 256 };
             id<MTLCommandBuffer> prof_cbs[PROF_MAX_CB];
@@ -741,6 +744,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->prof_acc[4] += [prof_cbs[0] GPUStartTime] - t_prof_0;
                 ctx->prof_acc[5] += ctx->prof_prev_ret > 0.0 ? MIN(t_prof_0 - ctx->prof_prev_ret, 1.0) : 0.0;
                 ctx->prof_acc[6] += n_prof_cbs;
+                ctx->prof_acc[7] += (double) (ggml_metal_encoder_n_dispatch() - n_disp_0);
+                ctx->prof_acc[8] += (double) (ggml_metal_encoder_n_barrier()  - n_bar_0);
                 ctx->prof_n      += 1;
 
                 ctx->prof_prev_ret = t_ret;
@@ -748,9 +753,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 if (ctx->prof_dump > 0 && ctx->prof_n % ctx->prof_dump == 0) {
                     const double n = (double) ctx->prof_n;
                     GGML_LOG_INFO("ggml_metal_prof: timeline %lld graphs (%d nodes): wall %.3f ms, cpu encode %.3f ms, gpu busy %.3f ms, "
-                            "gpu idle inside %.3f ms, first gpu start after %.3f ms, host gap before graph %.3f ms, %.1f command buffers\n",
+                            "gpu idle inside %.3f ms, first gpu start after %.3f ms, host gap before graph %.3f ms, %.1f command buffers, "
+                            "%.1f dispatches, %.1f barriers\n",
                             (long long) ctx->prof_n, gf->n_nodes, 1e3*ctx->prof_acc[0]/n, 1e3*ctx->prof_acc[1]/n, 1e3*ctx->prof_acc[2]/n,
-                            1e3*ctx->prof_acc[3]/n, 1e3*ctx->prof_acc[4]/n, 1e3*ctx->prof_acc[5]/n, ctx->prof_acc[6]/n);
+                            1e3*ctx->prof_acc[3]/n, 1e3*ctx->prof_acc[4]/n, 1e3*ctx->prof_acc[5]/n, ctx->prof_acc[6]/n,
+                            ctx->prof_acc[7]/n, ctx->prof_acc[8]/n);
                 }
             }
 

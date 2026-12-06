@@ -88,8 +88,9 @@ metal_prof_skip & metal_prof_skip_get() {
 }
 
 struct metal_prof_entry {
-    double  t_s = 0.0;
-    int64_t n   = 0;
+    double  t_s    = 0.0;
+    int64_t n      = 0;
+    int64_t n_disp = 0;
 };
 
 std::mutex                              g_metal_prof_mtx;
@@ -144,11 +145,12 @@ extern "C" void ggml_metal_prof_key(const struct ggml_cgraph * gf, int i0, int i
     snprintf(buf, n_buf, "%s", key.c_str());
 }
 
-extern "C" void ggml_metal_prof_add(const char * key, double t_s) {
+extern "C" void ggml_metal_prof_add(const char * key, double t_s, int64_t n_disp) {
     std::lock_guard<std::mutex> lock(g_metal_prof_mtx);
     auto & e = g_metal_prof[key];
-    e.t_s += t_s;
-    e.n   += 1;
+    e.t_s    += t_s;
+    e.n      += 1;
+    e.n_disp += n_disp;
 }
 
 extern "C" void ggml_metal_prof_graph_done(int n_dump) {
@@ -169,9 +171,9 @@ extern "C" void ggml_metal_prof_graph_done(int n_dump) {
     GGML_LOG_INFO("ggml_metal_prof: === per-group GPU time, %lld graphs: %.3f ms/graph over %.1f command buffers/graph ===\n",
             (long long) g_metal_prof_graphs, 1e3*tot/ng, n_tot/ng);
     for (const auto & e : v) {
-        GGML_LOG_INFO("ggml_metal_prof: %9.1f us/graph %6.1f%% %7.2f calls/graph %8.2f us/call  %s\n",
+        GGML_LOG_INFO("ggml_metal_prof: %9.1f us/graph %6.1f%% %7.2f calls/graph %8.2f us/call %7.2f disp/graph  %s\n",
                 1e6*e.second.t_s/ng, 100.0*e.second.t_s/std::max(tot, 1e-12), e.second.n/ng, 1e6*e.second.t_s/std::max<int64_t>(e.second.n, 1),
-                e.first.c_str());
+                e.second.n_disp/ng, e.first.c_str());
     }
 }
 

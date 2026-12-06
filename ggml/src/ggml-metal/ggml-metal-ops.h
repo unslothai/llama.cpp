@@ -29,7 +29,7 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 // decode profiling (GGML_METAL_PROF), see ggml-metal-ops.cpp
 void ggml_metal_prof_key(const struct ggml_cgraph * gf, int i0, int i1, char * buf, size_t n_buf);
-void ggml_metal_prof_add(const char * key, double t_s);
+void ggml_metal_prof_add(const char * key, double t_s, int64_t n_disp);
 void ggml_metal_prof_graph_done(int n_dump);
 
 //

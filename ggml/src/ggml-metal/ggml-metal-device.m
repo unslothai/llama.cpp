@@ -891,11 +891,24 @@ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder
     [encoder->obj setThreadgroupMemoryLength:size atIndex:idx];
 }
 
+static int64_t g_ggml_metal_n_dispatch = 0;
+static int64_t g_ggml_metal_n_barrier  = 0;
+
+int64_t ggml_metal_encoder_n_dispatch(void) {
+    return __atomic_load_n(&g_ggml_metal_n_dispatch, __ATOMIC_RELAXED);
+}
+
+int64_t ggml_metal_encoder_n_barrier(void) {
+    return __atomic_load_n(&g_ggml_metal_n_barrier, __ATOMIC_RELAXED);
+}
+
 void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2) {
+    __atomic_fetch_add(&g_ggml_metal_n_dispatch, 1, __ATOMIC_RELAXED);
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
+    __atomic_fetch_add(&g_ggml_metal_n_barrier, 1, __ATOMIC_RELAXED);
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
