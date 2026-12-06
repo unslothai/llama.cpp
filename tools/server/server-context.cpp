@@ -1899,6 +1899,66 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
+    // LLAMA_SERVER_KV_FULL_ABORT_ALL=1: a full KV cache errors every processing slot (the previous behaviour)
+    static bool kv_full_abort_all() {
+        static const bool v = getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL") != nullptr && atoi(getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL")) != 0;
+        return v;
+    }
+
+    // errors the processing slot with the most tokens, frees its cells and removes its undecoded entries (index >= off)
+    // from the batch; false if fewer than two slots are processing. A ret == 1 decode committed nothing, so the others
+    // continue unchanged.
+    bool terminate_one_slot(int32_t off, const std::string & reason) {
+        server_slot * victim = nullptr;
+        int n_processing = 0;
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            n_processing++;
+            if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (n_processing < 2) {
+            return false;
+        }
+
+        SRV_WRN("terminating slot %d (%d tokens) to free space, %d other slot(s) continue\n",
+                victim->id, victim->prompt.n_tokens(), n_processing - 1);
+
+        send_error(*victim, reason);
+        victim->release();
+        victim->prompt_clear();
+        victim->i_batch = -1;
+        victim->spec_draft.clear();
+        victim->spec_i_batch.clear();
+
+        // embd rows are addressed through i_embd, so the rows of removed entries can stay
+        std::vector<int32_t> remap(batch.tokens.size(), -1);
+        std::vector<server_batch::token> kept;
+        kept.reserve(batch.tokens.size());
+        for (int32_t i = 0; i < (int32_t) batch.tokens.size(); i++) {
+            if (i >= off && batch.tokens[i].id_slot == victim->id) {
+                continue;
+            }
+            remap[i] = (int32_t) kept.size();
+            kept.push_back(batch.tokens[i]);
+        }
+        batch.tokens = std::move(kept);
+
+        for (auto & slot : slots) {
+            if (slot.i_batch >= 0) {
+                slot.i_batch = remap[slot.i_batch];
+            }
+            for (auto & i : slot.spec_i_batch) {
+                i = remap[i];
+            }
+        }
+
+        return true;
+    }
+
     bool try_clear_idle_slots() {
         bool res = false;
 
@@ -4698,6 +4758,11 @@ private:
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                    if (ret == 1 && !kv_full_abort_all() && terminate_one_slot(off, err)) {
+                        n_batch = llama_n_batch(ctx_tgt);
+                        return false; // retry the batch without the terminated slot
+                    }
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
