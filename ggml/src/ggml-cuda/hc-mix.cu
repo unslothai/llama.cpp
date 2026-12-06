@@ -484,8 +484,11 @@ static bool hcm_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a0 < b1 && b0 < a1;
 }
 
-static bool hcm_weight_ok(const ggml_tensor * w, const int device) {
-    return w->type == GGML_TYPE_Q8_0 && w->view_src == nullptr && w->buffer != nullptr &&
+// the fused kernel applies no weight or input scale (ggml_mul_mat_ext)
+static bool hcm_mm_ok(const ggml_tensor * mm, const int device) {
+    const ggml_tensor * w = mm->src[0];
+    return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && w != nullptr &&
+        w->type == GGML_TYPE_Q8_0 && w->view_src == nullptr && w->buffer != nullptr &&
         w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && ggml_is_contiguous(w) && ggml_is_matrix(w) &&
         ((uintptr_t) w->data) % 16 == 0;
@@ -550,7 +553,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     const ggml_tensor * w   = down->src[0];
     if (down->op != GGML_OP_MUL_MAT || down->type != GGML_TYPE_F32 || act == nullptr || act->data != mul->data ||
             (act != mul && act->view_src != mul) || !ggml_is_contiguous(act) || act->ne[0] != n_embd*hc || act->ne[1] != nt ||
-            act->ne[2] != 1 || act->ne[3] != 1 || !hcm_weight_ok(w, cuda_ctx->device) || w->ne[0] != n_embd*hc || w->ne[1] <= hc ||
+            act->ne[2] != 1 || act->ne[3] != 1 || !hcm_mm_ok(down, cuda_ctx->device) || w->ne[0] != n_embd*hc || w->ne[1] <= hc ||
             !ggml_is_contiguous(down) || !ggml_node_has_n_uses(cgraph, i_down, 1)) {
         return 0;
     }
@@ -582,7 +585,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     ggml_tensor * up = cgraph->nodes[i_up];
     const ggml_tensor * w_up = up->src[0];
-    if (up->op != GGML_OP_MUL_MAT || up->src[1] != si || up->type != GGML_TYPE_F32 || !hcm_weight_ok(w_up, cuda_ctx->device) ||
+    if (up->op != GGML_OP_MUL_MAT || up->src[1] != si || up->type != GGML_TYPE_F32 || !hcm_mm_ok(up, cuda_ctx->device) ||
             w_up->ne[0] != n_lo || w_up->ne[1] != n_embd*hc || !ggml_is_contiguous(up) || (up->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
