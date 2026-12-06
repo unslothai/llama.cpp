@@ -597,11 +597,7 @@ kernel void kernel_mul_mv_q8_0_f32(
     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-// kernel_mul_mv_q8_0_f32 of one activation row, with the SCALE and the SILU that follow it fused into the store:
-//   dst[r]  = scale*sum[r] + bias                 (the SCALE node)
-//   dst2[r] = dst[r] / (1 + exp(-dst[r]))  r < n_silu (the SILU node, of a leading view of the SCALE node)
-// the dot products and their reduction are those of kernel_mul_mv_q8_0_f32, and the two epilogue expressions are those
-// of kernel_unary_impl, so the outputs equal the three separate kernels
+// reduction of kernel_mul_mv_q8_0_f32 and epilogue expressions of kernel_unary_impl, so outputs match the unfused kernels
 [[host_name("kernel_mul_mv_q8_0_f32_scale_silu")]]
 kernel void kernel_mul_mv_q8_0_f32_scale_silu(
         constant ggml_metal_kargs_mul_mv & args,
@@ -662,7 +658,6 @@ kernel void kernel_mul_mv_q8_0_f32_scale_silu(
         yb += NSG*NQ*QK8_0;
     }
 
-    // helper_mv_reduce_and_write<NR0>, with the epilogue in the store
     threadgroup float * shmem_f32[NR0];
 
     for (short row = 0; row < NR0; ++row) {
@@ -1761,9 +1756,8 @@ void kernel_mul_mv_q5_K_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    // FC_mul_mv_split: a row has nb = 1 or 2 super-blocks, so the 4 super-block lanes (ix) split into 4/nb groups,
-    // each on its own nr0 rows; the store moves each group's partial sums to the lanes of group 0 first, so every
-    // row is reduced over the same lane values as without the split
+    // split (nb = 1 or 2): the 4 super-block lanes form 4/nb groups of nr0 rows each.
+    // The store shuffles every group onto group 0's lanes, so each row is reduced over the same lane values as without the split.
     const short nsplit = FC_mul_mv_split ? 4/nb : 1;
 
     const int first_row = (r0 * NSG + sgitg) * nr0 * nsplit;

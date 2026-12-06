@@ -22,10 +22,7 @@
 #include <string>
 #include <vector>
 
-// decode profiling helpers, all off unless their env var is set
-//   GGML_METAL_PROF_SKIP=op:NAME,name:SUBSTR,src0:SUBSTR,all  skip encoding the matching nodes (wrong results, timing ablation only)
-//   GGML_METAL_PROF=1 (see ggml-metal-context.m) times every fusable group on its own command buffer and
-//   accumulates the GPU time here, keyed by the encoded ops and the weight they read
+// GGML_METAL_PROF_SKIP=op:NAME,name:SUBSTR,src0:SUBSTR,all skips encoding matching nodes: timing ablation only, outputs are wrong
 namespace {
 
 struct metal_prof_skip_rule {
@@ -97,7 +94,6 @@ std::mutex                              g_metal_prof_mtx;
 std::map<std::string, metal_prof_entry> g_metal_prof;
 int64_t                                 g_metal_prof_graphs = 0;
 
-// "blk.12.ffn_up_exps.weight" -> "blk.*.ffn_up_exps.weight"
 std::string metal_prof_norm_name(const char * name) {
     std::string s(name);
     if (s.rfind("blk.", 0) == 0) {
@@ -1875,7 +1871,6 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL of its output, see GGML_METAL_FUSION_HC_POST_NORM_MUL
 // sig_post: the SCALE(SIGMOID(inject)) of HC_TAIL_ATTN, or null
 static void ggml_metal_op_encode_hc_post_norm(
         ggml_metal_op_t ctx,
@@ -1920,7 +1915,7 @@ static void ggml_metal_op_encode_hc_post_norm(
 
     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ctx->lib, postsig);
 
-    // the thread count of ggml_metal_op_norm, so the reduction runs in the same order
+    // same thread count as ggml_metal_op_norm, so the reduction order matches
     int nth = 32;
     while (nth < args.n4 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
         nth *= 2;
@@ -3638,7 +3633,6 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// Q8_0 mat-vec of one row + SCALE + silu of a leading view of the scaled rows, see GGML_METAL_FUSION_MUL_MV_SCALE_SILU
 static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_fuse) {
     ggml_tensor * mm = ctx->node(idx);
     ggml_tensor * sc = ctx->node(idx + 1);
@@ -3649,7 +3643,6 @@ static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_f
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    // the encoder checked the first and the last node of the group for concurrency; the scale node is a second output
     if (!ggml_metal_op_concurrency_check(ctx, sc)) {
         ggml_metal_op_concurrency_reset(ctx);
     }

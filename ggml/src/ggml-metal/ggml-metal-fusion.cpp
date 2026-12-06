@@ -249,9 +249,6 @@ static bool ggml_metal_fusion_check_ssm_conv_silu(
     return true;
 }
 
-// Q8_0 MUL_MAT of one activation row + SCALE + silu of a leading view of the scaled rows (the qwen4exp hyper-connection
-// down projection: lo = silu(view(scale(W x)))). the mat-vec epilogue writes the scaled rows (still read later through
-// other views) and the silu rows, so neither the unscaled product nor the scaled one makes a round trip through memory
 static bool ggml_metal_fusion_check_mul_mv_scale_silu(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -272,14 +269,12 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
     const ggml_tensor * w = mm->src[0];
     const ggml_tensor * x = mm->src[1];
 
-    // the plain one-row mat-vec path of a Q8_0 weight, no weight scale
     if (w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
         x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(x) || ggml_get_src_scale(mm, 0) != nullptr) {
         return false;
     }
 
-    // the product is read only by the scale
     if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(gf, node_idxs[idx], 1)) {
         return false;
     }
@@ -288,7 +283,6 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
         return false;
     }
 
-    // silu of rows [0, n) of the scaled vector
     const ggml_tensor * v = un->src[0];
     if (ggml_get_unary_op(un) != GGML_UNARY_OP_SILU || un->type != GGML_TYPE_F32 || !ggml_is_contiguous(un) ||
         v == nullptr || v->op != GGML_OP_VIEW || v->view_src != sc || v->view_offs != 0 ||
@@ -301,7 +295,6 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
         if (!sc->data || !un->data || !x->data || !w->data) {
             return false;
         }
-        // the kernel reads x while it writes both outputs
         if (ggml_metal_fusion_overlap(sc, x) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, sc)) {
             return false;
         }
@@ -310,7 +303,7 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
     return true;
 }
 
-// DSV4_HC_POST without comb + RMS_NORM + MUL of its output. rn_idx: raw index of rn
+// rn_idx: raw index of rn
 static bool ggml_metal_fusion_check_hc_post_norm_mul_nodes(
         const ggml_tensor * hp,
         const ggml_tensor * rn,
@@ -335,7 +328,6 @@ static bool ggml_metal_fusion_check_hc_post_norm_mul_nodes(
         return false;
     }
 
-    // the norm reads only this hc_post and is read only by the mul
     if (rn->src[0] != hp || rn->type != GGML_TYPE_F32 || !ggml_are_same_shape(rn, hp) ||
         (rn->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(gf, rn_idx, 1)) {
         return false;
@@ -352,9 +344,10 @@ static bool ggml_metal_fusion_check_hc_post_norm_mul_nodes(
         if (!hp->data || !mul->data || !x->data || !res->data || !post->data || !w->data) {
             return false;
         }
-        // every stream's threadgroup reads all of x, and the norm output must not land on the residual stream
-        if (ggml_metal_fusion_overlap(hp, x) || ggml_metal_fusion_overlap(hp, post) || ggml_metal_fusion_overlap(mul, hp) ||
-            ggml_metal_fusion_overlap(mul, x) || ggml_metal_fusion_overlap(mul, res) || ggml_metal_fusion_overlap(mul, post)) {
+        // threadgroups do not synchronize: each reads all of x and the broadcast rows of w
+        if (ggml_metal_fusion_overlap(hp, x) || ggml_metal_fusion_overlap(hp, post) || ggml_metal_fusion_overlap(hp, w) ||
+            ggml_metal_fusion_overlap(mul, hp) || ggml_metal_fusion_overlap(mul, x) || ggml_metal_fusion_overlap(mul, res) ||
+            ggml_metal_fusion_overlap(mul, post) || ggml_metal_fusion_overlap(mul, w)) {
             return false;
         }
     }

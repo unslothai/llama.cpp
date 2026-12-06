@@ -85,14 +85,12 @@ struct ggml_metal {
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
 
-    // decode profiling, off by default (GGML_METAL_PROF):
-    //   1: every fusable group runs on its own command buffer and its GPU time is accumulated per op group
-    //   2: the normal chunked path, plus per-graph CPU encode / GPU busy / GPU idle / host gap averages
+    // GGML_METAL_PROF: 1 = one timed command buffer per fusable group, 2 = chunked path + per-graph timeline
     int     prof_mode;
-    int     prof_dump;      // print every prof_dump profiled graphs (GGML_METAL_PROF_DUMP, default 32)
-    int     prof_min_nodes; // profile only graphs with at least this many nodes (GGML_METAL_PROF_MIN_NODES, default 200)
-    int     n_nodes_chunk;  // nodes per command buffer of the chunked path (GGML_METAL_CHUNK_NODES, default 256)
-    double  prof_prev_ret;  // host time when the previous profiled graph returned
+    int     prof_dump;
+    int     prof_min_nodes;
+    int     n_nodes_chunk;
+    double  prof_prev_ret;
     double  prof_acc[10];
     int64_t prof_n;
 };
@@ -606,8 +604,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (ctx->prof_mode == 1 && !use_capture) {
-            // every fusable group on its own command buffer, timed on the GPU; slow, for the per-op breakdown only
+        if (ctx->prof_mode == 1 && ctx->abort_callback == NULL && !use_capture) {
             if (ctx->cmd_buf_last) {
                 [ctx->cmd_buf_last waitUntilCompleted];
                 ctx->cmd_buf_last = nil;
@@ -676,6 +673,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             enum { PROF_MAX_CB = 256 };
             id<MTLCommandBuffer> prof_cbs[PROF_MAX_CB];
             int n_prof_cbs = 0;
+            bool prof_overflow = false;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 const double t_prof_c0 = prof ? ggml_metal_host_time_s() : 0.0;
@@ -711,6 +709,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     t_prof_enc += ggml_metal_host_time_s() - t_prof_c0;
                     if (n_prof_cbs < PROF_MAX_CB) {
                         prof_cbs[n_prof_cbs++] = cmd_buf;
+                    } else {
+                        prof_overflow = true;
                     }
                 }
 
@@ -722,7 +722,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 i0 = i1;
             }
 
-            if (prof && n_prof_cbs > 0) {
+            if (prof && n_prof_cbs > 0 && !prof_overflow) {
                 // the queue runs the command buffers in order, so the last one completing means all did
                 [prof_cbs[n_prof_cbs - 1] waitUntilCompleted];
 
@@ -734,9 +734,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
                 const double gpu_span = [prof_cbs[n_prof_cbs - 1] GPUEndTime] - [prof_cbs[0] GPUStartTime];
 
-                // 0 wall (graph_compute entry to completion seen by the host), 1 CPU encode, 2 GPU busy, 3 GPU idle between
-                // the first start and the last end, 4 host time before the first GPU start, 5 host gap since the previous
-                // graph returned (llama work between tokens), 6 command buffers
                 ctx->prof_acc[0] += t_ret - t_prof_0;
                 ctx->prof_acc[1] += t_prof_enc;
                 ctx->prof_acc[2] += gpu_busy;
