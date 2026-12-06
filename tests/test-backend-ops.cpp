@@ -11435,32 +11435,35 @@ struct test_lightning_indexer : public test_case {
 };
 
 // GET_ROWS of f16 / bf16 key rows read by a LIGHTNING_INDEXER (backends may skip the gather); packed = strided 256-wide cache rows
+// starting at element offs (unaligned offs must fall back to the gather)
 struct test_lightning_indexer_gather : public test_case {
     const ggml_type type_K;
     const int64_t   n_rows; // cache rows
     const int64_t   kv;     // gathered rows (the indexer keys)
     const int64_t   nb;     // tokens
     const bool      packed;
+    const int64_t   offs;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "LIGHTNING_INDEXER_GATHER";
     }
     std::string vars() override {
-        return VARS_TO_STR5(type_K, n_rows, kv, nb, packed);
+        return VARS_TO_STR6(type_K, n_rows, kv, nb, packed, offs);
     }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 1e-6; }
 
-    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_F16, int64_t n_rows = 300, int64_t kv = 256, int64_t nb = 1, bool packed = false)
-        : type_K(type_K), n_rows(n_rows), kv(kv), nb(nb), packed(packed) {}
+    test_lightning_indexer_gather(ggml_type type_K = GGML_TYPE_F16, int64_t n_rows = 300, int64_t kv = 256, int64_t nb = 1, bool packed = false,
+            int64_t offs = 128)
+        : type_K(type_K), n_rows(n_rows), kv(kv), nb(nb), packed(packed), offs(offs) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * rows;
         if (packed) {
             ggml_tensor * cache = ggml_new_tensor_2d(ctx, type_K, 256, n_rows);
             ggml_set_name(cache, "cache");
-            rows = ggml_view_2d(ctx, cache, 128, n_rows, cache->nb[1], ggml_row_size(type_K, 128));
+            rows = ggml_view_2d(ctx, cache, 128, n_rows, cache->nb[1], ggml_row_size(type_K, offs));
         } else {
             rows = ggml_new_tensor_2d(ctx, type_K, 128, n_rows);
             ggml_set_name(rows, "cache");
@@ -16019,6 +16022,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_lightning_indexer_gather(type_K, 5, 1, 1, false));
         test_cases.emplace_back(new test_lightning_indexer_gather(type_K, 4000, 4097, 1, true));
+        test_cases.emplace_back(new test_lightning_indexer_gather(type_K, 300, 256, 1, true, 1));
     }
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {

@@ -728,7 +728,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return;
         }
 
-
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_1)
@@ -778,7 +777,7 @@ bool ggml_cuda_lightning_indexer_gather_skip(ggml_backend_cuda_context & ctx, co
         ids->type != GGML_TYPE_I32 || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || gr->ne[0] != 128 || rows->ne[0] != 128 ||
         rows->nb[0] != ggml_type_size(rows->type) || rows->ne[2] != 1 || rows->ne[3] != 1 || gr->ne[1] != ids->ne[0] || gr->ne[2] != 1 ||
         gr->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids) || !ggml_is_contiguous(gr) ||
-        rows->nb[1] % 16 != 0 || rows->data == nullptr || ids->data == nullptr || gr->data == nullptr) {
+        rows->nb[1] % 16 != 0 || (uintptr_t) rows->data % 16 != 0 || rows->data == nullptr || ids->data == nullptr || gr->data == nullptr) {
         return false;
     }
     const ggml_tensor * li     = nullptr;
