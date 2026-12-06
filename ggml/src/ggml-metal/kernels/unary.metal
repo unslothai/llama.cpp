@@ -238,6 +238,30 @@ kernel void kernel_unary_impl(
 #undef FC_CNT
 }
 
+// ADD (alpha + dt) + SOFTPLUS + MUL (by a) and the SIGMOID of beta for one token: two outputs, one thread per head
+// (the expressions of kernel_bin_fuse_impl and kernel_unary_impl)
+kernel void kernel_gdn_gates_f32(
+        constant ggml_metal_kargs_gdn_gates & args,
+        device const char * alpha,
+        device const char * dt,
+        device const char * a,
+        device const char * beta,
+        device       char * dst_gate,
+        device       char * dst_beta,
+        uint tpig[[thread_position_in_grid]]) {
+    const int i = tpig;
+    if (i >= args.n) {
+        return;
+    }
+
+    const float s  = *(device const float *) (alpha + i*args.nb_al0) + ((device const float *) dt)[i];
+    const float sp = select(ggml_metal_log1p(precise::exp(s)), s, s > 20.0f);
+    ((device float *) dst_gate)[i] = sp * ((device const float *) a)[i];
+
+    const float b = *(device const float *) (beta + i*args.nb_be0);
+    ((device float *) dst_beta)[i] = 1 / (1 + exp(-b));
+}
+
 typedef decltype(kernel_unary_impl<float, float, float>) kernel_unary_t;
 
 template [[host_name("kernel_unary_f32_f32")]]   kernel kernel_unary_t kernel_unary_impl<float,  float,  float>;

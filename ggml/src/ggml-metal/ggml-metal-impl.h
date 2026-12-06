@@ -126,7 +126,7 @@
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
-#define FC_DSV4_HC                     2000
+#define FC_DSV4_HC                     2000 // +0 n_hc, +1 hc_post+norm gated x, +2 hc_post+norm post from sigmoid
 #define FC_PAD                         2100
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
@@ -597,7 +597,38 @@ typedef struct {
     uint64_t nb_w1;  // norm weight, stream stride
     uint64_t nb_y1;  // normalized output, stream / token strides
     uint64_t nb_y2;
+    // FC_dsv4_hcpn_gated: x = a + b*sigmoid(g), a in the x buffer, b and g in their own (token strides)
+    uint64_t nb_b1;
+    uint64_t nb_g1;
+    // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, inject in the post buffer (post strides)
+    float    pscale;
+    float    pbias;
 } ggml_metal_kargs_dsv4_hc_post_norm;
+
+// RMS_NORM + MUL (one weight row for every row) + MUL by sigmoid(z) (see GGML_METAL_FUSION_NORM_MUL_SIGMUL)
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne00_t; // ne00/4
+    int32_t  ne01;
+    float    eps;
+    uint64_t nb01;   // x
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nbz1;   // z (the sigmoid input)
+    uint64_t nbz2;
+    uint64_t nbz3;
+    uint64_t nb1;    // dst
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_norm_sigmul;
+
+// ADD + SOFTPLUS + MUL and the independent SIGMOID that follows (the qwen4exp linear-attention gates, one token)
+// (see GGML_METAL_FUSION_GDN_GATES)
+typedef struct {
+    int32_t  n;      // heads
+    uint64_t nb_al0; // alpha view element stride
+    uint64_t nb_be0; // beta view element stride (along heads)
+} ggml_metal_kargs_gdn_gates;
 
 typedef struct {
     int32_t  ne00;

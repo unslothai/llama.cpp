@@ -1352,9 +1352,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     return res;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL (GGML_METAL_FUSION_HC_POST_NORM_MUL)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib) {
-    const char * name = "kernel_dsv4_hc_post_rms_norm_mul_f32";
+// DSV4_HC_POST (no comb) + RMS_NORM + MUL, optionally with the folded block / post producers
+// (GGML_METAL_FUSION_HC_POST_NORM_MUL, HC_TAIL_ATTN, HC_TAIL_FFN)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool gated, bool postsig) {
+    const char * base = "kernel_dsv4_hc_post_rms_norm_mul_f32";
+
+    char name[256];
+    snprintf(name, 256, "%s_gated=%d_postsig=%d", base, gated ? 1 : 0, postsig ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, gated,   FC_DSV4_HC + 1);
+        ggml_metal_cv_set_bool(cv, postsig, FC_DSV4_HC + 2);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+// RMS_NORM + MUL + MUL by sigmoid (GGML_METAL_FUSION_NORM_MUL_SIGMUL)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul(ggml_metal_library_t lib) {
+    const char * name = "kernel_rms_norm_mul_sigmul_f32_4";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1362,6 +1387,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_nor
     }
 
     res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+// the linear-attention gates of one token (GGML_METAL_FUSION_GDN_GATES)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gates(ggml_metal_library_t lib) {
+    const char * name = "kernel_gdn_gates_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
 
     return res;
 }
