@@ -174,8 +174,9 @@ kernel void kernel_flash_attn_ext_pad(
 
         const bool pad = FC_flash_attn_ext_pad_has_rows ? row < 0 : i1 >= icp;
 
-        const uint64_t nb_k = FC_flash_attn_ext_pad_has_rows && args.nb12 < args.nb11 ? args.nb12 : args.nb11;
-        const uint64_t nb_v = FC_flash_attn_ext_pad_has_rows && args.nb22 < args.nb21 ? args.nb22 : args.nb21;
+        // copy only ne10/ne20 elements: nb11/nb21 can span all KV heads also without kv_rows (interleaved cache)
+        const uint64_t nb_k = args.nbk_row;
+        const uint64_t nb_v = args.nbv_row;
 
         if (pad) {
             // here it is not important the exact value that will be used as we rely on masking out the scores in the attention
