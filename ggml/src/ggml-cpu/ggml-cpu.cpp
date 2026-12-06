@@ -182,12 +182,15 @@ static int64_t ggml_cpu_small_graph_elems(void) {
 }
 
 // GGML_CPU_SMALL_GRAPH_LOG=1: log the first 32 graphs that stay on the pool and why
-static void ggml_cpu_small_graph_log(struct ggml_cgraph * cgraph, const struct ggml_tensor * t, const char * why) {
-    static const bool on = getenv("GGML_CPU_SMALL_GRAPH_LOG") != nullptr && atoi(getenv("GGML_CPU_SMALL_GRAPH_LOG")) != 0;
+static void ggml_cpu_small_graph_log(struct ggml_cgraph * cgraph, const struct ggml_tensor * t, const char * why, int64_t n) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CPU_SMALL_GRAPH_LOG");
+        return e != nullptr && atoi(e) != 0;
+    }();
     static std::atomic<int> n_log { 0 };
     if (on && n_log++ < 32) {
-        GGML_LOG_INFO("%s: %d nodes on the pool (%s: %s %s, %lld elements)\n", __func__, ggml_graph_n_nodes(cgraph), why, ggml_op_desc(t),
-                t->name, (long long) ggml_nelements(t));
+        GGML_LOG_INFO("%s: %d nodes on the pool (%s: %s %s, %lld total elements)\n", __func__, ggml_graph_n_nodes(cgraph), why,
+                ggml_op_desc(t), t->name, (long long) n);
     }
 }
 
@@ -219,12 +222,12 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
             case GGML_OP_RMS_NORM:
                 break;
             default:
-                ggml_cpu_small_graph_log(cgraph, t, "op");
+                ggml_cpu_small_graph_log(cgraph, t, "op", n);
                 return false;
         }
         n += ggml_nelements(t);
         if (n > max_elems) {
-            ggml_cpu_small_graph_log(cgraph, t, "size");
+            ggml_cpu_small_graph_log(cgraph, t, "size", n);
             return false;
         }
     }
