@@ -103,7 +103,8 @@ bool ggml_cuda_should_use_mmvq_f32(const ggml_tensor * src0, const ggml_tensor *
         const char * v = getenv("GGML_CUDA_DISABLE_MMVQ_F32_ACT");
         return v != nullptr && strcmp(v, "0") != 0;
     }();
-    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 1000) {
+    // only cc 10.x measured faster; consumer Blackwell (cc 12.x) decodes slower with it
+    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 1000 || cc >= 1100) {
         return false;
     }
     return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
