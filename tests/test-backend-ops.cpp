@@ -9819,6 +9819,248 @@ struct test_gdn_gates : public test_case {
     }
 };
 
+// the qwen4exp linear-attention decode chain of one layer, with the shapes, views and graph order of the model:
+//   part 0 (GDN_CONV_STEP):    CONCAT(conv state, x^T) + CPY (new conv state into the cache) + SSM_CONV + SILU,
+//                              q / k: RMS_NORM + SCALE (the l2 norm of the model)
+//   part 1 (GDN_DELTA_STEP):   ADD + SOFTPLUS + MUL (gate), SIGMOID (beta), GATED_DELTA_NET + CPY (state into the
+//                              cache), RMS_NORM * w * sigmoid(z)
+//   part 2 (GDN_DECODE_LAYER): both, with the qkvz / beta_alpha / ssm_out mat-vecs of the layer
+// the Metal backend runs part 0 and part 1 as one kernel each for one token of one sequence; n_tokens > 1 or
+// n_seqs > 1 must fall back to the other kernels
+struct test_gdn_step : public test_case {
+    const int     part;
+    const int64_t h_k;
+    const int64_t h_v;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+
+    static constexpr int64_t D      = 128; // head size (q / k / v and state)
+    static constexpr int64_t n_embd = 64;  // input width of the mat-vecs (part 2)
+
+    std::vector<ggml_tensor *> verify;
+
+    test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1)
+        : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(part, h_k, h_v, n_tokens, n_seqs);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return part == 0 ? "GDN_CONV_STEP" : part == 1 ? "GDN_DELTA_STEP" : "GDN_DECODE_LAYER";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    double max_nmse_err() override {
+        return 1e-7;
+    }
+
+    size_t op_size(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        const size_t C = (2*h_k + h_v)*D;
+        size_t n = 0;
+        if (part != 1) {
+            n += C*(3 + 1 + 4 + 3 + 1)*sizeof(float); // state, x, conv weights, new state, silu
+        }
+        if (part != 0) {
+            n += 2*D*D*h_v*sizeof(float);             // state in and out
+        }
+        return n*n_tokens*n_seqs;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ssm_a") == 0) {
+                init_tensor_uniform(t, -1.0f, -0.05f); // -exp(A_log): the gate decays the state
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        const int64_t C    = (2*h_k + h_v)*D; // conv channels: q, k, v
+        const int64_t n_z  = h_v*D;
+        const int64_t n_t  = n_tokens;
+        const int64_t n_s  = n_seqs;
+        const int64_t T    = n_t*n_s;
+        const int64_t n_rs = n_s + 1;         // cache cells, the ubatch uses cells 1 .. n_s
+        const int64_t head = 1;
+        const int64_t D_s  = D*D*h_v;         // recurrent state of one cell
+        const float   eps  = 1e-6f;
+
+        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        ggml_set_name(cur, "cur");
+
+        // qkv and z rows of one projection
+        ggml_tensor * qkvz;
+        if (part == 2) {
+            ggml_tensor * w_qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, C + n_z);
+            ggml_set_name(w_qkvz, "w_qkvz");
+            qkvz = ggml_mul_mat(ctx, w_qkvz, cur);
+        } else {
+            qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + n_z, T);
+        }
+        ggml_set_name(qkvz, "qkvz");
+
+        ggml_tensor * qkv_mixed = ggml_view_3d(ctx, qkvz, C, n_t, n_s, qkvz->nb[1], qkvz->nb[1]*n_t, 0);
+        ggml_tensor * z         = ggml_view_2d(ctx, qkvz, n_z, T, qkvz->nb[1], ggml_row_size(qkvz->type, C));
+
+        const size_t nb1_qkv = ggml_row_size(GGML_TYPE_F32, C);
+
+        ggml_tensor * q = nullptr;
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+
+        ggml_tensor * cpy_conv = nullptr;
+        ggml_tensor * silu     = nullptr;
+
+        if (part != 1) {
+            // conv state: the in-place cells of the conv cache, read and written back
+            ggml_tensor * cache_r = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*C, n_rs);
+            ggml_set_name(cache_r, "cache_r");
+
+            ggml_tensor * rows  = ggml_view_2d(ctx, cache_r, 3*C, n_s, cache_r->nb[1], head*cache_r->nb[1]);
+            ggml_tensor * state = ggml_reshape_3d(ctx, rows, 3, C, n_s);
+
+            ggml_tensor * conv_x = ggml_concat(ctx, state, ggml_transpose(ctx, qkv_mixed), 0);
+            ggml_set_name(conv_x, "conv_x");
+
+            ggml_tensor * last = ggml_view_3d(ctx, conv_x, 3, C, n_s, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, n_t));
+            ggml_tensor * cell = ggml_view_2d(ctx, cache_r, 3*C, n_s, cache_r->nb[1], head*cache_r->nb[1]);
+
+            cpy_conv = ggml_cpy(ctx, last, cell);
+            ggml_set_name(cpy_conv, "cpy_conv");
+
+            ggml_tensor * conv_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+            ggml_set_name(conv_w, "conv_w");
+
+            silu = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, conv_w));
+            ggml_set_name(silu, "conv_silu");
+
+            q = ggml_view_4d(ctx, silu, D, h_k, n_t, n_s, ggml_row_size(GGML_TYPE_F32, D), nb1_qkv, nb1_qkv*n_t, 0);
+            k = ggml_view_4d(ctx, silu, D, h_k, n_t, n_s, ggml_row_size(GGML_TYPE_F32, D), nb1_qkv, nb1_qkv*n_t,
+                    ggml_row_size(GGML_TYPE_F32, h_k*D));
+            v = ggml_view_4d(ctx, silu, D, h_v, n_t, n_s, ggml_row_size(GGML_TYPE_F32, D), nb1_qkv, nb1_qkv*n_t,
+                    ggml_row_size(GGML_TYPE_F32, 2*h_k*D));
+
+            // the l2 norm as the model builds it
+            q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps/D), 1.0f/sqrtf((float) D));
+            k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps/D), 1.0f/sqrtf((float) D));
+            ggml_set_name(q, "q");
+            ggml_set_name(k, "k");
+
+            verify.push_back(cpy_conv);
+            verify.push_back(silu);
+            verify.push_back(q);
+            verify.push_back(k);
+        } else {
+            q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, h_k, n_t, n_s);
+            k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, h_k, n_t, n_s);
+            ggml_set_name(q, "q");
+            ggml_set_name(k, "k");
+
+            ggml_tensor * act = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s);
+            ggml_set_name(act, "act");
+            v = ggml_view_4d(ctx, act, D, h_v, n_t, n_s, ggml_row_size(GGML_TYPE_F32, D), nb1_qkv, nb1_qkv*n_t,
+                    ggml_row_size(GGML_TYPE_F32, 2*h_k*D));
+        }
+
+        if (part == 0) {
+            ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, cpy_conv, 1, 0),
+                    ggml_add(ctx, ggml_add(ctx, ggml_view_1d(ctx, q, 1, 0), ggml_view_1d(ctx, k, 1, 0)), ggml_view_1d(ctx, v, 1, 0)));
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        // gates: alpha and beta rows of one projection
+        ggml_tensor * ba;
+        if (part == 2) {
+            ggml_tensor * w_ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 2*h_v);
+            ggml_set_name(w_ba, "w_ba");
+            ba = ggml_mul_mat(ctx, w_ba, cur);
+        } else {
+            ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*h_v, T);
+        }
+        ggml_set_name(ba, "beta_alpha");
+
+        ggml_tensor * beta  = ggml_view_4d(ctx, ba, 1, h_v, n_t, n_s, ggml_element_size(ba), ba->nb[1], ba->nb[1]*n_t, 0);
+        ggml_tensor * alpha = ggml_view_3d(ctx, ba, h_v, n_t, n_s, ba->nb[1], ba->nb[1]*n_t, ggml_row_size(ba->type, h_v));
+
+        ggml_tensor * dt    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_tensor * ssm_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_v);
+        ggml_set_name(dt,    "ssm_dt");
+        ggml_set_name(ssm_a, "ssm_a");
+
+        beta = ggml_sigmoid(ctx, beta);
+        ggml_set_name(beta, "beta_sigmoid");
+
+        ggml_tensor * gate = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), ssm_a);
+        ggml_set_name(gate, "gate");
+
+        ggml_tensor * gate_4d = ggml_reshape_4d(ctx, gate, 1, h_v, n_t, n_s);
+
+        // recurrent state: the in-place cells of the state cache, read and written back
+        ggml_tensor * cache_s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_s, n_rs);
+        ggml_set_name(cache_s, "cache_s");
+
+        ggml_tensor * srows = ggml_view_2d(ctx, cache_s, D_s, n_s, cache_s->nb[1], head*cache_s->nb[1]);
+        ggml_tensor * state = ggml_reshape_4d(ctx, srows, D, D, h_v, n_s);
+
+        ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, gate_4d, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_set_name(gdn, "gdn");
+
+        ggml_tensor * attn = ggml_view_4d(ctx, gdn, D, h_v, n_t, n_s,
+                ggml_row_size(gdn->type, D), ggml_row_size(gdn->type, D*h_v), ggml_row_size(gdn->type, D*h_v*n_t), 0);
+        ggml_tensor * new_state = ggml_view_4d(ctx, gdn, D, D, h_v, n_s,
+                ggml_row_size(gdn->type, D), ggml_row_size(gdn->type, D*D), ggml_row_size(gdn->type, D*D*h_v),
+                ggml_row_size(gdn->type, D*h_v*n_t*n_s));
+
+        ggml_tensor * cpy_state = ggml_cpy(ctx, new_state,
+                ggml_view_2d(ctx, cache_s, D_s, n_s, cache_s->nb[1], head*cache_s->nb[1]));
+        ggml_set_name(cpy_state, "cpy_state");
+
+        // gated norm: rms_norm(attn)*w * sigmoid(z)
+        ggml_tensor * z_2d = ggml_view_4d(ctx, z, D, h_v, n_t, n_s, ggml_row_size(z->type, D), z->nb[1], z->nb[1]*n_t, 0);
+
+        ggml_tensor * w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+        ggml_set_name(w_norm, "ssm_norm");
+
+        ggml_tensor * gated = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, eps), w_norm), ggml_sigmoid(ctx, z_2d));
+        ggml_set_name(gated, "gated");
+
+        verify.push_back(gate);
+        verify.push_back(beta);
+        verify.push_back(cpy_state);
+        verify.push_back(gated);
+
+        ggml_tensor * fin = gated;
+        if (part == 2) {
+            ggml_tensor * w_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D*h_v, n_embd);
+            ggml_set_name(w_out, "w_out");
+            fin = ggml_mul_mat(ctx, w_out, ggml_reshape_2d(ctx, gated, D*h_v, T));
+            ggml_set_name(fin, "linear_attn_out");
+            verify.push_back(fin);
+        }
+
+        // read the cache cpys and the output so that every node is in the graph, in the order of the model
+        // (each cpy right before the nodes that follow it in the model graph)
+        ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, cpy_state, 1, 0), ggml_view_1d(ctx, fin, 1, 0));
+        if (cpy_conv) {
+            out = ggml_add(ctx, ggml_view_1d(ctx, cpy_conv, 1, 0), out);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // the qwen4exp QSA layer heads: rms_norm + mul + rope of the q / k / indexer q / pooled indexer k heads, with the cache
 // writes that follow the k rope in the graph: the k rows (f16 cache) and the v rows split like them (Metal fuses the
 // group into one kernel, GGML_METAL_FUSION_NORM_ROPE)
@@ -14789,6 +15031,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_gates(32));
     test_cases.emplace_back(new test_gdn_gates(48));
 
+    // the qwen4exp linear-attention decode chain (Metal: one conv step kernel and one delta step kernel per layer)
+    for (int part : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1)); // decode: fused
+        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 1)); // decode, few heads: fused
+        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 3, 1)); // prefill: falls back
+        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: falls back
+    }
+
     // qwen4exp QSA layer heads (fused on Metal): q (strided q|gate rows), k + k/v cache writes, indexer q, pooled indexer k
     test_cases.emplace_back(new test_qsa_norm_rope(256, 16, 1, GGML_ROPE_TYPE_IMROPE, 64, 0, true));
     test_cases.emplace_back(new test_qsa_norm_rope(256, 16, 3, GGML_ROPE_TYPE_IMROPE, 64, 0, true));
@@ -14819,6 +15069,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select(300,   128, 3, 0));
     test_cases.emplace_back(new test_qsa_select(5000,  512, 2, 1));
     test_cases.emplace_back(new test_qsa_select(17000, 512, 1, 0)); // too many picks for one threadgroup: not fused
+    test_cases.emplace_back(new test_qsa_select(100,   32,  1, 0)); // a subset where TOP_K sorts bitonically: not fused
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(1024,  512, 2, 3));
     // the indexer raw keys into the indexer cache
@@ -16883,6 +17134,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // the qwen4exp linear-attention decode chain of one layer, one token: conv step, delta step, the whole layer
+    for (int part : { 0, 1, 2 }) {
+        test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1));
+    }
 
     // Qwen4-35B-A3B (qwen4exp) decode matmuls, one token, weights in a weights buffer as in the model:
     // {m, k} = attn_qkv_gate, ssm_out / attn_output, attn_q, attn_k / attn_v / shexp gate / up, shexp down,

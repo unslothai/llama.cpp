@@ -1099,16 +1099,22 @@ template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t ker
 constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
 constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
 
-// order-preserving uint key of a score (-0 is +0)
+// the key of ggml_top_k_f2ui (kernel_top_k_f32_i32), so the threshold and the ties are those of the radix TOP_K
 static inline uint qsa_topk_key(float f) {
-    const uint u = f == 0.0f ? 0u : as_type<uint>(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    uint y = as_type<uint>(f);
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu;
+    } else {
+        y |= 0x80000000u;
+    }
+    return y;
 }
 
 // TOP_K + TOP_K_MASK with the scores of the picks (GGML_METAL_FUSION_QSA_TOPK), one threadgroup per row:
-// the top n_top picks are a set, found by a radix select of the n_top-th largest score (ties at that score are taken
-// by the lowest pick index); then the row is filled with -inf and the cells of the live picks and the extra cells get
-// the mask values, as kernel_top_k_mask_fill + kernel_top_k_mask
+// the top n_top picks are a set, found as kernel_top_k_f32_i32 finds them: the same keys, the same 8-bit radix passes
+// to the key of the n_top-th largest score, all keys above it and the ties at it by the lowest pick index (only used
+// where TOP_K takes its radix path; every pick taken needs no selection); then the row is filled with -inf and the
+// cells of the live picks and the extra cells get the mask values, as kernel_top_k_mask_fill + kernel_top_k_mask
 template <typename T>
 kernel void kernel_qsa_topk_mask(
         constant ggml_metal_kargs_qsa_topk & args,

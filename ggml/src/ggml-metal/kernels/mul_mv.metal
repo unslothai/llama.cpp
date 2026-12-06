@@ -3767,12 +3767,13 @@ void kernel_mul_mv_q4_K_gu_f32_impl(
                     acc2[3] += yh[2*i + 9] * (q2[i] & 0xF000);
                 }
 
-                const float v = dh[0] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
-                                         (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
-                                         (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
-                                         (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
-                                dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
-                if (m == 0) { sumg[row] += v; } else { sumu[row] += v; }
+                // the accumulation statement of kernel_mul_mv_q4_K_f32_impl, verbatim, so the compiler contracts it the same way
+                thread float & sumf = m == 0 ? sumg[row] : sumu[row];
+                sumf += dh[0] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
+                                 (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
+                                 (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
+                                 (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
+                        dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
 
                 q1 += args.nb01/2;
                 sc += args.nb01/2;
@@ -3891,12 +3892,13 @@ void kernel_mul_mv_q5_K_gu_f32_impl(
                     acc2[3] += h & hm4 ? yh[l+8] : 0.f;
                 }
 
-                const float v = dh[0] * (sc8[0] * (acc1[0]      + 16.f*acc2[0]) +
-                                         sc8[1] * (acc1[1]/16.f + 16.f*acc2[1]) +
-                                         sc8[4] * (acc1[2]      + 16.f*acc2[2]) +
-                                         sc8[5] * (acc1[3]/16.f + 16.f*acc2[3])) -
-                                dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
-                if (m == 0) { sumg[row] += v; } else { sumu[row] += v; }
+                // the accumulation statement of kernel_mul_mv_q5_K_f32_impl, verbatim
+                thread float & sumf = m == 0 ? sumg[row] : sumu[row];
+                sumf += dh[0] * (sc8[0] * (acc1[0]      + 16.f*acc2[0]) +
+                                 sc8[1] * (acc1[1]/16.f + 16.f*acc2[1]) +
+                                 sc8[4] * (acc1[2]      + 16.f*acc2[2]) +
+                                 sc8[5] * (acc1[3]/16.f + 16.f*acc2[3])) -
+                        dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
 
                 q1 += args.nb01;
                 qh += args.nb01;
