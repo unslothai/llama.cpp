@@ -258,16 +258,6 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
     return true;
 }
 
-// the one-row Q8_0 mat-vec that the fused kernels replace: plain weight, one contiguous f32 activation row
-static bool ggml_metal_fusion_is_q8_0_mv_row(const ggml_tensor * mm) {
-    const ggml_tensor * w = mm->src[0];
-    const ggml_tensor * x = mm->src[1];
-
-    return mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q8_0 && x->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
-        x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
-        ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(mm) && ggml_get_src_scale(mm, 0) == nullptr;
-}
-
 // DSV4_HC_POST without comb, then the RMS_NORM + MUL of its output (the next sublayer's hyper-connection norm): one
 // threadgroup per stream and token writes the new residual stream and its normalized copy
 static bool ggml_metal_fusion_check_hc_post_norm_mul(
