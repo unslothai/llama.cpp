@@ -626,7 +626,6 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         )"""
     });
 
-    // a false property matches no value, so the property must be absent
     test({
         SUCCESS,
         "false property",
@@ -648,7 +647,6 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         )"""
     });
 
-    // a false alternative adds nothing to the union
     test({
         SUCCESS,
         "false anyOf alternative",
