@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_MOE_CACHE_LOOKUP,
+
         GGML_OP_COUNT,
     };
 
@@ -1357,6 +1359,24 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
+
+    // device-side lookup in a cache of MoE experts (see llama-moe-cache.cpp)
+    // ids:   I32 [n_expert_used, n_tokens], the experts selected in layer il
+    // map:   I32 [n_expert, n_layer], the slot of each expert of each layer, -1 if not cached (updated in place)
+    // state: I32 [8 + 3*n_slots], eviction state of the slots of the cache (updated in place)
+    // banks: the cached experts, [ne0, ne1, n_slots + 1] each (updated in place)
+    // host:  device-accessible pointers to the experts of layer il in host memory, with the layout of the banks
+    // the missing experts get a slot (the least recently used one, approximated with a CLOCK) and are copied from host memory
+    // result: I32 [n_expert_used, n_tokens] slots of the selected experts, then the copied experts; ggml_view_2d(ctx, res, n_expert_used, n_tokens, res->nb[1], 0) gives the ids for ggml_mul_mat_id with a bank
+    GGML_API struct ggml_tensor * ggml_moe_cache_lookup(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map,
+            struct ggml_tensor  * state,
+            struct ggml_tensor ** banks,
+            const void         ** host,
+            int                   n_banks,
+            int                   il);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2655,6 +2675,17 @@ extern "C" {
             void                * userdata);
 
     typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+
+    // Internal ops
+    //
+    // With fun == NULL the node is an internal op: userdata must point to a null-terminated string that identifies
+    // an op implemented in the backends (e.g. "ggml_internal_saxpy"). The string must outlive the graph.
+    //
+    // Internal ops work like the regular ops: the CPU backend implements all of them, the other backends report
+    // the ones they implement in supports_op. They are not part of the API and can change or be removed at any time.
+
+#define GGML_INTERNAL_OP_PARAMS 8
+    // the params of an internal op are stored in the op_params of the node, starting at this index
 
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,

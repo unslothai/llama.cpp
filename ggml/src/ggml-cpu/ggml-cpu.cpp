@@ -444,6 +444,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
+        case GGML_OP_CUSTOM: {
+            const char * id = ggml_internal_op_id(op);
+            return id == NULL || ggml_cpu_internal_op_supported(id);
+        }
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return
@@ -568,6 +572,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            return false; // a device cache, only implemented by the GPU backends
         default:
             return true;
     }

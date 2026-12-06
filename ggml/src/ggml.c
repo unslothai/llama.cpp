@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "MOE_CACHE_LOOKUP",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "moe_cache_lookup(ids, map, state, banks)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1412,6 +1416,10 @@ const char * ggml_op_desc(const struct ggml_tensor * t) {
     if (t->op == GGML_OP_GLU) {
         enum ggml_glu_op gop = ggml_get_glu_op(t);
         return ggml_glu_op_name(gop);
+    }
+    const char * id = ggml_internal_op_id(t);
+    if (id != NULL) {
+        return id;
     }
     return ggml_op_name(t->op);
 }
@@ -3537,6 +3545,53 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     return result;
 }
 
+// ggml_moe_cache_lookup
+
+struct ggml_tensor * ggml_moe_cache_lookup(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * map,
+        struct ggml_tensor  * state,
+        struct ggml_tensor ** banks,
+        const void         ** host,
+        int                   n_banks,
+        int                   il) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 && state->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(map) && ggml_is_contiguous(state));
+    GGML_ASSERT(il >= 0 && il < map->ne[1]);
+    GGML_ASSERT(n_banks > 0 && n_banks <= 4 && 3 + n_banks <= GGML_MAX_SRC);
+
+    const int64_t n_slots = (ggml_nelements(state) - 8)/3;
+    GGML_ASSERT(n_slots > 0 && ggml_nelements(state) == 8 + 3*n_slots);
+    // every distinct expert of the ids needs a slot, otherwise the eviction of the lookup cannot finish
+    GGML_ASSERT(MIN(ggml_nelements(ids), map->ne[0]) <= n_slots && "more distinct experts than slots");
+    for (int i = 0; i < n_banks; ++i) {
+        GGML_ASSERT(banks[i]->ne[2] == n_slots + 1 && banks[i]->ne[3] == 1);
+        GGML_ASSERT(ggml_is_contiguous(banks[i]));
+    }
+
+    // slots [n_expert_used, n_tokens], then one row with the number of copied experts, then their experts and their slots
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids->ne[0], 3*ids->ne[1] + 1);
+
+    int32_t params[2 + 2*4] = { il, n_banks };
+    for (int i = 0; i < n_banks; ++i) {
+        memcpy(&params[2 + 2*i], &host[i], sizeof(void *));
+    }
+    static_assert(sizeof(params) <= GGML_MAX_OP_PARAMS, "op params too large");
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_CACHE_LOOKUP;
+    result->src[0] = ids;
+    result->src[1] = map;
+    result->src[2] = state;
+    for (int i = 0; i < n_banks; ++i) {
+        result->src[3 + i] = banks[i];
+    }
+
+    return result;
+}
+
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
@@ -5527,6 +5582,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
         float                 max_bias,
         float                 logit_softcap) {
     GGML_ASSERT(ggml_can_mul_mat(k, q));
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
+    GGML_ASSERT(q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 && q->nb[3] % 16 == 0);
     // TODO: check if vT can be multiplied by (k*qT)
 
     if (kv_rows) {
@@ -6316,6 +6373,9 @@ struct ggml_tensor * ggml_map_custom3_inplace(
     return ggml_map_custom3_impl(ctx, a, b, c, fun, n_tasks, userdata, true);
 }
 
+// the params of an internal op follow the custom op params
+static_assert(sizeof(struct ggml_custom_op_params) <= GGML_INTERNAL_OP_PARAMS*sizeof(int32_t), "GGML_INTERNAL_OP_PARAMS is too small");
+
 struct ggml_tensor * ggml_custom_4d(
         struct ggml_context * ctx,
         enum ggml_type        type,
@@ -6330,6 +6390,7 @@ struct ggml_tensor * ggml_custom_4d(
         void                * userdata) {
 
     GGML_ASSERT(n_args < GGML_MAX_SRC);
+    GGML_ASSERT(fun != NULL || userdata != NULL); // an internal op needs its id
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, ne0, ne1, ne2, ne3);
 
@@ -6358,6 +6419,7 @@ struct ggml_tensor * ggml_custom_inplace(
         void                * userdata) {
 
     GGML_ASSERT(n_args < GGML_MAX_SRC - 1);
+    GGML_ASSERT(fun != NULL || userdata != NULL); // an internal op needs its id
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
 
