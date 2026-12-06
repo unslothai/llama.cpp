@@ -14380,9 +14380,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 128, 45,  64, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 193, {1,  1}, {4, 1}, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1056, 1, 67,  {1,  1}, {4, 1}, {0, 2, 1, 3}));
-    // one column of BF16 with F32 activations (CUDA: mmv-bf16-f32 for K % 8 == 0 and K <= 8192), weights buffer = prefetch path.
-    // At least 7 rows (the reference rounds the activations to BF16, so the NMSE of one dot product can pass 5e-4);
-    // 1185 rows leaves a partial block when several rows share one; K 8200 falls back to MMVF.
+    // CUDA mmv-bf16-f32: weights = prefetch path; >= 7 rows (the BF16-rounded reference can push one dot product past
+    // the NMSE limit); 1185 rows leaves a partial block; K 8200 falls back to MMVF.
     for (bool weights : {false, true}) {
         for (int64_t k : {8, 256, 2048, 8192, 8200}) {
             for (int64_t m : {7, 64, 260, 1185, 8192}) {
@@ -16082,8 +16081,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
     }
 
-    // one column of BF16 (and Q8_0 for reference) weights: the Qwen4-35B-A3B hyper-connection, linear-attention, attention and
-    // shared-expert projections at decode ({m, k}: hc_up, hc_down_inject, ssm_beta_alpha, attn_q, attn_k/v, attn_output, shexp)
+    // one-column BF16 (Q8_0 for reference) decode shapes {m, k}: hc_up, hc_down_inject, ssm_beta_alpha, attn_q, attn_k/v, attn_output, shexp
     for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
         for (auto mk : std::vector<std::array<int64_t, 2>>{{8192, 256}, {260, 8192}, {64, 2048}, {8192, 2048}, {512, 2048}, {2048, 4096}, {2048, 512}}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
