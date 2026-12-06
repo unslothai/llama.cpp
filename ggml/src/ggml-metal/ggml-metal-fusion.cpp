@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -78,7 +79,9 @@ ggml_metal_fusion_id ggml_metal_fusion_get_id(const ggml_metal_fusion * fusion) 
 }
 
 bool ggml_metal_fusion_graph_is_qwen4exp(const ggml_cgraph * gf) {
-    if (gf == nullptr || gf->n_nodes <= 0) {
+    // GGML_METAL_QWEN4EXP_FUSION_DISABLE turns off only the qwen4exp_only fusions below
+    static const bool disabled = getenv("GGML_METAL_QWEN4EXP_FUSION_DISABLE") != nullptr;
+    if (disabled || gf == nullptr || gf->n_nodes <= 0) {
         return false;
     }
 
