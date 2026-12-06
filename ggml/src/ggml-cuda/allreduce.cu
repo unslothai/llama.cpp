@@ -204,8 +204,7 @@ static __global__ void ggml_cuda_ar_kernel(
 }
 
 #if !defined(GGML_USE_HIP)
-// P2P variant of ggml_cuda_ar_kernel: data and token are written into the peer's memory (one link crossing, local spin);
-// spin_limit_cycles > 0 bounds the spin for the integrity probe only.
+// writes into the peer's memory so data crosses the link once and the spin is local; spin_limit_cycles > 0 only in the probe
 template <typename T_dst, typename T_wire>
 static __global__ void ggml_cuda_ar_p2p_kernel(
         const T_dst  *              sendbuf,
@@ -1046,7 +1045,6 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 // ---------------------------------------------------------------------------
 
 #if !defined(GGML_USE_HIP)
-// large tensors: each GPU pushes its contribution into the peer's dev_tmp with one peer copy, then adds it on its compute stream
 template <typename T_src, typename T_dst>
 static bool ggml_cuda_ar_allreduce_copy_impl_p2p(
         ggml_cuda_ar_pipeline * p,
