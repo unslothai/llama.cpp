@@ -130,6 +130,14 @@ static inline bool ggml_cuda_fattn_kv_is_cell_rows(const ggml_tensor * t) {
         t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
 }
 
+// q8_0 / q4_0 K and V (any pairing), each in the KV cache layout
+static inline bool ggml_cuda_fattn_sparse_qkv_types(const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    auto type_ok = [](const ggml_type type) { return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0; };
+    return type_ok(K->type) && type_ok(V->type) && ggml_cuda_fattn_kv_is_cell_rows(K) && ggml_cuda_fattn_kv_is_cell_rows(V);
+}
+
 // the q4_0 rows converter is new with this route, so GGML_CUDA_FATTN_SPARSE_QKV=0 also keeps q4_0 kv_rows on the full conversion
 static inline to_fp16_rows_cuda_t ggml_cuda_fattn_get_to_fp16_rows(const ggml_type type) {
     return type == GGML_TYPE_Q4_0 && !ggml_cuda_fattn_sparse_qkv_enabled() ? nullptr : ggml_get_to_fp16_rows_cuda(type);

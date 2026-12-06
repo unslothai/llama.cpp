@@ -233,7 +233,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        // Turing builds never take the wide tile below, so a q8_0 / q4_0 cache keeps the per-query gather there
+        const bool wide_dense_only = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING &&
+            ggml_cuda_fattn_sparse_qkv_enabled() && ggml_cuda_fattn_sparse_qkv_types(dst);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2 && !wide_dense_only) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -625,12 +628,8 @@ static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    auto type_ok = [](const ggml_type type) {
-        return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
-    };
-
     if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] > 2 ||
-            !type_ok(K->type) || !type_ok(V->type) || !ggml_cuda_fattn_kv_is_cell_rows(K) || !ggml_cuda_fattn_kv_is_cell_rows(V)) {
+            !ggml_cuda_fattn_sparse_qkv_types(dst)) {
         return false;
     }
 

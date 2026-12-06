@@ -15463,6 +15463,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t nb : {2, 3, 4, 8, 64}) {
             test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 16384, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false, false, 2048));
         }
+        // MTP verify rows x concurrent conversations in one unified cache: 2-3 rows each, up to 4 conversations
+        for (int64_t nb : {2, 3, 6, 9, 12}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 65536, nb, true, false, 0, 0, GGML_PREC_F32, type_K, type_V, {0, 2, 1, 3}, false, false, 2048));
+        }
     }
     // single head with quantized K (MMQ on Vulkan)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 1, 1}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 512));
