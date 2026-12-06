@@ -3128,12 +3128,6 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
     static constexpr int lookahead = 64;
 
     std::vector<const ggml_tensor *> & done = ctx->mmvq_multi_done;
-    if (cgraph != ctx->mmvq_multi_graph || i <= ctx->mmvq_multi_last) {
-        done.clear();
-        ctx->mmvq_multi_graph = cgraph;
-    }
-    ctx->mmvq_multi_last = i;
-
     ggml_tensor * node = cgraph->nodes[i];
     if (!done.empty()) {
         const auto it = std::find(done.begin(), done.end(), node);
@@ -3425,6 +3419,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+            cuda_ctx->mmvq_multi_done.clear();
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;

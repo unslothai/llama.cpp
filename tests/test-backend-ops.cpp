@@ -7279,7 +7279,6 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
-// GGML_OP_OUT_PROD
 // Dense quantized products over one activation, which the CUDA backend can run as one multi-matrix mat-vec.
 // pattern 0: q, k, v adjacent; 1: attention order (q, a norm of a view of q, then k, v); 2: v of another type;
 // 3: k and v followed by bias adds; 4: two products with a reshape between them. Row counts are not multiples of the rows per block.
@@ -7342,6 +7341,7 @@ struct test_mul_mat_vec_multi : public test_case {
     }
 };
 
+// GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
     const ggml_type type_b;

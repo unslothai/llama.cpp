@@ -1479,8 +1479,6 @@ struct ggml_backend_cuda_context {
 
     // products an earlier multi-matrix mat-vec launch already computed
     std::vector<const ggml_tensor *> mmvq_multi_done;
-    const ggml_cgraph * mmvq_multi_graph = nullptr;
-    int mmvq_multi_last = -1;
 
     ~ggml_backend_cuda_context();
 
