@@ -9,7 +9,8 @@
 
 #define QSA_TOPK_SPARSE_MAX_ROWS     16
 #define QSA_TOPK_SPARSE_NTHREADS     256
-#define QSA_TOPK_SPARSE_MAX_BITS_SMEM (48*1024)
+// the default 48 KiB per-block limit covers the dynamic bitmap plus the kernel's static shared memory
+#define QSA_TOPK_SPARSE_MAX_BITS_SMEM (48*1024 - QSA_TOPK_SPARSE_NTHREADS*sizeof(int) - 64)
 
 static bool qsa_topk_sparse_enabled() {
     static const bool enabled = [] {
@@ -59,6 +60,9 @@ static int qsa_find_attention(const ggml_cgraph * cgraph, int i, bool sole_reade
             continue;
         }
         if (qsa_is_view(node) && node->view_src == t) {
+            if (sole_reader && (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return -1;
+            }
             continue;
         }
         if (fa >= 0 || node->op != GGML_OP_FLASH_ATTN_EXT) {
@@ -104,7 +108,7 @@ void ggml_cuda_qsa_topk_sparse_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend
 
 bool ggml_cuda_qsa_topk_sparse_plan(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * t = cgraph->nodes[i];
-    if (!qsa_topk_sparse_enabled() || t->op != GGML_OP_TOP_K_MASK || ctx.curr_stream_no != 0 ||
+    if (!qsa_topk_sparse_enabled() || t->op != GGML_OP_TOP_K_MASK || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || ctx.curr_stream_no != 0 ||
             !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
