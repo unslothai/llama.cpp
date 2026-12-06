@@ -466,7 +466,6 @@ private:
     llama_seq_id moe_cache_seq     = -1;
     llama_pos    moe_cache_pos_next = -1;
 
-    // layer-major prompts (see decode_layer_major)
     bool lm_enabled = false;
     bool lm_auto    = false;
     int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX

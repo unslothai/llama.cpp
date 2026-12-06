@@ -389,8 +389,7 @@ llama_context::llama_context(
     }
 
     {
-        // layer-major prompts (see decode_layer_major): LLAMA_MOE_LAYER_MAJOR=0 off, =1 forced, unset: auto (also off with
-        // LLAMA_MOE_LAYER_MAJOR_NODRAFT=0)
+        // LLAMA_MOE_LAYER_MAJOR=0 off, =1 forced, unset: auto (off with LLAMA_MOE_LAYER_MAJOR_NODRAFT=0)
         const char * env = getenv("LLAMA_MOE_LAYER_MAJOR");
         lm_auto = env == nullptr || strcmp(env, "auto") == 0;
         static const bool lm_nodraft = getenv("LLAMA_MOE_LAYER_MAJOR_NODRAFT") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NODRAFT")) != 0;
@@ -2813,9 +2812,8 @@ double llama_context::lm_cached_frac() const {
     return (double) cached / (double) host;
 }
 
-// layer-major prompts: the graphs of consecutive prompt ubatches are cut before every first use of a host weight and merged so that piece s
-// of every ubatch runs before piece s+1 of any; each host weight is then copied once for the group. Each ubatch keeps its own graph and
-// order of operations, so the outputs match the ubatch-by-ubatch order.
+// prompt ubatch graphs cut at each first host weight use, piece s of all before piece s+1 of any: one copy per host weight per group;
+// each ubatch keeps its own graph and op order, so outputs match the ubatch-by-ubatch order
 int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -3193,8 +3191,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     };
     ggml_cgraph * gm = aligned && group.size() > 1 ? build_merged(0, group.size()) : nullptr;
 
-    // the last large ubatch seeds the MoE cache from its own routing, as in the ubatch-by-ubatch order; its routing exists only once the
-    // merged graph reaches it, so the seed of each layer is issued from the eval callback (lm_eval_cb)
+    // the last large ubatch seeds the MoE cache as in the ubatch-by-ubatch order; its routing exists only mid-graph, so lm_eval_cb seeds
     lm_ask.clear();
     lm_staged.clear();
     lm_seeded.clear();
