@@ -139,7 +139,15 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+// (float) x * d without I2F (quarter rate on NVIDIA): for |x| < 2^22, 0x4B400000 + x is 1.5*2^23 + x, and the FMA rounds x*d once.
+// Exact when 3*d is exact (fp16 d times a small integer or power of two); a k32 MMA accumulator is at most 2^19.
+static constexpr float GGML_CUDA_MMQ_CVT_BIAS = 12582912.0f; // 1.5 * 2^23
+
+static __device__ __forceinline__ float ggml_cuda_mmq_cvt_mul(const int x, const float d, const float nd) {
+    return __fmaf_rn(__int_as_float(x + 0x4B400000), d, nd);
+}
+
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bool exact_cvt = false>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -217,6 +225,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
     tile_A A[ntx][MMQ_TILE_NE_K/QI8_0];
     float dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+    float nA[exact_cvt ? ntx : 1][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+    GGML_UNUSED(nA);
 
     const int i0 = (threadIdx.y/ntx)*rows_per_warp;
 
@@ -238,6 +248,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
                 const int k0 = k00 + k01;
 
                 dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                if constexpr (exact_cvt) {
+                    nA[n][l][k01/QI8_0] = -GGML_CUDA_MMQ_CVT_BIAS*dA[n][l][k01/QI8_0];
+                }
             }
         }
     }
@@ -269,7 +282,12 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    if constexpr (exact_cvt) {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] +=
+                            ggml_cuda_mmq_cvt_mul(C.x[l], dA[n][l/2][k01/QI8_0], nA[n][l/2][k01/QI8_0])*dB[l%2];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    }
                 }
             }
         }
