@@ -1413,7 +1413,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(gg
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
-    res.smem = 128*sizeof(float);
+    res.smem = (128 + 32)*sizeof(float);
 
     return res;
 }
@@ -1423,16 +1423,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(gg
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step(ggml_metal_library_t lib, int nr) {
     GGML_ASSERT(nr == 4 || nr == 8 || nr == 16 || nr == 32);
 
+    char base[256];
     char name[256];
-    snprintf(name, 256, "kernel_gdn_delta_step_f32_%d", nr);
+    snprintf(base, 256, "kernel_gdn_delta_step_f32_%d", nr);
+    snprintf(name, 256, "%s_ne20=%d", base, 128);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        // S_v is the function constant of kernel_gated_delta_net_impl, so the gdn arithmetic is specialized the same way
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, 128, FC_GATED_DELTA_NET + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
     }
 
     res.nsg  = 128/nr;
-    res.smem = 128*sizeof(float);
+    res.smem = 512*sizeof(float); // 3 x 128 rows, 32 partial sums, 8 head scalars (padded)
 
     return res;
 }

@@ -634,6 +634,9 @@ typedef struct {
 // state and x, CPY of the new conv state into the cache, SSM_CONV + SILU, RMS_NORM + SCALE of the q and k heads
 typedef struct {
     int32_t  n_q;     // q heads (the k heads follow, then the v heads), 128 channels each
+    int32_t  ne00;    // norm row: 128
+    int32_t  ne00_t;  // ne00/4
+    int32_t  nth;     // threads of the norm row (the nth rule of ggml_metal_op_norm): 32
     uint64_t nb_s1;   // conv state row stride (one row of 3 columns per channel)
     uint64_t nb_x1;   // x element stride (per channel)
     uint64_t nb_w1;   // conv weight row stride
@@ -649,6 +652,10 @@ typedef struct {
 // GATED_DELTA_NET with the state written into the cache, RMS_NORM + MUL + MUL by sigmoid(z) of the output
 typedef struct {
     int32_t  h_k;     // q/k heads (the v head h reads q/k head h % h_k)
+    int32_t  ne22;    // tokens: 1
+    int32_t  ne00;    // norm row: 128
+    int32_t  ne00_t;  // ne00/4
+    int32_t  nth;     // threads of the norm row (the nth rule of ggml_metal_op_norm): 32
     uint64_t nb_q1;   // q head stride
     uint64_t nb_k1;   // k head stride
     uint64_t nb_v1;   // v head stride

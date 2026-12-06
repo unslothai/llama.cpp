@@ -1991,6 +1991,18 @@ static int ggml_metal_op_gdn_gates(ggml_metal_op_t ctx, int idx, int n_fuse) {
     return n_fuse;
 }
 
+// the threads per row of ggml_metal_op_norm for a float4 row of ne00_t (the step kernels run the norm of a 128 row on
+// one simdgroup, the fusion checks require ne00 == 128, so this is 32 on every device)
+static int32_t ggml_metal_op_norm_nth(int32_t ne00_t) {
+    int32_t nth = 32;
+    while (nth < ne00_t && nth < 1024) {
+        nth *= 2;
+    }
+    nth = std::min(nth, (ne00_t + 31)/32*32);
+    GGML_ASSERT(nth == 32);
+    return nth;
+}
+
 // CONCAT + CPY + SSM_CONV + UNARY (silu) + RMS_NORM + SCALE (q) + RMS_NORM + SCALE (k), see GGML_METAL_FUSION_GDN_CONV_STEP
 static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 8);
@@ -2015,6 +2027,9 @@ static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse)
 
     ggml_metal_kargs_gdn_conv_step args = {
         /*.n_q     =*/ (int32_t) rq->ne[1],
+        /*.ne00    =*/ (int32_t) rq->ne[0],
+        /*.ne00_t  =*/ (int32_t) rq->ne[0]/4,
+        /*.nth     =*/ ggml_metal_op_norm_nth((int32_t) rq->ne[0]/4),
         /*.nb_s1   =*/ st->nb[1],
         /*.nb_x1   =*/ xt->nb[1],
         /*.nb_w1   =*/ cw->nb[1],
@@ -2097,6 +2112,10 @@ static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse
 
     ggml_metal_kargs_gdn_delta_step args = {
         /*.h_k    =*/ (int32_t) q->ne[1],
+        /*.ne22   =*/ (int32_t) v->ne[2],
+        /*.ne00   =*/ (int32_t) rn->ne[0],
+        /*.ne00_t =*/ (int32_t) rn->ne[0]/4,
+        /*.nth    =*/ ggml_metal_op_norm_nth((int32_t) rn->ne[0]/4),
         /*.nb_q1  =*/ q->nb[1],
         /*.nb_k1  =*/ k->nb[1],
         /*.nb_v1  =*/ v->nb[1],
