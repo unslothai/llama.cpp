@@ -2992,8 +2992,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // the slot can be refilled once this split has been computed
+        // a graph without copies on the copy queue (e.g. generation) records nothing: the copies of a later graph wait for its start
         if (pf_split) {
-            ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
+            if (sched->pf[split_backend_id].n_async > 0) {
+                ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
+            }
             sched->pf[split_backend_id].consumed++;
             ggml_backend_sched_prefetch_issue(sched);
         }
