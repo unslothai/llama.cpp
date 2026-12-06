@@ -712,14 +712,6 @@ typedef struct {
     uint64_t nbe3;
 } ggml_metal_kargs_qsa_topk;
 
-// ADD + SOFTPLUS + MUL and the independent SIGMOID that follows (the qwen4exp linear-attention gates, one token)
-// (see GGML_METAL_FUSION_GDN_GATES)
-typedef struct {
-    int32_t  n;      // heads
-    uint64_t nb_al0; // alpha view element stride
-    uint64_t nb_be0; // beta view element stride (along heads)
-} ggml_metal_kargs_gdn_gates;
-
 // the conv step of one token of the qwen4exp linear attention (see GGML_METAL_FUSION_GDN_CONV_STEP): CONCAT of the conv
 // state and x, CPY of the new conv state into the cache, SSM_CONV + SILU, RMS_NORM + SCALE of the q and k heads
 typedef struct {

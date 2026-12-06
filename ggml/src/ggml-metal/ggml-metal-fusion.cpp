@@ -436,8 +436,8 @@ static bool ggml_metal_fusion_check_norm_mul_sigmul(
 }
 
 // ADD (alpha + dt) + UNARY (softplus) + MUL (by a), then the UNARY (sigmoid) of the beta view: the qwen4exp linear
-// attention decay and beta of one token, one small kernel with two outputs
-static bool ggml_metal_fusion_check_gdn_gates(
+// attention decay and beta of one token, the head of GGML_METAL_FUSION_GDN_DELTA_STEP
+static bool ggml_metal_fusion_check_gdn_step_gates(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
         const ggml_cgraph             * gf,
@@ -1114,7 +1114,7 @@ static bool ggml_metal_fusion_check_gdn_conv_step(
     return true;
 }
 
-// GDN_GATES + GATED_DELTA_NET (one token, scalar gate, S_v = 128) + CPY of the new state into the cache (GDN_CACHE) +
+// the gates (ggml_metal_fusion_check_gdn_step_gates) + GATED_DELTA_NET (one token, scalar gate, S_v = 128) + CPY of the new state into the cache (GDN_CACHE) +
 // RMS_NORM * w * sigmoid(z) of the output (NORM_MUL_SIGMUL): the delta step of one token of the qwen4exp linear
 // attention, one kernel with one threadgroup per head
 // nodes = add, softplus, mul, sigmoid (beta), gated_delta_net, cpy, rms_norm, mul, sigmoid (z), mul
@@ -1127,7 +1127,7 @@ static bool ggml_metal_fusion_check_gdn_delta_step(
               ggml_metal_fusion_mode    mode) {
     constexpr int64_t S = GGML_METAL_GDN_STEP_D;
 
-    if (!ggml_metal_fusion_check_gdn_gates(fusion, nodes, gf, node_idxs, idx, mode) ||
+    if (!ggml_metal_fusion_check_gdn_step_gates(fusion, nodes, gf, node_idxs, idx, mode) ||
         !ggml_metal_fusion_check_gdn_cache(fusion, nodes + 4, gf, node_idxs, idx + 4, mode) ||
         !ggml_metal_fusion_check_norm_mul_sigmul(fusion, nodes + 6, gf, node_idxs, idx + 6, mode)) {
         return false;
@@ -1819,7 +1819,6 @@ static const std::vector<ggml_op> ops_mul_mv_scale_silu = { GGML_OP_MUL_MAT, GGM
 static const std::vector<ggml_op> ops_hc_post_norm_mul  = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_hc_tail_attn      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_norm_mul_sigmul   = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
-static const std::vector<ggml_op> ops_gdn_gates         = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_gdn_conv_step     = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
                                                             GGML_OP_SSM_CONV, GGML_OP_UNARY,
                                                             GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE,
@@ -1898,7 +1897,6 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul },
     { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn },
     { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul },
-    { GGML_METAL_FUSION_GDN_GATES,         ops_gdn_gates,         {2}, true, ggml_metal_fusion_check_gdn_gates },
     { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step },
     { GGML_METAL_FUSION_GDN_DELTA_STEP,    ops_gdn_delta_step,    {2, 3, 4, 5}, true, ggml_metal_fusion_check_gdn_delta_step },
 

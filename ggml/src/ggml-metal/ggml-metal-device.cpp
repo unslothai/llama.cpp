@@ -1506,18 +1506,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cat_set_rows(ggm
     return res;
 }
 
-// the linear-attention gates of one token (GGML_METAL_FUSION_GDN_GATES)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gates(ggml_metal_library_t lib) {
-    const char * name = "kernel_gdn_gates_f32";
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-    }
-
-    return res;
-}
-
 // the linear-attention conv step of one token (GGML_METAL_FUSION_GDN_CONV_STEP): one threadgroup of 128 threads per head
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(ggml_metal_library_t lib) {
     const char * name = "kernel_gdn_conv_step_f32";

@@ -47,9 +47,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_HC_POST_NORM_MUL,  // DSV4_HC_POST (no comb) + RMS_NORM + MUL of its output
     GGML_METAL_FUSION_HC_TAIL_ATTN,      // UNARY (sigmoid) + SCALE making the hc_post weights, then HC_POST_NORM_MUL
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
-    GGML_METAL_FUSION_GDN_GATES,         // ADD + UNARY (softplus) + MUL, and the UNARY (sigmoid) of the beta view
     GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token
-    GGML_METAL_FUSION_GDN_DELTA_STEP,    // GDN_GATES + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
+    GGML_METAL_FUSION_GDN_DELTA_STEP,    // ADD + UNARY (softplus) + MUL + UNARY (sigmoid) (gates) + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
     GGML_METAL_FUSION_NORM_ROPE,         // RMS_NORM + MUL + ROPE [+ SET_ROWS of the rotated rows [+ SET_ROWS of a second source]]
     GGML_METAL_FUSION_FA_GATE,           // FLASH_ATTN_EXT + CONT + UNARY (sigmoid) + MUL: the sigmoid gate applied in the attention epilogue
     GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection

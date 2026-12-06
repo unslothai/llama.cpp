@@ -2048,47 +2048,6 @@ static int ggml_metal_op_norm_mul_sigmul(ggml_metal_op_t ctx, int idx, int n_fus
     return n_fuse;
 }
 
-// ADD + UNARY (softplus) + MUL and UNARY (sigmoid) of beta, see GGML_METAL_FUSION_GDN_GATES
-static int ggml_metal_op_gdn_gates(ggml_metal_op_t ctx, int idx, int n_fuse) {
-    GGML_ASSERT(n_fuse == 4);
-
-    ggml_metal_op_concurrency_check_group(ctx, idx, n_fuse);
-
-    const ggml_tensor * ad = ctx->node(idx);
-    const ggml_tensor * mu = ctx->node(idx + 2);
-    const ggml_tensor * sg = ctx->node(idx + 3);
-
-    const ggml_tensor * al = ad->src[0];
-    const ggml_tensor * dt = ad->src[1];
-    const ggml_tensor * a  = mu->src[1];
-    const ggml_tensor * be = sg->src[0];
-
-    const int32_t n = (int32_t) al->ne[0];
-
-    ggml_metal_kargs_gdn_gates args = {
-        /*.n      =*/ n,
-        /*.nb_al0 =*/ al->nb[0],
-        /*.nb_be0 =*/ be->ne[0] == 1 ? be->nb[1] : be->nb[0],
-    };
-
-    auto pipeline = ggml_metal_library_get_pipeline_gdn_gates(ctx->lib);
-
-    ggml_metal_encoder_t enc = ctx->enc;
-
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(al), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dt), 2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),  3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(be), 4);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mu), 5);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sg), 6);
-
-    ggml_metal_encoder_dispatch_threadgroups(enc, (n + 31)/32, 1, 1, 32, 1, 1);
-
-    return n_fuse;
-}
-
 // the threads per row of ggml_metal_op_norm for a float4 row of ne00_t (the step kernels run the norm of a 128 row on
 // one simdgroup, the fusion checks require ne00 == 128, so this is 32 on every device)
 static int32_t ggml_metal_op_norm_nth(int32_t ne00_t) {
@@ -5374,12 +5333,6 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_DELTA_STEP) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_gdn_delta_step(ctx, idx, n_fuse);
-        }
-
-        // the linear-attention gates of one token
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_GATES) {
-            ctx->count_fusions(fusion);
-            return ggml_metal_op_gdn_gates(ctx, idx, n_fuse);
         }
 
         // MoE output reduction: experts * weights -> weighted sum

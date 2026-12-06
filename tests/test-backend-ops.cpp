@@ -9770,46 +9770,6 @@ struct test_norm_mul_sigmul : public test_case {
     }
 };
 
-// the qwen4exp linear-attention gates of one token: softplus(alpha + dt)*a and sigmoid(beta), alpha / beta views of one
-// projection (Metal fuses the four ops into one kernel with two outputs)
-struct test_gdn_gates : public test_case {
-    const int64_t n;
-
-    test_gdn_gates(int64_t n = 32) : n(n) {}
-
-    std::string vars() override {
-        return VARS_TO_STR1(n);
-    }
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "GDN_GATES";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    double max_nmse_err() override {
-        return 1e-6;
-    }
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, 1);
-        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-        ggml_tensor * a  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-
-        ggml_tensor * alpha = ggml_view_2d(ctx, ba, n, 1, ba->nb[1], ggml_row_size(GGML_TYPE_F32, n));
-        ggml_tensor * beta  = ggml_view_4d(ctx, ba, 1, n, 1, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1], 0);
-
-        ggml_tensor * gate = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
-        ggml_tensor * bs   = ggml_reshape_2d(ctx, ggml_sigmoid(ctx, beta), n, 1);
-
-        ggml_tensor * out = ggml_concat(ctx, gate, bs, 0);
-        ggml_set_name(out, "out");
-
-        return out;
-    }
-};
-
 // the qwen4exp linear-attention decode chain of one layer, with the shapes, views and graph order of the model:
 //   part 0 (GDN_CONV_STEP):    CONCAT(conv state, x^T) + CPY (new conv state into the cache) + SSM_CONV + SILU,
 //                              q / k: RMS_NORM + SCALE (the l2 norm of the model)
@@ -15017,8 +14977,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1));
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 3));
     test_cases.emplace_back(new test_norm_mul_sigmul(64,  5,  2));
-    test_cases.emplace_back(new test_gdn_gates(32));
-    test_cases.emplace_back(new test_gdn_gates(48));
 
     // the qwen4exp linear-attention decode chain (Metal: one conv step kernel and one delta step kernel per layer)
     for (int part : { 0, 1, 2 }) {

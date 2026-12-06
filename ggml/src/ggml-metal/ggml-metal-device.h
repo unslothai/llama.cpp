@@ -148,7 +148,6 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv   
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm    (ggml_metal_library_t lib, bool postsig);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul          (ggml_metal_library_t lib);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gates            (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step        (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step       (ggml_metal_library_t lib, int nr);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope            (ggml_metal_library_t lib, bool multi, bool imrope, int n_set, bool k_f16, bool k_i64, bool v_f16, bool v_i64);
