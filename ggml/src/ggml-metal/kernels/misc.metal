@@ -1287,3 +1287,42 @@ typedef decltype(kernel_qsa_topk_mask<float>) kernel_qsa_topk_mask_f_t;
 
 template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half>;
 template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float>;
+
+constant bool FC_cat_set_rows_f16 [[function_constant(FC_CAT_SET_ROWS + 0)]];
+constant bool FC_cat_set_rows_i64 [[function_constant(FC_CAT_SET_ROWS + 1)]];
+
+// FILL + CONCAT (dim 0) + SET_ROWS (GGML_METAL_FUSION_CAT_SET_ROWS): row t of [src | val] (or [val | src]) is written
+// to the dst row idx[t] with the cast of kernel_set_rows_f; one threadgroup per row
+kernel void kernel_cat_fill_set_rows(
+        constant ggml_metal_kargs_cat_set_rows & args,
+        device const char * src,
+        device const char * idx,
+        device       char * dst,
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int t = tgpig;
+
+    const int64_t r = FC_cat_set_rows_i64 ? *((device const int64_t *) (idx + t*args.nbi0))
+                                          : (int64_t) *((device const int32_t *) (idx + t*args.nbi0));
+
+    device const float * s    = (device const float *) (src + t*args.nbs1);
+    device       char  * drow = dst + r*args.nb1;
+
+    const int n_src = args.ne0 - args.n_fill;
+
+    for (int j = tiitg; j < args.ne0; j += ntg.x) {
+        float v;
+        if (args.fill_first) {
+            v = j < args.n_fill ? args.val : s[j - args.n_fill];
+        } else {
+            v = j < n_src ? s[j] : args.val;
+        }
+
+        if (FC_cat_set_rows_f16) {
+            ((device half  *) drow)[j] = (half) v;
+        } else {
+            ((device float *) drow)[j] = v;
+        }
+    }
+}

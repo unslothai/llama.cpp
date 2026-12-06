@@ -500,7 +500,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max(ggml_me
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer(
         ggml_metal_library_t lib,
         const ggml_tensor * op,
-        bool w_const) {
+        ggml_type k_type,
+        bool w_const,
+        bool gather) {
     GGML_ASSERT(op->op == GGML_OP_LIGHTNING_INDEXER);
 
     char base[256];
@@ -508,8 +510,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
     const int16_t nh = op->src[0]->ne[1];
 
-    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(op->src[1]->type));
-    snprintf(name, 256, "%s_nh=%d_wc=%d", base, nh, w_const ? 1 : 0);
+    snprintf(base, 256, "kernel_lightning_indexer_%s", ggml_type_name(k_type));
+    snprintf(name, 256, "%s_nh=%d_wc=%d_ga=%d", base, nh, w_const ? 1 : 0, gather ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -517,6 +519,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
 
         ggml_metal_cv_set_int16(cv, nh, FC_LIGHTNING_INDEXER + 0);
         ggml_metal_cv_set_bool (cv, w_const, FC_LIGHTNING_INDEXER + 1);
+        ggml_metal_cv_set_bool (cv, gather,  FC_LIGHTNING_INDEXER + 2);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1479,6 +1482,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_me
     }
 
     res.smem = (256 + 32 + 32)*sizeof(uint32_t);
+
+    return res;
+}
+
+// FILL + CONCAT + SET_ROWS (GGML_METAL_FUSION_CAT_SET_ROWS)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cat_set_rows(ggml_metal_library_t lib, bool f16, bool i64) {
+    const char * base = "kernel_cat_fill_set_rows";
+
+    char name[256];
+    snprintf(name, 256, "%s_f16=%d_i64=%d", base, f16 ? 1 : 0, i64 ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, f16, FC_CAT_SET_ROWS + 0);
+        ggml_metal_cv_set_bool(cv, i64, FC_CAT_SET_ROWS + 1);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
 
     return res;
 }

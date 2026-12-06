@@ -135,6 +135,7 @@
 #define FC_GROUP_NORM                  2500
 #define FC_NORM_ROPE                   2600 // +0 multi, +1 n_set, +2 k f16, +3 k i64, +4 v f16, +5 v i64
 #define FC_QSA_TOPK                    2700 // +0 blocks, +1 extra
+#define FC_CAT_SET_ROWS                2800 // +0 f16 dst, +1 i64 rows
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -670,6 +671,17 @@ typedef struct {
     uint64_t nbv1;
     uint64_t nbvi0;
 } ggml_metal_kargs_norm_rope;
+
+// FILL + CONCAT (dim 0) of rows and the filled block + SET_ROWS of the result (see GGML_METAL_FUSION_CAT_SET_ROWS)
+typedef struct {
+    int32_t  ne0;        // concat row size
+    int32_t  n_fill;     // filled elements per row
+    int32_t  fill_first; // the filled block comes first
+    float    val;
+    uint64_t nbs1;       // rows of the non-filled part
+    uint64_t nb1;        // dst row stride
+    uint64_t nbi0;       // row index stride
+} ggml_metal_kargs_cat_set_rows;
 
 // TOP_K + TOP_K_MASK of rows of scores: the top n_top picks of each row as a set (see GGML_METAL_FUSION_QSA_TOPK)
 typedef struct {

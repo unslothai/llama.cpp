@@ -851,9 +851,21 @@ static bool ggml_metal_fusion_check_fa_gate(
     return true;
 }
 
-// [FILL (the head weights) +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK with the scores of the picks: the QSA block
-// selection; the top-k indices are never written, the picks are selected and masked by one kernel per row, and the
-// indexer reads the constant head weight instead of the filled tensor
+// every view of r between the raw graph indices i0 and i1 is read once (by the next view or node of a fused chain)
+static bool ggml_metal_fusion_views_private(const ggml_cgraph * gf, const ggml_tensor * r, int i0, int i1) {
+    for (int i = i0 + 1; i < i1; ++i) {
+        const ggml_tensor * v = gf->nodes[i];
+        if (ggml_op_is_empty(v->op) && v->view_src == r && ggml_node_get_use_count(gf, i) != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// [[GET_ROWS (the indexer keys by cell) +] FILL (the head weights) +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK with the
+// scores of the picks: the QSA block selection; the top-k indices are never written, the picks are selected and masked
+// by one kernel per row, the indexer reads the constant head weight instead of the filled tensor and gathers its keys
+// from the cache rows instead of the GET_ROWS copy
 static bool ggml_metal_fusion_check_qsa_topk(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -863,7 +875,8 @@ static bool ggml_metal_fusion_check_qsa_topk(
               ggml_metal_fusion_mode    mode) {
     const int n_ops = (int) fusion->ops.size();
 
-    const ggml_tensor * fl = n_ops == 4 ? nodes[0] : nullptr;
+    const ggml_tensor * gr = n_ops == 5 ? nodes[0] : nullptr;
+    const ggml_tensor * fl = n_ops >= 4 ? nodes[n_ops - 4] : nullptr;
     const ggml_tensor * li = n_ops >= 3 ? nodes[n_ops - 3] : nullptr;
     const ggml_tensor * tk = nodes[n_ops - 2];
     const ggml_tensor * tm = nodes[n_ops - 1];
@@ -899,17 +912,83 @@ static bool ggml_metal_fusion_check_qsa_topk(
         if (fl) {
             // the head weights: one filled f32 tensor read only by the indexer
             if (fl->op != GGML_OP_FILL || li->src[2] != fl || fl->type != GGML_TYPE_F32 ||
-                !ggml_metal_fusion_is_private(fl, gf, node_idxs[idx + 0])) {
+                !ggml_metal_fusion_is_private(fl, gf, node_idxs[idx + n_ops - 4])) {
+                return false;
+            }
+        }
+        if (gr) {
+            // the keys: f16 / f32 rows of a 2D cache view gathered by an i32 cell list, read by the indexer through one
+            // reshape (the f16 -> f32 -> half round trip of the copy is exact)
+            const ggml_tensor * kc = gr->src[0];
+            const ggml_tensor * ci = gr->src[1];
+            const ggml_tensor * k  = li->src[1];
+            if (gr->op != GGML_OP_GET_ROWS || (kc->type != GGML_TYPE_F16 && kc->type != GGML_TYPE_F32) ||
+                kc->nb[0] != ggml_type_size(kc->type) || kc->ne[2] != 1 || kc->ne[3] != 1 ||
+                ci->type != GGML_TYPE_I32 || ci->nb[0] != sizeof(int32_t) || ci->ne[1] != 1 || ci->ne[2] != 1 || ci->ne[3] != 1 ||
+                gr->type != GGML_TYPE_F32 || !ggml_metal_fusion_is_private(gr, gf, node_idxs[idx + 0]) ||
+                !ggml_metal_fusion_is_reshape_of(k, gr) || k == gr || k->ne[3] != 1 ||
+                !ggml_metal_fusion_views_private(gf, gr, node_idxs[idx + 0], node_idxs[idx + 2])) {
                 return false;
             }
         }
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!sc->data || !tm->data || !tm->src[0]->data) {
+        if (!sc->data || !tm->data || !tm->src[0]->data || (gr && (!gr->src[0]->data || !gr->src[1]->data))) {
             return false;
         }
         if (ggml_metal_fusion_overlap(tm, sc) || ggml_metal_fusion_overlap(tm, tm->src[0])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// FILL + CONCAT (dim 0, one side the filled block) + SET_ROWS of the concat rows (through views read once): the qwen4exp
+// indexer raw keys written with a zero pooled half into the indexer cache, one kernel
+static bool ggml_metal_fusion_check_cat_set_rows(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * fl = nodes[0];
+    const ggml_tensor * cc = nodes[1];
+    const ggml_tensor * sr = nodes[2];
+
+    if (fl->op != GGML_OP_FILL || cc->op != GGML_OP_CONCAT || sr->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+
+    if (fl->type != GGML_TYPE_F32 || !ggml_metal_fusion_is_private(fl, gf, node_idxs[idx + 0]) ||
+        ggml_get_op_params_i32(cc, 0) != 0 || (cc->src[0] == fl) == (cc->src[1] == fl)) {
+        return false;
+    }
+
+    const ggml_tensor * kr = cc->src[0] == fl ? cc->src[1] : cc->src[0];
+
+    if (kr->type != GGML_TYPE_F32 || kr->nb[0] != sizeof(float) || kr->ne[2] != 1 || kr->ne[3] != 1 ||
+        cc->type != GGML_TYPE_F32 || cc->ne[2] != 1 || cc->ne[3] != 1 || !ggml_is_contiguous(cc) ||
+        !ggml_metal_fusion_is_private(cc, gf, node_idxs[idx + 1])) {
+        return false;
+    }
+
+    const ggml_tensor * s = sr->src[0];
+    if (s->view_src != cc || s->view_offs != 0 || !ggml_is_contiguous(s) || s->ne[0] != cc->ne[0] || s->ne[1] != cc->ne[1] ||
+        s->ne[2] != 1 || s->ne[3] != 1 || !ggml_metal_fusion_views_private(gf, cc, node_idxs[idx + 1], node_idxs[idx + 2]) ||
+        !ggml_metal_fusion_check_set_rows_dst(sr, s)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!kr->data || !sr->data || !sr->src[1]->data) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(sr, kr)) {
             return false;
         }
     }
@@ -1610,7 +1689,10 @@ static const std::vector<ggml_op> ops_norm_rope_rs_set  = { GGML_OP_RMS_NORM, GG
                                                             GGML_OP_VIEW, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_fa_gate           = { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CONT, GGML_OP_UNARY,
                                                             GGML_OP_MUL };
+static const std::vector<ggml_op> ops_qsa_topk_gr       = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K,
+                                                            GGML_OP_TOP_K_MASK };
 static const std::vector<ggml_op> ops_qsa_topk_fl       = { GGML_OP_FILL, GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
+static const std::vector<ggml_op> ops_cat_set_rows      = { GGML_OP_FILL, GGML_OP_CONCAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 static const std::vector<ggml_op> ops_qsa_topk_li       = { GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
 static const std::vector<ggml_op> ops_qsa_topk          = { GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
 
@@ -1677,9 +1759,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_set2,    {2, 3}, true, ggml_metal_fusion_check_norm_rope },
     { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_rs_set,  {2},    true, ggml_metal_fusion_check_norm_rope },
     { GGML_METAL_FUSION_FA_GATE,           ops_fa_gate,           {},     true, ggml_metal_fusion_check_fa_gate },
+    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_gr,       {2},    true, ggml_metal_fusion_check_qsa_topk },
     { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_fl,       {1},    true, ggml_metal_fusion_check_qsa_topk },
     { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_li,       {0},    true, ggml_metal_fusion_check_qsa_topk },
     { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk,          {},     true, ggml_metal_fusion_check_qsa_topk },
+    { GGML_METAL_FUSION_CAT_SET_ROWS,      ops_cat_set_rows,      {},     true, ggml_metal_fusion_check_cat_set_rows },
 };
 
 // ---- alloc deps -----------------------------------------------------------
