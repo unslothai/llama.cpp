@@ -711,9 +711,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-// c_nwarps > 0 / c_rpb > 0 override the warps / rows per block of the table.
-// c_wpr > 0: each of the c_wpr warps of a block works alone on its own c_rpb rows (warp w: rows c_rpb*(c_wpr*blockIdx.x + w)),
-// with the K split of a one warp block and no shared memory reduction. Single column only, c_nwarps must be c_wpr.
+// c_nwarps / c_rpb > 0 override the table. c_wpr > 0: each warp works alone on its own c_rpb rows, no shared memory reduction.
 template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int c_nwarps = 0, int c_rpb = 0, int c_wpr = 0>
 __launch_bounds__((c_nwarps > 0 ? c_nwarps : calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters))*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -738,7 +736,6 @@ static __global__ void mul_mat_vec_q(
 
     constexpr bool wpr = c_wpr > 0;
     static_assert(!wpr || (ncols_dst == 1 && c_nwarps == c_wpr), "c_wpr: single column, c_nwarps == c_wpr");
-    // the warps whose partial sums are reduced together
     constexpr int nwarps_red = wpr ? 1 : nwarps;
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -1212,14 +1209,8 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
-// Single column launches whose rows are short enough that one warp (or two) covers all K blocks of a row in one pass, e.g. the
-// expert down projections of small MoE models (K = 512: 2 Q4_K / Q5_K blocks for 32 lanes of one warp, Q6_K / Q8_0 need 2 warps).
-// The small_k / default launch runs 4 warps per block (2 for the TURING K-quants) and the warps without K blocks only add +0.0
-// partials. Here, if 1 warp suffices, every warp of the block works on its own rows (mul_mat_vec_q c_wpr), and if 2 warps are
-// needed, the block has 2 warps. This is exact: lane t still takes K block t / (qi/vdr) of a row, the partial of warp 1 is still
-// added to that of warp 0 before the same warp reduction, only the additions of +0.0 are removed (a partial starts at +0.0, so it
-// is never -0.0 and x + 0.0 == x).
-// GGML_CUDA_MMVQ_WPR: unset = on for Turing, Ampere, Ada and consumer Blackwell (sm_120), 0 = off, 2 = on for all NVIDIA GPUs using the GENERIC / TURING table.
+// Rows that 1 or 2 warps cover in one pass: drop the idle warps of the table launch, which only add +0.0 partials, so output is bitwise unchanged.
+// GGML_CUDA_MMVQ_WPR: unset = on for Turing, Ampere, Ada and sm_120, 0 = off, 2 = on for all NVIDIA GPUs on the GENERIC / TURING table.
 static constexpr bool mmvq_wpr_type(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q4_0:
@@ -1258,7 +1249,7 @@ static bool mul_mat_vec_q_wpr_launch(
     const int  arch       = ggml_cuda_highest_compiled_arch(cc);
     const bool turing     = table_id == MMVQ_PARAMETERS_TURING && arch == GGML_CUDA_CC_TURING;
     const bool ampere_ada = table_id == MMVQ_PARAMETERS_GENERIC && arch >= GGML_CUDA_CC_AMPERE && arch < GGML_CUDA_CC_HOPPER;
-    const bool sm120      = table_id == MMVQ_PARAMETERS_GENERIC && arch == GGML_CUDA_CC_BLACKWELL; // consumer Blackwell, 4 warps per block
+    const bool sm120      = table_id == MMVQ_PARAMETERS_GENERIC && arch == GGML_CUDA_CC_BLACKWELL;
     if (env != 2 && !turing && !ampere_ada && !sm120) {
         return false;
     }
@@ -1267,7 +1258,6 @@ static bool mul_mat_vec_q_wpr_launch(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
 
-    // only where the launch this replaces has more warps than the K blocks of a row need
     const int nwarps_old            = calc_nwarps(type, 1, table_id);
     const int blocks_per_iter_1warp = vdr * warp_size / qi;
     const int needed                = (ncols_x / qk + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
@@ -1293,7 +1283,6 @@ static bool mul_mat_vec_q_wpr_launch(
         return true;
     }
 
-    // 2 warps per block on Ampere / Ada, 4 on Turing and with GGML_CUDA_MMVQ_WPR=2
     const auto launch = [&](auto nwarps_tag) {
         constexpr int c_wpr = decltype(nwarps_tag)::value;
         if (nrows_x % (c_wpr*rows_per_warp) != 0) {
