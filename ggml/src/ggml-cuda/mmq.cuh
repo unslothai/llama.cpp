@@ -598,11 +598,12 @@ struct ggml_cuda_mmq_util_funcs {
         vdr(vdr), load_tiles(load_tiles), vec_dot(vec_dot), write_back(write_back), vec_dot_cvt(vec_dot_cvt ? vec_dot_cvt : vec_dot) {}
 };
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// device code for sm 80 only: elsewhere the second vec_dot would only cost registers and code size
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE)
 static constexpr bool ggml_cuda_mmq_exact_cvt_build = true;
 #else
 static constexpr bool ggml_cuda_mmq_exact_cvt_build = false;
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE)
 
 // a helper rather than "cond ? f<...> : nullptr": nvcc with an MSVC host rejects that in constant evaluation
 template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
@@ -1535,14 +1536,13 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
 }
 
-// GGML_CUDA_MMQ_EXACT_CVT: unset = on for cc 8.0 only, 0 = off, 1 = on for every NVIDIA GPU.
-// Off by default elsewhere: on sm 12.x the integer adds share the FP32 lanes and it measured 1-5% slower.
+// GGML_CUDA_MMQ_EXACT_CVT=0 disables it. Only cc 8.0: on sm 12.x the integer adds share the FP32 lanes and it measured 1-5% slower.
 static bool ggml_cuda_mmq_exact_cvt_on(const int cc) {
-    static const int env = [] {
+    static const bool env_on = [] {
         const char * e = getenv("GGML_CUDA_MMQ_EXACT_CVT");
-        return e == nullptr || *e == '\0' ? -1 : atoi(e);
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
     }();
-    const bool on = env >= 0 ? env != 0 : GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_AMPERE;
+    const bool on = env_on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_AMPERE;
     if (on) {
         static const bool logged = [] {
             GGML_LOG_INFO("ggml_cuda: MMQ exact int-to-float product on (GGML_CUDA_MMQ_EXACT_CVT=0 disables)\n");
