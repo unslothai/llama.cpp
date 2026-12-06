@@ -1512,11 +1512,8 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
-// one SET_ROWS per stream: the destination of each is one stream's slice of the layer tensor and the row ids are local
-// to that stream (see set_input_k_idxs / set_input_v_idxs). Each destination view is taken from the previous SET_ROWS
-// result (same root tensor), so every write stays in the graph; returns nullptr when the streams are not ascending.
-// dst: [ne0, ne1, n_stream] layer tensor, viewed per stream as [row_ne, n_rows] with row stride row_nb
-// cur: [row_ne, n_tokens*rows_per_token] rows to write, idxs: [n_tokens*rows_per_token]
+// one SET_ROWS per stream slice with stream-local row ids (set_input_k_idxs / set_input_v_idxs); each view is taken from
+// the previous result so every write stays in the graph. nullptr when the streams are not ascending.
 static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tensor * dst, ggml_tensor * cur, ggml_tensor * idxs,
         const std::vector<llama_seq_id> & strm, int64_t row_ne, int64_t n_rows, size_t row_nb) {
     const int64_t ns = (int64_t) strm.size();
