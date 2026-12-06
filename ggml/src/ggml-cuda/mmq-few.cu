@@ -1486,13 +1486,13 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
-// GGML_CUDA_MMQ_FEW_ARCH=0: the RTX 5090 table on A100 too
-static bool mmq_few_arch_table() {
-    static const bool enabled = [] {
+// GGML_CUDA_MMQ_FEW_ARCH: 1 (default) = the A100 table on cc 8.0, 0 = off, 2 = the A100 table on every NVIDIA GPU with few-row MMQ
+static int mmq_few_arch_table() {
+    static const int mode = [] {
         const char * env = getenv("GGML_CUDA_MMQ_FEW_ARCH");
-        return env == nullptr || atoi(env) != 0;
+        return env == nullptr ? 1 : atoi(env);
     }();
-    return enabled;
+    return mode;
 }
 
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
@@ -1537,7 +1537,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    if (cc == GGML_CUDA_CC_AMPERE && mmq_few_arch_table()) { // A100: MTP verify products of 2..4 columns are DRAM bound in MMVQ
+    const int arch_table = mmq_few_arch_table();
+    if ((arch_table == 1 && cc == GGML_CUDA_CC_AMPERE) || arch_table == 2) { // A100: MTP verify products of 2..4 columns are DRAM bound in MMVQ
         switch (type) {
             case GGML_TYPE_Q4_K:
             case GGML_TYPE_Q5_K:   return 2;
