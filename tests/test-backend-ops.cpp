@@ -9609,6 +9609,86 @@ struct test_mul_mv_scale_silu : public test_case {
     }
 };
 
+// the qwen4exp hyper-connection up projection: a one-row mat-vec read only as the gate of a gated DSV4_HC_PRE
+// (Metal fuses MUL_MAT + RESHAPE + DSV4_HC_PRE for Q8_0)
+struct test_mul_mv_hc_pre : public test_case {
+    const ggml_type type_a;
+    const int64_t n_embd;
+    const int64_t k;
+    const float   s;
+
+    test_mul_mv_hc_pre(ggml_type type_a = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t k = 256, float s = 0.25f)
+        : type_a(type_a), n_embd(n_embd), k(k), s(s) {}
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, n_embd, k, s);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MV_HC_PRE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, type_a,        k, 4*n_embd);
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * xs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, 1);
+
+        ggml_tensor * gate = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, a, b), n_embd, 4, 1);
+
+        ggml_tensor * out = ggml_dsv4_hc_pre_gated(ctx, xs, gate, s);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
+// DSV4_HC_POST (no comb) and the RMS_NORM + MUL of its output (Metal fuses the three), both outputs checked
+struct test_hc_post_norm_mul : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    w_bcast;
+
+    test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false)
+        : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, w_bcast);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_POST_NORM_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
+        ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, w_bcast ? 1 : 4);
+
+        ggml_tensor * hp = ggml_dsv4_hc_post(ctx, x, res, post, nullptr);
+        ggml_tensor * y  = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
+
+        ggml_tensor * out = ggml_concat(ctx, y, hp, 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -14064,6 +14144,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
+
+    // qwen4exp hyper-connection up projection + hc_pre (fused on Metal for Q8_0), and hc_post + norm (fused on Metal)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 2048, 256,  0.25f));
+        test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 64,   512,  0.25f));
+        test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 30,   2048, 1.0f));
+    }
+    test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false));
+    test_cases.emplace_back(new test_hc_post_norm_mul(2048, 3, false));
+    test_cases.emplace_back(new test_hc_post_norm_mul(64,   2, true));
+    test_cases.emplace_back(new test_hc_post_norm_mul(4096, 1, false));
+
+    // short K-quant rows: 1 and 2 super-blocks (the Q5_K split mat-vec), plain and per expert
+    for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        for (int64_t k : {256, 512, 768, 1024}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 1, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 67,   1, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 8, false, 2048, 1, k));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 67,   3, k));
+        }
+    }
 
     // qwen4exp hyper-connection down projection (fused on Metal for Q8_0), plus short and odd shapes and a non-Q8_0 fallback
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {

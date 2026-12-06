@@ -1167,6 +1167,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+
+                // a row of 1 or 2 super-blocks leaves 3 or 2 of the 4 super-block lanes idle: they take more rows
+                const int nbk = ne00/256; // QK_K
+                static const bool no_split = getenv("GGML_METAL_Q5K_SPLIT_OFF") != nullptr; // A/B only, to be removed
+                if (!no_split && nbk > 0 && nbk < 4 && (4 % nbk) == 0) {
+                    nr0 = N_R0_Q5_K*(4/nbk);
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {
@@ -1344,6 +1352,55 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     return res;
 }
 
+// the fused Q8_0 mat-vec + gated DSV4_HC_PRE (GGML_METAL_FUSION_MUL_MV_HC_PRE), op is the MUL_MAT
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_hc_pre(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
+
+    const int nsg = ggml_metal_mv_q8_0_nsg(op->src[0]->ne[0]);
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_mul_mv_q8_0_f32_hc_pre");
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, false, FC_MUL_MV + 5);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 8; // 4 hc streams x 2 embedding columns
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 32*sizeof(float)*8;
+
+    return res;
+}
+
+// DSV4_HC_POST (no comb) + RMS_NORM + MUL (GGML_METAL_FUSION_HC_POST_NORM_MUL)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib) {
+    const char * name = "kernel_dsv4_hc_post_rms_norm_mul_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
     char name[256];
@@ -1517,6 +1574,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
+
+                // a row of 1 or 2 super-blocks leaves 3 or 2 of the 4 super-block lanes idle: they take more rows
+                const int nbk = ne00/256; // QK_K
+                static const bool no_split = getenv("GGML_METAL_Q5K_SPLIT_OFF") != nullptr; // A/B only, to be removed
+                if (!no_split && nbk > 0 && nbk < 4 && (4 % nbk) == 0) {
+                    nr0 = N_R0_Q5_K*(4/nbk);
+                    split = true;
+                }
             } break;
         case GGML_TYPE_Q6_K:
             {

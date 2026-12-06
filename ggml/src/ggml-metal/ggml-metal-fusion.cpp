@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -250,6 +251,125 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
         }
         // the kernel reads x while it writes both outputs
         if (ggml_metal_fusion_overlap(sc, x) || ggml_metal_fusion_overlap(un, x) || ggml_metal_fusion_overlap(un, sc)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// the one-row Q8_0 mat-vec that the fused kernels replace: plain weight, one contiguous f32 activation row
+static bool ggml_metal_fusion_is_q8_0_mv_row(const ggml_tensor * mm) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = mm->src[1];
+
+    return mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_Q8_0 && x->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 &&
+        x->ne[1] == 1 && x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
+        ggml_is_contiguous(w) && ggml_is_contiguous(x) && ggml_is_contiguous(mm) && ggml_get_src_scale(mm, 0) == nullptr;
+}
+
+// Q8_0 MUL_MAT of one activation row whose only reader is a gated DSV4_HC_PRE (through a reshape) as its gate:
+// the qwen4exp hyper-connection up projection. each threadgroup makes the hc gate rows of a few embedding columns and
+// mixes them right away, so the gate never goes through memory
+static bool ggml_metal_fusion_check_mul_mv_hc_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * mm  = nodes[0];
+    const ggml_tensor * pre = nodes[1];
+
+    if (!ggml_metal_fusion_is_q8_0_mv_row(mm) || pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0) {
+        return false;
+    }
+
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(gf, node_idxs[idx], 1)) {
+        return false;
+    }
+
+    const ggml_tensor * x    = pre->src[0];
+    const ggml_tensor * gate = pre->src[1];
+
+    // the gate is the product reshaped to [n_embd, 4, 1]
+    if (gate->op != GGML_OP_RESHAPE || gate->src[0] != mm || gate->view_src != mm) {
+        return false;
+    }
+
+    const int64_t n_embd = x->ne[0];
+
+    if (x->type != GGML_TYPE_F32 || x->ne[1] != 4 || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+        gate->ne[0] != n_embd || gate->ne[1] != 4 || gate->ne[2] != 1 || mm->ne[0] != 4*n_embd || n_embd % 2 != 0 ||
+        pre->type != GGML_TYPE_F32 || pre->ne[0] != n_embd || pre->ne[1] != 1 || pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!pre->data || !x->data || !mm->src[1]->data || !mm->src[0]->data) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(pre, x) || ggml_metal_fusion_overlap(pre, mm->src[1])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// DSV4_HC_POST without comb, then the RMS_NORM + MUL of its output (the next sublayer's hyper-connection norm): one
+// threadgroup per stream and token writes the new residual stream and its normalized copy
+static bool ggml_metal_fusion_check_hc_post_norm_mul(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * hp  = nodes[0];
+    const ggml_tensor * rn  = nodes[1];
+    const ggml_tensor * mul = nodes[2];
+
+    if (hp->op != GGML_OP_DSV4_HC_POST || rn->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || hp->src[3] != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * x    = hp->src[0];
+    const ggml_tensor * res  = hp->src[1];
+    const ggml_tensor * post = hp->src[2];
+
+    const int64_t n_embd = hp->ne[0];
+
+    if (hp->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        n_embd % 4 != 0 || hp->ne[1] != 4 || hp->ne[3] != 1 || !ggml_is_contiguous(hp) ||
+        x->nb[0] != sizeof(float) || res->nb[0] != sizeof(float) || !ggml_are_same_shape(res, hp)) {
+        return false;
+    }
+
+    // the norm reads only this hc_post and is read only by the mul
+    if (rn->src[0] != hp || rn->type != GGML_TYPE_F32 || !ggml_are_same_shape(rn, hp) ||
+        (rn->flags & GGML_TENSOR_FLAG_OUTPUT) || !ggml_node_has_n_uses(gf, node_idxs[idx + 1], 1)) {
+        return false;
+    }
+
+    const ggml_tensor * w = mul->src[0] == rn ? mul->src[1] : mul->src[0];
+    if ((mul->src[0] == rn) == (mul->src[1] == rn) || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, rn) ||
+        !ggml_is_contiguous(mul) || w->type != GGML_TYPE_F32 || w->ne[0] != n_embd || w->nb[0] != sizeof(float) ||
+        (w->ne[1] != 1 && w->ne[1] != hp->ne[1]) || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!hp->data || !mul->data || !x->data || !res->data || !post->data || !w->data) {
+            return false;
+        }
+        // every stream's threadgroup reads all of x, and the norm output must not land on the residual stream
+        if (ggml_metal_fusion_overlap(hp, x) || ggml_metal_fusion_overlap(hp, post) || ggml_metal_fusion_overlap(mul, hp) ||
+            ggml_metal_fusion_overlap(mul, x) || ggml_metal_fusion_overlap(mul, res) || ggml_metal_fusion_overlap(mul, post)) {
             return false;
         }
     }
@@ -934,6 +1054,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 
 static const std::vector<ggml_op> ops_mul_mv_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_mul_mv_hc_pre     = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+static const std::vector<ggml_op> ops_hc_post_norm_mul  = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -986,6 +1108,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
     { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu },
+    { GGML_METAL_FUSION_MUL_MV_HC_PRE,     ops_mul_mv_hc_pre,     {},  true, ggml_metal_fusion_check_mul_mv_hc_pre },
+    { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul },
 };
 
 // ---- alloc deps -----------------------------------------------------------
@@ -1283,7 +1407,27 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
+    // GGML_METAL_FUSION_OFF=<id>,<id>: skip these fusion ids (A/B only, to be removed)
+    static const uint64_t off_mask = [] {
+        uint64_t m = 0;
+        if (const char * e = getenv("GGML_METAL_FUSION_OFF")) {
+            for (const char * p = e; *p; ) {
+                const int v = atoi(p);
+                if (v > 0 && v < 64) {
+                    m |= 1ull << v;
+                }
+                while (*p && *p != ',') { ++p; }
+                if (*p == ',') { ++p; }
+            }
+        }
+        return m;
+    }();
+
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+        if (off_mask & (1ull << (int) fusion.id)) {
+            continue;
+        }
+
         const int n_ops = (int) fusion.ops.size();
 
         // only look for a longer match than the current best

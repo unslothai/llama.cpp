@@ -812,6 +812,67 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
+// DSV4_HC_POST (no comb) + RMS_NORM + MUL: threadgroup (stream c, token t) writes the residual stream
+//   h = x*post[c] + residual[c]                       (kernel_dsv4_hc_post_nocomb_f32)
+// and its normalized copy (h*rsqrt(mean(h^2) + eps))*w[c]   (kernel_rms_norm_mul_f32_4, same threads and reduction)
+kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
+        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
+        device const char * x,
+        device const char * residual,
+        device const char * post,
+        device const char * w,
+        device       char * dst_post,
+        device       char * dst_norm,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int ic = tgpig.x;
+    const int it = tgpig.y;
+
+    device const float4 * xr = (device const float4 *) (x        + it*args.nb_x1);
+    device const float4 * rr = (device const float4 *) (residual + ic*args.nb_r1 + it*args.nb_r2);
+    device       float4 * hp = (device       float4 *) (dst_post + ic*args.nb_d1 + it*args.nb_d2);
+
+    const float p = *(device const float *) (post + ic*args.nb_p0 + it*args.nb_p1);
+
+    float sumf = 0.0f;
+
+    for (int i00 = tpitg.x; i00 < args.n4; i00 += ntg.x) {
+        const float4 h = xr[i00]*p + rr[i00];
+        hp[i00] = h;
+        sumf += dot(h, h);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.n_embd;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device const float4 * f0 = (device const float4 *) (w        + (ic % args.ne_w1)*args.nb_w1);
+    device       float4 * yy = (device       float4 *) (dst_norm + ic*args.nb_y1 + it*args.nb_y2);
+
+    for (int i00 = tpitg.x; i00 < args.n4; i00 += ntg.x) {
+        yy[i00] = (hp[i00]*scale)*f0[i00];
+    }
+}
+
 kernel void kernel_dsv4_hc_post_nocomb_f32(
         constant ggml_metal_kargs_dsv4_hc_post & args,
         device const char * x,
