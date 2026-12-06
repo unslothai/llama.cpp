@@ -506,22 +506,23 @@ void launch_mul_mat_vec_f_cuda(
     if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
     }
-    // RDNA4: 128-256 threads per row hit slow grid shapes at 64+ rows, 64 do not.
-    // F32 accumulation only: fewer threads lengthen each half2 sum, which can overflow.
-    static const int rdna4_bs = [] {
-        const char * e = getenv("GGML_CUDA_MMVF_RDNA4_BS");
-        return e != nullptr ? atoi(e) : 64;
-    }();
-    if (std::is_same_v<type_acc, float> && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
-            rdna4_bs >= 32 && rdna4_bs % 32 == 0 && nrows >= 64 && rdna4_bs < max_block_size) {
-        max_block_size = rdna4_bs;
-    }
     for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
         const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
         if (niter < niter_best) {
             niter_best      = niter;
             block_size_best = block_size;
         }
+    }
+    // RDNA4: 256-thread blocks over 256 to 1024 rows (a multiple of 256) hit a slow grid shape, 64 threads do not.
+    // F32 accumulation only: fewer threads lengthen each half2 sum, which can overflow.
+    static const int rdna4_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_RDNA4_BS");
+        return e != nullptr ? atoi(e) : 64;
+    }();
+    if (std::is_same_v<type_acc, float> && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
+            block_size_best == 256 && nrows >= 256 && nrows <= 1024 && nrows % 256 == 0 &&
+            rdna4_bs >= 32 && rdna4_bs < 256 && rdna4_bs % 32 == 0) {
+        block_size_best = rdna4_bs;
     }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
