@@ -5039,8 +5039,28 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         return env == nullptr || atoi(env) != 0;
     }();
 #ifdef GGML_CUDA_COPY_BATCH_API
+#ifdef GGML_CUDA_LOOKUP_BATCH_COPY
+    // CUDA 12.6 and 12.8 use the same DLL name. Importing the 12.8 entry point would prevent the backend from loading on 12.6.
+    using batch_copy_fn = cudaError_t (CUDARTAPI *)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
+    static const batch_copy_fn copy_batch = []() -> batch_copy_fn {
+        HMODULE runtime = GetModuleHandleW(L"cudart64_12.dll");
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+        const char * name = "cudaMemcpyBatchAsync_ptsz";
+#else
+        const char * name = "cudaMemcpyBatchAsync";
+#endif
+        return runtime ? reinterpret_cast<batch_copy_fn>(GetProcAddress(runtime, name)) : nullptr;
+    }();
+#else
+    const auto copy_batch = [](auto... args) { return cudaMemcpyBatchAsync(args...); };
+#endif
     // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool batch_api = [] {
+#ifdef GGML_CUDA_LOOKUP_BATCH_COPY
+        if (!copy_batch) {
+            return false;
+        }
+#endif
         int driver = 0;
         return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
     }();
@@ -5143,10 +5163,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 
     if (!dsts.empty()) {
 #if CUDART_VERSION >= 13000
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
+        CUDA_CHECK(copy_batch(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
 #else
         size_t fail_idx = 0;
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+        CUDA_CHECK(copy_batch(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
     }
 #else

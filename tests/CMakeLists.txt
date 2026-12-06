@@ -373,6 +373,19 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# This runs without a GPU. An eager import prevents Windows from loading ggml-cuda with a pre-12.8 cudart64_12.dll.
+if (MSVC AND GGML_BACKEND_DL AND TARGET ggml-cuda)
+    get_filename_component(_msvc_bin_dir "${CMAKE_LINKER}" DIRECTORY)
+    find_program(LLAMA_DUMPBIN dumpbin HINTS "${_msvc_bin_dir}")
+    if (LLAMA_DUMPBIN)
+        add_test(NAME test-cuda12-batch-copy-import
+            COMMAND "${LLAMA_DUMPBIN}" /imports:cudart64_12.dll $<TARGET_FILE:ggml-cuda>)
+        set_tests_properties(test-cuda12-batch-copy-import PROPERTIES
+            LABELS "main;backend"
+            FAIL_REGULAR_EXPRESSION "cudaMemcpyBatchAsync")
+    endif()
+endif()
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
