@@ -85,7 +85,6 @@ public:
 
     void set_seed_counts(const ggml_tensor * w, const std::vector<int32_t> & counts);
     const std::vector<int32_t> * get_seed_counts(const ggml_tensor * w) const;
-    void clear_seed_counts();
     bool has_seed_counts() const;
 
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
