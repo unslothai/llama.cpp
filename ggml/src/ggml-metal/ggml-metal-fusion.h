@@ -49,6 +49,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_HC_TAIL_FFN,       // UNARY (sigmoid) + MUL + ADD (gated shared expert + routed experts), then HC_TAIL_ATTN
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
     GGML_METAL_FUSION_GDN_GATES,         // ADD + UNARY (softplus) + MUL, and the UNARY (sigmoid) of the beta view
+    GGML_METAL_FUSION_MOE_GU,            // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu): one expert mat-vec pass
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
