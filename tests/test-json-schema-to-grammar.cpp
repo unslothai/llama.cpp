@@ -554,6 +554,159 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         )"""
     });
 
+    // "items": false allows no items, pydantic and zod emit it for empty and tuple arrays
+    test({
+        SUCCESS,
+        "array with false items",
+        R"""({
+            "type": "array",
+            "items": false
+        })""",
+        R"""(
+            root ::= "[" space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items after prefixItems",
+        R"""({
+            "type": "array",
+            "prefixItems": [{ "type": "string" }],
+            "items": false
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "[" space string space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items cut to maxItems",
+        R"""({
+            "type": "array",
+            "prefixItems": [{ "type": "string" }, { "type": "number" }],
+            "items": false,
+            "maxItems": 1
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "[" space string space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "false items below minItems",
+        R"""({
+            "type": "array",
+            "items": false,
+            "minItems": 1
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "required false property",
+        R"""({
+            "type": "object",
+            "properties": { "a": false },
+            "required": ["a"]
+        })""",
+        ""
+    });
+
+    test({
+        SUCCESS,
+        "true items",
+        R"""({
+            "type": "array",
+            "items": true
+        })""",
+        R"""(
+            array ::= "[" space ( value ("," space value)* )? space "]"
+            boolean ::= ("true" | "false")
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            decimal-part ::= [0-9]{1,16}
+            integral-part ::= [0] | [1-9] [0-9]{0,15}
+            null ::= "null"
+            number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
+            object ::= "{" space ( string ":" space value ("," space string ":" space value)* )? space "}"
+            root ::= "[" space ( value ("," space value)* )? space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+            value ::= object | array | string | number | boolean | null
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false items in a tool parameter",
+        R"""({
+            "type": "object",
+            "properties": {
+                "items": { "type": "array", "items": false }
+            },
+            "required": ["items"],
+            "additionalProperties": false
+        })""",
+        R"""(
+            items ::= "[" space "]"
+            items-kv ::= "\"items\"" space ":" space items
+            root ::= "{" space items-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false property",
+        R"""({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "b": false
+            },
+            "required": ["a"],
+            "additionalProperties": false
+        })""",
+        R"""(
+            a-kv ::= "\"a\"" space ":" space string
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "{" space a-kv space "}"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        SUCCESS,
+        "false anyOf alternative",
+        R"""({
+            "anyOf": [false, { "type": "string" }]
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= string
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "false schema",
+        R"""(false)""",
+        ""
+    });
+
     // items {} constrains nothing, the same as no items at all
     test({
         SUCCESS,
