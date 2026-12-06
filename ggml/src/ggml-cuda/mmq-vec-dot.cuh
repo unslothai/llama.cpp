@@ -139,8 +139,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// (float) x * d without I2F (quarter rate on NVIDIA): for |x| < 2^22, 0x4B400000 + x is 1.5*2^23 + x, and the FMA rounds x*d once.
-// Exact when 3*d is exact (fp16 d times a small integer or power of two); a k32 MMA accumulator is at most 2^19.
+// (float) x * d without I2F (quarter rate): 0x4B400000 + x == 1.5*2^23 + x for |x| < 2^22 (k32 MMA <= 2^19), exact when 3*d is.
 static constexpr float GGML_CUDA_MMQ_CVT_BIAS = 12582912.0f; // 1.5 * 2^23
 
 static __device__ __forceinline__ float ggml_cuda_mmq_cvt_mul(const int x, const float d, const float nd) {
