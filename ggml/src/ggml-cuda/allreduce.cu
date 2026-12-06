@@ -451,10 +451,15 @@ struct ggml_cuda_ar_pipeline {
 
     bool                     p2p;
     bool                     p2p_enabled_here[GGML_CUDA_MAX_DEVICES];
-    char *                   p2p_inbox[GGML_CUDA_MAX_DEVICES];       
-    int *                    p2p_flags[GGML_CUDA_MAX_DEVICES];       
+    char *                   p2p_inbox[GGML_CUDA_MAX_DEVICES];
+    int *                    p2p_flags[GGML_CUDA_MAX_DEVICES];
     cudaEvent_t              p2p_pushed[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
 };
+
+// CUDA peer APIs take physical ids; devices[] may be GGML_CUDA_DEVICES virtual ids
+static int ggml_cuda_ar_phys(const ggml_cuda_ar_pipeline * p, int rank) {
+    return ggml_cuda_info().devices[p->devices[rank]].physical_device;
+}
 
 static int * ggml_cuda_ar_p2p_flag_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
     const size_t offset = (size_t) slot * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
@@ -522,6 +527,7 @@ static void ggml_cuda_ar_wait_for_compute(
 static std::mutex ggml_cuda_ar_peer_mutex;
 static int        ggml_cuda_ar_peer_refs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
 
+#if !defined(GGML_USE_HIP)
 static bool ggml_cuda_ar_peer_acquire(int dev, int peer, cudaError_t & rc) {
     std::lock_guard<std::mutex> lock(ggml_cuda_ar_peer_mutex);
     if (ggml_cuda_ar_peer_refs[dev][peer] > 0) {
@@ -537,6 +543,7 @@ static bool ggml_cuda_ar_peer_acquire(int dev, int peer, cudaError_t & rc) {
     (void) cudaGetLastError();
     return false;
 }
+#endif // !defined(GGML_USE_HIP)
 
 static void ggml_cuda_ar_peer_release(int dev, int peer) {
     std::lock_guard<std::mutex> lock(ggml_cuda_ar_peer_mutex);
@@ -556,7 +563,7 @@ static void ggml_cuda_ar_p2p_release(ggml_cuda_ar_pipeline * p) {
             if (p->p2p_pushed[i][s]) { CUDA_CHECK(cudaEventDestroy(p->p2p_pushed[i][s])); p->p2p_pushed[i][s] = nullptr; }
         }
         if (p->p2p_enabled_here[i]) {
-            ggml_cuda_ar_peer_release(p->devices[i], p->devices[1 - i]);
+            ggml_cuda_ar_peer_release(ggml_cuda_ar_phys(p, i), ggml_cuda_ar_phys(p, 1 - i));
             p->p2p_enabled_here[i] = false;
         }
     }
@@ -638,7 +645,7 @@ static bool ggml_cuda_ar_p2p_probe(ggml_cuda_ar_pipeline * p, char * why, size_t
     for (int i = 0; i < 2 && ok; ++i) {
         const int peer = 1 - i;
         ggml_cuda_set_device(p->devices[i]);
-        if (cudaMemcpyPeerAsync(p->dev_tmp[peer], p->devices[peer], buf[i], p->devices[i], p->copy_bytes, p->streams[i]) != cudaSuccess) {
+        if (cudaMemcpyPeerAsync(p->dev_tmp[peer], ggml_cuda_ar_phys(p, peer), buf[i], ggml_cuda_ar_phys(p, i), p->copy_bytes, p->streams[i]) != cudaSuccess) {
             (void) cudaGetLastError();
             snprintf(why, why_n, "probe cudaMemcpyPeerAsync %d -> %d failed", p->devices[i], p->devices[peer]);
             ok = false;
@@ -769,9 +776,13 @@ static bool ggml_cuda_ar_p2p_setup(ggml_cuda_ar_pipeline * p, char * why, size_t
         snprintf(why, why_n, "disabled by GGML_CUDA_AR_P2P=0");
         return false;
     }
+    if (ggml_cuda_ar_phys(p, 0) == ggml_cuda_ar_phys(p, 1)) {
+        snprintf(why, why_n, "devices %d and %d share physical GPU %d", p->devices[0], p->devices[1], ggml_cuda_ar_phys(p, 0));
+        return false;
+    }
     for (int i = 0; i < 2; ++i) {
         int can = 0;
-        if (cudaDeviceCanAccessPeer(&can, p->devices[i], p->devices[1 - i]) != cudaSuccess) {
+        if (cudaDeviceCanAccessPeer(&can, ggml_cuda_ar_phys(p, i), ggml_cuda_ar_phys(p, 1 - i)) != cudaSuccess) {
             (void) cudaGetLastError();
             can = 0;
         }
@@ -783,7 +794,7 @@ static bool ggml_cuda_ar_p2p_setup(ggml_cuda_ar_pipeline * p, char * why, size_t
     for (int i = 0; i < 2; ++i) {
         ggml_cuda_set_device(p->devices[i]);
         cudaError_t rc = cudaSuccess;
-        if (ggml_cuda_ar_peer_acquire(p->devices[i], p->devices[1 - i], rc)) {
+        if (ggml_cuda_ar_peer_acquire(ggml_cuda_ar_phys(p, i), ggml_cuda_ar_phys(p, 1 - i), rc)) {
             p->p2p_enabled_here[i] = true;
         } else if (rc == cudaErrorPeerAccessAlreadyEnabled) {
         } else {
@@ -1061,7 +1072,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl_p2p(
         if (!compute[i]) {
             CUDA_CHECK(cudaMemsetAsync(src_buf[i], 0, nbytes, p->streams[i]));
         }
-        CUDA_CHECK(cudaMemcpyPeerAsync(p->dev_tmp[peer], p->devices[peer], src_buf[i], p->devices[i], nbytes, p->streams[i]));
+        CUDA_CHECK(cudaMemcpyPeerAsync(p->dev_tmp[peer], ggml_cuda_ar_phys(p, peer), src_buf[i], ggml_cuda_ar_phys(p, i), nbytes, p->streams[i]));
         CUDA_CHECK(cudaEventRecord(p->p2p_pushed[i][slot], p->streams[i]));
     }
 
