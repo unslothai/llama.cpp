@@ -89,10 +89,6 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
-// dispatch and barrier counters for GGML_METAL_PROF
-int64_t ggml_metal_encoder_n_dispatch(void);
-int64_t ggml_metal_encoder_n_barrier(void);
-
 void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder);
 
 //

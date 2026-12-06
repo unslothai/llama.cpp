@@ -77,8 +77,6 @@ ggml_metal_fusion_id ggml_metal_fusion_get_id(const ggml_metal_fusion * fusion) 
     return fusion->id;
 }
 
-// ---- graph signature -------------------------------------------------------
-
 bool ggml_metal_fusion_graph_is_qwen4exp(const ggml_cgraph * gf) {
     if (gf == nullptr || gf->n_nodes <= 0) {
         return false;

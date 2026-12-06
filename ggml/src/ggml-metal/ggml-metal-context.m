@@ -12,8 +12,6 @@
 
 #import <Metal/Metal.h>
 
-#import <mach/mach_time.h>
-
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -84,24 +82,7 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
-
-    // GGML_METAL_PROF: 1 = one timed command buffer per fusable group, 2 = chunked path + per-graph timeline
-    int     prof_mode;
-    int     prof_dump;
-    int     prof_min_nodes;
-    int     n_nodes_chunk;
-    double  prof_prev_ret;
-    double  prof_acc[10];
-    int64_t prof_n;
 };
-
-static double ggml_metal_host_time_s(void) {
-    static mach_timebase_info_data_t tb = { 0, 0 };
-    if (tb.denom == 0) {
-        mach_timebase_info(&tb);
-    }
-    return (double) mach_absolute_time() * (double) tb.numer / (double) tb.denom * 1e-9;
-}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -193,25 +174,6 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         }
 
         res->has_error = false;
-
-        {
-            const char * val = getenv("GGML_METAL_PROF");
-            res->prof_mode = val ? atoi(val) : 0;
-            val = getenv("GGML_METAL_PROF_DUMP");
-            res->prof_dump = val ? atoi(val) : 32;
-            val = getenv("GGML_METAL_PROF_MIN_NODES");
-            res->prof_min_nodes = val ? atoi(val) : 200;
-            val = getenv("GGML_METAL_CHUNK_NODES");
-            res->n_nodes_chunk = val ? MAX(1, atoi(val)) : 256;
-            res->prof_prev_ret = 0.0;
-            res->prof_n = 0;
-            for (int i = 0; i < 10; ++i) {
-                res->prof_acc[i] = 0.0;
-            }
-            if (res->prof_mode != 0 || val != NULL) {
-                GGML_LOG_WARN("%s: GGML_METAL_PROF = %d, chunk nodes = %d (profiling build knobs)\n", __func__, res->prof_mode, res->n_nodes_chunk);
-            }
-        }
 
         res->gf = nil;
         res->encode_async = nil;
@@ -604,80 +566,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (ctx->prof_mode == 1 && ctx->abort_callback == NULL && !use_capture) {
-            if (ctx->cmd_buf_last) {
-                [ctx->cmd_buf_last waitUntilCompleted];
-                ctx->cmd_buf_last = nil;
-            }
-
-            const bool record = gf->n_nodes >= ctx->prof_min_nodes;
-
-            char key[512];
-
-            for (int i0 = 0; i0 < gf->n_nodes; ) {
-                const int i1 = MIN(i0 + MAX(1, ggml_metal_fusion_max(gf, i0)), gf->n_nodes);
-
-                id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-
-                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
-                        ctx->use_concurrency, false, ctx->debug_graph);
-
-                const int n_enc = ggml_metal_op_n_nodes(ctx_op);
-                const int64_t n_disp0 = ggml_metal_encoder_n_dispatch();
-
-                for (int idx = 0; idx < n_enc; ++idx) {
-                    const int res = ggml_metal_op_encode(ctx_op, idx);
-                    if (res == 0) {
-                        break;
-                    }
-
-                    idx += res - 1;
-                }
-
-                ggml_metal_op_free(ctx_op);
-
-                [cmd_buf commit];
-                [cmd_buf waitUntilCompleted];
-
-                if ([cmd_buf status] != MTLCommandBufferStatusCompleted) {
-                    GGML_LOG_ERROR("%s: profiled command buffer failed with status %d\n", __func__, (int) [cmd_buf status]);
-                    ctx->has_error = true;
-                    return GGML_STATUS_FAILED;
-                }
-
-                if (record && n_enc > 0) {
-                    ggml_metal_prof_key(gf, i0, i1, key, sizeof(key));
-                    ggml_metal_prof_add(key, [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime], ggml_metal_encoder_n_dispatch() - n_disp0);
-                }
-
-                i0 = i1;
-            }
-
-            if (record) {
-                ggml_metal_prof_graph_done(ctx->prof_dump);
-            }
-
-            return GGML_STATUS_SUCCESS;
-        }
-
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = ctx->n_nodes_chunk;
-
-            const bool prof = ctx->prof_mode == 2 && gf->n_nodes >= ctx->prof_min_nodes;
-
-            const double t_prof_0 = prof ? ggml_metal_host_time_s() : 0.0;
-            double t_prof_enc = 0.0;
-            const int64_t n_disp_0 = ggml_metal_encoder_n_dispatch();
-            const int64_t n_bar_0  = ggml_metal_encoder_n_barrier();
-
-            enum { PROF_MAX_CB = 256 };
-            id<MTLCommandBuffer> prof_cbs[PROF_MAX_CB];
-            int n_prof_cbs = 0;
-            bool prof_overflow = false;
+            const int n_nodes_chunk = 256;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
-                const double t_prof_c0 = prof ? ggml_metal_host_time_s() : 0.0;
-
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
@@ -705,57 +597,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 [cmd_buf commit];
 
-                if (prof) {
-                    t_prof_enc += ggml_metal_host_time_s() - t_prof_c0;
-                    if (n_prof_cbs < PROF_MAX_CB) {
-                        prof_cbs[n_prof_cbs++] = cmd_buf;
-                    } else {
-                        prof_overflow = true;
-                    }
-                }
-
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
-            }
-
-            if (prof && n_prof_cbs > 0 && !prof_overflow) {
-                // the queue runs the command buffers in order, so the last one completing means all did
-                [prof_cbs[n_prof_cbs - 1] waitUntilCompleted];
-
-                const double t_ret = ggml_metal_host_time_s();
-
-                double gpu_busy = 0.0;
-                for (int i = 0; i < n_prof_cbs; ++i) {
-                    gpu_busy += [prof_cbs[i] GPUEndTime] - [prof_cbs[i] GPUStartTime];
-                }
-                const double gpu_span = [prof_cbs[n_prof_cbs - 1] GPUEndTime] - [prof_cbs[0] GPUStartTime];
-
-                ctx->prof_acc[0] += t_ret - t_prof_0;
-                ctx->prof_acc[1] += t_prof_enc;
-                ctx->prof_acc[2] += gpu_busy;
-                ctx->prof_acc[3] += gpu_span - gpu_busy;
-                ctx->prof_acc[4] += [prof_cbs[0] GPUStartTime] - t_prof_0;
-                ctx->prof_acc[5] += ctx->prof_prev_ret > 0.0 ? MIN(t_prof_0 - ctx->prof_prev_ret, 1.0) : 0.0;
-                ctx->prof_acc[6] += n_prof_cbs;
-                ctx->prof_acc[7] += (double) (ggml_metal_encoder_n_dispatch() - n_disp_0);
-                ctx->prof_acc[8] += (double) (ggml_metal_encoder_n_barrier()  - n_bar_0);
-                ctx->prof_n      += 1;
-
-                ctx->prof_prev_ret = t_ret;
-
-                if (ctx->prof_dump > 0 && ctx->prof_n % ctx->prof_dump == 0) {
-                    const double n = (double) ctx->prof_n;
-                    GGML_LOG_INFO("ggml_metal_prof: timeline %lld graphs (%d nodes): wall %.3f ms, cpu encode %.3f ms, gpu busy %.3f ms, "
-                            "gpu idle inside %.3f ms, first gpu start after %.3f ms, host gap before graph %.3f ms, %.1f command buffers, "
-                            "%.1f dispatches, %.1f barriers\n",
-                            (long long) ctx->prof_n, gf->n_nodes, 1e3*ctx->prof_acc[0]/n, 1e3*ctx->prof_acc[1]/n, 1e3*ctx->prof_acc[2]/n,
-                            1e3*ctx->prof_acc[3]/n, 1e3*ctx->prof_acc[4]/n, 1e3*ctx->prof_acc[5]/n, ctx->prof_acc[6]/n,
-                            ctx->prof_acc[7]/n, ctx->prof_acc[8]/n);
-                }
             }
 
             return GGML_STATUS_SUCCESS;

@@ -325,10 +325,7 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
 
-// qwen4exp linear attention, one token: bit-exact with the kernels they replace under fast math, because
-//   - each op is a copy of its original kernel's code, with the same runtime operands and function constants
-//   - every value passed between ops crosses a threadgroup barrier (or device memory), so no expressions merge
-//   - every reduction keeps the original thread layout (32 threads per 128 norm row, simd_sum, shmem round)
+// bit-exact with the replaced kernels: same per-op code, values cross a barrier between ops, same reduction layout
 
 // ggml_metal_log1p of unary.metal, renamed: the kernel sources may be compiled as one library
 template <typename T>
@@ -369,7 +366,6 @@ kernel void kernel_gdn_conv_step_f32(
     const int h = tgpig;
     const int c = h*128 + tpitg;
 
-    // kernel_ssm_conv_f32_f32_4 (FC_ssm_conv_silu)
     device const float * s = (device const float *) (src_s + c*args.nb_s1);
 
     const float s0 = s[0];
@@ -396,7 +392,6 @@ kernel void kernel_gdn_conv_step_f32(
         return;
     }
 
-    // kernel_rms_norm_fuse_impl<float4, 2> with FC_norm_use_scale, on simdgroup 0
     threadgroup float * sh_x = shmem;       // the head row, read as float4
     threadgroup float * sh_r = shmem + 128; // shmem_f32 of kernel_rms_norm_fuse_impl
 
@@ -491,7 +486,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
         sh_r[tiisg] = 0.0f;
     }
 
-    // ADD (kernel_bin_fuse_impl) and SIGMOID of beta (kernel_unary_impl)
     if (first) {
         sh_v[0] = *(device const float *) (alpha + h*args.nb_al0) + ((device const float *) dt)[h];
 
@@ -501,7 +495,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // SOFTPLUS (kernel_unary_impl)
     if (first) {
         const float x = sh_v[0];
         sh_v[1] = select(gdn_step_log1p(precise::exp(x)), x, x > 20.0f);
@@ -509,7 +502,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // MUL (kernel_bin_fuse_impl)
     if (first) {
         sh_v[2] = sh_v[1] * ((device const float *) a)[h];
     }
@@ -587,7 +579,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // kernel_rms_norm_fuse_impl<float4, 2> (RMS_NORM + MUL), on simdgroup 0
     threadgroup const float4 * x = (threadgroup const float4 *) sh_o;
 
     float sumf = 0.0f;
@@ -622,7 +613,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
             yn[i00] = (x[i00]*scale_)*f0[i00];
         }
 
-        // SIGMOID (kernel_unary_f32_f32_4)
         device const float4 * zr = (device const float4 *) (z + h*args.nb_z1);
 
         threadgroup float4 * yg = (threadgroup float4 *) sh_g;
@@ -635,7 +625,6 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // MUL (kernel_bin_fuse_impl)
     if (sgitg == 0) {
         threadgroup const float4 * yn = (threadgroup const float4 *) sh_n;
         threadgroup const float4 * yg = (threadgroup const float4 *) sh_g;
