@@ -1248,6 +1248,15 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     return false;
 }
 
+// the graph signature variants of the qwen4exp fusion tests (test_case::add_qwen4exp_signature)
+enum test_qwen4exp_sig {
+    SIG_NONE         = 0, // no signature (the graph of another model): not fused
+    SIG_QWEN4EXP     = 1, // gated DSV4_HC_PRE + GATED_DELTA_NET: fused
+    SIG_HC_ONLY      = 2, // gated DSV4_HC_PRE only (a hyper-connection graph without a delta net): not fused
+    SIG_GDN_ONLY     = 3, // GATED_DELTA_NET only (the qwen3next / qwen35 graphs): not fused
+    SIG_PLAIN_HC_GDN = 4, // plain DSV4_HC_PRE + GATED_DELTA_NET (the other hyper-connection models with a delta net): not fused
+};
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1366,6 +1375,54 @@ struct test_case {
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
+
+    // expand the qwen4exp graph signature that the qwen4exp fusions of the Metal backend require
+    // (ggml_metal_fusion_graph_is_qwen4exp) into the graph, independent of the tested output: a tiny gated DSV4_HC_PRE and
+    // a tiny GATED_DELTA_NET (SIG_QWEN4EXP), or a part of it, or the plain hc_pre of the other hyper-connection models
+    // with the delta net (the variants must not fuse)
+    void add_qwen4exp_signature(ggml_context * ctx, int sig) {
+        if (sig == SIG_NONE) {
+            return;
+        }
+        GGML_ASSERT(gf != nullptr && "the qwen4exp signature needs the graph");
+
+        if (sig == SIG_QWEN4EXP || sig == SIG_HC_ONLY || sig == SIG_PLAIN_HC_GDN) {
+            const bool gated = sig != SIG_PLAIN_HC_GDN;
+            ggml_tensor * hc_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 4, 1);
+            ggml_tensor * hc_w = gated ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 4, 1) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+            ggml_set_name(hc_x, "sig_hc_x");
+            ggml_set_name(hc_w, "sig_hc_w");
+            ggml_build_forward_expand(gf, gated ? ggml_dsv4_hc_pre_gated(ctx, hc_x, hc_w, 0.25f) : ggml_dsv4_hc_pre(ctx, hc_x, hc_w));
+        }
+
+        if (sig == SIG_QWEN4EXP || sig == SIG_GDN_ONLY || sig == SIG_PLAIN_HC_GDN) {
+            const int64_t S = 32; // the head size (a multiple of 32 for Metal)
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+            ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+            ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, 1, 1);
+            ggml_set_name(q,     "sig_gdn_q");
+            ggml_set_name(k,     "sig_gdn_k");
+            ggml_set_name(v,     "sig_gdn_v");
+            ggml_set_name(g,     "sig_gdn_g");
+            ggml_set_name(beta,  "sig_gdn_beta");
+            ggml_set_name(state, "sig_gdn_state");
+            ggml_build_forward_expand(gf, ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false));
+        }
+    }
+
+    // the vars() suffix of a signature variant (none for the qwen4exp signature)
+    static std::string sig_vars(int sig) {
+        switch (sig) {
+            case SIG_NONE:         return ",sig=0";
+            case SIG_HC_ONLY:      return ",sig=hc_only";
+            case SIG_GDN_ONLY:     return ",sig=gdn_only";
+            case SIG_PLAIN_HC_GDN: return ",sig=plain_hc_gdn";
+            default:               return "";
+        }
+    }
 
     static const int sentinel_size = 1024;
 
@@ -1682,6 +1739,9 @@ struct test_case {
         ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
         GGML_ASSERT(!use_weights || ctx_weights);
 
+        // the graph exists before build_graph, as in eval (tests may expand nodes into it)
+        gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+
         ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
         current_op_name               = op_desc(out);
         if (!matches_filter(out, op_names_filter)) {
@@ -1724,7 +1784,6 @@ struct test_case {
         }
 
         // build graph
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
         ggml_build_forward_expand(gf, out);
 
         // warmup run
@@ -9575,11 +9634,13 @@ struct test_mul_mv_scale_silu : public test_case {
     const int64_t n_lo;
     const float   s;
 
-    test_mul_mv_scale_silu(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 260, int64_t k = 8192, int64_t n_lo = 256, float s = 0.25f)
-        : type_a(type_a), m(m), k(k), n_lo(n_lo), s(s) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_mul_mv_scale_silu(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 260, int64_t k = 8192, int64_t n_lo = 256, float s = 0.25f, int sig = SIG_QWEN4EXP)
+        : type_a(type_a), m(m), k(k), n_lo(n_lo), s(s), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(type_a, m, k, n_lo, s);
+        return VARS_TO_STR5(type_a, m, k, n_lo, s) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9594,6 +9655,8 @@ struct test_mul_mv_scale_silu : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * a = ggml_new_tensor_2d(ctx, type_a,        k, m);
         ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
 
@@ -9655,11 +9718,13 @@ struct test_hc_post_norm_mul : public test_case {
     const int64_t n_tokens;
     const bool    w_bcast;
 
-    test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false)
-        : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false, int sig = SIG_QWEN4EXP)
+        : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, w_bcast);
+        return VARS_TO_STR3(n_embd, n_tokens, w_bcast) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9674,6 +9739,8 @@ struct test_hc_post_norm_mul : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_tensor * res  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
         ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, n_tokens);
@@ -9695,11 +9762,13 @@ struct test_hc_tail : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
 
-    test_hc_tail(int64_t n_embd = 2048, int64_t n_tokens = 1)
-        : n_embd(n_embd), n_tokens(n_tokens) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_hc_tail(int64_t n_embd = 2048, int64_t n_tokens = 1, int sig = SIG_QWEN4EXP)
+        : n_embd(n_embd), n_tokens(n_tokens), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR2(n_embd, n_tokens);
+        return VARS_TO_STR2(n_embd, n_tokens) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9714,6 +9783,8 @@ struct test_hc_tail : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 4, n_tokens);
         ggml_tensor * lo  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, n_tokens);
         ggml_tensor * wn  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
@@ -9739,10 +9810,12 @@ struct test_norm_mul_sigmul : public test_case {
     const int64_t h;
     const int64_t n_tokens;
 
-    test_norm_mul_sigmul(int64_t d = 128, int64_t h = 32, int64_t n_tokens = 1) : d(d), h(h), n_tokens(n_tokens) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_norm_mul_sigmul(int64_t d = 128, int64_t h = 32, int64_t n_tokens = 1, int sig = SIG_QWEN4EXP) : d(d), h(h), n_tokens(n_tokens), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR3(d, h, n_tokens);
+        return VARS_TO_STR3(d, h, n_tokens) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9757,6 +9830,8 @@ struct test_norm_mul_sigmul : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * x   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, h, n_tokens);
         ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d);
         ggml_tensor * big = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*d*h, n_tokens);
@@ -9790,11 +9865,13 @@ struct test_gdn_step : public test_case {
 
     std::vector<ggml_tensor *> verify;
 
-    test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1)
-        : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1, int sig = SIG_QWEN4EXP)
+        : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(part, h_k, h_v, n_tokens, n_seqs);
+        return VARS_TO_STR5(part, h_k, h_v, n_tokens, n_seqs) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9834,6 +9911,8 @@ struct test_gdn_step : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         verify.clear();
 
         const int64_t C    = (2*h_k + h_v)*D; // conv channels: q, k, v
@@ -10028,12 +10107,14 @@ struct test_qsa_norm_rope : public test_case {
 
     std::vector<ggml_tensor *> verify;
 
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
     test_qsa_norm_rope(int64_t d = 256, int64_t nh = 2, int64_t n_tokens = 1, int mode = GGML_ROPE_TYPE_IMROPE, int n_dims = 64,
-                       int n_set = 2, bool q_view = false, bool reshape = false, int64_t kv = 512)
-        : d(d), nh(nh), n_tokens(n_tokens), mode(mode), n_dims(n_dims), n_set(n_set), q_view(q_view), reshape(reshape), kv(kv) {}
+                       int n_set = 2, bool q_view = false, bool reshape = false, int64_t kv = 512, int sig = SIG_QWEN4EXP)
+        : d(d), nh(nh), n_tokens(n_tokens), mode(mode), n_dims(n_dims), n_set(n_set), q_view(q_view), reshape(reshape), kv(kv), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR9(d, nh, n_tokens, mode, n_dims, n_set, q_view, reshape, kv);
+        return VARS_TO_STR9(d, nh, n_tokens, mode, n_dims, n_set, q_view, reshape, kv) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10050,6 +10131,8 @@ struct test_qsa_norm_rope : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         verify.clear();
 
         const bool multi = (mode & GGML_ROPE_TYPE_MROPE) && !(mode & GGML_ROPE_TYPE_NEOX);
@@ -10193,12 +10276,14 @@ struct test_qsa_fa_gate : public test_case {
     const int64_t n_kv_max; // sparse hint (the QSA selection size)
     const bool    sigmoid;  // false: a silu gate, not fused
 
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
     test_qsa_fa_gate(int64_t d = 256, int64_t nh = 16, int64_t nh_kv = 2, int64_t kv = 512, int64_t n_tokens = 1, int64_t n_kv_max = 259,
-                     bool sigmoid = true)
-        : d(d), nh(nh), nh_kv(nh_kv), kv(kv), n_tokens(n_tokens), n_kv_max(n_kv_max), sigmoid(sigmoid) {}
+                     bool sigmoid = true, int sig = SIG_QWEN4EXP)
+        : d(d), nh(nh), nh_kv(nh_kv), kv(kv), n_tokens(n_tokens), n_kv_max(n_kv_max), sigmoid(sigmoid), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR7(d, nh, nh_kv, kv, n_tokens, n_kv_max, sigmoid);
+        return VARS_TO_STR7(d, nh, nh_kv, kv, n_tokens, n_kv_max, sigmoid) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10213,6 +10298,8 @@ struct test_qsa_fa_gate : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * q3 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, nh, n_tokens);
         ggml_set_name(q3, "q");
         ggml_tensor * q = ggml_permute(ctx, q3, 0, 2, 1, 3);
@@ -10274,11 +10361,13 @@ struct test_qsa_select : public test_case {
     const int64_t kpool;
     const int64_t n_head;
 
-    test_qsa_select(int64_t n_pool = 64, int64_t n_top = 64, int64_t n_tokens = 1, int mode = 2, int64_t kpool = 4, int64_t n_head = 4)
-        : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), mode(mode), kpool(kpool), n_head(n_head) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_qsa_select(int64_t n_pool = 64, int64_t n_top = 64, int64_t n_tokens = 1, int mode = 2, int64_t kpool = 4, int64_t n_head = 4, int sig = SIG_QWEN4EXP)
+        : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), mode(mode), kpool(kpool), n_head(n_head), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR6(n_pool, n_top, n_tokens, mode, kpool, n_head);
+        return VARS_TO_STR6(n_pool, n_top, n_tokens, mode, kpool, n_head) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10291,6 +10380,8 @@ struct test_qsa_select : public test_case {
     int64_t n_kv() const { return kpool*n_pool + kpool; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * keep = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_kv()), 0.0f);
 
         ggml_tensor * score;
@@ -10456,11 +10547,13 @@ struct test_qsa_kraw : public test_case {
     const bool    fill;       // false: a concat of two inputs, not fused
     const int64_t kv;
 
-    test_qsa_kraw(int64_t d = 128, int64_t n_tokens = 1, bool fill_first = false, bool fill = true, int64_t kv = 512)
-        : d(d), n_tokens(n_tokens), fill_first(fill_first), fill(fill), kv(kv) {}
+    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+
+    test_qsa_kraw(int64_t d = 128, int64_t n_tokens = 1, bool fill_first = false, bool fill = true, int64_t kv = 512, int sig = SIG_QWEN4EXP)
+        : d(d), n_tokens(n_tokens), fill_first(fill_first), fill(fill), kv(kv), sig(sig) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(d, n_tokens, fill_first, fill, kv);
+        return VARS_TO_STR5(d, n_tokens, fill_first, fill, kv) + sig_vars(sig);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10471,6 +10564,8 @@ struct test_qsa_kraw : public test_case {
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
         ggml_tensor * kr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n_tokens);
         ggml_set_name(kr, "kr");
 
@@ -14974,9 +15069,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hc_tail(2048, 1));
     test_cases.emplace_back(new test_hc_tail(2048, 3));
     test_cases.emplace_back(new test_hc_tail(64,   2));
+    // without the qwen4exp signature (here and below): the graphs of other models, not fused
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_hc_tail(2048, 1, sig));
+    }
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1));
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 3));
     test_cases.emplace_back(new test_norm_mul_sigmul(64,  5,  2));
+    for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1, sig));
+    }
 
     // the qwen4exp linear-attention decode chain (Metal: one conv step kernel and one delta step kernel per layer)
     for (int part : { 0, 1, 2 }) {
@@ -14984,6 +15086,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 1)); // decode, few heads: fused
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 3, 1)); // prefill: falls back
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: falls back
+        for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+            test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, sig)); // the qwen3next / qwen35 graphs: not fused
+        }
     }
 
     // qwen4exp QSA layer heads (fused on Metal): q (strided q|gate rows), k + k/v cache writes, indexer q, pooled indexer k
@@ -15000,6 +15105,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_norm_rope(128, 4,  2, GGML_ROPE_TYPE_NEOX,   128, 0));
     test_cases.emplace_back(new test_qsa_norm_rope(128, 2,  1, GGML_ROPE_TYPE_NEOX,   32, 3));
     test_cases.emplace_back(new test_qsa_norm_rope(256, 2,  1, 0,                     64, 2)); // normal rope: not fused
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_qsa_norm_rope(256, 2,  1, GGML_ROPE_TYPE_IMROPE, 64, 2, false, false, 512, sig)); // not fused
+    }
     // the QSA attention with the output gate (gated in the vec reduce, or by the gate kernel after the attention)
     test_cases.emplace_back(new test_qsa_fa_gate(256, 16, 2, 512,  1, 259));
     test_cases.emplace_back(new test_qsa_fa_gate(256, 16, 2, 4096, 1, 2051));
@@ -15008,6 +15116,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_fa_gate(256, 16, 2, 512,  32, 0));
     test_cases.emplace_back(new test_qsa_fa_gate(128, 8,  2, 256,  1, 0));
     test_cases.emplace_back(new test_qsa_fa_gate(256, 16, 2, 512,  1, 259, false)); // silu gate: not fused
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_qsa_fa_gate(256, 16, 2, 512,  1, 0, true, sig)); // qwen35-like gated attention: not fused
+    }
     // the QSA block selection: all pools picked (short context), a radix-selected subset, a score tensor, several rows
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2));
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 1));
@@ -15019,15 +15130,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select(100,   32,  1, 0)); // a subset where TOP_K sorts bitonically: not fused
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(1024,  512, 2, 3));
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2, 4, 4, sig)); // not fused
+    }
     // the indexer raw keys into the indexer cache
     test_cases.emplace_back(new test_qsa_kraw(128, 1));
     test_cases.emplace_back(new test_qsa_kraw(128, 4));
     test_cases.emplace_back(new test_qsa_kraw(128, 2, true));
     test_cases.emplace_back(new test_qsa_kraw(128, 1, false, false)); // no fill: not fused
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_qsa_kraw(128, 1, false, true, 512, sig)); // not fused
+    }
     test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false));
     test_cases.emplace_back(new test_hc_post_norm_mul(2048, 3, false));
     test_cases.emplace_back(new test_hc_post_norm_mul(64,   2, true));
     test_cases.emplace_back(new test_hc_post_norm_mul(4096, 1, false));
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false, sig)); // not fused
+    }
 
     // short K-quant rows: 1 and 2 super-blocks (the Q5_K split mat-vec), plain and per expert
     for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
@@ -15045,6 +15165,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 260, 256,  256, 0.25f));
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 67,  2048, 60,  0.5f));
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 64,  512,  64,  1.0f));
+    }
+    // without the qwen4exp signature: the graphs of other models, not fused
+    for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
+        test_cases.emplace_back(new test_mul_mv_scale_silu(GGML_TYPE_Q8_0, 260, 8192, 256, 0.25f, sig));
     }
 
 #if 0

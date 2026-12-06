@@ -49,6 +49,10 @@ struct ggml_metal_fusion {
                         int                          idx,
                         ggml_metal_fusion_mode       mode);
 
+    // the pattern applies only to graphs with the qwen4exp signature (ggml_metal_fusion_graph_is_qwen4exp), in both
+    // modes and for the alloc deps; the generic patterns could also match the graphs of other models
+    bool qwen4exp;
+
     ggml_metal_fusion(
             ggml_metal_fusion_id id,
             const std::vector<ggml_op> & ops_all,
@@ -59,18 +63,67 @@ struct ggml_metal_fusion {
                           const struct ggml_cgraph         * gf,
                           const int                        * node_idxs,
                                 int                          idx,
-                                ggml_metal_fusion_mode       mode))
+                                ggml_metal_fusion_mode       mode),
+            bool qwen4exp = false)
         : id(id),
           ops(ggml_metal_fusion_filter_ops(ops_all)),
           ops_all(ops_all),
           outs(outs),
           unsafe(unsafe),
-          check(check) {
+          check(check),
+          qwen4exp(qwen4exp) {
     }
 };
 
 ggml_metal_fusion_id ggml_metal_fusion_get_id(const ggml_metal_fusion * fusion) {
     return fusion->id;
+}
+
+// ---- graph signature -------------------------------------------------------
+
+bool ggml_metal_fusion_graph_is_qwen4exp(const ggml_cgraph * gf) {
+    if (gf == nullptr || gf->n_nodes <= 0) {
+        return false;
+    }
+
+    // the fusion queries run once per node and the encoders may run on several threads: scan each graph once per thread
+    struct sig_cache {
+        const ggml_cgraph * gf;
+        int                 n_nodes;
+        const ggml_tensor * first;
+        const ggml_tensor * mid;
+        const ggml_tensor * last;
+        bool                res;
+    };
+    static thread_local sig_cache cache = { nullptr, 0, nullptr, nullptr, nullptr, false };
+
+    const ggml_tensor * first = gf->nodes[0];
+    const ggml_tensor * mid   = gf->nodes[gf->n_nodes/2];
+    const ggml_tensor * last  = gf->nodes[gf->n_nodes - 1];
+
+    if (cache.gf == gf && cache.n_nodes == gf->n_nodes && cache.first == first && cache.mid == mid && cache.last == last) {
+        return cache.res;
+    }
+
+    bool has_hc  = false;
+    bool has_gdn = false;
+    for (int i = 0; i < gf->n_nodes && !(has_hc && has_gdn); ++i) {
+        switch (gf->nodes[i]->op) {
+            case GGML_OP_DSV4_HC_PRE:
+                // the gated hc_pre (op param 1) of qwen4exp, not the plain hc_pre of the other hyper-connection models
+                has_hc = has_hc || ggml_get_op_params_i32(gf->nodes[i], 1) != 0;
+                break;
+            case GGML_OP_GATED_DELTA_NET:
+                has_gdn = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    cache = { gf, gf->n_nodes, first, mid, last, has_hc && has_gdn };
+
+    return cache.res;
 }
 
 // ---- helpers -------------------------------------------------------------
@@ -1843,6 +1896,9 @@ static const std::vector<ggml_op> ops_cat_set_rows      = { GGML_OP_FILL, GGML_O
 static const std::vector<ggml_op> ops_qsa_topk_li       = { GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
 static const std::vector<ggml_op> ops_qsa_topk          = { GGML_OP_TOP_K, GGML_OP_TOP_K_MASK };
 
+// the last field of the qwen4exp fusion entries (ggml_metal_fusion::qwen4exp)
+static constexpr bool qwen4exp_only = true;
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -1893,23 +1949,24 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu },
-    { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul },
-    { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn },
-    { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul },
-    { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step },
-    { GGML_METAL_FUSION_GDN_DELTA_STEP,    ops_gdn_delta_step,    {2, 3, 4, 5}, true, ggml_metal_fusion_check_gdn_delta_step },
+    // the qwen4exp decode fusions: they require the qwen4exp graph signature
+    { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu, qwen4exp_only },
+    { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul, qwen4exp_only },
+    { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn, qwen4exp_only },
+    { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul, qwen4exp_only },
+    { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step, qwen4exp_only },
+    { GGML_METAL_FUSION_GDN_DELTA_STEP,    ops_gdn_delta_step,    {2, 3, 4, 5}, true, ggml_metal_fusion_check_gdn_delta_step, qwen4exp_only },
 
-    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope,         {},     true, ggml_metal_fusion_check_norm_rope },
-    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_set,     {2},    true, ggml_metal_fusion_check_norm_rope },
-    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_set2,    {2, 3}, true, ggml_metal_fusion_check_norm_rope },
-    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_rs_set,  {2},    true, ggml_metal_fusion_check_norm_rope },
-    { GGML_METAL_FUSION_FA_GATE,           ops_fa_gate,           {},     true, ggml_metal_fusion_check_fa_gate },
-    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_gr,       {2},    true, ggml_metal_fusion_check_qsa_topk },
-    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_fl,       {1},    true, ggml_metal_fusion_check_qsa_topk },
-    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_li,       {0},    true, ggml_metal_fusion_check_qsa_topk },
-    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk,          {},     true, ggml_metal_fusion_check_qsa_topk },
-    { GGML_METAL_FUSION_CAT_SET_ROWS,      ops_cat_set_rows,      {},     true, ggml_metal_fusion_check_cat_set_rows },
+    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope,         {},     true, ggml_metal_fusion_check_norm_rope, qwen4exp_only },
+    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_set,     {2},    true, ggml_metal_fusion_check_norm_rope, qwen4exp_only },
+    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_set2,    {2, 3}, true, ggml_metal_fusion_check_norm_rope, qwen4exp_only },
+    { GGML_METAL_FUSION_NORM_ROPE,         ops_norm_rope_rs_set,  {2},    true, ggml_metal_fusion_check_norm_rope, qwen4exp_only },
+    { GGML_METAL_FUSION_FA_GATE,           ops_fa_gate,           {},     true, ggml_metal_fusion_check_fa_gate, qwen4exp_only },
+    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_gr,       {2},    true, ggml_metal_fusion_check_qsa_topk, qwen4exp_only },
+    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_fl,       {1},    true, ggml_metal_fusion_check_qsa_topk, qwen4exp_only },
+    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_li,       {0},    true, ggml_metal_fusion_check_qsa_topk, qwen4exp_only },
+    { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk,          {},     true, ggml_metal_fusion_check_qsa_topk, qwen4exp_only },
+    { GGML_METAL_FUSION_CAT_SET_ROWS,      ops_cat_set_rows,      {},     true, ggml_metal_fusion_check_cat_set_rows, qwen4exp_only },
 };
 
 // ---- alloc deps -----------------------------------------------------------
@@ -1955,11 +2012,17 @@ void ggml_metal_fusion_add_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
         ggml_cgraph * gf) {
+    // the deps of the qwen4exp patterns only for the qwen4exp graph (their checks require the signature)
+    const bool qwen4exp = ggml_metal_fusion_graph_is_qwen4exp(gf);
+
     for (int i = 0; i < gf->n_nodes; ++i) {
         const ggml_metal_fusion * best = nullptr;
         int best_raw = 0;
 
         for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
+            if (fusion.qwen4exp && !qwen4exp) {
+                continue;
+            }
             if ((int) fusion.ops_all.size() <= best_raw) {
                 continue;
             }
@@ -2223,8 +2286,15 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
         return m;
     }();
 
+    const bool qwen4exp = ggml_metal_fusion_graph_is_qwen4exp(gf);
+
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
         if (off_mask & (1ull << (int) fusion.id)) {
+            continue;
+        }
+
+        // the qwen4exp patterns, in both modes
+        if (fusion.qwen4exp && !qwen4exp) {
             continue;
         }
 
