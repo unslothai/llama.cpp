@@ -168,9 +168,13 @@ class common_chat_schema_builder {
             if (!properties.is_object()) {
                 fail(path, "properties must be an object");
             }
+            const bool open = schema.contains("additionalProperties") && schema.at("additionalProperties") != false;
             for (const auto & [name, prop] : properties.items()) {
                 if (prop == false) {
-                    // a false property matches no value, so it must be absent
+                    // a false property must be absent: left out, unless it is required or extra keys could still name it
+                    if (open || required.count(name) > 0) {
+                        fail(path + "/properties/" + name, "false schema is not supported");
+                    }
                     continue;
                 }
                 node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
@@ -199,13 +203,20 @@ class common_chat_schema_builder {
     common_chat_schema_ptr build_array(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_array>();
         if (schema.contains("items") && schema.at("items") == false) {
-            // "items": false allows no items past "prefixItems", the tuple it holds or none at all
+            // "items": false allows no items past "prefixItems": emit the longest prefix maxItems permits
+            const int min_items = get_count(schema, "minItems", path, 0);
+            const int max_items = get_count(schema, "maxItems", path, -1);
             auto tuple = std::make_unique<common_chat_schema_tuple>();
             if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
-                size_t i = 0;
                 for (const auto & item : schema.at("prefixItems")) {
-                    tuple->items.push_back(build_node(item, path + "/prefixItems/" + std::to_string(i++)));
+                    if (max_items >= 0 && tuple->items.size() >= (size_t) max_items) {
+                        break;
+                    }
+                    tuple->items.push_back(build_node(item, path + "/prefixItems/" + std::to_string(tuple->items.size())));
                 }
+            }
+            if (tuple->items.size() < (size_t) min_items) {
+                fail(path, "minItems is more than \"items\": false allows");
             }
             return tuple;
         }

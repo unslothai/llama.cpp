@@ -586,6 +586,45 @@ static void test_all(const std::string & title, std::function<void(const TestCas
 
     test({
         SUCCESS,
+        "false items cut to maxItems",
+        R"""({
+            "type": "array",
+            "prefixItems": [{ "type": "string" }, { "type": "number" }],
+            "items": false,
+            "maxItems": 1
+        })""",
+        R"""(
+            char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
+            root ::= "[" space string space "]"
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+            string ::= "\"" char* "\""
+        )"""
+    });
+
+    test({
+        FAILURE,
+        "false items below minItems",
+        R"""({
+            "type": "array",
+            "items": false,
+            "minItems": 1
+        })""",
+        ""
+    });
+
+    test({
+        FAILURE,
+        "required false property",
+        R"""({
+            "type": "object",
+            "properties": { "a": false },
+            "required": ["a"]
+        })""",
+        ""
+    });
+
+    test({
+        SUCCESS,
         "true items",
         R"""({
             "type": "array",

@@ -184,6 +184,13 @@ static void test_tuple(testing & t) {
         as<common_chat_schema_string>(t, tup.items[0].get(), "items[0]");
     });
 
+    t.test("false items cut to maxItems", [](testing & t) {
+        auto doc = parse(R"({"prefixItems": [{"type": "string"}, {"type": "number"}], "items": false, "maxItems": 1})");
+        const auto & tup = root<common_chat_schema_tuple>(t, doc);
+        t.assert_equal("size", (size_t) 1, tup.items.size());
+        as<common_chat_schema_string>(t, tup.items[0].get(), "items[0]");
+    });
+
     t.test("items as an array", [](testing & t) {
         auto doc = parse(R"({"type": "array", "items": [{"type": "boolean"}]})");
         const auto & tup = root<common_chat_schema_tuple>(t, doc);
@@ -478,6 +485,10 @@ static void test_errors(testing & t) {
         assert_error(t, R"(false)", "#: false schema is not supported");
         assert_error(t, R"({"anyOf": [false]})", "#/anyOf: false schema is not supported");
         assert_error(t, R"({"allOf": [{"type": "string"}, false]})", "#/allOf/1: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "required": ["a"]})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "additionalProperties": true})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"properties": {"a": false}, "additionalProperties": {"type": "string"}})", "#/properties/a: false schema is not supported");
+        assert_error(t, R"({"type": "array", "items": false, "minItems": 1})", "#: minItems is more than \"items\": false allows");
     });
 
     t.test("type", [](testing & t) {
