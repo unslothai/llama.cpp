@@ -1486,6 +1486,15 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+// GGML_CUDA_MMQ_FEW_ARCH=0: the RTX 5090 table on every Ampere+ GPU
+static bool mmq_few_arch_table() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MMQ_FEW_ARCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {
@@ -1527,6 +1536,20 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
+    }
+    if (mmq_few_arch_table()) {
+        if (cc == GGML_CUDA_CC_AMPERE) { // A100: MTP verify products of 2..4 columns are DRAM bound in MMVQ
+            switch (type) {
+                case GGML_TYPE_Q4_K:
+                case GGML_TYPE_Q5_K:   return 2;
+                case GGML_TYPE_Q6_K:
+                case GGML_TYPE_IQ4_XS: return 3;
+                case GGML_TYPE_Q8_0:   return 5;
+                default:               break;
+            }
+        } else if (cc == GGML_CUDA_CC_BLACKWELL) { // cc 12.0: slower than MMVQ / MMQ for the K 2560 Q6_K / Q8_0 / IQ4_XS products
+            return 0;
+        }
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
         case GGML_TYPE_Q3_K:   return 3;
