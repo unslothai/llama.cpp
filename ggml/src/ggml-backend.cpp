@@ -1257,6 +1257,9 @@ struct ggml_backend_sched {
 
     // hash map of the nodes in the graph
     struct ggml_hash_set  hash_set;
+    // hash_set.size in use: hash_size_full, or hash_size_small (if set) after every reset
+    size_t                hash_size_full;
+    size_t                hash_size_small;
     int                 * hv_tensor_backend_ids;   // [hash_set.size]
     struct ggml_tensor ** hv_tensor_copies;        // [hash_set.size][n_backends][n_copies]
     bool                * hv_tensor_requires_copy; // [hash_set.size] decides if input needs to be copied to each split
@@ -1297,6 +1300,11 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_prefetch_callback callback_prefetch;
     void * callback_prefetch_user_data;
+
+    bool   reuse_weight_copies;
+    bool   alloc_limit_on;
+    size_t alloc_limit;
+    size_t alloc_over;
 
     // host weight prefetch [GGML_SCHED_PREFETCH]
     int  pf_mode;      // 0 = off, 1 = CUDA-family backends, 2 = any backend with async copies and events
@@ -1831,7 +1839,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // by starting a new split, the memory of the previously offloaded weights can be reused
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
-                        if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
+                        if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id) &&
+                                !(sched->reuse_weight_copies && tensor_id_copy(hash_id(src), cur_backend_id, 0) != NULL)) {
                             need_new_split = true;
                             break;
                         }
@@ -2976,7 +2985,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
+                if (need) {
+                    ggml_backend_synchronize(split_backend);
+                }
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                     break;
@@ -3033,9 +3044,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
     // initialize hash table
     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
     sched->hash_set    = ggml_hash_set_new(graph_size);
+    sched->hash_size_full  = sched->hash_set.size;
+    sched->hash_size_small = 0;
     sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+    // the sparse reset below relies on unused entries staying clear
+    memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+    memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
@@ -3133,13 +3150,47 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
     if (!sched->is_reset) {
-        ggml_hash_set_reset(&sched->hash_set);
-        memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-        memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-        memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+        if (sched->hash_set.size > (1u << 15)) {
+            // every per-tensor entry is written through hash_id, which marks it used: clear only those
+            const size_t n_words = ggml_bitset_size(sched->hash_set.size);
+            const size_t per     = (size_t) sched->n_backends * sched->n_copies;
+            for (size_t w = 0; w < n_words; ++w) {
+                ggml_bitset_t bits = sched->hash_set.used[w];
+                while (bits) {
+                    const size_t i = (w << BITSET_SHR) + (size_t) ggml_bitset_ctz(bits);
+                    bits &= bits - 1;
+                    sched->hv_tensor_backend_ids[i]   = -1;
+                    sched->hv_tensor_requires_copy[i] = false;
+                    memset(sched->hv_tensor_copies + i*per, 0, per * sizeof(struct ggml_tensor *));
+                }
+            }
+            ggml_hash_set_reset(&sched->hash_set);
+        } else {
+            ggml_hash_set_reset(&sched->hash_set);
+            memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+            memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+            memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+        }
         sched->is_reset = true;
     }
+    if (sched->hash_size_small > 0) {
+        sched->hash_set.size = sched->hash_size_small;
+    }
     sched->is_alloc = false;
+}
+
+void ggml_backend_sched_set_hash_size_small(ggml_backend_sched_t sched, size_t graph_size) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_reset(sched);
+    const size_t s = graph_size > 0 ? ggml_hash_size(graph_size) : 0;
+    sched->hash_size_small = s > 0 && s < sched->hash_size_full ? s : 0;
+    sched->hash_set.size   = sched->hash_size_small > 0 ? sched->hash_size_small : sched->hash_size_full;
+}
+
+void ggml_backend_sched_use_full_hash(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(sched->is_reset && "ggml_backend_sched_use_full_hash: call it right after ggml_backend_sched_reset");
+    sched->hash_set.size = sched->hash_size_full;
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
@@ -3203,10 +3254,55 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
+    const int cur_copy_prev = sched->cur_copy;
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
     ggml_backend_sched_split_graph(sched, graph);
+
+    sched->alloc_over = 0;
+    if (sched->alloc_limit_on) {
+        // measured with the prefetched copies bound as placeholders; otherwise a too large graph would drop the prefetch for good
+        ggml_backend_sched_prefetch_bind(sched, /*dry =*/ true);
+        size_t sizes[GGML_SCHED_MAX_BACKENDS] = { 0 };
+        ggml_gallocr_measure_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+        for (int i = 0; i < sched->n_splits; i++) {
+            struct ggml_backend_sched_split * split = &sched->splits[i];
+            for (int j = 0; j < split->n_inputs; j++) {
+                struct ggml_tensor * input_cpy = tensor_copy(split->inputs[j], split->backend_id, sched->cur_copy);
+                if (input_cpy != NULL && input_cpy->data != NULL && input_cpy->buffer == NULL && input_cpy->view_src == NULL) {
+                    input_cpy->data   = NULL;
+                    input_cpy->buffer = NULL;
+                }
+            }
+        }
+        const size_t headroom = std::max<size_t>(sched->pf_headroom, (size_t) 512 << 20);
+        size_t over = 0;
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_dev_t dev = sched->backends[b]->device;
+            if (dev == NULL || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            const size_t cur = ggml_gallocr_get_buffer_size(sched->galloc, b);
+            if (sizes[b] <= cur) {
+                continue;
+            }
+            const size_t grow = sizes[b] - cur;
+            size_t free  = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            const size_t allow = std::min(sched->alloc_limit, free > headroom ? free - headroom : 0);
+            if (grow > allow) {
+                over = std::max(over, grow);
+            }
+        }
+        if (over > 0) {
+            sched->alloc_over = over;
+            sched->next_copy  = sched->cur_copy;
+            sched->cur_copy   = cur_copy_prev;
+            return false;
+        }
+    }
 
     ggml_backend_sched_prefetch_bind(sched, /*dry =*/ false);
 
@@ -3287,6 +3383,22 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_reuse_weight_copies(ggml_backend_sched_t sched, bool enable) {
+    GGML_ASSERT(sched);
+    sched->reuse_weight_copies = enable;
+}
+
+void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow) {
+    GGML_ASSERT(sched);
+    sched->alloc_limit_on = enable;
+    sched->alloc_limit    = max_grow;
+}
+
+size_t ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->alloc_over;
 }
 
 void ggml_backend_sched_set_prefetch_callback(ggml_backend_sched_t sched, ggml_backend_sched_prefetch_callback callback, void * user_data) {
