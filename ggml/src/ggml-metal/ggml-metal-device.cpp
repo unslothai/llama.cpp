@@ -1055,12 +1055,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 }
 
 // simdgroups for the Q8_0 mat-vec kernel: N_SG_Q8_0, or fewer when a row has fewer than 8*N_SG_Q8_0 blocks
-// GGML_METAL_Q8_0_NSG_LEGACY=1 keeps N_SG_Q8_0 for every row length (A/B only, to be removed)
 static int ggml_metal_mv_q8_0_nsg(int64_t ne00) {
-    static const bool legacy = getenv("GGML_METAL_Q8_0_NSG_LEGACY") != nullptr;
-    if (legacy) {
-        return N_SG_Q8_0;
-    }
     const int64_t nb = ne00/32; // QK8_0
     return (int) std::max<int64_t>(1, std::min<int64_t>(N_SG_Q8_0, (nb + 7)/8));
 }

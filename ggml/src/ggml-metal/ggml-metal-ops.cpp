@@ -3251,9 +3251,7 @@ static int ggml_metal_op_mul_mv_scale_silu(ggml_metal_op_t ctx, int idx, int n_f
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // GGML_METAL_FUSE_MV_SCALE_SILU=0 turns the fusion off (A/B only, to be removed)
-    static const bool fuse_mv_scale_silu = getenv("GGML_METAL_FUSE_MV_SCALE_SILU") == nullptr || atoi(getenv("GGML_METAL_FUSE_MV_SCALE_SILU")) != 0;
-    if (fuse_mv_scale_silu && op->src[0]->type == GGML_TYPE_Q8_0) {
+    if (op->src[0]->type == GGML_TYPE_Q8_0) {
         const int n = ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MV_SCALE_SILU);
         if (n > 1) {
             return ggml_metal_op_mul_mv_scale_silu(ctx, idx, n);
