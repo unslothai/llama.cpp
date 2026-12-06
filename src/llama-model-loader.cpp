@@ -1776,16 +1776,12 @@ bool llama_model_loader::load_all_data(
         alignment = std::max(file->read_alignment(), alignment);
     }
 
-    // ROCm: a device copy straight from the file mapping makes the HIP runtime pin the source pages, and on a host whose free RAM is
-    // smaller than the weights the pinning stops making progress: the load spins in hipMemcpyAsync forever (R9700, 15 GB RAM, or
-    // 30 GB RAM with 15 GB in use: stuck at ~15.4 GiB uploaded, with or without HSA_ENABLE_SDMA=0, also without llama.cpp).
-    // Copying the mapped bytes into a few pinned staging buffers first uploads the same data without pinning the mapping.
-    // LLAMA_LOAD_MMAP_STAGED=0: off, =1: on for every device with host buffers and events (default: ROCm only, and only when the
-    // available RAM is below the mapped device tensors + 2 GiB)
+    // ROCm: copying straight from the mapping pins its pages, and when free RAM is below the weights hipMemcpyAsync hangs; pinned staging buffers avoid that
+    // LLAMA_LOAD_MMAP_STAGED: 0 = off, 1 = any device with host buffers and events, unset = ROCm only when available RAM < mapped device tensors + 2 GiB
     const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED");
     const int mmap_staged_mode = mmap_staged_env ? atoi(mmap_staged_env) : -1;
 
-    // Buffer size: balance between memory usage and I/O efficiency (mapped staging copies from the page cache: larger chunks)
+    // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment
                                               : (use_mmap ? 16 * 1024 * 1024 : 1 * 1024 * 1024);
 
@@ -1798,9 +1794,7 @@ bool llama_model_loader::load_all_data(
         if (check_tensors || (use_mmap && mmap_staged_mode == 0)) {
             return nullptr;
         }
-        // When not using mmaped io use async uploads from pinned memory to GPU memory.
-        // First determine if the backend supports the necessary features for async uploads.
-        // with mmap the first buffer is usually the mapping itself: take the first buffer of a device's default type
+        // Async uploads from pinned memory to GPU memory; with mmap bufs[0] is usually the mapping, so take a device default buffer
         ggml_backend_buffer_t buf = nullptr;
         for (auto * b : bufs) {
             auto * bt = ggml_backend_buffer_get_type(b);
@@ -1834,8 +1828,6 @@ bool llama_model_loader::load_all_data(
             if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
                 return nullptr;
             }
-            // the direct copy only stalls when the host cannot keep the device tensors' pages pinned: stage only when the
-            // available RAM is below their size + 2 GiB (or unknown), so hosts with room keep the faster direct copy
             size_t dev_bytes = 0;
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
                 if (t->buffer != nullptr && !ggml_backend_buffer_is_host(t->buffer) && get_weight(ggml_get_name(t)) != nullptr) {
@@ -1845,8 +1837,7 @@ bool llama_model_loader::load_all_data(
             if (dev_bytes == 0) {
                 return nullptr;
             }
-            // unknown available RAM (no /proc/meminfo, e.g. Windows) keeps staging: it is the safe path, and on gfx1151 Windows
-            // it also loaded Qwen4-35B-A3B faster (16.7 s vs 18.7 s)
+            // unknown available RAM (e.g. Windows) stages: the safe path
             const int64_t avail = llama_host_mem_available();
             if (avail >= 0 && (size_t) avail >= dev_bytes + ((size_t) 2 << 30)) {
                 LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM %.2f GiB: direct uploads\n", func,
@@ -1914,6 +1905,26 @@ bool llama_model_loader::load_all_data(
         }
         return backend;
     }(__func__);
+
+    // also runs on cancellation and exceptions: the staging buffers are pinned RAM
+    auto free_upload_resources = [&]() {
+        for (auto * event : events) {
+            ggml_backend_event_synchronize(event);
+            ggml_backend_event_free(event);
+        }
+        events.clear();
+        for (auto * buf : host_buffers) {
+            ggml_backend_buffer_free(buf);
+        }
+        host_buffers.clear();
+        host_ptrs.clear();
+        ggml_backend_free(upload_backend);
+        upload_backend = nullptr;
+    };
+    struct upload_resources_guard {
+        decltype(free_upload_resources) & fn;
+        ~upload_resources_guard() { fn(); }
+    } upload_guard { free_upload_resources };
 
     if (upload_backend) {
         LLAMA_LOG_DEBUG("%s: using async uploads for device %s, buffer type %s, backend %s\n", __func__,
@@ -1996,7 +2007,6 @@ bool llama_model_loader::load_all_data(
             } else {
                 if (upload_backend && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer) &&
                         ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer)) == upload_dev) {
-                    // mapped -> pinned staging buffer -> device (see mmap_staged_mode above)
                     for (size_t off = 0; off < n_size; off += buffer_size) {
                         const size_t n = std::min(buffer_size, n_size - off);
                         ggml_backend_event_synchronize(events[buffer_idx]);
@@ -2108,15 +2118,7 @@ bool llama_model_loader::load_all_data(
         size_done += n_size;
     }
 
-    // free temporary resources used for async uploads
-    for (auto * event : events) {
-        ggml_backend_event_synchronize(event);
-        ggml_backend_event_free(event);
-    }
-    for (auto * buf : host_buffers) {
-        ggml_backend_buffer_free(buf);
-    }
-    ggml_backend_free(upload_backend);
+    free_upload_resources();
 
     // check validation results
     bool validation_failed = false;
