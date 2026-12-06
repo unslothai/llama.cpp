@@ -2056,8 +2056,8 @@ bool llama_model_loader::load_all_data(
                 }
             }
 
-            // with host experts (--n-cpu-moe, -ot exps=CPU) the trim above keeps most device-copied tensors mapped,
-            // and those pages crowd out the host experts read at every token: unmap them (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them)
+            // With host experts (--n-cpu-moe), the trim above leaves device-copied tensors mapped and they crowd out the experts.
+            // Unmap them; LLAMA_MMAP_UNMAP_DEVICE=0 keeps them.
             const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
             if (unmap_env == nullptr || atoi(unmap_env) != 0) {
                 size_t n_bytes = 0;
