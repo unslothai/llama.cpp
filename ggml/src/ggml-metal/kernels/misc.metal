@@ -812,9 +812,7 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL: threadgroup (stream c, token t) writes the residual stream
-//   h = x*post[c] + residual[c]                       (kernel_dsv4_hc_post_nocomb_f32)
-// and its normalized copy (h*rsqrt(mean(h^2) + eps))*w[c]   (kernel_rms_norm_mul_f32_4, same threads and reduction)
+// same expressions, threads and reduction order as kernel_dsv4_hc_post_nocomb_f32 + kernel_rms_norm_mul_f32_4
 kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
         constant ggml_metal_kargs_dsv4_hc_post_norm & args,
         device const char * x,

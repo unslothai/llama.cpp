@@ -574,28 +574,26 @@ typedef struct {
     int16_t  r3;
 } ggml_metal_kargs_mul_mv;
 
-// epilogue of the fused Q8_0 mat-vec + SCALE + SILU (see GGML_METAL_FUSION_MUL_MV_SCALE_SILU)
 typedef struct {
     float    scale;
     float    bias;
-    int32_t  n_silu; // rows [0, n_silu) also get silu(scaled) in the second output
+    int32_t  n_silu; // rows [0, n_silu) also get silu in the second output
 } ggml_metal_kargs_mul_mv_scale_silu;
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL (see GGML_METAL_FUSION_HC_POST_NORM_MUL)
 typedef struct {
     int32_t  n_embd;
-    int32_t  n4;     // n_embd/4
+    int32_t  n4;
     float    eps;
-    int32_t  ne_w1;  // rows of the norm weight (streams, or 1)
-    uint64_t nb_x1;  // block output, token stride
-    uint64_t nb_r1;  // residual, stream / token strides
+    int32_t  ne_w1;  // norm weight rows: streams or 1
+    uint64_t nb_x1;
+    uint64_t nb_r1;
     uint64_t nb_r2;
-    uint64_t nb_p0;  // post weights, stream / token strides
+    uint64_t nb_p0;
     uint64_t nb_p1;
-    uint64_t nb_d1;  // hc_post output, stream / token strides
+    uint64_t nb_d1;
     uint64_t nb_d2;
-    uint64_t nb_w1;  // norm weight, stream stride
-    uint64_t nb_y1;  // normalized output, stream / token strides
+    uint64_t nb_w1;
+    uint64_t nb_y1;
     uint64_t nb_y2;
 } ggml_metal_kargs_dsv4_hc_post_norm;
 

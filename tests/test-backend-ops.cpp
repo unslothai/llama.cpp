@@ -9566,8 +9566,6 @@ struct test_mul_mat_add : public test_case {
     }
 };
 
-// the qwen4exp hyper-connection down projection: silu of the leading rows of a scaled one-row mat-vec, with the scaled
-// tail read by another op (Metal fuses MUL_MAT + SCALE + VIEW + SILU for Q8_0)
 struct test_mul_mv_scale_silu : public test_case {
     const ggml_type type_a;
     const int64_t m;
@@ -9609,8 +9607,6 @@ struct test_mul_mv_scale_silu : public test_case {
     }
 };
 
-// the qwen4exp hyper-connection up projection: a one-row mat-vec read only as the gate of a gated DSV4_HC_PRE
-// (Metal fuses MUL_MAT + RESHAPE + DSV4_HC_PRE for Q8_0)
 struct test_mul_mv_hc_pre : public test_case {
     const ggml_type type_a;
     const int64_t n_embd;
@@ -9649,7 +9645,6 @@ struct test_mul_mv_hc_pre : public test_case {
     }
 };
 
-// DSV4_HC_POST (no comb) and the RMS_NORM + MUL of its output (Metal fuses the three), both outputs checked
 struct test_hc_post_norm_mul : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -14145,7 +14140,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
 
-    // qwen4exp hyper-connection up projection + hc_pre (fused on Metal for Q8_0), and hc_post + norm (fused on Metal)
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 2048, 256,  0.25f));
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 64,   512,  0.25f));
@@ -14156,7 +14150,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hc_post_norm_mul(64,   2, true));
     test_cases.emplace_back(new test_hc_post_norm_mul(4096, 1, false));
 
-    // short K-quant rows: 1 and 2 super-blocks (the Q5_K split mat-vec), plain and per expert
     for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         for (int64_t k : {256, 512, 768, 1024}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, 1, k, {1, 1}, {1, 1}));
@@ -14166,7 +14159,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // qwen4exp hyper-connection down projection (fused on Metal for Q8_0), plus short and odd shapes and a non-Q8_0 fallback
     for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 260, 8192, 256, 0.25f));
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 260, 256,  256, 0.25f));
@@ -16198,17 +16190,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
-    // Qwen4-35B-A3B (qwen4exp) decode matmuls, one token, weights in a weights buffer as in the model:
-    // {m, k} = attn_qkv_gate, ssm_out / attn_output, attn_q, attn_k / attn_v / shexp gate / up, shexp down,
-    // hc_down_inject, hc_up, ssm_beta_alpha
+    // qwen4exp decode matmul shapes
     for (auto mk : std::vector<std::array<int64_t, 2>>{{12288, 2048}, {2048, 4096}, {8192, 2048}, {512, 2048}, {2048, 512}, {260, 8192}, {8192, 256}, {64, 2048}}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     }
-    // router (F32), indexer q / k projections (BF16), output head (Q6_K)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 256,    1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512,    1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 248320, 1, 2048, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
-    // routed experts, 8 of 256: gate / up {512, 2048}, down {2048, 512}
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512,  1, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));

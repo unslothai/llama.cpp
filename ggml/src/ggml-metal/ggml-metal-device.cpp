@@ -1055,7 +1055,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
-// simdgroups for the Q8_0 mat-vec kernel: N_SG_Q8_0, or fewer when a row has fewer than 8*N_SG_Q8_0 blocks
+// a simdgroup takes 8 blocks per step: on short rows the extra ones would only add zeros to the reduction
 static int ggml_metal_mv_q8_0_nsg(int64_t ne00) {
     const int64_t nb = ne00/32; // QK8_0
     return (int) std::max<int64_t>(1, std::min<int64_t>(N_SG_Q8_0, (nb + 7)/8));
@@ -1132,9 +1132,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                // the simdgroups split a row: each one takes 8 blocks per step, so a short row (the qwen4exp
-                // hyper-connection up projection has 256 columns, 8 blocks) leaves the others idle; drop them,
-                // the idle ones only add zeros to the reduction
                 nsg = ggml_metal_mv_q8_0_nsg(ne00);
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
@@ -1169,7 +1166,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
 
-                // a row of 1 or 2 super-blocks leaves 3 or 2 of the 4 super-block lanes idle: they take more rows
                 const int nbk = ne00/256; // QK_K
                 if (nbk > 0 && nbk < 4 && (4 % nbk) == 0) {
                     nr0 = N_R0_Q5_K*(4/nbk);
@@ -1317,7 +1313,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     return res;
 }
 
-// the fused Q8_0 mat-vec + SCALE + SILU of one activation row (GGML_METAL_FUSION_MUL_MV_SCALE_SILU), op is the MUL_MAT
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scale_silu(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q8_0 && op->src[1]->type == GGML_TYPE_F32);
 
@@ -1352,7 +1347,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     return res;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL (GGML_METAL_FUSION_HC_POST_NORM_MUL)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib) {
     const char * name = "kernel_dsv4_hc_post_rms_norm_mul_f32";
 
@@ -1503,9 +1497,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                // the simdgroups split a row: each one takes 8 blocks per step, so a short row (the qwen4exp
-                // hyper-connection up projection has 256 columns, 8 blocks) leaves the others idle; drop them,
-                // the idle ones only add zeros to the reduction
                 nsg = ggml_metal_mv_q8_0_nsg(ne00);
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
@@ -1540,7 +1531,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_Q5_K;
                 nr0 = N_R0_Q5_K;
 
-                // a row of 1 or 2 super-blocks leaves 3 or 2 of the 4 super-block lanes idle: they take more rows
                 const int nbk = ne00/256; // QK_K
                 if (nbk > 0 && nbk < 4 && (4 % nbk) == 0) {
                     nr0 = N_R0_Q5_K*(4/nbk);
