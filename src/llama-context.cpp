@@ -3333,6 +3333,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     int n_sub = 0;
     size_t n_done = 0; // a fallback must not compute these again (recurrent states would advance twice)
     bool first_run = true;
+    bool retry_ok  = false;
     std::function<ggml_status(size_t, size_t)> run_range = [&](size_t a, size_t b) -> ggml_status {
         if (!first_run) {
             ggml_backend_sched_reset(sched.get());
@@ -3346,6 +3347,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 n_done = b;
                 extract_upto(n_done);
             }
+            // its sources now point at scheduler copies: never retried
+            retry_ok = false;
             return st;
         }
         if (b - a >= lm_refused_min) {
@@ -3385,6 +3388,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_use_full_hash(sched.get());
         const size_t mid = a + (b - a)/2;
         if (over == 0) {
+            retry_ok = true;
             return GGML_STATUS_ALLOC_FAILED;
         }
         lm_n_split++;
@@ -3414,7 +3418,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         status = run_range(0, group.size());
         lm_n_graphs += n_sub;
         lm_n_ubatches += (int64_t) group.size();
-        if (status == GGML_STATUS_ALLOC_FAILED) {
+        if (status == GGML_STATUS_ALLOC_FAILED && retry_ok) {
             LLAMA_LOG_WARN("%s: the graph of %zu ubatches did not allocate, ubatches %zu.. computed one after the other\n", __func__,
                 group.size(), n_done);
             lm_n_fallback++;
@@ -3453,6 +3457,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    // no scheduler prefetch (e.g. a backend it does not support): whole copies cost more than the cache-aware usual path
+    if (lm_auto && lm_n_whole > 0) {
+        lm_enabled = false;
+        LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
+    }
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
@@ -4170,6 +4179,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->lm_merged_active && !std::none_of(lctx->backends.begin(), lctx->backends.end(),
             [backend](const ggml_backend_ptr & b) { return b.get() == backend; })) {
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+        lctx->lm_n_whole++;
         if (lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && lctx->lm_seed_active) {
             const std::vector<int32_t> * counts = lctx->moe_cache->get_seed_counts(src);
             if (counts != nullptr && !counts->empty() && lctx->lm_seeded.insert(src).second) {

@@ -477,6 +477,7 @@ private:
     size_t                               lm_arena_used = 0;
     std::vector<uint8_t>                 lm_meta;
     int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
+    int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it
