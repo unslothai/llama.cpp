@@ -3384,6 +3384,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             } else {
                 stream_ctx.concurrent_events.clear();
             }
+            cuda_ctx->li_gather.clear();
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3429,6 +3430,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {
+                    continue;
+                }
+
+                if (node->op == GGML_OP_GET_ROWS && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_cuda_fusion_disabled() &&
+                    stream_ctx.concurrent_events.empty() && ggml_cuda_lightning_indexer_gather_skip(*cuda_ctx, cgraph, i)) {
+                    // the lightning_indexer that reads these rows reads them from the source through the same ids
                     continue;
                 }
 
