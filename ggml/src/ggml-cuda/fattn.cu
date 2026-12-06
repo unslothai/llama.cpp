@@ -233,7 +233,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        // Turing builds never take the wide tile below, so a q8_0 / q4_0 cache keeps the per-query gather there
+        const bool wide_dense_only = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING &&
+            ggml_cuda_fattn_sparse_qkv_enabled() && ggml_cuda_fattn_sparse_qkv_types(dst);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2 && !wide_dense_only) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -615,6 +618,27 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+// sparse decode of 1-2 rows (Ada+ sends 2 rows to vec) over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
+static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);
+    return false;
+#else
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] > 2 ||
+            !ggml_cuda_fattn_sparse_qkv_types(dst)) {
+        return false;
+    }
+
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    return gqa_ratio > 4 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
@@ -801,6 +825,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
+                if (ggml_cuda_fattn_sparse_qkv_decode(cc, dst, gqa_opt_applies)) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
