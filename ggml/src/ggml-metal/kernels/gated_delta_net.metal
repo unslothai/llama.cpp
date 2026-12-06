@@ -324,3 +324,245 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+// ---- the qwen4exp linear attention, one token ------------------------------------------------------------------
+//
+// the two kernels below replace the decode chain of one linear-attention layer with two dispatches. they keep the
+// per-element expressions and the reduction structure of the kernels they replace, so the results are the same:
+//   conv step  = kernel_concat + kernel_cpy + kernel_ssm_conv_f32_f32_4 (silu) + kernel_rms_norm_f32_4 (+ scale)
+//   delta step = kernel_gdn_gates_f32 + kernel_gated_delta_net_impl<4> (K = 1, one token) + kernel_rms_norm_mul_sigmul_f32_4
+
+// ggml_metal_log1p of unary.metal (own name, the kernel sources may be compiled as one library)
+template <typename T>
+inline T gdn_step_log1p(T x) {
+    const T y = x / (T(2.0f) + x);
+    const T y2 = y * y;
+    T p = T(1.0f / 13.0f);
+    p = p * y2 + T(1.0f / 11.0f);
+    p = p * y2 + T(1.0f / 9.0f);
+    p = p * y2 + T(1.0f / 7.0f);
+    p = p * y2 + T(1.0f / 5.0f);
+    p = p * y2 + T(1.0f / 3.0f);
+    p = p * y2 + T(1.0f);
+    const T s = T(2.0f) * y * p;
+    const T l = precise::log(T(1.0f) + x);
+    const auto in_series = (x >= T(-0.5f)) & (x <= T(1.0f));
+    const auto tiny = fabs(x) < T(2.5e-38f);
+    const T r = select(l, s, in_series);
+    return select(r, x, tiny);
+}
+
+// CONCAT (conv state [3, C], x [C]) + CPY (the last 3 columns into the conv cache) + SSM_CONV (kernel 4) + SILU, then
+// RMS_NORM + SCALE of the q heads and the k heads (the first 2*n_q heads of 128 channels)
+// one threadgroup of 128 threads per head, one thread per channel
+kernel void kernel_gdn_conv_step_f32(
+        constant ggml_metal_kargs_gdn_conv_step & args,
+        device const char * src_s,  // conv state, the CONCAT src0
+        device const char * src_x,  // x, the CONCAT src1
+        device const char * src_w,  // conv weights [4, C]
+        device       char * dst_y,  // silu(conv) [C], contiguous
+        device       char * dst_s,  // new conv state [3*C], contiguous (may be the memory of src_s)
+        device       char * dst_q,  // q heads [128, n_q]
+        device       char * dst_k,  // k heads [128, n_q]
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const int h = tgpig;
+    const int c = h*128 + tpitg;
+
+    device const float * s = (device const float *) (src_s + c*args.nb_s1);
+
+    const float s0 = s[0];
+    const float s1 = s[1];
+    const float s2 = s[2];
+    const float x  = *(device const float *) (src_x + c*args.nb_x1);
+
+    const float4 w = *(device const float4 *) (src_w + c*args.nb_w1);
+
+    float sumf = 0.0f;
+    sumf += dot(float4(s0, s1, s2, x), w);
+
+    const float y = sumf/(1.0f + exp(-sumf));
+
+    ((device float *) dst_y)[c] = y;
+
+    // every thread reads its own 3 state values above before it writes them here
+    device float * so = (device float *) dst_s + 3*c;
+    so[0] = s1;
+    so[1] = s2;
+    so[2] = x;
+
+    if (h >= 2*args.n_q) {
+        return;
+    }
+
+    // the q / k head: rms_norm of 128 values, as kernel_rms_norm_f32_4 with 32 threads (one float4 per thread)
+    shmem[tpitg] = y;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    const bool is_q = h < args.n_q;
+
+    const float4 x4 = ((threadgroup const float4 *) shmem)[tiisg];
+
+    float sumq = 0.0f;
+    sumq += dot(x4, x4);
+    sumq = simd_sum(sumq);
+
+    const float mean  = sumq/128;
+    const float scale = 1.0f/sqrt(mean + (is_q ? args.eps_q : args.eps_k));
+
+    device float4 * dst = is_q ?
+        (device float4 *) (dst_q + h*args.nb_q1) :
+        (device float4 *) (dst_k + (h - args.n_q)*args.nb_k1);
+
+    dst[tiisg] = (x4*scale)*(is_q ? args.scale_q : args.scale_k);
+}
+
+// the gates (ADD, SOFTPLUS, MUL and SIGMOID of beta) + GATED_DELTA_NET of one token (S_v = 128, scalar gate) with the
+// new state written into the cache + RMS_NORM * w * sigmoid(z) of the output of the head
+// one threadgroup per v head: 128/NR simdgroups, simdgroup sg runs the state rows sg*NR .. sg*NR + NR - 1 one after
+// the other with the per-row code of kernel_gated_delta_net_impl<4> (4 state elements per thread)
+template<short NR>
+kernel void kernel_gdn_delta_step_f32_impl(
+        constant ggml_metal_kargs_gdn_delta_step & args,
+        device const char * alpha,
+        device const char * dt,
+        device const char * a,
+        device const char * beta,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * s,
+        device const char * w,
+        device const char * z,
+        device       char * dst_g,     // gate [n_head]
+        device       char * dst_b,     // sigmoid(beta) [n_head]
+        device       char * dst_attn,  // gdn attn output [128, n_head]
+        device       char * dst_s,     // new state [128, 128, n_head] (may be the memory of s)
+        device       char * dst,       // gated norm output [128, n_head]
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short S_v = 128;
+    constexpr short NE  = 4; // state elements per thread
+
+    const int h = tgpig;
+
+    // kernel_gdn_gates_f32
+    const float sa   = *(device const float *) (alpha + h*args.nb_al0) + ((device const float *) dt)[h];
+    const float sp   = select(gdn_step_log1p(precise::exp(sa)), sa, sa > 20.0f);
+    const float gate = sp * ((device const float *) a)[h];
+
+    const float braw = *(device const float *) (beta + h*args.nb_be0);
+    const float bs   = 1 / (1 + exp(-braw));
+
+    if (sgitg == 0 && tiisg == 0) {
+        ((device float *) dst_g)[h] = gate;
+        ((device float *) dst_b)[h] = bs;
+    }
+
+    // kernel_gated_delta_net_impl<4>, G == 1, one token
+    const float scale = 1.0f / sqrt((float)S_v);
+    const float g_exp = exp(gate);
+
+    device const float * q_ptr = (device const float *) (q + (h % args.h_k)*args.nb_q1);
+    device const float * k_ptr = (device const float *) (k + (h % args.h_k)*args.nb_k1);
+    device const float * v_ptr = (device const float *) (v + h*args.nb_v1);
+
+    float lq[NE];
+    float lk[NE];
+
+    FOR_UNROLL (short j = 0; j < NE; j++) {
+        const short is = tiisg*NE + j;
+        lq[j] = q_ptr[is];
+        lk[j] = k_ptr[is];
+    }
+
+    for (short jr = 0; jr < NR; ++jr) {
+        const short i20 = sgitg*NR + jr;
+
+        device const float * s_ptr = (device const float *) s + (h*S_v + i20)*S_v;
+
+        float ls[NE];
+
+        FOR_UNROLL (short j = 0; j < NE; j++) {
+            const short is = tiisg*NE + j;
+            ls[j] = s_ptr[is];
+        }
+
+        float s_k = 0.0f;
+
+        FOR_UNROLL (short j = 0; j < NE; j++) {
+            ls[j] *= g_exp;
+
+            s_k += ls[j]*lk[j];
+        }
+
+        s_k = simd_sum(s_k);
+
+        const float d = (v_ptr[i20] - s_k)*bs;
+
+        float y = 0.0f;
+
+        FOR_UNROLL (short j = 0; j < NE; j++) {
+            ls[j] += lk[j]*d;
+
+            y += ls[j]*lq[j];
+        }
+
+        y = simd_sum(y);
+
+        if (tiisg == 0) {
+            const float o = y*scale;
+
+            ((device float *) dst_attn)[h*S_v + i20] = o;
+            shmem[i20] = o;
+        }
+
+        // every thread reads its own state elements above before it writes them here
+        device float * ds = (device float *) dst_s + (h*S_v + i20)*S_v;
+
+        FOR_UNROLL (short j = 0; j < NE; j++) {
+            const short is = tiisg*NE + j;
+            ds[is] = ls[j];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0) {
+        return;
+    }
+
+    // kernel_rms_norm_mul_sigmul_f32_4 with 32 threads (one float4 per thread)
+    const float4 x4 = ((threadgroup const float4 *) shmem)[tiisg];
+
+    float sumf = 0.0f;
+    sumf += dot(x4, x4);
+    sumf = simd_sum(sumf);
+
+    const float mean = sumf/S_v;
+    const float rs   = 1.0f/sqrt(mean + args.eps);
+
+    const float4 zz = ((device const float4 *) (z + h*args.nb_z1))[tiisg];
+
+    const float4 n = (x4*rs)*((device const float4 *) w)[tiisg];
+    const float4 g = 1 / (1 + exp(-zz));
+
+    ((device float4 *) (dst + h*args.nb_o1))[tiisg] = n * g;
+}
+
+typedef decltype(kernel_gdn_delta_step_f32_impl<4>) kernel_gdn_delta_step_t;
+
+template [[host_name("kernel_gdn_delta_step_f32_4")]]  kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<4>;
+template [[host_name("kernel_gdn_delta_step_f32_8")]]  kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<8>;
+template [[host_name("kernel_gdn_delta_step_f32_16")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<16>;
+template [[host_name("kernel_gdn_delta_step_f32_32")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<32>;

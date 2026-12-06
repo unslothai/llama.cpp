@@ -1404,6 +1404,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gates(ggml_m
     return res;
 }
 
+// the linear-attention conv step of one token (GGML_METAL_FUSION_GDN_CONV_STEP): one threadgroup of 128 threads per head
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(ggml_metal_library_t lib) {
+    const char * name = "kernel_gdn_conv_step_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.smem = 128*sizeof(float);
+
+    return res;
+}
+
+// the linear-attention delta step of one token (GGML_METAL_FUSION_GDN_DELTA_STEP): one threadgroup per head,
+// 128/nr simdgroups of nr state rows each
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step(ggml_metal_library_t lib, int nr) {
+    GGML_ASSERT(nr == 4 || nr == 8 || nr == 16 || nr == 32);
+
+    char name[256];
+    snprintf(name, 256, "kernel_gdn_delta_step_f32_%d", nr);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    res.nsg  = 128/nr;
+    res.smem = 128*sizeof(float);
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0(ggml_metal_library_t lib, int ne02, int ne20) {
     char base[256];
     char name[256];

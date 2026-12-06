@@ -50,6 +50,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
     GGML_METAL_FUSION_GDN_GATES,         // ADD + UNARY (softplus) + MUL, and the UNARY (sigmoid) of the beta view
     GGML_METAL_FUSION_MOE_GU,            // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu): one expert mat-vec pass
+    GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token
+    GGML_METAL_FUSION_GDN_DELTA_STEP,    // GDN_GATES + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
