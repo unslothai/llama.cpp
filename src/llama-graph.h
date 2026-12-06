@@ -897,8 +897,6 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
-    ggml_tensor * draft_out     = nullptr; // MTP draft head over a token subset: the gathered output rows [n_embd, n_sub]
-    ggml_tensor * draft_ids     = nullptr; // and their token ids, I32 [n_sub]
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1178,8 +1176,6 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
-    ggml_tensor * draft_out;
-    ggml_tensor * draft_ids;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

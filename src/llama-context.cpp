@@ -597,10 +597,6 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
-            draft_vocab_init();
-        }
-
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -1497,72 +1493,6 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
         }
     }
     return nullptr;
-}
-
-void llama_context::draft_vocab_init() {
-    const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
-    const ggml_tensor * out = model.output;
-    if (!path || !*path || !out || !out->buffer || model.no_alloc()) {
-        return;
-    }
-    // a repacked or split output weight has no plain row layout
-    if (out->extra != nullptr || !ggml_is_contiguous(out) || ggml_n_dims(out) != 2) {
-        LLAMA_LOG_WARN("%s: the output weight has no plain row layout, drafting over the full vocabulary\n", __func__);
-        return;
-    }
-
-    const int64_t n_vocab = out->ne[1];
-    std::vector<int32_t> ids;
-    if (FILE * f = fopen(path, "rb")) {
-        int32_t id;
-        while (fread(&id, sizeof(id), 1, f) == 1) {
-            if (id >= 0 && id < n_vocab) {
-                ids.push_back(id);
-            }
-        }
-        fclose(f);
-    }
-    if (ids.empty() || (int64_t) ids.size() >= n_vocab) {
-        LLAMA_LOG_WARN("%s: no usable token subset in '%s', drafting over the full vocabulary\n", __func__, path);
-        return;
-    }
-    const int64_t n_sub = (int64_t) ids.size();
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    ctx_draft_vocab.reset(ggml_init(params));
-    draft_out = ggml_new_tensor_2d(ctx_draft_vocab.get(), out->type, out->ne[0], n_sub);
-    draft_ids = ggml_new_tensor_1d(ctx_draft_vocab.get(), GGML_TYPE_I32, n_sub);
-    ggml_set_name(draft_out, "draft_output");
-    ggml_set_name(draft_ids, "draft_ids");
-
-    buf_draft_vocab.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_draft_vocab.get(), ggml_backend_buffer_get_type(out->buffer)));
-    if (!buf_draft_vocab) {
-        LLAMA_LOG_WARN("%s: failed to allocate the draft head, drafting over the full vocabulary\n", __func__);
-        draft_out = nullptr;
-        draft_ids = nullptr;
-        ctx_draft_vocab.reset();
-        return;
-    }
-
-    // quantized rows are whole blocks, so a row is copied as bytes
-    const size_t row_size = out->nb[1];
-    const int64_t chunk   = 4096;
-    std::vector<uint8_t> rows(chunk*row_size);
-    for (int64_t i0 = 0; i0 < n_sub; i0 += chunk) {
-        const int64_t n = std::min(chunk, n_sub - i0);
-        for (int64_t i = 0; i < n; ++i) {
-            ggml_backend_tensor_get(out, rows.data() + i*row_size, (size_t) ids[i0 + i]*row_size, row_size);
-        }
-        ggml_backend_tensor_set(draft_out, rows.data(), (size_t) i0*row_size, (size_t) n*row_size);
-    }
-    ggml_backend_tensor_set(draft_ids, ids.data(), 0, ggml_nbytes(draft_ids));
-
-    LLAMA_LOG_INFO("%s: draft head over %" PRId64 " of %" PRId64 " tokens (%s), %.2f MiB\n", __func__,
-            n_sub, n_vocab, path, ggml_backend_buffer_get_size(buf_draft_vocab.get())/1024.0/1024.0);
 }
 
 void llama_context::layer_inp_dev_alloc() {
@@ -2517,7 +2447,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
-            GGML_ASSERT(t_logits->ne[0] == n_vocab && "draft subset logits need a backend sampler for every sequence");
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -3195,8 +3124,6 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
-        /*.draft_out   =*/ draft_out,
-        /*.draft_ids   =*/ draft_ids,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
