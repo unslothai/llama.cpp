@@ -331,3 +331,196 @@ template [[host_name("kernel_rope_multi_f16")]] kernel kernel_rope_multi_t kerne
 
 template [[host_name("kernel_rope_vision_f32")]] kernel kernel_rope_vision_t kernel_rope_vision<float>;
 template [[host_name("kernel_rope_vision_f16")]] kernel kernel_rope_vision_t kernel_rope_vision<half>;
+
+constant bool  FC_norm_rope_multi [[function_constant(FC_NORM_ROPE + 0)]]; // multi-section (else neox)
+constant short FC_norm_rope_n_set [[function_constant(FC_NORM_ROPE + 1)]]; // SET_ROWS outputs: 0, 1 (rope rows), 2 (+ second source)
+constant bool  FC_norm_rope_k_f16 [[function_constant(FC_NORM_ROPE + 2)]];
+constant bool  FC_norm_rope_k_i64 [[function_constant(FC_NORM_ROPE + 3)]];
+constant bool  FC_norm_rope_v_f16 [[function_constant(FC_NORM_ROPE + 4)]];
+constant bool  FC_norm_rope_v_i64 [[function_constant(FC_NORM_ROPE + 5)]];
+
+static inline void norm_rope_store(device char * row, int i, float v, bool is_f16) {
+    if (is_f16) {
+        ((device half  *) row)[i] = (half) v;
+    } else {
+        ((device float *) row)[i] = v;
+    }
+}
+
+// RMS_NORM + MUL + ROPE [+ SET_ROWS of the rotated rows] [+ SET_ROWS of a second f32 source split into the same rows]
+// one threadgroup per rope row: the norm of kernel_rms_norm_mul_f32_4 with the same thread count, the normed row in
+// threadgroup memory, then the pairs of kernel_rope_neox / kernel_rope_multi; the cache rows get the same casts as
+// kernel_set_rows_f
+kernel void kernel_rms_norm_mul_rope_f32(
+        constant ggml_metal_kargs_norm_rope & args,
+        device const char * src0,
+        device const char * src1,
+        device const char * pos,
+        device       char * dst,
+        device const char * kidx,
+        device       char * kdst,
+        device const char * vsrc,
+        device const char * vidx,
+        device       char * vdst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    threadgroup float  * ssum  = shmem_f32;
+    threadgroup float  * srow  = shmem_f32 + 32;
+    threadgroup float4 * srow4 = (threadgroup float4 *) srow;
+
+    if (sgitg == 0) {
+        ssum[tiisg] = 0.0f;
+    }
+
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    // the norm input row of this rope row (the rope input can be a reshape of the norm output)
+    const int ir  = i1 + args.ne01*(i2 + args.ne02*i3);
+    const int ix1 = ir % args.xne1;
+    const int ix2 = (ir / args.xne1) % args.xne2;
+    const int ix3 = ir / (args.xne1*args.xne2);
+
+    device const float4 * x  = (device const float4 *) (src0 + ix3*args.nb03 + ix2*args.nb02 + ix1*args.nb01);
+    device const float4 * f0 = (device const float4 *) (src1);
+
+    float sumf = 0.0f;
+
+    for (int i00 = tiitg; i00 < args.ne00_t; i00 += ntg.x) {
+        sumf += dot(x[i00], x[i00]);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        ssum[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = ssum[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/args.ne00;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    for (int i00 = tiitg; i00 < args.ne00_t; i00 += ntg.x) {
+        srow4[i00] = (x[i00]*scale)*f0[i00];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float corr_dims[2];
+    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    device const int32_t * ppos = (device const int32_t *) pos;
+
+    const float inv_ndims = -1.f/args.n_dims;
+
+    device float * y = (device float *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1);
+
+    // the rope rows of a token are one SET_ROWS row
+    device char * krow = kdst;
+    if (FC_norm_rope_n_set > 0) {
+        const int64_t r = FC_norm_rope_k_i64 ? *((device const int64_t *) (kidx + i2*args.nbki0))
+                                             : (int64_t) *((device const int32_t *) (kidx + i2*args.nbki0));
+        krow = kdst + r*args.nbk1 + (uint64_t) i1*args.ne00*(FC_norm_rope_k_f16 ? sizeof(half) : sizeof(float));
+    }
+
+    const int half_dims = args.n_dims/2;
+
+    float cos_theta;
+    float sin_theta;
+
+    for (int i0 = 2*tiitg; i0 < args.ne00; i0 += 2*ntg.x) {
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs; // relative idx
+            const int ic = iw/2;
+
+            float theta_base;
+            if (FC_norm_rope_multi) {
+                const int sect_dims = args.sect_0 + args.sect_1 + args.sect_2 + args.sect_3;
+                const int sec_w01   = args.sect_0 + args.sect_1;
+                const int sec_w012  = args.sect_0 + args.sect_1 + args.sect_2;
+                const int sector    = ic % sect_dims;
+
+                if (FC_rope_is_imrope) {
+                    if (sector % 3 == 1 && sector < 3 * args.sect_1) { // h
+                        theta_base = (float) ppos[i2 + args.ne02 * 1];
+                    } else if (sector % 3 == 2 && sector < 3 * args.sect_2) { // w
+                        theta_base = (float) ppos[i2 + args.ne02 * 2];
+                    } else if (sector % 3 == 0 && sector < 3 * args.sect_0) { // t
+                        theta_base = (float) ppos[i2 + args.ne02 * 0];
+                    } else { // e
+                        theta_base = (float) ppos[i2 + args.ne02 * 3];
+                    }
+                } else {
+                    if (sector < args.sect_0) {
+                        theta_base = (float) ppos[i2];
+                    } else if (sector < sec_w01) {
+                        theta_base = (float) ppos[i2 + args.ne02 * 1];
+                    } else if (sector < sec_w012) {
+                        theta_base = (float) ppos[i2 + args.ne02 * 2];
+                    } else {
+                        theta_base = (float) ppos[i2 + args.ne02 * 3];
+                    }
+                }
+            } else {
+                theta_base = (float) ppos[i2];
+            }
+
+            const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
+
+            const float freq_factor = 1.0f;
+
+            rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            const int j0 = args.n_offs + ic;
+            const int j1 = j0 + half_dims;
+
+            const float x0 = srow[j0];
+            const float x1 = srow[j1];
+
+            const float y0 = x0*cos_theta - x1*sin_theta;
+            const float y1 = x0*sin_theta + x1*cos_theta;
+
+            y[j0] = y0;
+            y[j1] = y1;
+
+            if (FC_norm_rope_n_set > 0) {
+                norm_rope_store(krow, j0, y0, FC_norm_rope_k_f16);
+                norm_rope_store(krow, j1, y1, FC_norm_rope_k_f16);
+            }
+        } else {
+            const float y0 = srow[i0 + 0];
+            const float y1 = srow[i0 + 1];
+
+            y[i0 + 0] = y0;
+            y[i0 + 1] = y1;
+
+            if (FC_norm_rope_n_set > 0) {
+                norm_rope_store(krow, i0 + 0, y0, FC_norm_rope_k_f16);
+                norm_rope_store(krow, i0 + 1, y1, FC_norm_rope_k_f16);
+            }
+        }
+    }
+
+    // the second SET_ROWS: this row's slice of the source token row
+    if (FC_norm_rope_n_set > 1) {
+        const int64_t r = FC_norm_rope_v_i64 ? *((device const int64_t *) (vidx + i2*args.nbvi0))
+                                             : (int64_t) *((device const int32_t *) (vidx + i2*args.nbvi0));
+
+        device const float * vs   = (device const float *) (vsrc + i2*args.nbv01) + (uint64_t) i1*args.ne00;
+        device       char  * vrow = vdst + r*args.nbv1 + (uint64_t) i1*args.ne00*(FC_norm_rope_v_f16 ? sizeof(half) : sizeof(float));
+
+        for (int i = tiitg; i < args.ne00; i += ntg.x) {
+            norm_rope_store(vrow, i, vs[i], FC_norm_rope_v_f16);
+        }
+    }
+}

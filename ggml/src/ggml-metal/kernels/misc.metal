@@ -1095,3 +1095,195 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
+constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
+
+// order-preserving uint key of a score (-0 is +0)
+static inline uint qsa_topk_key(float f) {
+    const uint u = f == 0.0f ? 0u : as_type<uint>(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// TOP_K + TOP_K_MASK with the scores of the picks (GGML_METAL_FUSION_QSA_TOPK), one threadgroup per row:
+// the top n_top picks are a set, found by a radix select of the n_top-th largest score (ties at that score are taken
+// by the lowest pick index); then the row is filled with -inf and the cells of the live picks and the extra cells get
+// the mask values, as kernel_top_k_mask_fill + kernel_top_k_mask
+template <typename T>
+kernel void kernel_qsa_topk_mask(
+        constant ggml_metal_kargs_qsa_topk & args,
+        device const char * mask,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup uint  * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    const int nth = ntg.x;
+    const int n   = args.n_pick;
+
+    device const float * srow = (device const float *) (score + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3);
+    device const T     * mrow = (device const T     *) (mask  + (i1 % args.m1)*args.nbm1 + (i2 % args.m2)*args.nbm2 + (i3 % args.m3)*args.nbm3);
+    device       T     * drow = (device       T     *) (dst   + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    threadgroup atomic_uint * hist  = (threadgroup atomic_uint *) shmem; // [256]
+    threadgroup uint        * sinfo = shmem + 256;                       // [2]: prefix, remaining
+    threadgroup uint        * ssum  = shmem + 256 + 32;                  // [32]: per simdgroup counts
+
+    for (int c = tiitg; c < args.n_kv; c += nth) {
+        drow[c] = T(-INFINITY);
+    }
+
+    const bool all = args.n_top >= n;
+
+    uint thr  = 0; // key of the n_top-th largest score
+    uint n_eq = 0; // picks at that key to keep
+
+    if (!all && args.n_top > 0) {
+        uint prefix = 0;
+        uint pmask  = 0;
+        uint want   = args.n_top;
+
+        for (short pass = 0; pass < 4; ++pass) {
+            const short shift = 24 - 8*pass;
+
+            for (int b = tiitg; b < 256; b += nth) {
+                atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int p = tiitg; p < n; p += nth) {
+                const uint k = qsa_topk_key(srow[p]);
+                if ((k & pmask) == prefix) {
+                    atomic_fetch_add_explicit(&hist[(k >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            // the bin holding the want-th largest key: lane l scans bins 255 - 8*l down to 248 - 8*l
+            if (sgitg == 0) {
+                uint h[8];
+                uint tot = 0;
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    h[j] = atomic_load_explicit(&hist[255 - 8*tiisg - j], memory_order_relaxed);
+                    tot += h[j];
+                }
+
+                const uint before = simd_prefix_exclusive_sum(tot);
+
+                if (before < want && before + tot >= want) {
+                    uint cum = before;
+                    short b = 255 - 8*tiisg - 7;
+                    FOR_UNROLL (short j = 0; j < 8; ++j) {
+                        if (cum + h[j] >= want) {
+                            b = 255 - 8*tiisg - j;
+                            break;
+                        }
+                        cum += h[j];
+                    }
+
+                    sinfo[0] = prefix | ((uint) b << shift);
+                    sinfo[1] = want - cum;
+                }
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            prefix = sinfo[0];
+            want   = sinfo[1];
+            pmask |= 0xFFu << shift;
+        }
+
+        thr  = prefix;
+        n_eq = want;
+    }
+
+    // contiguous chunks of picks per thread, so that the ties are taken in pick order
+    const int chunk = (n + nth - 1)/nth;
+    const int p0    = min(n, (int) tiitg*chunk);
+    const int p1    = min(n, p0 + chunk);
+
+    uint eq_base = 0;
+
+    if (!all && args.n_top > 0) {
+        uint cnt = 0;
+        for (int p = p0; p < p1; ++p) {
+            cnt += qsa_topk_key(srow[p]) == thr ? 1u : 0u;
+        }
+
+        const uint excl = simd_prefix_exclusive_sum(cnt);
+        if (tiisg == N_SIMDWIDTH - 1) {
+            ssum[sgitg] = excl + cnt;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        eq_base = excl;
+        for (short s = 0; s < sgitg; ++s) {
+            eq_base += ssum[s];
+        }
+    }
+
+    // the scatter runs after the fill of the whole row
+    threadgroup_barrier(mem_flags::mem_device);
+
+    if (args.n_top > 0) {
+        uint eq_seen = eq_base;
+
+        for (int p = p0; p < p1; ++p) {
+            const float s = srow[p];
+
+            bool keep = all;
+            if (!all) {
+                const uint k = qsa_topk_key(s);
+                if (k > thr) {
+                    keep = true;
+                } else if (k == thr) {
+                    keep = eq_seen < n_eq;
+                    eq_seen++;
+                }
+            }
+
+            // a pick is live when its score is above -inf
+            if (!keep || !(s > -INFINITY)) {
+                continue;
+            }
+
+            if (FC_qsa_topk_has_blocks) {
+                for (int k = 0; k < args.n_blk; ++k) {
+                    const int32_t c = *(device const int32_t *) (blocks + k*args.nbb0 + p*args.nbb1);
+                    if (c >= 0 && c < args.n_kv) {
+                        drow[c] = mrow[c];
+                    }
+                }
+            } else if (p < args.n_kv) {
+                drow[p] = mrow[p];
+            }
+        }
+    }
+
+    if (FC_qsa_topk_has_extra) {
+        for (int i = tiitg; i < args.n_extra; i += nth) {
+            const int32_t c = *(device const int32_t *) (extra + i*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
+            if (c >= 0 && c < args.n_kv) {
+                drow[c] = mrow[c];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_qsa_topk_mask<half>)  kernel_qsa_topk_mask_h_t;
+typedef decltype(kernel_qsa_topk_mask<float>) kernel_qsa_topk_mask_f_t;
+
+template [[host_name("kernel_qsa_topk_mask_f16")]] kernel kernel_qsa_topk_mask_h_t kernel_qsa_topk_mask<half>;
+template [[host_name("kernel_qsa_topk_mask_f32")]] kernel kernel_qsa_topk_mask_f_t kernel_qsa_topk_mask<float>;

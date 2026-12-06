@@ -50,6 +50,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
     GGML_METAL_FUSION_GDN_GATES,         // ADD + UNARY (softplus) + MUL, and the UNARY (sigmoid) of the beta view
     GGML_METAL_FUSION_MOE_GU,            // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu): one expert mat-vec pass
+    GGML_METAL_FUSION_NORM_ROPE,         // RMS_NORM + MUL + ROPE [+ SET_ROWS of the rotated rows [+ SET_ROWS of a second source]]
+    GGML_METAL_FUSION_FA_GATE,           // FLASH_ATTN_EXT + CONT + UNARY (sigmoid) + MUL: the sigmoid gate applied in the attention epilogue
+    GGML_METAL_FUSION_QSA_TOPK,          // [FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
