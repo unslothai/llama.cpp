@@ -623,6 +623,7 @@ static bool ggml_metal_fusion_check_qsa_topk(
                 ci->type != GGML_TYPE_I32 || ci->nb[0] != sizeof(int32_t) || ci->ne[1] != 1 || ci->ne[2] != 1 || ci->ne[3] != 1 ||
                 gr->type != GGML_TYPE_F32 || !ggml_metal_fusion_is_private(gr, gf, node_idxs[idx + 0]) ||
                 !ggml_metal_fusion_is_reshape_of(k, gr) || k == gr || k->ne[3] != 1 ||
+                gr->ne[0] != k->ne[0] || gr->ne[1] != k->ne[2] ||
                 !ggml_metal_fusion_views_private(gf, gr, node_idxs[idx + 0], node_idxs[idx + 2])) {
                 return false;
             }
@@ -798,9 +799,11 @@ static bool ggml_metal_fusion_check_gdn_conv_step(
     const ggml_tensor * tail = cpy->src[0];
     const ggml_tensor * cell = cpy->src[1];
 
+    // the kernel never writes the concat: its tail may only be read by the copy
     if (tail->op != GGML_OP_VIEW || tail->view_src != cc || tail->view_offs != sizeof(float) || tail->type != GGML_TYPE_F32 ||
         tail->ne[0] != 3 || tail->ne[1] != C || tail->ne[2] != 1 || tail->ne[3] != 1 ||
-        tail->nb[0] != sizeof(float) || tail->nb[1] != cc->nb[1]) {
+        tail->nb[0] != sizeof(float) || tail->nb[1] != cc->nb[1] || (tail->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        !ggml_metal_fusion_views_private(gf, cc, node_idxs[idx + 0], node_idxs[idx + 1])) {
         return false;
     }
     if (cell->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32 || ggml_nelements(cell) != 3*C || !ggml_is_contiguous(cell)) {

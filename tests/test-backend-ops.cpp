@@ -9854,12 +9854,14 @@ struct test_gdn_step : public test_case {
     std::vector<ggml_tensor *> verify;
 
     const int     sig;     // test_qwen4exp_sig
+    const bool    tail_use;
 
-    test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1, int sig = SIG_QWEN4EXP)
-        : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs), sig(sig) {}
+    test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1, int sig = SIG_QWEN4EXP,
+            bool tail_use = false)
+        : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs), sig(sig), tail_use(tail_use) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(part, h_k, h_v, n_tokens, n_seqs) + sig_vars(sig);
+        return VARS_TO_STR5(part, h_k, h_v, n_tokens, n_seqs) + sig_vars(sig) + (tail_use ? ",tail_use=1" : "");
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9937,6 +9939,7 @@ struct test_gdn_step : public test_case {
 
         ggml_tensor * cpy_conv = nullptr;
         ggml_tensor * silu     = nullptr;
+        ggml_tensor * conv_tail = nullptr;
 
         if (part != 1) {
             // conv state: the in-place cells of the conv cache, read and written back
@@ -9950,6 +9953,7 @@ struct test_gdn_step : public test_case {
             ggml_set_name(conv_x, "conv_x");
 
             ggml_tensor * last = ggml_view_3d(ctx, conv_x, 3, C, n_s, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, n_t));
+            conv_tail = last;
             ggml_tensor * cell = ggml_view_2d(ctx, cache_r, 3*C, n_s, cache_r->nb[1], head*cache_r->nb[1]);
 
             cpy_conv = ggml_cpy(ctx, last, cell);
@@ -9991,6 +9995,13 @@ struct test_gdn_step : public test_case {
         if (part == 0) {
             ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, cpy_conv, 1, 0),
                     ggml_add(ctx, ggml_add(ctx, ggml_view_1d(ctx, q, 1, 0), ggml_view_1d(ctx, k, 1, 0)), ggml_view_1d(ctx, v, 1, 0)));
+            if (tail_use) {
+                // a second reader of the concat tail, after the group: the concat must then be written
+                ggml_tensor * tail2 = ggml_scale(ctx, conv_tail, 1.0f);
+                ggml_set_name(tail2, "tail2");
+                verify.push_back(tail2);
+                out = ggml_add(ctx, out, ggml_view_1d(ctx, tail2, 1, 0));
+            }
             ggml_set_name(out, "out");
             return out;
         }
@@ -14736,6 +14747,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1)); // decode: fused
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 3, 1)); // prefill: not fused
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: not fused
+        if (part == 0) {
+            test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, SIG_QWEN4EXP, true)); // tail read again: not fused
+        }
         for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
             test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, sig));
         }
