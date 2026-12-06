@@ -1288,7 +1288,7 @@ kernel void kernel_cat_fill_set_rows(
         device       char * dst,
         uint    tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
+        ushort    ntg[[threads_per_threadgroup]]) {
     const int t = tgpig;
 
     const int64_t r = FC_cat_set_rows_i64 ? *((device const int64_t *) (idx + t*args.nbi0))
@@ -1299,7 +1299,7 @@ kernel void kernel_cat_fill_set_rows(
 
     const int n_src = args.ne0 - args.n_fill;
 
-    for (int j = tiitg; j < args.ne0; j += ntg.x) {
+    for (int j = tiitg; j < args.ne0; j += ntg) {
         float v;
         if (args.fill_first) {
             v = j < args.n_fill ? args.val : s[j - args.n_fill];

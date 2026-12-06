@@ -493,7 +493,7 @@ kernel void kernel_fa_gate_f32(
         device        char * dst,
         uint   tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
-        ushort3  ntg[[threads_per_threadgroup]]) {
+        ushort   ntg[[threads_per_threadgroup]]) {
     const uint64_t rid = tgpig;
 
     const int i1 = (int) (rid % (uint64_t) args.ne1);
@@ -504,7 +504,7 @@ kernel void kernel_fa_gate_f32(
     device const float4 * z4   = (device const float4 *) (z + i1*args.nbz1 + i2*args.nbz2 + i3*args.nbz3);
     device       float4 * dst4 = (device       float4 *) dst + rid*args.ne0_4;
 
-    for (int i = tiitg; i < args.ne0_4; i += ntg.x) {
+    for (int i = tiitg; i < args.ne0_4; i += ntg) {
         const float4 g = fp_round_barrier(1 / (1 + exp(-z4[i])), args.fbz);
         dst4[i] = a4[i]*g;
     }
