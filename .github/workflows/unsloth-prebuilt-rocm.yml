@@ -906,6 +906,12 @@ jobs:
             cutoff="${{ inputs.rocm_cutoff }}"
             [ -n "$cutoff" ] || cutoff="$(TZ=America/Los_Angeles date -d "-$(( $(TZ=America/Los_Angeles date +%w) + 1 )) days" +%Y%m%d)"
             echo "Weekly pin: newest build dated on or before $cutoff (week of the last SF Sunday)"
+            # TheRock 10.4.0a20261205 changed gfx120X output (Qwen4 mean KLD 0.012 vs 10.3.0a20261128, same source); hold until a newer nightly passes the release check.
+            linux_max_nightly=20261128
+            if [ "$cutoff" -gt "$linux_max_nightly" ]; then
+              echo "Linux ROCm held at nightly $linux_max_nightly (gfx120X numerics change in 10.4.0a20261205)"
+              cutoff="$linux_max_nightly"
+            fi
           else
             echo "Auto-detecting latest ROCm version for target: $current_target"
           fi
