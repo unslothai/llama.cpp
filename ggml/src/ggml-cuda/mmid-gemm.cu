@@ -253,6 +253,17 @@ bool ggml_cuda_should_use_mmid_gemm(const ggml_tensor * dst, const int cc) {
     return true;
 }
 
+// mm_ids_helper with or without a leading pool argument (the counting-sort helper takes one)
+template <typename... Args>
+static auto mmid_gemm_ids_helper(int, ggml_cuda_pool & pool, Args... args) -> decltype(ggml_cuda_launch_mm_ids_helper(pool, args...)) {
+    ggml_cuda_launch_mm_ids_helper(pool, args...);
+}
+
+template <typename... Args>
+static void mmid_gemm_ids_helper(long, ggml_cuda_pool &, Args... args) {
+    ggml_cuda_launch_mm_ids_helper(args...);
+}
+
 template <typename T2>
 static void launch_mmid_gemm(
         const T2 * x, const T2 * y, float * dst, const int32_t * ids, const int32_t * ids_dst,
@@ -304,7 +315,7 @@ void ggml_cuda_mul_mat_id_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     CUDA_CHECK(cudaMemsetAsync(ids_dst.get(),   0xFF, n_slots*sizeof(int32_t), stream));
     CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0,    n_tiles*sizeof(ggml_cuda_mm_id_tile_spec), stream));
 
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+    mmid_gemm_ids_helper(0, ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
         n_experts, n_tokens, n_expert_used, ne11, MMID_GEMM_BN, si1, sis1, /*write_inverse =*/ false, stream);
     CUDA_CHECK(cudaGetLastError());
 
