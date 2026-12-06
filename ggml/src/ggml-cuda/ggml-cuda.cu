@@ -77,6 +77,10 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
+#if defined(GGML_CUDA_LOOKUP_BATCH_COPY) && defined(__linux__)
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -5040,16 +5044,26 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     }();
 #ifdef GGML_CUDA_COPY_BATCH_API
 #ifdef GGML_CUDA_LOOKUP_BATCH_COPY
-    // CUDA 12.6 and 12.8 use the same DLL name. Importing the 12.8 entry point would prevent the backend from loading on 12.6.
+    // CUDA 12 minor releases share a runtime library name. An eager import would prevent loading on 12.6.
     using batch_copy_fn = cudaError_t (CUDARTAPI *)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
     static const batch_copy_fn copy_batch = []() -> batch_copy_fn {
-        HMODULE runtime = GetModuleHandleW(L"cudart64_12.dll");
 #ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
         const char * name = "cudaMemcpyBatchAsync_ptsz";
 #else
         const char * name = "cudaMemcpyBatchAsync";
 #endif
+#ifdef _WIN32
+        HMODULE runtime = GetModuleHandleW(L"cudart64_12.dll");
         return runtime ? reinterpret_cast<batch_copy_fn>(GetProcAddress(runtime, name)) : nullptr;
+#else
+        void * runtime = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (!runtime) {
+            return nullptr;
+        }
+        auto fn = reinterpret_cast<batch_copy_fn>(dlsym(runtime, name));
+        dlclose(runtime); // ggml-cuda still holds a link-time dependency on this runtime
+        return fn;
+#endif
     }();
 #else
     const auto copy_batch = [](auto... args) { return cudaMemcpyBatchAsync(args...); };
