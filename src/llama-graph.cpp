@@ -1803,6 +1803,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    draft_out        (params.draft_out),
+    draft_ids        (params.draft_ids),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
@@ -4796,6 +4798,9 @@ void llm_graph_context::build_sampling() const {
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+    // logits over a draft token subset (see draft_out): the candidates start as the subset's token ids
+    ggml_tensor * candidates0 = draft_ids && res->t_logits->ne[0] == draft_ids->ne[0] ? draft_ids : nullptr;
+
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
@@ -4812,7 +4817,7 @@ void llm_graph_context::build_sampling() const {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ candidates0,
             };
 
             assert(sampler->iface->backend_apply);

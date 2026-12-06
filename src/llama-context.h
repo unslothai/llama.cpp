@@ -265,6 +265,9 @@ private:
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
 
+    // MTP context: gather the output rows of a draft token subset (LLAMA_MTP_DRAFT_VOCAB = file of int32 token ids)
+    void draft_vocab_init();
+
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
 
@@ -465,6 +468,12 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // MTP draft head over a token subset, see draft_vocab_init(): drafts only, the target verifies every token
+    ggml_context_ptr        ctx_draft_vocab;
+    ggml_backend_buffer_ptr buf_draft_vocab;
+    ggml_tensor *           draft_out = nullptr; // [n_embd, n_sub], the type of model.output
+    ggml_tensor *           draft_ids = nullptr; // I32 [n_sub]
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;

@@ -4,6 +4,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cinttypes>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -677,7 +678,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    if (draft_out && !samplers.empty()) {
+        // the draft head over a token subset: the backend top-k maps the subset back to token ids (build_sampling)
+        cur = build_lora_mm(draft_out, cur);
+    } else if (draft_out) {
+        // host sampling reads full-width logits: the subset's logits scattered into -inf
+        const int64_t n_vocab = model.output->ne[1];
+        ggml_tensor * sub = build_lora_mm(draft_out, cur);  // [n_sub, n_outputs]
+        const int64_t n_out = sub->ne[1];
+        ggml_tensor * sub_t = n_out == 1 ? ggml_reshape_2d(ctx0, sub, 1, sub->ne[0]) : ggml_cont(ctx0, ggml_transpose(ctx0, sub));
+        ggml_tensor * full  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_out, n_vocab), -INFINITY);
+        full = ggml_set_rows(ctx0, full, sub_t, draft_ids);
+        cur  = n_out == 1 ? ggml_reshape_2d(ctx0, full, n_vocab, 1) : ggml_cont(ctx0, ggml_transpose(ctx0, full));
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
