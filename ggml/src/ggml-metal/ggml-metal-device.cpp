@@ -1395,70 +1395,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul(ggml
     return res;
 }
 
-// RMS_NORM + MUL + ROPE [+ SET_ROWS x n_set] (GGML_METAL_FUSION_NORM_ROPE)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_rope(
-        ggml_metal_library_t lib, bool multi, bool imrope, int n_set, bool k_f16, bool k_i64, bool v_f16, bool v_i64) {
-    const char * base = "kernel_rms_norm_mul_rope_f32";
-
-    char name[256];
-    snprintf(name, 256, "%s_multi=%d_imrope=%d_nset=%d_k=%d%d_v=%d%d", base, multi ? 1 : 0, imrope ? 1 : 0, n_set,
-            k_f16 ? 1 : 0, k_i64 ? 1 : 0, v_f16 ? 1 : 0, v_i64 ? 1 : 0);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-
-        ggml_metal_cv_set_bool (cv, imrope, FC_ROPE + 0);
-        ggml_metal_cv_set_bool (cv, false,  FC_ROPE + 1);
-
-        ggml_metal_cv_set_bool (cv, multi,           FC_NORM_ROPE + 0);
-        ggml_metal_cv_set_int16(cv, (int16_t) n_set, FC_NORM_ROPE + 1);
-        ggml_metal_cv_set_bool (cv, k_f16,           FC_NORM_ROPE + 2);
-        ggml_metal_cv_set_bool (cv, k_i64,           FC_NORM_ROPE + 3);
-        ggml_metal_cv_set_bool (cv, v_f16,           FC_NORM_ROPE + 4);
-        ggml_metal_cv_set_bool (cv, v_i64,           FC_NORM_ROPE + 5);
-
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-
-        ggml_metal_cv_free(cv);
-    }
-
-    return res;
-}
-
-// FLASH_ATTN_EXT times sigmoid(z): the vec reduce with the gate, or the plain gate kernel (GGML_METAL_FUSION_FA_GATE)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fa_gate(ggml_metal_library_t lib, bool reduce, int32_t dv, int32_t nwg) {
-    if (!reduce) {
-        const char * name = "kernel_fa_gate_f32";
-
-        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-        if (!res.pipeline) {
-            res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
-        }
-
-        return res;
-    }
-
-    const char * base = "kernel_flash_attn_ext_vec_reduce_gate";
-
-    char name[256];
-    snprintf(name, 256, "%s_dv=%d_nwg=%d", base, dv, nwg);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-
-        ggml_metal_cv_set_int32(cv, dv,  FC_FLASH_ATTN_EXT_VEC_REDUCE + 0);
-        ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_VEC_REDUCE + 1);
-
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-
-        ggml_metal_cv_free(cv);
-    }
-
-    return res;
-}
-
 // TOP_K + TOP_K_MASK with scores (GGML_METAL_FUSION_QSA_TOPK)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_metal_library_t lib, ggml_type type, bool has_blocks, bool has_extra) {
     char base[256];
@@ -1480,28 +1416,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_me
     }
 
     res.smem = (256 + 32 + 32)*sizeof(uint32_t);
-
-    return res;
-}
-
-// FILL + CONCAT + SET_ROWS (GGML_METAL_FUSION_CAT_SET_ROWS)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cat_set_rows(ggml_metal_library_t lib, bool f16, bool i64) {
-    const char * base = "kernel_cat_fill_set_rows";
-
-    char name[256];
-    snprintf(name, 256, "%s_f16=%d_i64=%d", base, f16 ? 1 : 0, i64 ? 1 : 0);
-
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
-    if (!res.pipeline) {
-        ggml_metal_cv_t cv = ggml_metal_cv_init();
-
-        ggml_metal_cv_set_bool(cv, f16, FC_CAT_SET_ROWS + 0);
-        ggml_metal_cv_set_bool(cv, i64, FC_CAT_SET_ROWS + 1);
-
-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-
-        ggml_metal_cv_free(cv);
-    }
 
     return res;
 }
