@@ -1547,6 +1547,13 @@ static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tenso
     return res;
 }
 
+void llama_kv_cache::disable_set_rows_per_stream() {
+    if (set_rows_per_stream) {
+        LLAMA_LOG_INFO("%s: caller writes with global row ids, per-stream writes off\n", __func__);
+    }
+    set_rows_per_stream = false;
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
