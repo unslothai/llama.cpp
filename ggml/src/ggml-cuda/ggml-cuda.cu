@@ -3435,7 +3435,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (node->op == GGML_OP_GET_ROWS && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_cuda_fusion_disabled() &&
                     stream_ctx.concurrent_events.empty() && ggml_cuda_lightning_indexer_gather_skip(*cuda_ctx, cgraph, i)) {
-                    // the lightning_indexer that reads these rows reads them from the source through the same ids
                     continue;
                 }
 

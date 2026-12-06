@@ -198,7 +198,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        const int32_t * __restrict__ k_ids = nullptr // key i is row k_ids[i] of K (a skipped gather), nullptr: row i
+        const int32_t * __restrict__ k_ids = nullptr // key i is row k_ids[i] of K
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -510,8 +510,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
 
-    // the gather that copied the keys was skipped (ggml_cuda_lightning_indexer_gather_skip): the keys are the source rows read
-    // through its ids, converted to f32 in the kernel as the gather did
     ggml_tensor     k_rows;
     const int32_t * k_ids = nullptr;
     if (!ctx.li_gather.empty()) {
@@ -576,7 +574,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
 
-    // only the per-token vector kernel reads the keys through the ids (the matcher takes no other shape)
     GGML_ASSERT(k_ids == nullptr || (n_embd == 128 && n_head == 4 && n_batch < LIGHTNING_INDEXER_TILE_TOKENS));
 
     if (n_embd == 128 && n_head == 64) {
@@ -717,7 +714,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dim3 grid(num_kv_blocks, n_batch, n_stream);
 
         if (k_ids != nullptr) {
-            // the keys read through the ids of a skipped gather (f16 / bf16 rows only)
             GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16);
 #define LIGHTNING_INDEXER_VEC_IDS_CASE(type_K)                                                         \
             lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, type_K>                \
@@ -747,15 +743,13 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 }
 
-// the bytes of a and b intersect
 static bool li_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
     return a0 != nullptr && b0 != nullptr && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
-// no node in (i, j] writes over the bytes of t (the allocator may reuse them once their last planned reader, the skipped gather,
-// ran); the reader j itself is checked too, its output may not have been placed over the freed bytes either
+// the allocator may reuse t's bytes once the skipped gather ran: no node in (i, j], the reader included, may write over them
 static bool li_kept_until(const ggml_cgraph * cgraph, const int i, const int j, const ggml_tensor * t) {
     for (int m = i + 1; m <= j; ++m) {
         const ggml_tensor * n = cgraph->nodes[m];
@@ -769,12 +763,6 @@ static bool li_kept_until(const ggml_cgraph * cgraph, const int i, const int j, 
     return true;
 }
 
-// (GGML_CUDA_LI_GATHER_FUSE=0 off): the gather of the pooled indexer keys (qwen4exp build_qsa_sel: a GET_ROWS of the f16 / bf16 pooled
-// key rows of the cache by the pool cells into an f32 copy, every token and QSA layer) whose only reader is a lightning_indexer is
-// skipped, and the indexer's vector kernel reads each key row from the cache through the same ids, converting it to f32 as the gather
-// did (exact): the same scores bit for bit, one launch and one n_pool x 128 x 4 byte copy per QSA layer fewer. Only where the indexer
-// takes its per-token vector kernel (128-dim keys, 4 heads, fewer tokens than a tile); not when the copy has another reader or
-// something in between writes over the ids or the cache rows
 bool ggml_cuda_lightning_indexer_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_LI_GATHER_FUSE");
@@ -803,7 +791,7 @@ bool ggml_cuda_lightning_indexer_gather_skip(ggml_backend_cuda_context & ctx, co
                 continue;
             }
             if (ggml_cuda_is_view_or_noop(n) && n->view_src == gr) {
-                continue; // a view of the copy (the reshape to [128, 1, n_pool]): its readers are checked themselves
+                continue; // a view: its own readers are checked
             }
             const ggml_tensor * q = n->src[0];
             if (n->op == GGML_OP_LIGHTNING_INDEXER && k == 1 && li == nullptr && s->view_offs == 0 && ggml_nelements(s) == ggml_nelements(gr) &&

@@ -11434,9 +11434,7 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
-// GET_ROWS of f16 / bf16 key rows into an f32 copy, read by a LIGHTNING_INDEXER (qwen4exp QSA: the pooled indexer keys gathered by
-// pool cell): the CUDA backend skips the gather and the indexer reads the rows through the ids (ggml_cuda_lightning_indexer_gather_skip).
-// packed = the rows are the second half of 256-wide cache rows (a strided view, the non-split pooled layout)
+// GET_ROWS of f16 / bf16 key rows read by a LIGHTNING_INDEXER (backends may skip the gather); packed = strided 256-wide cache rows
 struct test_lightning_indexer_gather : public test_case {
     const ggml_type type_K;
     const int64_t   n_rows; // cache rows
@@ -11487,7 +11485,7 @@ struct test_lightning_indexer_gather : public test_case {
             if (strcmp(t->name, "m") == 0) {
                 init_tensor_kq_mask(t);
             } else if (strcmp(t->name, "ids") == 0) {
-                // scattered cells, some repeated, the last ones past the first kv rows
+                // scattered, some repeated
                 std::vector<int32_t> v(kv);
                 for (int64_t i = 0; i < kv; i++) {
                     v[i] = (int32_t) ((i*37 + 11) % n_rows);
@@ -16014,7 +16012,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    // gathered key rows read in place (CUDA: the gather is skipped): decode and verify batches, a strided (packed) cache, bf16
     for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int nb : { 1, 2, 3, 7 }) {
             test_cases.emplace_back(new test_lightning_indexer_gather(type_K, 300, 256, nb, false));

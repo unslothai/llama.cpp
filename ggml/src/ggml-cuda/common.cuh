@@ -1473,8 +1473,7 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
-    // lightning_indexer nodes of this graph evaluation that read their keys from the source rows through the ids of a skipped
-    // gather (ggml_cuda_lightning_indexer_gather_skip): node -> source rows, row ids
+    // indexers whose key gather was skipped: they read the source rows through the gather's ids
     struct li_gather_src { const ggml_tensor * rows; const int32_t * ids; };
     std::unordered_map<const ggml_tensor *, li_gather_src> li_gather;
 
