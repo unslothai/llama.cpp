@@ -78,8 +78,10 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}
+          key: macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok-${{ inputs.tag }}
           restore-keys: |
+            macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok
+            macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}
             macos-${{ matrix.build }}-${{ matrix.deploy_target }}
           append-timestamp: false
           variant: ccache
@@ -210,31 +212,18 @@ jobs:
           name: app-${{ inputs.tag }}-macos-${{ matrix.build }}
           path: dist/llama-${{ inputs.tag }}-bin-macos-${{ matrix.build }}.tar.gz
           if-no-files-found: error
+          retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # !cancelled(), unlike the save below: on a timeout the job gets a
-        # single ~5 minute teardown window (measured ~4m50s after process
-        # kill), shared by every remaining step and not replenished. Evicting
-        # spends that window on housekeeping; the save is what actually needs
-        # it, and a 2 GB cache is not quick to write.
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # Save even when the build failed: the objects compiled before the
-        # failure are still worth keeping, and a job that saves nothing leaves
-        # a hole in the cache lineage that widens the next run's tag gap.
-        # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-        #
-        # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-        # the CANCELLATION path, not the failure path, so !cancelled() would
-        # skip the save on the single most expensive case -- a leg that
-        # compiled for hours and then hit the cap.
-        if: ${{ always() }}
+        if: ${{ success() }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-macos-${{ matrix.build }}-${{ matrix.deploy_target }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
