@@ -2531,9 +2531,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
         const ggml_type t0 = mm->src[0]->type;
         const ggml_type t1 = mm->src[1]->type;
+        // no column-count check: batch-dependent deps change the node count and force a realloc on every pp/tg switch
         if ((t0 != GGML_TYPE_F32 && t0 != GGML_TYPE_F16 && t0 != GGML_TYPE_BF16 && t0 != GGML_TYPE_F8_E4M3) ||
-                (t1 != GGML_TYPE_F32 && t1 != GGML_TYPE_BF16) ||
-                (mm->op == GGML_OP_MUL_MAT ? mm->ne[1] != 1 : mm->ne[2] != 1)) {
+                (t1 != GGML_TYPE_F32 && t1 != GGML_TYPE_BF16)) {
             continue;
         }
         ggml_tensor * bias = nullptr;
