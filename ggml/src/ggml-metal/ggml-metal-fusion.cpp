@@ -575,64 +575,6 @@ static bool ggml_metal_fusion_check_gdn_gates(
     return true;
 }
 
-// MUL_MAT_ID (gate) + MUL_MAT_ID (up), either order, + GLU (swiglu, split): the routed experts' gate and up mat-vecs
-// read the same activations with the same ids, one kernel runs both and writes the swiglu (K-quant mat-vec path only)
-static bool ggml_metal_fusion_check_moe_gu(
-        const ggml_metal_fusion       * fusion,
-        const ggml_tensor * const     * nodes,
-        const ggml_cgraph             * gf,
-        const int                     * node_idxs,
-              int                       idx,
-              ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-
-    const ggml_tensor * glu = nodes[2];
-    if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr ||
-        ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
-        return false;
-    }
-
-    const ggml_tensor * g = glu->src[0];
-    const ggml_tensor * u = glu->src[1];
-    if (!((g == nodes[0] && u == nodes[1]) || (g == nodes[1] && u == nodes[0]))) {
-        return false;
-    }
-
-    for (const ggml_tensor * t : { g, u }) {
-        if (t->op != GGML_OP_MUL_MAT_ID || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
-            ggml_get_src_scale(t, 0) != nullptr || ggml_metal_op_mul_mat_id_use_mm(t, true)) {
-            return false;
-        }
-    }
-    if (!ggml_metal_fusion_is_private(nodes[0], gf, node_idxs[idx + 0]) || !ggml_metal_fusion_is_private(nodes[1], gf, node_idxs[idx + 1])) {
-        return false;
-    }
-
-    const ggml_tensor * wg = g->src[0];
-    const ggml_tensor * wu = u->src[0];
-    if (wg->type != wu->type || (wg->type != GGML_TYPE_Q4_K && wg->type != GGML_TYPE_Q5_K) ||
-        !ggml_are_same_shape(wg, wu) || wg->nb[1] != wu->nb[1] || wg->nb[2] != wu->nb[2] || wg->ne[3] != 1) {
-        return false;
-    }
-    if (g->src[1] != u->src[1] || g->src[2] != u->src[2] || g->src[1]->type != GGML_TYPE_F32 || g->src[1]->ne[3] != 1) {
-        return false;
-    }
-    if (!ggml_are_same_shape(glu, g) || !ggml_are_same_shape(g, u)) {
-        return false;
-    }
-
-    if (mode == GGML_METAL_FUSION_FULL) {
-        if (!glu->data || !g->src[1]->data || !g->src[2]->data) {
-            return false;
-        }
-        if (ggml_metal_fusion_overlap(glu, g->src[1]) || ggml_metal_fusion_overlap(glu, g->src[2])) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
 // ADD x N: each ADD reads the previous ADD as src0, and all addends must share layout and buffer
 // true if t is r or a contiguous view of the start of r with rows of the same size (a reshape)
 static bool ggml_metal_fusion_is_reshape_of(const ggml_tensor * t, const ggml_tensor * r) {
@@ -1952,7 +1894,6 @@ static const std::vector<ggml_op> ops_hc_tail_ffn       = { GGML_OP_UNARY, GGML_
                                                             GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_norm_mul_sigmul   = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_gdn_gates         = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY };
-static const std::vector<ggml_op> ops_moe_gu            = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_gdn_conv_step     = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
                                                             GGML_OP_SSM_CONV, GGML_OP_UNARY,
                                                             GGML_OP_VIEW, GGML_OP_RMS_NORM, GGML_OP_SCALE,
@@ -2033,7 +1974,6 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_HC_TAIL_FFN,       ops_hc_tail_ffn,       {5}, true, ggml_metal_fusion_check_hc_tail_ffn },
     { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul },
     { GGML_METAL_FUSION_GDN_GATES,         ops_gdn_gates,         {2}, true, ggml_metal_fusion_check_gdn_gates },
-    { GGML_METAL_FUSION_MOE_GU,            ops_moe_gu,            {},  true, ggml_metal_fusion_check_moe_gu },
     { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step },
     { GGML_METAL_FUSION_GDN_DELTA_STEP,    ops_gdn_delta_step,    {2, 3, 4, 5}, true, ggml_metal_fusion_check_gdn_delta_step },
 
