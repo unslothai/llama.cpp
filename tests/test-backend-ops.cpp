@@ -14422,6 +14422,35 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // One very large one to trigger a code path in CUDA requiring >1 pass over expert IDs due to shared memory limits:
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 16, 16, false, 32, 65536, 256));
 
+    // F16/BF16 MUL_MAT_ID batches past the vector and mmf kernels (grouped GEMM on CUDA)
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (bool b : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, b,  640,  600, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256,  8, b, 1280, 1024, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128,  8, b, 2048,  512, 4096));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512,  2, b,  136,  700,   64));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  16,  4, b,  200, 8192,  128));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128,  8, b,  640, 1024, 2048, 768));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  16,  4, b,  200,  512,  256, 264));
+        }
+    }
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F32}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false,  640,  512, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false,  640, 2048, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false,  640, 2048, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 2560, 2048,  640));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512,  8, false,  640,   64, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256,  8, false, 1280,  512, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256,  8,  true, 1280,  512, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128,  8, false, 2048, 1024, 4096));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16,  GGML_TYPE_F32, 128,  8, false,  640, 1024, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 128,  8,  true,  640, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 256,  8, false, 2048, 1024, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 128,  8, false, 1280, 4096, 4096));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2560));
+
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
 
