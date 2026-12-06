@@ -14425,6 +14425,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
 
+    // expert rows not a multiple of the small-K mat-vec rows per block
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int n : {1, 2, 4}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 16, false, 66, n, 1024));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 40, 32, false, 70, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 16,  true, 66, n, 1024));
+        }
+    }
+
     for (int k : {1, 63, 65}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, k));
     }
