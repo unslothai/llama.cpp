@@ -506,13 +506,14 @@ void launch_mul_mat_vec_f_cuda(
     if(ggml_cuda_info().devices[device].cc > GGML_CUDA_CC_OFFSET_AMD && ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_RDNA1) {
         max_block_size = 128;
     }
-    // RDNA4: 128-256 threads per row hit slow grid shapes at 64+ rows, 64 do not
+    // RDNA4: 128-256 threads per row hit slow grid shapes at 64+ rows, 64 do not.
+    // F32 accumulation only: fewer threads lengthen each half2 sum, which can overflow.
     static const int rdna4_bs = [] {
         const char * e = getenv("GGML_CUDA_MMVF_RDNA4_BS");
         return e != nullptr ? atoi(e) : 64;
     }();
-    if (GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 && rdna4_bs >= 32 && rdna4_bs % 32 == 0 &&
-            nrows >= 64 && rdna4_bs < max_block_size) {
+    if (std::is_same_v<type_acc, float> && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
+            rdna4_bs >= 32 && rdna4_bs % 32 == 0 && nrows >= 64 && rdna4_bs < max_block_size) {
         max_block_size = rdna4_bs;
     }
     for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
