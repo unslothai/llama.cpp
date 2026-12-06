@@ -126,7 +126,7 @@
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
-#define FC_DSV4_HC                     2000 // +0 n_hc, +1 hc_post+norm gated x, +2 hc_post+norm post from sigmoid
+#define FC_DSV4_HC                     2000 // +0 n_hc, +1 hc_post+norm post from sigmoid
 #define FC_PAD                         2100
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
@@ -612,9 +612,6 @@ typedef struct {
     uint64_t nb_w1;  // norm weight, stream stride
     uint64_t nb_y1;  // normalized output, stream / token strides
     uint64_t nb_y2;
-    // FC_dsv4_hcpn_gated: x = a + b*sigmoid(g), a in the x buffer, b and g in their own (token strides)
-    uint64_t nb_b1;
-    uint64_t nb_g1;
     // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, inject in the post buffer (post strides)
     float    pscale;
     float    pbias;

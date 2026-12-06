@@ -46,7 +46,6 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MV_SCALE_SILU, // Q8_0 MUL_MAT (one row) + SCALE + VIEW + UNARY (silu) of the head of the scaled rows
     GGML_METAL_FUSION_HC_POST_NORM_MUL,  // DSV4_HC_POST (no comb) + RMS_NORM + MUL of its output
     GGML_METAL_FUSION_HC_TAIL_ATTN,      // UNARY (sigmoid) + SCALE making the hc_post weights, then HC_POST_NORM_MUL
-    GGML_METAL_FUSION_HC_TAIL_FFN,       // UNARY (sigmoid) + MUL + ADD (gated shared expert + routed experts), then HC_TAIL_ATTN
     GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
     GGML_METAL_FUSION_GDN_GATES,         // ADD + UNARY (softplus) + MUL, and the UNARY (sigmoid) of the beta view
     GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token

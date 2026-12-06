@@ -334,13 +334,16 @@ static bool ggml_metal_fusion_is_sigmoid(const ggml_tensor * t) {
 }
 
 // UNARY (sigmoid) + SCALE of the hc inject rows making the hc_post weights, then HC_POST_NORM_MUL:
-// nodes[0..4] = sigmoid, scale, hc_post, rms_norm, mul; base is the position of nodes[0] in node_idxs
-static bool ggml_metal_fusion_check_hc_tail_attn_at(
-        const ggml_tensor * const * nodes,
-        const ggml_cgraph         * gf,
-        const int                 * node_idxs,
-              int                   base,
-              ggml_metal_fusion_mode mode) {
+// nodes[0..4] = sigmoid, scale, hc_post, rms_norm, mul
+static bool ggml_metal_fusion_check_hc_tail_attn(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
     const ggml_tensor * sg = nodes[0];
     const ggml_tensor * sc = nodes[1];
     const ggml_tensor * hp = nodes[2];
@@ -353,97 +356,22 @@ static bool ggml_metal_fusion_check_hc_tail_attn_at(
 
     if (inj->type != GGML_TYPE_F32 || inj->nb[0] != sizeof(float) || inj->ne[0] != hp->ne[1] || inj->ne[1] != hp->ne[2] ||
         inj->ne[2] != 1 || inj->ne[3] != 1 || !ggml_are_same_shape(sg, inj) ||
-        !ggml_metal_fusion_is_private(sg, gf, node_idxs[base + 0])) {
+        !ggml_metal_fusion_is_private(sg, gf, node_idxs[idx + 0])) {
         return false;
     }
 
-    if (sc->src[0] != sg || !ggml_are_same_shape(sc, sg) || !ggml_metal_fusion_is_private(sc, gf, node_idxs[base + 1]) ||
+    if (sc->src[0] != sg || !ggml_are_same_shape(sc, sg) || !ggml_metal_fusion_is_private(sc, gf, node_idxs[idx + 1]) ||
         hp->src[2] != sc) {
         return false;
     }
 
-    if (!ggml_metal_fusion_check_hc_post_norm_mul_nodes(hp, nodes[3], nodes[4], gf, node_idxs[base + 3], mode)) {
+    if (!ggml_metal_fusion_check_hc_post_norm_mul_nodes(hp, nodes[3], nodes[4], gf, node_idxs[idx + 3], mode)) {
         return false;
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
         if (!inj->data || ggml_metal_fusion_overlap(hp, inj) || ggml_metal_fusion_overlap(nodes[4], inj)) {
             return false;
-        }
-    }
-
-    return true;
-}
-
-static bool ggml_metal_fusion_check_hc_tail_attn(
-        const ggml_metal_fusion       * fusion,
-        const ggml_tensor * const     * nodes,
-        const ggml_cgraph             * gf,
-        const int                     * node_idxs,
-              int                       idx,
-              ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-
-    return ggml_metal_fusion_check_hc_tail_attn_at(nodes, gf, node_idxs, idx, mode);
-}
-
-// the FFN sublayer tail: block = a + b*sigmoid(g) (routed experts + gated shared expert), then HC_TAIL_ATTN of it
-// nodes = sigmoid(g), mul, add, sigmoid(inject), scale, hc_post, rms_norm, mul
-static bool ggml_metal_fusion_check_hc_tail_ffn(
-        const ggml_metal_fusion       * fusion,
-        const ggml_tensor * const     * nodes,
-        const ggml_cgraph             * gf,
-        const int                     * node_idxs,
-              int                       idx,
-              ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-
-    const ggml_tensor * sg = nodes[0];
-    const ggml_tensor * mu = nodes[1];
-    const ggml_tensor * ad = nodes[2];
-    const ggml_tensor * hp = nodes[5];
-
-    if (!ggml_metal_fusion_is_sigmoid(sg) || mu->op != GGML_OP_MUL || ad->op != GGML_OP_ADD || hp->op != GGML_OP_DSV4_HC_POST) {
-        return false;
-    }
-
-    const ggml_tensor * g = sg->src[0];
-    if (g->type != GGML_TYPE_F32 || g->ne[0] != 1 || g->ne[1] != hp->ne[2] || g->ne[2] != 1 || g->ne[3] != 1 ||
-        !ggml_are_same_shape(sg, g) || !ggml_metal_fusion_is_private(sg, gf, node_idxs[idx + 0])) {
-        return false;
-    }
-
-    if ((mu->src[0] == sg) == (mu->src[1] == sg)) {
-        return false;
-    }
-    const ggml_tensor * b = mu->src[0] == sg ? mu->src[1] : mu->src[0];
-    if (b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) || b->ne[0] != hp->ne[0] || b->ne[1] != hp->ne[2] ||
-        b->ne[2] != 1 || b->ne[3] != 1 || !ggml_are_same_shape(mu, b) || !ggml_metal_fusion_is_private(mu, gf, node_idxs[idx + 1])) {
-        return false;
-    }
-
-    if ((ad->src[0] == mu) == (ad->src[1] == mu)) {
-        return false;
-    }
-    const ggml_tensor * a = ad->src[0] == mu ? ad->src[1] : ad->src[0];
-    if (a->type != GGML_TYPE_F32 || a->nb[0] != sizeof(float) || !ggml_are_same_shape(a, b) || !ggml_are_same_shape(ad, b) ||
-        !ggml_metal_fusion_is_private(ad, gf, node_idxs[idx + 2]) || hp->src[0] != ad) {
-        return false;
-    }
-
-    if (!ggml_metal_fusion_check_hc_tail_attn_at(nodes + 3, gf, node_idxs, idx + 3, mode)) {
-        return false;
-    }
-
-    if (mode == GGML_METAL_FUSION_FULL) {
-        const ggml_tensor * mul = nodes[7];
-        if (!a->data || !b->data || !g->data) {
-            return false;
-        }
-        for (const ggml_tensor * in : { a, b, g }) {
-            if (ggml_metal_fusion_overlap(hp, in) || ggml_metal_fusion_overlap(mul, in)) {
-                return false;
-            }
         }
     }
 
@@ -1890,8 +1818,6 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 static const std::vector<ggml_op> ops_mul_mv_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_hc_post_norm_mul  = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_hc_tail_attn      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
-static const std::vector<ggml_op> ops_hc_tail_ffn       = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_SCALE,
-                                                            GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_norm_mul_sigmul   = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_gdn_gates         = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_gdn_conv_step     = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
@@ -1971,7 +1897,6 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu },
     { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul },
     { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn },
-    { GGML_METAL_FUSION_HC_TAIL_FFN,       ops_hc_tail_ffn,       {5}, true, ggml_metal_fusion_check_hc_tail_ffn },
     { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul },
     { GGML_METAL_FUSION_GDN_GATES,         ops_gdn_gates,         {2}, true, ggml_metal_fusion_check_gdn_gates },
     { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step },

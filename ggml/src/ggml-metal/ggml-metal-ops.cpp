@@ -346,7 +346,7 @@ static bool ggml_metal_op_concurrency_add(ggml_metal_op_t ctx, const ggml_tensor
     return ggml_mem_ranges_add(ctx->mem_ranges, node);
 }
 
-static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse, bool ffn);
+static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse);
 static void ggml_metal_op_concurrency_check_group(ggml_metal_op_t ctx, int idx, int n_fuse);
 static int  ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse);
@@ -1026,7 +1026,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node, the hc tails at a sigmoid
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node, the hc tail at a sigmoid
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
@@ -1036,11 +1036,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_TAIL_ATTN) {
             ctx->count_fusions(fusion);
-            return ggml_metal_op_hc_tail(ctx, idx, n, false);
-        }
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_TAIL_FFN) {
-            ctx->count_fusions(fusion);
-            return ggml_metal_op_hc_tail(ctx, idx, n, true);
+            return ggml_metal_op_hc_tail(ctx, idx, n);
         }
     }
 
@@ -1893,19 +1889,15 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
 }
 
 // DSV4_HC_POST (no comb) + RMS_NORM + MUL of its output, see GGML_METAL_FUSION_HC_POST_NORM_MUL
-// sig_post: the SCALE(SIGMOID(inject)) node that makes the post weights (HC_TAIL_*), or null
-// gate_mul / gate_add: the MUL(b, SIGMOID(g)) and ADD(a, .) nodes that make the block output (HC_TAIL_FFN), or null
+// sig_post: the SCALE(SIGMOID(inject)) node that makes the post weights (HC_TAIL_ATTN), or null
 static void ggml_metal_op_encode_hc_post_norm(
         ggml_metal_op_t ctx,
         const ggml_tensor * hp,
         const ggml_tensor * rn,
         const ggml_tensor * mul,
-        const ggml_tensor * sig_post,
-        const ggml_tensor * gate_mul,
-        const ggml_tensor * gate_add) {
+        const ggml_tensor * sig_post) {
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const bool gated   = gate_mul != nullptr;
     const bool postsig = sig_post != nullptr;
 
     const ggml_tensor * res  = hp->src[1];
@@ -1914,16 +1906,7 @@ static void ggml_metal_op_encode_hc_post_norm(
     // the post weights, or the inject rows they are made from
     const ggml_tensor * post = postsig ? sig_post->src[0]->src[0] : hp->src[2];
 
-    // the block output, or its two addends and the shared-expert gate
-    const ggml_tensor * x  = hp->src[0];
-    const ggml_tensor * xb = x;
-    const ggml_tensor * xg = x;
-    if (gated) {
-        const ggml_tensor * sg = gate_mul->src[0]->op == GGML_OP_UNARY ? gate_mul->src[0] : gate_mul->src[1];
-        xb = gate_mul->src[0] == sg ? gate_mul->src[1] : gate_mul->src[0];
-        xg = sg->src[0];
-        x  = gate_add->src[0] == gate_mul ? gate_add->src[1] : gate_add->src[0];
-    }
+    const ggml_tensor * x    = hp->src[0];
 
     float eps;
     memcpy(&eps, rn->op_params, sizeof(float));
@@ -1945,13 +1928,11 @@ static void ggml_metal_op_encode_hc_post_norm(
         /*.nb_w1  =*/ w->nb[1],
         /*.nb_y1  =*/ mul->nb[1],
         /*.nb_y2  =*/ mul->nb[2],
-        /*.nb_b1  =*/ xb->nb[1],
-        /*.nb_g1  =*/ xg->nb[1],
         /*.pscale =*/ postsig ? ggml_get_op_params_f32(sig_post, 0) : 1.0f,
         /*.pbias  =*/ postsig ? ggml_get_op_params_f32(sig_post, 1) : 0.0f,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ctx->lib, gated, postsig);
+    auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ctx->lib, postsig);
 
     // the thread count of ggml_metal_op_norm, so the reduction runs in the same order
     int nth = 32;
@@ -1969,8 +1950,6 @@ static void ggml_metal_op_encode_hc_post_norm(
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),    4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hp),   5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),  6);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xb),   7);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xg),   8);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
 
@@ -1993,24 +1972,18 @@ static int ggml_metal_op_dsv4_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_f
 
     ggml_metal_op_concurrency_check_group(ctx, idx, n_fuse);
 
-    ggml_metal_op_encode_hc_post_norm(ctx, ctx->node(idx), ctx->node(idx + 1), ctx->node(idx + 2), nullptr, nullptr, nullptr);
+    ggml_metal_op_encode_hc_post_norm(ctx, ctx->node(idx), ctx->node(idx + 1), ctx->node(idx + 2), nullptr);
 
     return n_fuse;
 }
 
-// UNARY (sigmoid) + SCALE [+ ...] + DSV4_HC_POST + RMS_NORM + MUL, see GGML_METAL_FUSION_HC_TAIL_ATTN / _FFN
-static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse, bool ffn) {
-    GGML_ASSERT(n_fuse == (ffn ? 8 : 5));
+// UNARY (sigmoid) + SCALE + DSV4_HC_POST + RMS_NORM + MUL, see GGML_METAL_FUSION_HC_TAIL_ATTN
+static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    GGML_ASSERT(n_fuse == 5);
 
     ggml_metal_op_concurrency_check_group(ctx, idx, n_fuse);
 
-    const int b = ffn ? 3 : 0; // position of the post sigmoid
-
-    ggml_metal_op_encode_hc_post_norm(ctx,
-            ctx->node(idx + b + 2), ctx->node(idx + b + 3), ctx->node(idx + b + 4),
-            ctx->node(idx + b + 1),
-            ffn ? ctx->node(idx + 1) : nullptr,
-            ffn ? ctx->node(idx + 2) : nullptr);
+    ggml_metal_op_encode_hc_post_norm(ctx, ctx->node(idx + 2), ctx->node(idx + 3), ctx->node(idx + 4), ctx->node(idx + 1));
 
     return n_fuse;
 }

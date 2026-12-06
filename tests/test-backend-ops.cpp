@@ -9689,18 +9689,17 @@ struct test_hc_post_norm_mul : public test_case {
     }
 };
 
-// the qwen4exp sublayer tail: post = 2*sigmoid(inject rows), [ffn: block = a + b*sigmoid(g)], then hc_post and the next
-// RMS_NORM + MUL (Metal folds it all into one kernel), both outputs checked
+// the qwen4exp sublayer tail: post = 2*sigmoid(inject rows), then hc_post and the next RMS_NORM + MUL (Metal folds it
+// all into one kernel), both outputs checked
 struct test_hc_tail : public test_case {
-    const bool    ffn;
     const int64_t n_embd;
     const int64_t n_tokens;
 
-    test_hc_tail(bool ffn = false, int64_t n_embd = 2048, int64_t n_tokens = 1)
-        : ffn(ffn), n_embd(n_embd), n_tokens(n_tokens) {}
+    test_hc_tail(int64_t n_embd = 2048, int64_t n_tokens = 1)
+        : n_embd(n_embd), n_tokens(n_tokens) {}
 
     std::string vars() override {
-        return VARS_TO_STR3(ffn, n_embd, n_tokens);
+        return VARS_TO_STR2(n_embd, n_tokens);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9719,15 +9718,7 @@ struct test_hc_tail : public test_case {
         ggml_tensor * lo  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, n_tokens);
         ggml_tensor * wn  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 4);
 
-        ggml_tensor * x = nullptr;
-        if (ffn) {
-            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-            ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-            ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_tokens);
-            x = ggml_add(ctx, a, ggml_mul(ctx, b, ggml_sigmoid(ctx, g)));
-        } else {
-            x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-        }
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
 
         ggml_tensor * inj  = ggml_view_2d(ctx, lo, 4, n_tokens, lo->nb[1], ggml_row_size(GGML_TYPE_F32, 256));
         ggml_tensor * post = ggml_scale(ctx, ggml_sigmoid(ctx, inj), 2.0f);
@@ -15020,11 +15011,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 64,   512,  0.25f));
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 30,   2048, 1.0f));
     }
-    for (bool ffn : {false, true}) {
-        test_cases.emplace_back(new test_hc_tail(ffn, 2048, 1));
-        test_cases.emplace_back(new test_hc_tail(ffn, 2048, 3));
-        test_cases.emplace_back(new test_hc_tail(ffn, 64,   2));
-    }
+    test_cases.emplace_back(new test_hc_tail(2048, 1));
+    test_cases.emplace_back(new test_hc_tail(2048, 3));
+    test_cases.emplace_back(new test_hc_tail(64,   2));
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1));
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 3));
     test_cases.emplace_back(new test_norm_mul_sigmul(64,  5,  2));

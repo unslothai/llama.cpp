@@ -815,11 +815,9 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
 // DSV4_HC_POST (no comb) + RMS_NORM + MUL: threadgroup (stream c, token t) writes the residual stream
 //   h = x*post[c] + residual[c]                       (kernel_dsv4_hc_post_nocomb_f32)
 // and its normalized copy (h*rsqrt(mean(h^2) + eps))*w[c]   (kernel_rms_norm_mul_f32_4, same threads and reduction)
-// FC_dsv4_hcpn_gated:   x = a + b*sigmoid(g[t])        (the FFN block: routed experts + gated shared expert)
 // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias  (the post weights from the inject rows)
-// the folded producers use the expressions of kernel_unary_impl and kernel_bin_fuse_impl
-constant bool FC_dsv4_hcpn_gated   [[function_constant(FC_DSV4_HC + 1)]];
-constant bool FC_dsv4_hcpn_postsig [[function_constant(FC_DSV4_HC + 2)]];
+// the folded producer uses the expressions of kernel_unary_impl
+constant bool FC_dsv4_hcpn_postsig [[function_constant(FC_DSV4_HC + 1)]];
 
 kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
         constant ggml_metal_kargs_dsv4_hc_post_norm & args,
@@ -829,8 +827,6 @@ kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
         device const char * w,
         device       char * dst_post,
         device       char * dst_norm,
-        device const char * xb,
-        device const char * xg,
         threadgroup float * shmem_f32 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
@@ -854,24 +850,10 @@ kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
         p = args.pscale * s + args.pbias;
     }
 
-    float sg = 0.0f;
-    device const float4 * br = (device const float4 *) (xb + it*args.nb_b1);
-    if (FC_dsv4_hcpn_gated) {
-        const float g = *(device const float *) (xg + it*args.nb_g1);
-        sg = 1 / (1 + exp(-g));
-    }
-
     float sumf = 0.0f;
 
     for (int i00 = tpitg.x; i00 < args.n4; i00 += ntg.x) {
-        float4 xv;
-        if (FC_dsv4_hcpn_gated) {
-            const float4 bg = br[i00] * sg;
-            xv = xr[i00] + bg;
-        } else {
-            xv = xr[i00];
-        }
-        const float4 h = xv*p + rr[i00];
+        const float4 h = xr[i00]*p + rr[i00];
         hp[i00] = h;
         sumf += dot(h, h);
     }

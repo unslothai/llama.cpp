@@ -1357,20 +1357,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     return res;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL, optionally with the folded block / post producers
-// (GGML_METAL_FUSION_HC_POST_NORM_MUL, HC_TAIL_ATTN, HC_TAIL_FFN)
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool gated, bool postsig) {
+// DSV4_HC_POST (no comb) + RMS_NORM + MUL, optionally with the folded post weights producer
+// (GGML_METAL_FUSION_HC_POST_NORM_MUL, HC_TAIL_ATTN)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool postsig) {
     const char * base = "kernel_dsv4_hc_post_rms_norm_mul_f32";
 
     char name[256];
-    snprintf(name, 256, "%s_gated=%d_postsig=%d", base, gated ? 1 : 0, postsig ? 1 : 0);
+    snprintf(name, 256, "%s_postsig=%d", base, postsig ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
-        ggml_metal_cv_set_bool(cv, gated,   FC_DSV4_HC + 1);
-        ggml_metal_cv_set_bool(cv, postsig, FC_DSV4_HC + 2);
+        ggml_metal_cv_set_bool(cv, postsig, FC_DSV4_HC + 1);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
