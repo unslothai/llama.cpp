@@ -130,7 +130,10 @@ void ggml_cuda_mul_mat_vec_bf16_f32(ggml_backend_cuda_context & ctx, const ggml_
     const int nrows   = src0->ne[1];
     const int nchunks = src0->ne[0] / 8;
     const int nsm     = ggml_cuda_info().devices[ctx.device].nsm;
-    const bool prefetch = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    // same test as mmq_few_is_constant: a trainable parameter in a weights buffer is written by the optimizer step
+    const ggml_tensor * x_root = src0->view_src ? src0->view_src : src0;
+    const bool prefetch = x_root->buffer && ggml_backend_buffer_get_usage(x_root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        !(x_root->flags & GGML_TENSOR_FLAG_PARAM);
 
     const char  * x = (const char *) src0->data;
     const float * y = (const float *) src1->data;
