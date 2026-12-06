@@ -2255,6 +2255,15 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
+    // MMVF reads src1 in pairs, so a float src0 with a src1 view of odd stride or offset goes to cuBLAS
+    const size_t pair1 = 2*ggml_type_size(src1->type);
+    const bool src1_pairs = nb10 == pair1/2 && (uintptr_t) src1->data % pair1 == 0 && nb11 % pair1 == 0 &&
+        (ne12 == 1 || nb12 % pair1 == 0) && (ne13 == 1 || nb13 % pair1 == 0);
+    if (!src1_pairs && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+            ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
+        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return false;
+    }
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
