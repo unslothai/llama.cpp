@@ -1300,8 +1300,7 @@ static bool mul_mat_vec_q_wpr_launch(
     return ampere_ada ? launch(std::integral_constant<int, 2>{}) : launch(std::integral_constant<int, 4>{});
 }
 
-// RDNA4: rows of 1-4 warp passes on 1 (one warp per row), 2 or 4 warps instead of 8; the same K split and order of sums, without the
-// +0.0 partials of the idle warps, so the output is bitwise unchanged.
+// RDNA4: rows of 1-4 warp passes run on 1 (warp per row), 2 or 4 warps instead of 8; only idle +0.0 partials are dropped, so output is bitwise unchanged.
 template <ggml_type type, int c_nwarps, int c_wpr>
 static void mul_mat_vec_q_rdna4_short_rows(
         const int c_rows, const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1392,12 +1391,12 @@ static bool mul_mat_vec_q_rdna4_short_launch(
         shape = "warp per row";
     }
 
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
+    // thread-safe static init: logs once per type
+    [[maybe_unused]] static const bool logged = [&] {
         GGML_LOG_INFO("%s: RDNA4 short-row mat-vec engaged (%s %s, K %d, %s launch, %d rows, was %d warps; GGML_CUDA_MMVQ_RDNA4=0 off)\n",
             __func__, ggml_type_name(type), ids != nullptr ? "MUL_MAT_ID" : "dense", ncols_x, shape, rows, nwarps_old);
-    }
+        return true;
+    }();
     return true;
 }
 
