@@ -16,3 +16,11 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+#define MMVQ_MULTI_MAX 3 // max. matrices in one multi-matrix mat-vec launch
+
+bool ggml_cuda_mul_mat_vec_q_multi_supported(ggml_type type, int64_t ne11, int cc);
+
+// n matrices of one type and K over the same src1 in one launch, each dst bitwise its own ggml_cuda_mul_mat_vec_q
+void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, int n, const ggml_tensor * const * src0, const ggml_tensor * src1,
+    ggml_tensor * const * dst);
