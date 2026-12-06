@@ -887,6 +887,13 @@ static bool ggml_metal_fusion_check_qsa_topk(
 
     const ggml_tensor * sc = tk->src[0];
 
+    // every pick taken: the mask depends on the set only, exact; a subset: the radix select takes the ties at the
+    // cutoff score by pick index, which can differ from TOP_K, so it has its own id
+    const bool subset = tk->ne[0] < sc->ne[0];
+    if (subset != (fusion->id == GGML_METAL_FUSION_QSA_TOPK_SEL)) {
+        return false;
+    }
+
     // the indices are read only by the mask, which also reads the scores
     if (tm->src[1] != tk || tm->src[2] != sc || tk->type != GGML_TYPE_I32 ||
         !ggml_node_has_n_uses(gf, node_idxs[idx + n_ops - 2], 1)) {
@@ -1764,6 +1771,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk_li,       {0},    true, ggml_metal_fusion_check_qsa_topk },
     { GGML_METAL_FUSION_QSA_TOPK,          ops_qsa_topk,          {},     true, ggml_metal_fusion_check_qsa_topk },
     { GGML_METAL_FUSION_CAT_SET_ROWS,      ops_cat_set_rows,      {},     true, ggml_metal_fusion_check_cat_set_rows },
+    { GGML_METAL_FUSION_QSA_TOPK_SEL,      ops_qsa_topk_gr,       {2},    true, ggml_metal_fusion_check_qsa_topk },
+    { GGML_METAL_FUSION_QSA_TOPK_SEL,      ops_qsa_topk_fl,       {1},    true, ggml_metal_fusion_check_qsa_topk },
+    { GGML_METAL_FUSION_QSA_TOPK_SEL,      ops_qsa_topk_li,       {0},    true, ggml_metal_fusion_check_qsa_topk },
+    { GGML_METAL_FUSION_QSA_TOPK_SEL,      ops_qsa_topk,          {},     true, ggml_metal_fusion_check_qsa_topk },
 };
 
 // ---- alloc deps -----------------------------------------------------------

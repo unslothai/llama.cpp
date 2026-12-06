@@ -547,6 +547,7 @@ typedef struct {
     uint64_t nbz1;
     uint64_t nbz2;
     uint64_t nbz3;
+    uint32_t fbz;    // 0, see fp_round_barrier
 } ggml_metal_kargs_fa_gate;
 
 typedef struct {
@@ -670,6 +671,8 @@ typedef struct {
     uint64_t nbv01;  // second SET_ROWS: source token stride, dst row stride, row index stride
     uint64_t nbv1;
     uint64_t nbvi0;
+    float    freq_factor; // 1.0f, a runtime divisor as in kernel_rope_multi without freq factors
+    uint32_t fbz;         // 0, see fp_round_barrier
 } ggml_metal_kargs_norm_rope;
 
 // FILL + CONCAT (dim 0) of rows and the filled block + SET_ROWS of the result (see GGML_METAL_FUSION_CAT_SET_ROWS)

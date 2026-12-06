@@ -473,8 +473,10 @@ kernel void kernel_flash_attn_ext_vec_reduce_gate(
         const float4 v = simd_sum(htmp4[i*NWG + iwg]*ms);
 
         if (iwg == 0) {
-            const float4 a = v*S;
-            const float4 g = 1 / (1 + exp(-z4[i]));
+            // the reduce output and the sigmoid (float4 kernel_unary_impl), each rounded as a stored kernel output,
+            // then the product of kernel_bin_fuse_impl
+            const float4 a = fp_round_barrier(v*S, args.fbz);
+            const float4 g = fp_round_barrier(1 / (1 + exp(-z4[i])), args.fbz);
             dst4[i] = a*g;
         }
     }
@@ -503,7 +505,7 @@ kernel void kernel_fa_gate_f32(
     device       float4 * dst4 = (device       float4 *) dst + rid*args.ne0_4;
 
     for (int i = tiitg; i < args.ne0_4; i += ntg.x) {
-        const float4 g = 1 / (1 + exp(-z4[i]));
+        const float4 g = fp_round_barrier(1 / (1 + exp(-z4[i])), args.fbz);
         dst4[i] = a4[i]*g;
     }
 }

@@ -52,8 +52,10 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_GU,            // MUL_MAT_ID (gate) + MUL_MAT_ID (up) + GLU (swiglu): one expert mat-vec pass
     GGML_METAL_FUSION_NORM_ROPE,         // RMS_NORM + MUL + ROPE [+ SET_ROWS of the rotated rows [+ SET_ROWS of a second source]]
     GGML_METAL_FUSION_FA_GATE,           // FLASH_ATTN_EXT + CONT + UNARY (sigmoid) + MUL: the sigmoid gate applied in the attention epilogue
-    GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection
+    GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection, every pick taken
     GGML_METAL_FUSION_CAT_SET_ROWS,      // FILL + CONCAT + SET_ROWS: rows padded with a filled block written to a cache
+    GGML_METAL_FUSION_QSA_TOPK_SEL,      // QSA_TOPK when the top-k picks a subset: ties at the cutoff score are taken by the lowest
+                                         // pick index, which can differ from TOP_K (not bit-exact on exact ties)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

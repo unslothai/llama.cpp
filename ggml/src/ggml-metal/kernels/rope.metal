@@ -410,8 +410,9 @@ kernel void kernel_rms_norm_mul_rope_f32(
     const float mean  = sumf/args.ne00;
     const float scale = 1.0f/sqrt(mean + args.eps);
 
+    // the RMS_NORM + MUL result, rounded as the stored output of kernel_rms_norm_mul_f32_4
     for (int i00 = tiitg; i00 < args.ne00_t; i00 += ntg.x) {
-        srow4[i00] = (x[i00]*scale)*f0[i00];
+        srow4[i00] = fp_round_barrier((x[i00]*scale)*f0[i00], args.fbz);
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -477,7 +478,8 @@ kernel void kernel_rms_norm_mul_rope_f32(
 
             const float theta = theta_base * pow(args.freq_base, inv_ndims*iw);
 
-            const float freq_factor = 1.0f;
+            // a runtime 1.0f, as args.src2 == false in kernel_rope_multi
+            const float freq_factor = args.freq_factor;
 
             rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
 
@@ -487,8 +489,9 @@ kernel void kernel_rms_norm_mul_rope_f32(
             const float x0 = srow[j0];
             const float x1 = srow[j1];
 
-            const float y0 = x0*cos_theta - x1*sin_theta;
-            const float y1 = x0*sin_theta + x1*cos_theta;
+            // the expressions of kernel_rope_multi / kernel_rope_neox, rounded before the stores and the cache casts
+            const float y0 = fp_round_barrier(x0*cos_theta - x1*sin_theta, args.fbz);
+            const float y1 = fp_round_barrier(x0*sin_theta + x1*cos_theta, args.fbz);
 
             y[j0] = y0;
             y[j1] = y1;

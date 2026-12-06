@@ -1009,7 +1009,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     if (op->op == GGML_OP_FILL && ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK_SEL)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_qsa_topk(ctx, idx, n);
         }
@@ -1445,7 +1445,7 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK_SEL)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_qsa_topk(ctx, idx, n);
         }
@@ -1675,7 +1675,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK_SEL)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_qsa_topk(ctx, idx, n);
         }
@@ -4437,6 +4437,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         /*.nbz1  =*/ gate_z ? gate_z->nb[1] : 0,
         /*.nbz2  =*/ gate_z ? gate_z->nb[2] : 0,
         /*.nbz3  =*/ gate_z ? gate_z->nb[3] : 0,
+        /*.fbz   =*/ 0,
     };
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
@@ -5677,6 +5678,8 @@ static int ggml_metal_op_norm_rope(ggml_metal_op_t ctx, int idx, int n_fuse) {
         /*.nbv01       =*/ srv ? srv->src[0]->nb[1] : 0,
         /*.nbv1        =*/ srv ? srv->nb[1] : 0,
         /*.nbvi0       =*/ srv ? srv->src[1]->nb[0] : 0,
+        /*.freq_factor =*/ 1.0f,
+        /*.fbz         =*/ 0,
     };
 
     const int  n_set = srv ? 2 : (srk ? 1 : 0);
@@ -7365,7 +7368,7 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
-        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK) {
+        if (fusion && (ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK || ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_QSA_TOPK_SEL)) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_qsa_topk(ctx, idx, n);
         }

@@ -22,6 +22,12 @@ using namespace metal;
 
 #define N_SIMDWIDTH 32 // assuming SIMD group size is 32
 
+// rounding barrier for fused kernels: an exact identity (z is a kernel argument that is always 0) that the compiler
+// cannot see through, so fast math cannot contract, reassociate or rewrite arithmetic across it. a value passed through
+// it is rounded to float exactly as when one kernel stores it and the next kernel loads it
+static inline float  fp_round_barrier(float  x, uint z) { return as_type<float >(as_type<uint >(x) ^ z); }
+static inline float4 fp_round_barrier(float4 x, uint z) { return as_type<float4>(as_type<uint4>(x) ^ uint4(z)); }
+
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 //
 // cmd:
