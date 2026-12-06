@@ -77,6 +77,10 @@
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
+#if defined(GGML_CUDA_LOOKUP_BATCH_COPY) && defined(__linux__)
+#include <dlfcn.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -5039,8 +5043,38 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         return env == nullptr || atoi(env) != 0;
     }();
 #ifdef GGML_CUDA_COPY_BATCH_API
+#ifdef GGML_CUDA_LOOKUP_BATCH_COPY
+    // CUDA 12 minor releases share a runtime library name. An eager import would prevent loading on 12.6.
+    using batch_copy_fn = cudaError_t (CUDARTAPI *)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
+    static const batch_copy_fn copy_batch = []() -> batch_copy_fn {
+#ifdef CUDA_API_PER_THREAD_DEFAULT_STREAM
+        const char * name = "cudaMemcpyBatchAsync_ptsz";
+#else
+        const char * name = "cudaMemcpyBatchAsync";
+#endif
+#ifdef _WIN32
+        HMODULE runtime = GetModuleHandleW(L"cudart64_12.dll");
+        return runtime ? reinterpret_cast<batch_copy_fn>(GetProcAddress(runtime, name)) : nullptr;
+#else
+        void * runtime = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (!runtime) {
+            return nullptr;
+        }
+        auto fn = reinterpret_cast<batch_copy_fn>(dlsym(runtime, name));
+        dlclose(runtime); // ggml-cuda still holds a link-time dependency on this runtime
+        return fn;
+#endif
+    }();
+#else
+    const auto copy_batch = [](auto... args) { return cudaMemcpyBatchAsync(args...); };
+#endif
     // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool batch_api = [] {
+#ifdef GGML_CUDA_LOOKUP_BATCH_COPY
+        if (!copy_batch) {
+            return false;
+        }
+#endif
         int driver = 0;
         return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
     }();
@@ -5143,10 +5177,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 
     if (!dsts.empty()) {
 #if CUDART_VERSION >= 13000
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
+        CUDA_CHECK(copy_batch(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
 #else
         size_t fail_idx = 0;
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+        CUDA_CHECK(copy_batch(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
     }
 #else
