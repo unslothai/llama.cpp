@@ -4,6 +4,8 @@
 #include "convert.cuh"
 #include "mma.cuh"
 
+#include <atomic>
+
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
 
@@ -195,7 +197,8 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        const int32_t * __restrict__ k_ids = nullptr // key i is row k_ids[i] of K
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -224,7 +227,8 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const float4 * k_base = (const float4 *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const int64_t i_k = k_ids != nullptr ? (int64_t) k_ids[i_kv] : (int64_t) i_kv;
+                const float4 * k_base = (const float4 *) ((const char *) K + i_k*nbk2 + i_stream*nbk3);
                 k_reg_f[k] = k_base[i_lane];
             } else {
                 k_reg_f[k] = make_float4(0, 0, 0, 0);
@@ -237,7 +241,8 @@ static __global__ void lightning_indexer_kernel_vec(
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
             int i_kv = start_kv + k;
             if (i_kv < n_kv) {
-                const void * k_base = (const void *) ((const char *) K + i_kv*nbk2 + i_stream*nbk3);
+                const int64_t i_k = k_ids != nullptr ? (int64_t) k_ids[i_kv] : (int64_t) i_kv;
+                const void * k_base = (const void *) ((const char *) K + i_k*nbk2 + i_stream*nbk3);
                 dequantize_k(k_base, &k_reg_f[k], i_lane * 4);
             } else {
                 k_reg_f[k] = make_float4(0, 0, 0, 0);
@@ -504,6 +509,25 @@ static __global__ void lightning_indexer_kernel_tile(
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
+
+    ggml_tensor     k_rows;
+    const int32_t * k_ids = nullptr;
+    if (!ctx.li_gather.empty()) {
+        auto it = ctx.li_gather.find(dst);
+        if (it != ctx.li_gather.end()) {
+            const ggml_tensor * r = it->second.rows;
+            k_rows = *k;
+            k_rows.type  = r->type;
+            k_rows.data  = r->data;
+            k_rows.nb[0] = ggml_type_size(r->type);
+            k_rows.nb[1] = r->nb[1];
+            k_rows.nb[2] = r->nb[1];
+            k_rows.nb[3] = r->nb[1]*k->ne[2];
+            k_ids = it->second.ids;
+            k = &k_rows;
+            ctx.li_gather.erase(it);
+        }
+    }
     const ggml_tensor * w = dst->src[2]; // weights
     const ggml_tensor * m = dst->src[3]; // mask
 
@@ -549,6 +573,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
+
+    GGML_ASSERT(k_ids == nullptr || (n_embd == 128 && n_head == 4 && n_batch < LIGHTNING_INDEXER_TILE_TOKENS));
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
@@ -687,6 +713,21 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
         dim3 grid(num_kv_blocks, n_batch, n_stream);
 
+        if (k_ids != nullptr) {
+            GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16);
+#define LIGHTNING_INDEXER_VEC_IDS_CASE(type_K)                                                         \
+            lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, type_K>                \
+                <<<grid, block, 0, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,     \
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, k_ids)
+            if (k->type == GGML_TYPE_F16) {
+                LIGHTNING_INDEXER_VEC_IDS_CASE(GGML_TYPE_F16);
+            } else {
+                LIGHTNING_INDEXER_VEC_IDS_CASE(GGML_TYPE_BF16);
+            }
+#undef LIGHTNING_INDEXER_VEC_IDS_CASE
+            return;
+        }
+
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_1)
@@ -699,6 +740,79 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     } else {
         GGML_ABORT("fatal error");
     }
+}
+
+static bool li_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 != nullptr && b0 != nullptr && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// the allocator may reuse t's bytes once the skipped gather ran: no node in (i, j], the reader included, may write over them
+static bool li_kept_until(const ggml_cgraph * cgraph, const int i, const int j, const ggml_tensor * t) {
+    for (int m = i + 1; m <= j; ++m) {
+        const ggml_tensor * n = cgraph->nodes[m];
+        if (ggml_cuda_is_view_or_noop(n) || n->data == nullptr) {
+            continue;
+        }
+        if (li_tensors_overlap(n, t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_cuda_lightning_indexer_gather_skip(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_LI_GATHER_FUSE");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    if (!enabled || ctx.curr_stream_no != 0) {
+        return false;
+    }
+    const ggml_tensor * gr   = cgraph->nodes[i];
+    const ggml_tensor * rows = gr->src[0];
+    const ggml_tensor * ids  = gr->src[1];
+    if (gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || (rows->type != GGML_TYPE_F16 && rows->type != GGML_TYPE_BF16) ||
+        ids->type != GGML_TYPE_I32 || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || gr->ne[0] != 128 || rows->ne[0] != 128 ||
+        rows->nb[0] != ggml_type_size(rows->type) || rows->ne[2] != 1 || rows->ne[3] != 1 || gr->ne[1] != ids->ne[0] || gr->ne[2] != 1 ||
+        gr->ne[3] != 1 || ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids) || !ggml_is_contiguous(gr) ||
+        rows->nb[1] % 16 != 0 || (uintptr_t) rows->data % 16 != 0 || rows->data == nullptr || ids->data == nullptr || gr->data == nullptr) {
+        return false;
+    }
+    const ggml_tensor * li     = nullptr;
+    int                 li_idx = -1;
+    for (int j = i + 1; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * s = n->src[k];
+            if (s == nullptr || (s != gr && s->view_src != gr)) {
+                continue;
+            }
+            if (ggml_cuda_is_view_or_noop(n) && n->view_src == gr) {
+                continue; // a view: its own readers are checked
+            }
+            const ggml_tensor * q = n->src[0];
+            if (n->op == GGML_OP_LIGHTNING_INDEXER && k == 1 && li == nullptr && s->view_offs == 0 && ggml_nelements(s) == ggml_nelements(gr) &&
+                ggml_is_contiguous(s) && s->ne[0] == 128 && s->ne[1] == 1 && s->ne[3] == 1 && q->ne[0] == 128 && q->ne[1] == 4 &&
+                q->ne[2] < LIGHTNING_INDEXER_TILE_TOKENS && q->ne[3] == 1) {
+                li     = n;
+                li_idx = j;
+                continue;
+            }
+            return false;
+        }
+    }
+    if (li == nullptr || !li_kept_until(cgraph, i, li_idx, ids) || !li_kept_until(cgraph, i, li_idx, rows)) {
+        return false;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: the indexer reads its %lld pooled %s keys from the cache rows (no f32 copy; GGML_CUDA_LI_GATHER_FUSE=0 off)\n",
+            __func__, (long long) gr->ne[1], ggml_type_name(rows->type));
+    }
+    ctx.li_gather[li] = { rows, (const int32_t *) ids->data };
+    return true;
 }
 
 bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) {
