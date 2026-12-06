@@ -1894,20 +1894,16 @@ private:
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
-    // return true if at least one slot has been cleared
-    // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
-    // LLAMA_SERVER_KV_FULL_ABORT_ALL=1: a full KV cache errors every processing slot (the previous behaviour)
+    // kill switch: restore erroring every slot on a full KV cache
     static bool kv_full_abort_all() {
-        static const bool v = getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL") != nullptr && atoi(getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL")) != 0;
+        static const bool v = [] {
+            const char * e = getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL");
+            return e != nullptr && atoi(e) != 0;
+        }();
         return v;
     }
 
-    // errors the processing slot with the most tokens, frees its cells and removes its undecoded entries (index >= off)
-    // from the batch; false if fewer than two slots are processing. A ret == 1 decode committed nothing, so the others
-    // continue unchanged.
+    // a ret == 1 decode committed nothing, so dropping the largest slot's undecoded entries lets the rest continue
     bool terminate_one_slot(int32_t off, const std::string & reason) {
         server_slot * victim = nullptr;
         int n_processing = 0;
@@ -1934,7 +1930,7 @@ private:
         victim->spec_draft.clear();
         victim->spec_i_batch.clear();
 
-        // embd rows are addressed through i_embd, so the rows of removed entries can stay
+        // removed entries' embd rows can stay: rows are addressed through i_embd
         std::vector<int32_t> remap(batch.tokens.size(), -1);
         std::vector<server_batch::token> kept;
         kept.reserve(batch.tokens.size());
@@ -1947,18 +1943,25 @@ private:
         }
         batch.tokens = std::move(kept);
 
+        // idle slots can keep a stale index from an earlier, larger batch
+        auto remap_idx = [&](int32_t & i) {
+            i = i >= 0 && i < (int32_t) remap.size() ? remap[i] : -1;
+        };
         for (auto & slot : slots) {
-            if (slot.i_batch >= 0) {
-                slot.i_batch = remap[slot.i_batch];
-            }
+            remap_idx(slot.i_batch);
             for (auto & i : slot.spec_i_batch) {
-                i = remap[i];
+                remap_idx(i);
             }
         }
 
         return true;
     }
 
+    // return true if at least one slot has been cleared
+    // TODO: improve logic
+    //       - smarter decision which slot to clear (LRU or longest prompt?)
+    //       - move slot to level 2 cache instead of removing?
+    //       - instead of purging, try to store and resume later?
     bool try_clear_idle_slots() {
         bool res = false;
 
@@ -4761,7 +4764,7 @@ private:
 
                     if (ret == 1 && !kv_full_abort_all() && terminate_one_slot(off, err)) {
                         n_batch = llama_n_batch(ctx_tgt);
-                        return false; // retry the batch without the terminated slot
+                        return false;
                     }
 
                     for (auto & slot : slots) {

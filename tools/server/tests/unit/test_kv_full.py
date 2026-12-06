@@ -1,9 +1,6 @@
 import pytest
 from utils import *
 
-# A unified KV cache that runs out while several slots generate: only the slot holding the most tokens is
-# terminated, the others finish.
-
 server = ServerPreset.stories15m_moe()
 
 
