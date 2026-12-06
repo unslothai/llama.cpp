@@ -4796,8 +4796,8 @@ private:
             }
         }
 
+        // no accept(): the drafter's verify buffers still hold the previous decode, process() of the kept token refreshes them
         slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_drop);
-        common_speculative_accept(spec.get(), slot.id, 0);
         slot.spec_draft.clear();
         slot.spec_draft_q.clear();
         slot.spec_i_batch.clear();
