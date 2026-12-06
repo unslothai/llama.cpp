@@ -2945,6 +2945,11 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // a multi-stream KV cache may write K and V with one SET_ROWS per stream (4 nodes each), see llama_kv_cache::cpy_k
+    if (!cparams.kv_unified && cparams.n_seq_max > 1) {
+        res += 12u*cparams.n_seq_max*model.hparams.n_layer_all;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
