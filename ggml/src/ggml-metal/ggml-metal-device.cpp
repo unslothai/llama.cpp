@@ -1357,8 +1357,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
     return res;
 }
 
-// DSV4_HC_POST (no comb) + RMS_NORM + MUL, optionally with the folded post weights producer
-// (GGML_METAL_FUSION_HC_POST_NORM_MUL, HC_TAIL_ATTN)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool postsig) {
     const char * base = "kernel_dsv4_hc_post_rms_norm_mul_f32";
 
@@ -1381,7 +1379,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_nor
     return res;
 }
 
-// RMS_NORM + MUL + MUL by sigmoid (GGML_METAL_FUSION_NORM_MUL_SIGMUL)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul(ggml_metal_library_t lib) {
     const char * name = "kernel_rms_norm_mul_sigmul_f32_4";
 
@@ -1395,7 +1392,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul(ggml
     return res;
 }
 
-// TOP_K + TOP_K_MASK with scores (GGML_METAL_FUSION_QSA_TOPK)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_metal_library_t lib, ggml_type type, bool has_blocks, bool has_extra) {
     char base[256];
     char name[256];
@@ -1420,7 +1416,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_me
     return res;
 }
 
-// the linear-attention conv step of one token (GGML_METAL_FUSION_GDN_CONV_STEP): one threadgroup of 128 threads per head
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(ggml_metal_library_t lib) {
     const char * name = "kernel_gdn_conv_step_f32";
 
@@ -1434,8 +1429,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_conv_step(gg
     return res;
 }
 
-// the linear-attention delta step of one token (GGML_METAL_FUSION_GDN_DELTA_STEP): one threadgroup per head,
-// 128/nr simdgroups of nr state rows each
+// nr: state rows per simdgroup (128/nr simdgroups per head)
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step(ggml_metal_library_t lib, int nr) {
     GGML_ASSERT(nr == 4 || nr == 8 || nr == 16 || nr == 32);
 
@@ -1446,7 +1440,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_delta_step(g
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        // S_v is the function constant of kernel_gated_delta_net_impl, so the gdn arithmetic is specialized the same way
+        // the S_v function constant of kernel_gated_delta_net_impl: the same specialization keeps it bit-exact
         ggml_metal_cv_t cv = ggml_metal_cv_init();
 
         ggml_metal_cv_set_int16(cv, 128, FC_GATED_DELTA_NET + 0);

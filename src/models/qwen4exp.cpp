@@ -1161,8 +1161,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    // the recurrent state is gathered before the conv window is built, so that the store of the new conv window is the
-    // node right before the conv in the graph (the Metal backend runs the conv step of one token as one kernel)
+    // gather the state first, so the conv state store directly precedes the conv (fused as one Metal kernel)
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);

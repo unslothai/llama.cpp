@@ -432,7 +432,7 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 }
 
 constant short FC_lightning_indexer_nh [[function_constant(FC_LIGHTNING_INDEXER + 0)]];
-constant bool  FC_lightning_indexer_w_const [[function_constant(FC_LIGHTNING_INDEXER + 1)]]; // every head weight is args.w_val
+constant bool  FC_lightning_indexer_w_const [[function_constant(FC_LIGHTNING_INDEXER + 1)]]; // head weights = args.w_val
 constant bool  FC_lightning_indexer_gather  [[function_constant(FC_LIGHTNING_INDEXER + 2)]]; // key i is the k row kcells[i]
 
 template<

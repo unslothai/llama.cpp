@@ -173,8 +173,7 @@ kernel void kernel_rms_norm_fuse_impl(
     }
 }
 
-// RMS_NORM + MUL (one weight row) + MUL by sigmoid(z): kernel_rms_norm_mul_f32_4, then the sigmoid of kernel_unary_impl
-// and the product of kernel_bin_fuse_impl in the store; one threadgroup per row
+// kernel_rms_norm_mul_f32_4, then the sigmoid of kernel_unary_impl and the product of kernel_bin_fuse_impl in the store
 kernel void kernel_rms_norm_mul_sigmul_f32_4(
         constant ggml_metal_kargs_norm_sigmul & args,
         device const char * src0,

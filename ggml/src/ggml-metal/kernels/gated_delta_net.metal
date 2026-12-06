@@ -325,24 +325,12 @@ template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
 
-// ---- the qwen4exp linear attention, one token ------------------------------------------------------------------
-//
-// the two kernels below run the decode chain of one linear-attention layer as two dispatches, bit-exact with the
-// kernels they replace (the library is built with fast math, so the compiler may contract, reassociate or rewrite
-// any arithmetic that it can see in one expression tree):
-//   - the arithmetic of each original op is a copy of the code of its original kernel, with runtime operands where
-//     the original has runtime operands (ne00, ne00_t, nth, ne22, eps) and the same function constant (S_v)
-//   - every value that an original op writes and another op reads crosses a threadgroup_barrier in threadgroup
-//     memory (or is a device load), so no arithmetic of two ops can be combined
-//   - every reduction keeps the thread layout of the original: 32 threads per norm row (the nth rule of
-//     ggml_metal_op_norm for ne00 = 128), one float4 per thread, simd_sum, then the shmem_f32 round and simd_sum
-//
-//   conv step  = kernel_concat + kernel_cpy + kernel_ssm_conv_f32_f32_4 (silu) + kernel_rms_norm_mul_f32_4 (scale)
-//   delta step = kernel_bin (add) + kernel_unary (softplus) + kernel_bin (mul) + kernel_unary (sigmoid) +
-//                kernel_gated_delta_net_impl<4> (G = 1, K = 1, one token) + kernel_rms_norm_mul_f32_4 +
-//                kernel_unary_f32_f32_4 (sigmoid) + kernel_bin (mul)
+// qwen4exp linear attention, one token: bit-exact with the kernels they replace under fast math, because
+//   - each op is a copy of its original kernel's code, with the same runtime operands and function constants
+//   - every value passed between ops crosses a threadgroup barrier (or device memory), so no expressions merge
+//   - every reduction keeps the original thread layout (32 threads per 128 norm row, simd_sum, shmem round)
 
-// ggml_metal_log1p of unary.metal (own name, the kernel sources may be compiled as one library)
+// ggml_metal_log1p of unary.metal, renamed: the kernel sources may be compiled as one library
 template <typename T>
 inline T gdn_step_log1p(T x) {
     const T y = x / (T(2.0f) + x);
@@ -362,10 +350,8 @@ inline T gdn_step_log1p(T x) {
     return select(r, x, tiny);
 }
 
-// CONCAT (conv state [3, C], x [C]) + CPY (the last 3 columns into the conv cache) + SSM_CONV (kernel 4) + SILU, then
-// RMS_NORM + SCALE of the q heads and the k heads (the first 2*n_q heads of 128 channels)
-// one threadgroup of 128 threads per head, one thread per channel; the norm of a q / k head runs on simdgroup 0
-// shmem: [128] silu output of the head, [32] norm partial sums
+// kernel_concat + kernel_cpy + kernel_ssm_conv_f32_f32_4 (silu) + kernel_rms_norm_mul_f32_4 (scale) of the q / k heads
+// one threadgroup of 128 threads per head; shmem: [128] silu output, [32] norm partial sums
 kernel void kernel_gdn_conv_step_f32(
         constant ggml_metal_kargs_gdn_conv_step & args,
         device const char * src_s,  // conv state, the CONCAT src0
@@ -383,7 +369,7 @@ kernel void kernel_gdn_conv_step_f32(
     const int h = tgpig;
     const int c = h*128 + tpitg;
 
-    // kernel_ssm_conv_f32_f32_4 (FC_ssm_conv_silu), the row of the concat built from the state and x
+    // kernel_ssm_conv_f32_f32_4 (FC_ssm_conv_silu)
     device const float * s = (device const float *) (src_s + c*args.nb_s1);
 
     const float s0 = s[0];
@@ -406,12 +392,11 @@ kernel void kernel_gdn_conv_step_f32(
     so[1] = s2;
     so[2] = x;
 
-    // the v heads have no norm (uniform for the threadgroup)
     if (h >= 2*args.n_q) {
         return;
     }
 
-    // kernel_rms_norm_fuse_impl<float4, 2> with FC_norm_use_scale (NORM_SCALE), on simdgroup 0 (args.nth = 32 threads)
+    // kernel_rms_norm_fuse_impl<float4, 2> with FC_norm_use_scale, on simdgroup 0
     threadgroup float * sh_x = shmem;       // the head row, read as float4
     threadgroup float * sh_r = shmem + 128; // shmem_f32 of kernel_rms_norm_fuse_impl
 
@@ -463,11 +448,9 @@ kernel void kernel_gdn_conv_step_f32(
     }
 }
 
-// the gates (ADD, SOFTPLUS, MUL and SIGMOID of beta) + GATED_DELTA_NET of one token (S_v = 128, scalar gate) with the
-// new state written into the cache + RMS_NORM * w, SIGMOID(z) and their product for the head
-// one threadgroup per v head: 128/NR simdgroups, simdgroup sg runs the state rows sg*NR .. sg*NR + NR - 1 one after
-// the other with the per-row code of kernel_gated_delta_net_impl<4> (4 state elements per thread); the per-head
-// scalars and the norm run on one thread / simdgroup 0
+// kernel_bin (add) + kernel_unary (softplus) + kernel_bin (mul) + kernel_unary (sigmoid) + kernel_gated_delta_net_impl<4>
+// (one token) + kernel_rms_norm_mul_f32_4 + kernel_unary_f32_f32_4 (sigmoid) + kernel_bin (mul)
+// one threadgroup per v head, 128/NR simdgroups of NR state rows each
 // shmem: [128] gdn output, [128] rms_norm*w, [128] sigmoid(z), [32] norm partial sums, [8] head scalars
 template<short NR>
 kernel void kernel_gdn_delta_step_f32_impl(
@@ -604,7 +587,7 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // kernel_rms_norm_fuse_impl<float4, 2> (RMS_NORM + MUL by w) on simdgroup 0 (args.nth = 32 threads)
+    // kernel_rms_norm_fuse_impl<float4, 2> (RMS_NORM + MUL), on simdgroup 0
     threadgroup const float4 * x = (threadgroup const float4 *) sh_o;
 
     float sumf = 0.0f;

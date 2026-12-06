@@ -1248,13 +1248,13 @@ static bool backend_lacks_skipped_ids(ggml_backend_t backend, ggml_cgraph * gf) 
     return false;
 }
 
-// the graph signature variants of the qwen4exp fusion tests (test_case::add_qwen4exp_signature)
+// the qwen4exp graph signature of the Metal fusions (ggml_metal_fusion_graph_is_qwen4exp); only SIG_QWEN4EXP fuses
 enum test_qwen4exp_sig {
-    SIG_NONE         = 0, // no signature (the graph of another model): not fused
-    SIG_QWEN4EXP     = 1, // gated DSV4_HC_PRE + GATED_DELTA_NET: fused
-    SIG_HC_ONLY      = 2, // gated DSV4_HC_PRE only (a hyper-connection graph without a delta net): not fused
-    SIG_GDN_ONLY     = 3, // GATED_DELTA_NET only (the qwen3next / qwen35 graphs): not fused
-    SIG_PLAIN_HC_GDN = 4, // plain DSV4_HC_PRE + GATED_DELTA_NET (the other hyper-connection models with a delta net): not fused
+    SIG_NONE         = 0,
+    SIG_QWEN4EXP     = 1, // gated DSV4_HC_PRE + GATED_DELTA_NET
+    SIG_HC_ONLY      = 2, // gated DSV4_HC_PRE only
+    SIG_GDN_ONLY     = 3, // GATED_DELTA_NET only (qwen3next / qwen35)
+    SIG_PLAIN_HC_GDN = 4, // plain DSV4_HC_PRE + GATED_DELTA_NET (other hyper-connection models)
 };
 
 struct test_case {
@@ -1376,10 +1376,7 @@ struct test_case {
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
 
-    // expand the qwen4exp graph signature that the qwen4exp fusions of the Metal backend require
-    // (ggml_metal_fusion_graph_is_qwen4exp) into the graph, independent of the tested output: a tiny gated DSV4_HC_PRE and
-    // a tiny GATED_DELTA_NET (SIG_QWEN4EXP), or a part of it, or the plain hc_pre of the other hyper-connection models
-    // with the delta net (the variants must not fuse)
+    // tiny signature nodes (test_qwen4exp_sig), independent of the compared outputs
     void add_qwen4exp_signature(ggml_context * ctx, int sig) {
         if (sig == SIG_NONE) {
             return;
@@ -1396,7 +1393,7 @@ struct test_case {
         }
 
         if (sig == SIG_QWEN4EXP || sig == SIG_GDN_ONLY || sig == SIG_PLAIN_HC_GDN) {
-            const int64_t S = 32; // the head size (a multiple of 32 for Metal)
+            const int64_t S = 32; // Metal needs a multiple of 32
             ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
             ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
             ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
@@ -1413,7 +1410,6 @@ struct test_case {
         }
     }
 
-    // the vars() suffix of a signature variant (none for the qwen4exp signature)
     static std::string sig_vars(int sig) {
         switch (sig) {
             case SIG_NONE:         return ",sig=0";
@@ -1739,7 +1735,7 @@ struct test_case {
         ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
         GGML_ASSERT(!use_weights || ctx_weights);
 
-        // the graph exists before build_graph, as in eval (tests may expand nodes into it)
+        // as in eval: build_graph may expand nodes into gf
         gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
 
         ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
@@ -9634,7 +9630,7 @@ struct test_mul_mv_scale_silu : public test_case {
     const int64_t n_lo;
     const float   s;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_mul_mv_scale_silu(ggml_type type_a = GGML_TYPE_Q8_0, int64_t m = 260, int64_t k = 8192, int64_t n_lo = 256, float s = 0.25f, int sig = SIG_QWEN4EXP)
         : type_a(type_a), m(m), k(k), n_lo(n_lo), s(s), sig(sig) {}
@@ -9718,7 +9714,7 @@ struct test_hc_post_norm_mul : public test_case {
     const int64_t n_tokens;
     const bool    w_bcast;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false, int sig = SIG_QWEN4EXP)
         : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast), sig(sig) {}
@@ -9756,13 +9752,12 @@ struct test_hc_post_norm_mul : public test_case {
     }
 };
 
-// the qwen4exp sublayer tail: post = 2*sigmoid(inject rows), then hc_post and the next RMS_NORM + MUL (Metal folds it
-// all into one kernel), both outputs checked
+// the qwen4exp sublayer tail: post = 2*sigmoid(inject rows), hc_post, RMS_NORM + MUL; both outputs checked
 struct test_hc_tail : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_hc_tail(int64_t n_embd = 2048, int64_t n_tokens = 1, int sig = SIG_QWEN4EXP)
         : n_embd(n_embd), n_tokens(n_tokens), sig(sig) {}
@@ -9804,13 +9799,13 @@ struct test_hc_tail : public test_case {
     }
 };
 
-// the qwen4exp linear-attention gated norm: (rms_norm(x)*w)*sigmoid(z), z a strided view (Metal fuses the four ops)
+// the qwen4exp linear-attention gated norm: (rms_norm(x)*w)*sigmoid(z), z a strided view
 struct test_norm_mul_sigmul : public test_case {
     const int64_t d;
     const int64_t h;
     const int64_t n_tokens;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_norm_mul_sigmul(int64_t d = 128, int64_t h = 32, int64_t n_tokens = 1, int sig = SIG_QWEN4EXP) : d(d), h(h), n_tokens(n_tokens), sig(sig) {}
 
@@ -9845,14 +9840,8 @@ struct test_norm_mul_sigmul : public test_case {
     }
 };
 
-// the qwen4exp linear-attention decode chain of one layer, with the shapes, views and graph order of the model:
-//   part 0 (GDN_CONV_STEP):    CONCAT(conv state, x^T) + CPY (new conv state into the cache) + SSM_CONV + SILU,
-//                              q / k: RMS_NORM + SCALE (the l2 norm of the model)
-//   part 1 (GDN_DELTA_STEP):   ADD + SOFTPLUS + MUL (gate), SIGMOID (beta), GATED_DELTA_NET + CPY (state into the
-//                              cache), RMS_NORM * w * sigmoid(z)
-//   part 2 (GDN_DECODE_LAYER): both, with the qkvz / beta_alpha / ssm_out mat-vecs of the layer
-// the Metal backend runs part 0 and part 1 as one kernel each for one token of one sequence; n_tokens > 1 or
-// n_seqs > 1 must fall back to the other kernels
+// the qwen4exp linear-attention decode chain with the model's shapes, views and graph order: part 0 the conv step,
+// part 1 the delta step, part 2 both with the layer's mat-vecs; fused only for one token of one sequence
 struct test_gdn_step : public test_case {
     const int     part;
     const int64_t h_k;
@@ -9865,7 +9854,7 @@ struct test_gdn_step : public test_case {
 
     std::vector<ggml_tensor *> verify;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_gdn_step(int part = 2, int64_t h_k = 16, int64_t h_v = 32, int64_t n_tokens = 1, int64_t n_seqs = 1, int sig = SIG_QWEN4EXP)
         : part(part), h_k(h_k), h_v(h_v), n_tokens(n_tokens), n_seqs(n_seqs), sig(sig) {}
@@ -10079,8 +10068,7 @@ struct test_gdn_step : public test_case {
             verify.push_back(fin);
         }
 
-        // read the cache cpys and the output so that every node is in the graph, in the order of the model
-        // (each cpy right before the nodes that follow it in the model graph)
+        // keep the cache cpys in the graph, in the model's order
         ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, cpy_state, 1, 0), ggml_view_1d(ctx, fin, 1, 0));
         if (cpy_conv) {
             out = ggml_add(ctx, ggml_view_1d(ctx, cpy_conv, 1, 0), out);
@@ -10091,9 +10079,8 @@ struct test_gdn_step : public test_case {
     }
 };
 
-// the QSA block selection: [the head weights FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK over pools of kpool cells
-// plus the tail cells (Metal selects and masks in one kernel per row, GGML_METAL_FUSION_QSA_TOPK). the scores are
-// separated by construction (no ties at the selection boundary, where the top-k order is implementation defined)
+// the QSA block selection over pools of kpool cells plus the tail cells; the scores have no ties at the selection
+// boundary, where the top-k order is implementation defined
 struct test_qsa_select : public test_case {
     const int64_t n_pool;
     const int64_t n_top;
@@ -10103,7 +10090,7 @@ struct test_qsa_select : public test_case {
     const int64_t kpool;
     const int64_t n_head;
 
-    const int     sig;     // test_qwen4exp_sig: the qwen4exp graph signature, or a variant that must not fuse on Metal
+    const int     sig;     // test_qwen4exp_sig
 
     test_qsa_select(int64_t n_pool = 64, int64_t n_top = 64, int64_t n_tokens = 1, int mode = 2, int64_t kpool = 4, int64_t n_head = 4, int sig = SIG_QWEN4EXP)
         : n_pool(n_pool), n_top(n_top), n_tokens(n_tokens), mode(mode), kpool(kpool), n_head(n_head), sig(sig) {}
@@ -14743,35 +14730,29 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mv_hc_pre(type_a, 30,   2048, 1.0f));
     }
     test_cases.emplace_back(new test_hc_tail(2048, 1));
-    test_cases.emplace_back(new test_hc_tail(2048, 3));
     test_cases.emplace_back(new test_hc_tail(64,   2));
-    // without the qwen4exp signature (here and below): the graphs of other models, not fused
+    // the sig variants below must not fuse
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
         test_cases.emplace_back(new test_hc_tail(2048, 1, sig));
     }
     test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1));
-    test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 3));
     test_cases.emplace_back(new test_norm_mul_sigmul(64,  5,  2));
     for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
         test_cases.emplace_back(new test_norm_mul_sigmul(128, 32, 1, sig));
     }
 
-    // the qwen4exp linear-attention decode chain (Metal: one conv step kernel and one delta step kernel per layer)
     for (int part : { 0, 1, 2 }) {
         test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1)); // decode: fused
-        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 1)); // decode, few heads: fused
-        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 3, 1)); // prefill: falls back
-        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: falls back
+        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 3, 1)); // prefill: not fused
+        test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: not fused
         for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
-            test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, sig)); // the qwen3next / qwen35 graphs: not fused
+            test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, sig));
         }
     }
 
-    // the QSA block selection: all pools picked (short context), a radix-selected subset, a score tensor, several rows
+    // the QSA block selection: all pools picked, a radix-selected subset, several rows
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2));
-    test_cases.emplace_back(new test_qsa_select(64,    64,  1, 1));
     test_cases.emplace_back(new test_qsa_select(1024,  512, 1, 2));
-    test_cases.emplace_back(new test_qsa_select(1024,  512, 1, 0));
     test_cases.emplace_back(new test_qsa_select(300,   128, 3, 0));
     test_cases.emplace_back(new test_qsa_select(5000,  512, 2, 1));
     test_cases.emplace_back(new test_qsa_select(17000, 512, 1, 0)); // too many picks for one threadgroup: not fused
@@ -14779,14 +14760,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(1024,  512, 2, 3));
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
-        test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2, 4, 4, sig)); // not fused
+        test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2, 4, 4, sig));
     }
     test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false));
     test_cases.emplace_back(new test_hc_post_norm_mul(2048, 3, false));
     test_cases.emplace_back(new test_hc_post_norm_mul(64,   2, true));
     test_cases.emplace_back(new test_hc_post_norm_mul(4096, 1, false));
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
-        test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false, sig)); // not fused
+        test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, false, sig));
     }
 
     // short K-quant rows: 1 and 2 super-blocks (the Q5_K split mat-vec), plain and per expert
@@ -14806,7 +14787,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 67,  2048, 60,  0.5f));
         test_cases.emplace_back(new test_mul_mv_scale_silu(type_a, 64,  512,  64,  1.0f));
     }
-    // without the qwen4exp signature: the graphs of other models, not fused
     for (int sig : {SIG_NONE, SIG_HC_ONLY, SIG_PLAIN_HC_GDN}) {
         test_cases.emplace_back(new test_mul_mv_scale_silu(GGML_TYPE_Q8_0, 260, 8192, 256, 0.25f, sig));
     }

@@ -126,14 +126,14 @@
 #define FC_NORM                        1700
 #define FC_TOPK_MOE                    1800
 #define FC_MOE_REDUCE                  1900
-#define FC_DSV4_HC                     2000 // +0 n_hc, +1 hc_post+norm post from sigmoid
+#define FC_DSV4_HC                     2000
 #define FC_PAD                         2100
 #define FC_FLASH_ATTN_EXT_TENSOR       2200
 #define FC_LIGHTNING_INDEXER           2200
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
-#define FC_QSA_TOPK                    2700 // +0 blocks, +1 extra
+#define FC_QSA_TOPK                    2700
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -598,12 +598,11 @@ typedef struct {
     uint64_t nb_w1;  // norm weight, stream stride
     uint64_t nb_y1;  // normalized output, stream / token strides
     uint64_t nb_y2;
-    // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, inject in the post buffer (post strides)
+    // FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias
     float    pscale;
     float    pbias;
 } ggml_metal_kargs_dsv4_hc_post_norm;
 
-// RMS_NORM + MUL (one weight row for every row) + MUL by sigmoid(z) (see GGML_METAL_FUSION_NORM_MUL_SIGMUL)
 typedef struct {
     int32_t  ne00;
     int32_t  ne00_t; // ne00/4
@@ -612,7 +611,7 @@ typedef struct {
     uint64_t nb01;   // x
     uint64_t nb02;
     uint64_t nb03;
-    uint64_t nbz1;   // z (the sigmoid input)
+    uint64_t nbz1;   // z
     uint64_t nbz2;
     uint64_t nbz3;
     uint64_t nb1;    // dst
@@ -620,7 +619,6 @@ typedef struct {
     uint64_t nb3;
 } ggml_metal_kargs_norm_sigmul;
 
-// TOP_K + TOP_K_MASK of rows of scores: the top n_top picks of each row as a set (see GGML_METAL_FUSION_QSA_TOPK)
 typedef struct {
     int32_t  n_kv;
     int32_t  m1;
@@ -649,13 +647,11 @@ typedef struct {
     uint64_t nbe3;
 } ggml_metal_kargs_qsa_topk;
 
-// the conv step of one token of the qwen4exp linear attention (see GGML_METAL_FUSION_GDN_CONV_STEP): CONCAT of the conv
-// state and x, CPY of the new conv state into the cache, SSM_CONV + SILU, RMS_NORM + SCALE of the q and k heads
 typedef struct {
     int32_t  n_q;     // q heads (the k heads follow, then the v heads), 128 channels each
     int32_t  ne00;    // norm row: 128
     int32_t  ne00_t;  // ne00/4
-    int32_t  nth;     // threads of the norm row (the nth rule of ggml_metal_op_norm): 32
+    int32_t  nth;     // the nth of ggml_metal_op_norm (32), kept for the reduction order
     uint64_t nb_s1;   // conv state row stride (one row of 3 columns per channel)
     uint64_t nb_x1;   // x element stride (per channel)
     uint64_t nb_w1;   // conv weight row stride
@@ -667,14 +663,12 @@ typedef struct {
     float    scale_k;
 } ggml_metal_kargs_gdn_conv_step;
 
-// the delta step of one token of the qwen4exp linear attention (see GGML_METAL_FUSION_GDN_DELTA_STEP): the gates,
-// GATED_DELTA_NET with the state written into the cache, RMS_NORM + MUL + MUL by sigmoid(z) of the output
 typedef struct {
     int32_t  h_k;     // q/k heads (the v head h reads q/k head h % h_k)
     int32_t  ne22;    // tokens: 1
     int32_t  ne00;    // norm row: 128
     int32_t  ne00_t;  // ne00/4
-    int32_t  nth;     // threads of the norm row (the nth rule of ggml_metal_op_norm): 32
+    int32_t  nth;     // the nth of ggml_metal_op_norm (32), kept for the reduction order
     uint64_t nb_q1;   // q head stride
     uint64_t nb_k1;   // k head stride
     uint64_t nb_v1;   // v head stride

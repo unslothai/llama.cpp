@@ -815,8 +815,7 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
 // DSV4_HC_POST (no comb) + RMS_NORM + MUL: threadgroup (stream c, token t) writes the residual stream
 //   h = x*post[c] + residual[c]                       (kernel_dsv4_hc_post_nocomb_f32)
 // and its normalized copy (h*rsqrt(mean(h^2) + eps))*w[c]   (kernel_rms_norm_mul_f32_4, same threads and reduction)
-// FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias  (the post weights from the inject rows)
-// the folded producer uses the expressions of kernel_unary_impl
+// FC_dsv4_hcpn_postsig: post[c] = pscale*sigmoid(inject[c]) + pbias, with the expressions of kernel_unary_impl
 constant bool FC_dsv4_hcpn_postsig [[function_constant(FC_DSV4_HC + 1)]];
 
 kernel void kernel_dsv4_hc_post_rms_norm_mul_f32(
@@ -1092,11 +1091,8 @@ static inline uint qsa_topk_key(float f) {
     return y;
 }
 
-// TOP_K + TOP_K_MASK with the scores of the picks (GGML_METAL_FUSION_QSA_TOPK), one threadgroup per row:
-// the top n_top picks are a set, found as kernel_top_k_f32_i32 finds them: the same keys, the same 8-bit radix passes
-// to the key of the n_top-th largest score, all keys above it and the ties at it by the lowest pick index (only used
-// where TOP_K takes its radix path; every pick taken needs no selection); then the row is filled with -inf and the
-// cells of the live picks and the extra cells get the mask values, as kernel_top_k_mask_fill + kernel_top_k_mask
+// TOP_K + TOP_K_MASK, one threadgroup per row: the picks are selected as the radix kernel_top_k_f32_i32 selects them
+// (same keys and 8-bit passes, ties by the lowest pick index), then masked as kernel_top_k_mask_fill + kernel_top_k_mask
 template <typename T>
 kernel void kernel_qsa_topk_mask(
         constant ggml_metal_kargs_qsa_topk & args,
@@ -1196,7 +1192,7 @@ kernel void kernel_qsa_topk_mask(
         n_eq = want;
     }
 
-    // contiguous chunks of picks per thread, so that the ties are taken in pick order
+    // contiguous chunks per thread, so that ties are taken in pick order
     const int chunk = (n + nth - 1)/nth;
     const int p0    = min(n, (int) tiitg*chunk);
     const int p1    = min(n, p0 + chunk);
@@ -1242,7 +1238,6 @@ kernel void kernel_qsa_topk_mask(
                 }
             }
 
-            // a pick is live when its score is above -inf
             if (!keep || !(s > -INFINITY)) {
                 continue;
             }

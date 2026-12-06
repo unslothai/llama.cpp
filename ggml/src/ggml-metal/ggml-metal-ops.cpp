@@ -747,7 +747,6 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_concat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the linear-attention conv step of one token
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
@@ -1014,7 +1013,6 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the QSA block selection anchors at the FILL of the indexer head weights
     if (op->op == GGML_OP_FILL && ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
@@ -1024,7 +1022,7 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node, the hc tail at a sigmoid
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
@@ -1446,7 +1444,6 @@ int ggml_metal_op_cumsum(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the QSA block selection with the indexer keys gathered from the cache rows
     if (ctx->use_fusion()) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
@@ -1602,8 +1599,7 @@ int ggml_metal_op_diag(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// w_fill: the FILL node that made the head weights (GGML_METAL_FUSION_QSA_TOPK), its value is used instead of w
-// k_rows: the GET_ROWS node that copied the keys from cache rows, the keys are read from those rows instead
+// QSA_TOPK: w_fill (FILL of the head weights) replaces w by its value, k_rows (GET_ROWS of the keys) by a gather
 static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const ggml_tensor * op, const ggml_tensor * w_fill,
         const ggml_tensor * k_rows) {
     ggml_metal_encoder_t enc = ctx->enc;
@@ -1615,7 +1611,6 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
     const ggml_tensor * w = op->src[2];
     const ggml_tensor * m = op->src[3];
 
-    // the keys as read by the kernel
     const ggml_tensor * kd = k_rows ? k_rows->src[0] : k;
 
     GGML_ASSERT(q->type == GGML_TYPE_F32);
@@ -1687,7 +1682,6 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-// [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK, see GGML_METAL_FUSION_QSA_TOPK
 static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse >= 2 && n_fuse <= 5);
 
@@ -1701,7 +1695,6 @@ static int ggml_metal_op_qsa_topk(ggml_metal_op_t ctx, int idx, int n_fuse) {
     if (li) {
         ggml_metal_op_encode_lightning_indexer(ctx, li, fl, gr);
 
-        // the selection reads the scores
         ggml_metal_op_concurrency_reset(ctx);
     }
 
@@ -1883,7 +1876,7 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
 }
 
 // DSV4_HC_POST (no comb) + RMS_NORM + MUL of its output, see GGML_METAL_FUSION_HC_POST_NORM_MUL
-// sig_post: the SCALE(SIGMOID(inject)) node that makes the post weights (HC_TAIL_ATTN), or null
+// sig_post: the SCALE(SIGMOID(inject)) of HC_TAIL_ATTN, or null
 static void ggml_metal_op_encode_hc_post_norm(
         ggml_metal_op_t ctx,
         const ggml_tensor * hp,
@@ -1897,7 +1890,6 @@ static void ggml_metal_op_encode_hc_post_norm(
     const ggml_tensor * res  = hp->src[1];
     const ggml_tensor * w    = mul->src[0] == rn ? mul->src[1] : mul->src[0];
 
-    // the post weights, or the inject rows they are made from
     const ggml_tensor * post = postsig ? sig_post->src[0]->src[0] : hp->src[2];
 
     const ggml_tensor * x    = hp->src[0];
@@ -1950,8 +1942,7 @@ static void ggml_metal_op_encode_hc_post_norm(
     ggml_metal_encoder_dispatch_threadgroups(enc, hp->ne[1], hp->ne[2], 1, nth, 1, 1);
 }
 
-// the encoder checks the first and the last node of a group for concurrency; the fused kernels also read and write
-// through the nodes in between, so check them all
+// the fused kernels also access the inner nodes of the group, which the encoder does not check for concurrency
 static void ggml_metal_op_concurrency_check_group(ggml_metal_op_t ctx, int idx, int n_fuse) {
     for (int i = 1; i < n_fuse - 1; ++i) {
         if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
@@ -1971,7 +1962,6 @@ static int ggml_metal_op_dsv4_hc_post_norm(ggml_metal_op_t ctx, int idx, int n_f
     return n_fuse;
 }
 
-// UNARY (sigmoid) + SCALE + DSV4_HC_POST + RMS_NORM + MUL, see GGML_METAL_FUSION_HC_TAIL_ATTN
 static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 5);
 
@@ -1982,7 +1972,6 @@ static int ggml_metal_op_hc_tail(ggml_metal_op_t ctx, int idx, int n_fuse) {
     return n_fuse;
 }
 
-// RMS_NORM + MUL + UNARY (sigmoid) + MUL, see GGML_METAL_FUSION_NORM_MUL_SIGMUL
 static int ggml_metal_op_norm_mul_sigmul(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 4);
 
@@ -2018,7 +2007,7 @@ static int ggml_metal_op_norm_mul_sigmul(ggml_metal_op_t ctx, int idx, int n_fus
 
     auto pipeline = ggml_metal_library_get_pipeline_norm_sigmul(ctx->lib);
 
-    // the thread count of ggml_metal_op_norm
+    // the thread count of ggml_metal_op_norm, so the reduction order matches
     int nth = 32;
     while (nth < args.ne00_t && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
         nth *= 2;
@@ -2042,8 +2031,7 @@ static int ggml_metal_op_norm_mul_sigmul(ggml_metal_op_t ctx, int idx, int n_fus
     return n_fuse;
 }
 
-// the threads per row of ggml_metal_op_norm for a float4 row of ne00_t (the step kernels run the norm of a 128 row on
-// one simdgroup, the fusion checks require ne00 == 128, so this is 32 on every device)
+// the nth of ggml_metal_op_norm: 32 for the 128 rows the checks allow, the step kernels reduce on one simdgroup
 static int32_t ggml_metal_op_norm_nth(int32_t ne00_t) {
     int32_t nth = 32;
     while (nth < ne00_t && nth < 1024) {
@@ -2054,7 +2042,6 @@ static int32_t ggml_metal_op_norm_nth(int32_t ne00_t) {
     return nth;
 }
 
-// CONCAT + CPY + SSM_CONV + UNARY (silu) + RMS_NORM + SCALE (q) + RMS_NORM + SCALE (k), see GGML_METAL_FUSION_GDN_CONV_STEP
 static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 8);
 
@@ -2117,7 +2104,7 @@ static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse)
     return n_fuse;
 }
 
-// the rows of the state per simdgroup of the delta step (GGML_METAL_GDN_DELTA_NR=4|8|16|32 overrides, A/B only)
+// GGML_METAL_GDN_DELTA_NR=4|8|16|32: state rows per simdgroup (A/B only)
 static int ggml_metal_op_gdn_delta_step_nr(void) {
     static const int nr = [] {
         const char * e = getenv("GGML_METAL_GDN_DELTA_NR");
@@ -2127,8 +2114,6 @@ static int ggml_metal_op_gdn_delta_step_nr(void) {
     return nr;
 }
 
-// ADD + UNARY (softplus) + MUL + UNARY (sigmoid) + GATED_DELTA_NET + CPY + RMS_NORM + MUL + UNARY (sigmoid) + MUL,
-// see GGML_METAL_FUSION_GDN_DELTA_STEP
 static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 10);
 
@@ -2177,7 +2162,7 @@ static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse
         /*.eps    =*/ ggml_get_op_params_f32(rn, 0),
     };
 
-    // the smallest row count per simdgroup that fits in one threadgroup (128/nr simdgroups of 32 threads)
+    // the smallest nr whose 128/nr simdgroups fit in one threadgroup
     int nr = ggml_metal_op_gdn_delta_step_nr();
 
     auto pipeline = ggml_metal_library_get_pipeline_gdn_delta_step(ctx->lib, nr ? nr : 4);
@@ -5255,7 +5240,6 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
             return ggml_metal_op_snake_fused(ctx, idx);
         }
 
-        // the linear-attention delta step of one token (gates + gated delta net + gated norm)
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_GDN_DELTA_STEP) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_gdn_delta_step(ctx, idx, n_fuse);

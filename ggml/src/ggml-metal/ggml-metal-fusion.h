@@ -59,9 +59,7 @@ typedef struct ggml_metal_fusion ggml_metal_fusion;
 // access the fusion identifier without exposing the full pattern definition
 ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
 
-// true if the graph has a gated DSV4_HC_PRE node (ggml_dsv4_hc_pre_gated) and a GATED_DELTA_NET node, which only the
-// qwen4exp graph has (other models combine the plain hc_pre with a gated delta net). the qwen4exp fusions require it,
-// so the graphs of other models keep their kernels (the result is cached per graph and thread)
+// a gated DSV4_HC_PRE and a GATED_DELTA_NET: only qwen4exp graphs have both, so its fusions never apply to other models
 bool ggml_metal_fusion_graph_is_qwen4exp(const struct ggml_cgraph * gf);
 
 // apply any alloc-dependencies required by the fused kernels during graph optimize
