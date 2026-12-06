@@ -1406,7 +1406,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
             static constexpr int c_ncols_dst = 1;
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
-            const auto launch = [&](auto small_k_tag, auto halve_iters_tag, auto two_rows_tag) {
+            // sm_75: 2 rows per block share the q8_1 loads; a row's sum does not depend on the rows per block
+            const bool two_rows = type != GGML_TYPE_Q3_K && !has_ids && fusion.shared_up == nullptr && nrows_x % 2 == 0 &&
+                table_id == MMVQ_PARAMETERS_TURING && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+                ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING;
+
+            const auto launch_rpb = [&](auto small_k_tag, auto halve_iters_tag, auto two_rows_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
                 constexpr int  c_rpb     = decltype(two_rows_tag)::value && type != GGML_TYPE_Q3_K ? 2 : 0;
                 // Types the table does not promote would compile a second, identical kernel.
@@ -1427,6 +1432,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
                     stream);
             };
+            const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+                if constexpr (!decltype(small_k_tag)::value && !decltype(halve_iters_tag)::value) {
+                    if (two_rows) {
+                        launch_rpb(small_k_tag, halve_iters_tag, std::true_type{});
+                        return;
+                    }
+                }
+                launch_rpb(small_k_tag, halve_iters_tag, std::false_type{});
+            };
 
             if constexpr (mmvq_wpr_type(type)) {
                 if (mul_mat_vec_q_wpr_launch<type>(
@@ -1438,19 +1452,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 }
             }
 
-            // sm_75: 2 rows per block share the q8_1 loads; a row's sum does not depend on the rows per block
-            const bool two_rows = type != GGML_TYPE_Q3_K && !has_ids && fusion.shared_up == nullptr && nrows_x % 2 == 0 &&
-                table_id == MMVQ_PARAMETERS_TURING && GGML_CUDA_CC_IS_NVIDIA(cc) &&
-                ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING;
-
             if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{}, std::false_type{});
+                launch(std::true_type{},  std::false_type{});
             } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{},  std::false_type{});
-            } else if (two_rows) {
-                launch(std::false_type{}, std::false_type{}, std::true_type{});
+                launch(std::false_type{}, std::true_type{});
             } else {
-                launch(std::false_type{}, std::false_type{}, std::false_type{});
+                launch(std::false_type{}, std::false_type{});
             }
         } break;
         case 2: {
