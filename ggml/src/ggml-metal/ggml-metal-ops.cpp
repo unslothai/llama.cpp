@@ -2104,16 +2104,6 @@ static int ggml_metal_op_gdn_conv_step(ggml_metal_op_t ctx, int idx, int n_fuse)
     return n_fuse;
 }
 
-// GGML_METAL_GDN_DELTA_NR=4|8|16|32: state rows per simdgroup (A/B only)
-static int ggml_metal_op_gdn_delta_step_nr(void) {
-    static const int nr = [] {
-        const char * e = getenv("GGML_METAL_GDN_DELTA_NR");
-        const int v = e ? atoi(e) : 0;
-        return (v == 4 || v == 8 || v == 16 || v == 32) ? v : 0;
-    }();
-    return nr;
-}
-
 static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse) {
     GGML_ASSERT(n_fuse == 10);
 
@@ -2163,15 +2153,12 @@ static int ggml_metal_op_gdn_delta_step(ggml_metal_op_t ctx, int idx, int n_fuse
     };
 
     // the smallest nr whose 128/nr simdgroups fit in one threadgroup
-    int nr = ggml_metal_op_gdn_delta_step_nr();
+    int nr = 4;
 
-    auto pipeline = ggml_metal_library_get_pipeline_gdn_delta_step(ctx->lib, nr ? nr : 4);
-    if (nr == 0) {
-        nr = 4;
-        while (nr < 32 && 32*pipeline.nsg > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
-            nr *= 2;
-            pipeline = ggml_metal_library_get_pipeline_gdn_delta_step(ctx->lib, nr);
-        }
+    auto pipeline = ggml_metal_library_get_pipeline_gdn_delta_step(ctx->lib, nr);
+    while (nr < 32 && 32*pipeline.nsg > ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nr *= 2;
+        pipeline = ggml_metal_library_get_pipeline_gdn_delta_step(ctx->lib, nr);
     }
     GGML_ASSERT(32*pipeline.nsg <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 

@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -1957,29 +1956,9 @@ const ggml_metal_fusion * ggml_metal_fusion_next(
     const ggml_metal_fusion * res = nullptr;
     int best = 1;
 
-    // GGML_METAL_FUSION_OFF=<id>,<id>: skip these fusion ids (A/B only, to be removed)
-    static const uint64_t off_mask = [] {
-        uint64_t m = 0;
-        if (const char * e = getenv("GGML_METAL_FUSION_OFF")) {
-            for (const char * p = e; *p; ) {
-                const int v = atoi(p);
-                if (v > 0 && v < 64) {
-                    m |= 1ull << v;
-                }
-                while (*p && *p != ',') { ++p; }
-                if (*p == ',') { ++p; }
-            }
-        }
-        return m;
-    }();
-
     const bool qwen4exp = ggml_metal_fusion_graph_is_qwen4exp(gf);
 
     for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
-        if (off_mask & (1ull << (int) fusion.id)) {
-            continue;
-        }
-
         if (fusion.qwen4exp && !qwen4exp) {
             continue;
         }
