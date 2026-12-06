@@ -7,7 +7,6 @@
 #include "ggml-impl.h"
 
 #include <cassert>
-#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
