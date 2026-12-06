@@ -351,7 +351,7 @@ static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_one_block(
                 const uint32_t key   = top_k_float_to_ordered(v[j]);
                 const bool     match = c + j < ncols && (key & prefix_mask) == prefix;
                 const int      bin   = (key >> shift) & (NBINS - 1);
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
                 // most keys share their top byte: one atomic per distinct bin of the warp
                 const unsigned active = __ballot_sync(0xffffffff, match);
                 if (match) {
