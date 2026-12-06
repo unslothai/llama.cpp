@@ -513,6 +513,17 @@ void launch_mul_mat_vec_f_cuda(
             block_size_best = block_size;
         }
     }
+    // RDNA4: 256-thread blocks over 256 to 1024 rows (a multiple of 256) hit a slow grid shape, 64 threads do not.
+    // F32 accumulation only: fewer threads lengthen each half2 sum, which can overflow.
+    static const int rdna4_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_RDNA4_BS");
+        return e != nullptr ? atoi(e) : 64;
+    }();
+    if (std::is_same_v<type_acc, float> && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
+            block_size_best == 256 && nrows >= 256 && nrows <= 1024 && nrows % 256 == 0 &&
+            rdna4_bs >= 32 && rdna4_bs < 256 && rdna4_bs % 32 == 0) {
+        block_size_best = rdna4_bs;
+    }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
