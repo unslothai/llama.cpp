@@ -210,6 +210,9 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
+    // for callers that build their own global row ids instead of using set_input_k_idxs / set_input_v_idxs
+    void disable_set_rows_per_stream();
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -302,6 +305,10 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // one SET_ROWS per stream: Vulkan without 64-bit indexing cannot run a merged write over a layer tensor > 4 GiB
+    // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
+    bool set_rows_per_stream = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
