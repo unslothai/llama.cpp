@@ -208,12 +208,6 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
             case GGML_OP_CPY:
             case GGML_OP_DUP:
             case GGML_OP_CONT:
-                // quantizing a row costs far more than copying it
-                if (ggml_is_quantized(t->type)) {
-                    ggml_cpu_small_graph_log(cgraph, t, "quant", n);
-                    return false;
-                }
-                break;
             case GGML_OP_GET_ROWS:
             case GGML_OP_ADD:
             case GGML_OP_SUB:
@@ -230,6 +224,11 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
             default:
                 ggml_cpu_small_graph_log(cgraph, t, "op", n);
                 return false;
+        }
+        // quantizing a row (CPY, ADD into a quantized tensor) costs far more than writing it
+        if (ggml_is_quantized(t->type)) {
+            ggml_cpu_small_graph_log(cgraph, t, "quant", n);
+            return false;
         }
         n += ggml_nelements(t);
         if (n > max_elems) {
