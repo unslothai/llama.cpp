@@ -2517,6 +2517,41 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    // the fused mul_mat_vec_f + ADD reads all of src1 while writing rows: the ADD output must not reuse src1 (GGML_CUDA_MMVF_ADD_ALIAS=1: old placement)
+    static const bool mmvf_add_alias = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_ADD_ALIAS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    for (int i = 0; !mmvf_add_alias && i + 1 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm  = cgraph->nodes[i];
+        ggml_tensor * add = cgraph->nodes[i + 1];
+        if ((mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) || mm->src[0] == nullptr || mm->src[1] == nullptr ||
+                mm->type != GGML_TYPE_F32) {
+            continue;
+        }
+        const ggml_type t0 = mm->src[0]->type;
+        const ggml_type t1 = mm->src[1]->type;
+        // no column-count check: batch-dependent deps change the node count and force a realloc on every pp/tg switch
+        if ((t0 != GGML_TYPE_F32 && t0 != GGML_TYPE_F16 && t0 != GGML_TYPE_BF16 && t0 != GGML_TYPE_F8_E4M3) ||
+                (t1 != GGML_TYPE_F32 && t1 != GGML_TYPE_BF16)) {
+            continue;
+        }
+        ggml_tensor * bias = nullptr;
+        if (mm->op == GGML_OP_MUL_MAT && add->op == GGML_OP_ADD) {
+            bias = add->src[0] == mm ? add->src[1] : add->src[1] == mm ? add->src[0] : nullptr;
+        } else if (mm->op == GGML_OP_MUL_MAT_ID && add->op == GGML_OP_ADD_ID && add->src[0] == mm) {
+            bias = add->src[1];
+        }
+        if (bias == nullptr) {
+            continue;
+        }
+        params->add_alloc_dep(params->user_data, mm->src[1], add);
+        params->add_alloc_dep(params->user_data, bias, add);
+        if (mm->op == GGML_OP_MUL_MAT_ID) {
+            params->add_alloc_dep(params->user_data, mm->src[2], add);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
