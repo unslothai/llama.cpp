@@ -1105,12 +1105,8 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
 }
 
-// HIP opt-in (GGML_HIP_MMVQ_VDR4, a build option): the k-quant mul_mat_vec_q dot products take 32 elements per call
-// (VDR 4) instead of 16 (Q4_K/Q5_K) or 8+8 (Q6_K). Each 16-value sub-block's products are summed in one exact integer
-// dp4a chain before the single scale multiply, so the per-weight float work and the per-row unpacking halve. The
-// integers are exact in both forms but the float association of the sub-block partials changes, so outputs move by
-// rounding (judge with KLD, not bitwise). get_vdr_mmvq() reads the same macro, so host and device agree on the K
-// split. Every launch of these types takes it (dense and MoE), so decode and the verify batch stay on one kernel.
+// GGML_HIP_MMVQ_VDR4: 32 elements per mmvq call (VDR 4), one integer dp4a chain per scale; outputs differ by float
+// rounding only. get_vdr_mmvq() reads the same macro so host and device agree on the K split.
 #if defined(GGML_HIP_MMVQ_VDR4)
 #define GGML_CUDA_MMVQ_KQ_VDR4
 
@@ -1122,7 +1118,7 @@ static __device__ __forceinline__ int ggml_cuda_mul_small(const int a, const int
 #endif // defined(GGML_USE_HIP)
 }
 
-// iqs is in 0,4..28: the two 16-element halves of a call share bq8_offset and the scale/min pair
+// iqs in 0,4..28: both 16-element halves share bq8_offset and the scale/min pair
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1176,7 +1172,6 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_vdr4(
     return dm4f.x*sumf_d - dm4f.y*sumf_m;
 }
 
-// Q4_K plus the fifth bit: Q5_K shares Q4_K's 6-bit scale/min layout
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1240,8 +1235,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_vdr4(
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
 }
 
-// iqs is in 0,4..28: ql ints iqs..iqs+3 are 16 consecutive bytes, so the low nibbles are one 16-value sub-block (one
-// int8 scale) and the high nibbles another; |dot| <= 16*32*127, times |scale| <= 128, stays exact in int32
+// ql ints iqs..iqs+3: low nibbles are one 16-value sub-block, high nibbles another; |dot*scale| <= 16*32*127*128 fits int32
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr4(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1273,7 +1267,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_vdr4(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int vil = (vl[j] >> (4*i)) & 0x0F0F0F0F;
-            // (vil | 16*h) - 32 per byte: 16*h - 32 is one of 0xE0, 0xF0, 0x00, 0x10, so one byte permute and an OR
+            // per byte (vil | 16*h) - 32 == vil | {0xE0, 0xF0, 0x00, 0x10}[h]
 #if defined(GGML_USE_HIP)
             const int vi  = vil | __builtin_amdgcn_perm(0, 0x1000F0E0, (vh[j] >> (4*i)) & 0x03030303);
 #else

@@ -219,9 +219,7 @@ option(GGML_HIP_RCCL                        "ggml: use ROCm Collective Comm. Lib
 option(GGML_HIP_NO_VMM                      "ggml: do not try to use HIP VMM"                 ON)
 option(GGML_HRX                             "ggml: use HRX (experimental)"                    OFF)
 option(GGML_HIP_MMQ_MFMA                    "ggml: enable MFMA MMA for CDNA in MMQ"           ON)
-# 32-element k-quant MMVQ dot products: ON by default only when every HIP target is RDNA4 (gfx120x), where it was measured
-# faster at rounding-level KLD; every other arch (and a native / mixed-target build) keeps the 16-element form unless set by hand.
-# The choice is per build, not per arch, because host and device must agree on the K split.
+# default ON only if every HIP target is gfx120x; per build, not per device, since host and device must agree on the K split
 set(GGML_HIP_MMVQ_VDR4_DEFAULT OFF)
 set(_ggml_hip_targets "${GPU_TARGETS}")
 if (NOT _ggml_hip_targets)

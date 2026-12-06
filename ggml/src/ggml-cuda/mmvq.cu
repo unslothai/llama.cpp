@@ -48,17 +48,11 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_Q3_K:    return vec_dot_q3_K_q8_1;
 #if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1_vdr4;
-#else
-        case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
-#endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
-#if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1_vdr4;
-#else
-        case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
-#endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
-#if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1_vdr4;
 #else
+        case GGML_TYPE_Q4_K:    return vec_dot_q4_K_q8_1;
+        case GGML_TYPE_Q5_K:    return vec_dot_q5_K_q8_1;
         case GGML_TYPE_Q6_K:    return vec_dot_q6_K_q8_1;
 #endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_IQ2_XXS: return vec_dot_iq2_xxs_q8_1;
@@ -89,17 +83,11 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_Q3_K:    return VDR_Q3_K_Q8_1_MMVQ;
 #if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q4_K:    return 4;
-#else
-        case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
-#endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
-#if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q5_K:    return 4;
-#else
-        case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
-#endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
-#if defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_Q6_K:    return 4;
 #else
+        case GGML_TYPE_Q4_K:    return VDR_Q4_K_Q8_1_MMVQ;
+        case GGML_TYPE_Q5_K:    return VDR_Q5_K_Q8_1_MMVQ;
         case GGML_TYPE_Q6_K:    return VDR_Q6_K_Q8_1_MMVQ;
 #endif // defined(GGML_CUDA_MMVQ_KQ_VDR4)
         case GGML_TYPE_IQ2_XXS: return VDR_IQ2_XXS_Q8_1_MMVQ;
