@@ -303,6 +303,11 @@ private:
 
     const bool is_indexer = false;
 
+    // write each stream through its own view instead of one SET_ROWS over the merged streams, whose destination is the whole
+    // layer tensor; past 4 GiB a backend without 64-bit buffer indexing (Vulkan) cannot run that op
+    // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = always for multi-stream caches; unset = only for layer tensors over 4 GiB)
+    bool set_rows_per_stream = false;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
