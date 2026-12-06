@@ -313,12 +313,10 @@
     "unslothai#489": "--fit caps an integrated GPU at the host memory left after the resident input layer; covered by the ctest test-fit-uma, and the real path needs a UMA / integrated GPU host",
     "unslothai#490": "llama-server clears the cached prompt of slots aborted after a failed decode; a server error path with no arch, backend-op or mtmd surface",
     "unslothai#491": "CUDA short-K single-column MMVQ launches give each warp its own rows, bit-identical to the old launch (GGML_CUDA_MMVQ_WPR=0); covered by test-backend-ops MUL_MAT and MUL_MAT_ID on CUDA, and it is on by default only on Turing to Ada and consumer Blackwell, which no pipeline runner has",
-    "unslothai#505": "HIP short-row single-column MMVQ launches for RDNA4 (gfx120x), on top of #491's per-warp rows; covered by test-backend-ops MUL_MAT / MUL_MAT_ID on an RDNA4 GPU, and no runner in the pipeline has one",
     "unslothai#506": "ggml-cpu runs a small graph of row-wise ops on the calling thread instead of waking the thread pool (scheduling only, the same kernels and results); covered by test-backend-ops on CPU, and there is no feature surface of its own to probe",
     "unslothai#509": "CUDA keeps the input of a fused mul_mat_vec_f + ADD allocated until the ADD runs (allocator lifetime fix); covered by test-backend-ops MUL_MAT / ADD fusion cases on CUDA, and no pipeline runner has a GPU",
     "unslothai#493": "a qwen4exp MTP context whose MTP block has no QSA layer gets no indexer cache; it needs a qwen4exp GGUF with an MTP block and a speculative context, which test-llama-archs does not build",
     "unslothai#494": "llama-server defaults MTP drafts to 2 for the Qwen4-35B-A3B shape; a server default with no arch, backend-op or mtmd surface",
-    "unslothai#496": "HIP 32-element k-quant MMVQ dot products, default on for RDNA4 (gfx120x) only; covered by test-backend-ops MUL_MAT / MUL_MAT_ID on an RDNA4 GPU, and no runner in the pipeline has one",
     "unslothai#497": "JSON schema false subschemas for items, properties and anyOf; covered by the ctests test-json-schema-to-grammar and test-json-schema, and there is no feature surface of its own to probe",
     "unslothai#498": "the default thread count is capped at the CPUs this process may use (affinity and cgroup quota); a host-environment default with no arch, backend-op or mtmd surface",
     "unslothai#502": "multi-stream KV caches are written per stream when a layer tensor exceeds 4 GiB; it only engages with a very large unified KV cache on a GPU host, which the pipeline does not have"
