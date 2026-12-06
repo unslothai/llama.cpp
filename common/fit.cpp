@@ -230,6 +230,9 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.n_ctx_min = res.n_ctx_max;
         res.info_min  = res.info_max;
     } else {
+        // the fit may have moved the model onto one GPU (common_fit_one_gpu), measure min there too
+        mparams.split_mode = params.split_mode;
+        mparams.main_gpu   = params.main_gpu;
         cparams.n_ctx = n_ctx_min;
         res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
@@ -1025,15 +1028,19 @@ void common_fit_one_gpu(
             }
         }
     }
+    // a host accelerator in -dev (e.g. BLAS) reports host memory and must never be picked
+    auto is_gpu = [](ggml_backend_dev_t dev) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
     size_t n_gpu = 0;
     if (mparams.devices) {
         for (const ggml_backend_dev_t * d = mparams.devices; *d; d++) {
-            n_gpu++;
+            n_gpu += is_gpu(*d);
         }
     } else {
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-            const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
-            n_gpu += type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            n_gpu += is_gpu(ggml_backend_dev_get(i));
         }
     }
     if (n_gpu < 2) {
@@ -1053,10 +1060,13 @@ void common_fit_one_gpu(
             return;
         }
         for (size_t i = 0; i < devs.size(); i++) {
-            if (best < 0 || dmds[i].free > best_free) {
+            if (is_gpu(devs[i]) && (best < 0 || dmds[i].free > best_free)) {
                 best      = int(i);
                 best_free = dmds[i].free;
             }
+        }
+        if (best < 0) {
+            return;
         }
 
         // the host row holds the input layers in every placement, so only the device rows count
