@@ -615,7 +615,7 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
-// sparse one-row decode over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
+// sparse decode of 1-2 rows (Ada+ sends 2 rows to vec) over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
 static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);
@@ -629,7 +629,7 @@ static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * 
         return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
     };
 
-    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] != 1 ||
+    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] > 2 ||
             !type_ok(K->type) || !type_ok(V->type) || !ggml_cuda_fattn_kv_is_cell_rows(K) || !ggml_cuda_fattn_kv_is_cell_rows(V)) {
         return false;
     }
