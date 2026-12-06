@@ -3122,7 +3122,7 @@ static bool ggml_cuda_mmvq_multi_overlap(const ggml_tensor * a, const ggml_tenso
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
-// later members run early, so no node in between may touch their output or write src1
+// later members run early, so no node in between may touch their output or write their weights or src1
 static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MMVQ_MULTI");
     static constexpr int lookahead = 64;
@@ -3160,7 +3160,7 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
             bool ok = true;
             for (int k = i + 1; k < j && ok; ++k) {
                 const ggml_tensor * u = cgraph->nodes[k];
-                ok = !ggml_cuda_mmvq_multi_overlap(u, t);
+                ok = !ggml_cuda_mmvq_multi_overlap(u, t) && (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0]));
                 for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
                     ok = u->src[s] == nullptr || !ggml_cuda_mmvq_multi_overlap(u->src[s], t);
                 }

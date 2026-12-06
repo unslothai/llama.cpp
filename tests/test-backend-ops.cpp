@@ -7279,9 +7279,8 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
-// Dense quantized products over one activation, which the CUDA backend can run as one multi-matrix mat-vec.
-// pattern 0: q, k, v adjacent; 1: attention order (q, a norm of a view of q, then k, v); 2: v of another type;
-// 3: k and v followed by bias adds; 4: two products with a reshape between them. Row counts are not multiples of the rows per block.
+// Dense quantized products over one activation (CUDA multi-matrix mat-vec); row counts are not multiples of the rows per block.
+// pattern 0: q, k, v; 1: attention order; 2: v of another type; 3: bias adds after k, v; 4: reshape between two products; 5: a copy into wk between q and k.
 struct test_mul_mat_vec_multi : public test_case {
     const ggml_type type;
     const int64_t m; // columns
@@ -7323,6 +7322,10 @@ struct test_mul_mat_vec_multi : public test_case {
                 ggml_tensor * qv  = ggml_view_2d(ctx, q, 96, 2*m, q->nb[1]/2, 0);
                 q = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_cont(ctx, qv), 1e-6f), wqn);
                 q = ggml_reshape_2d(ctx, q, 2*96, m);
+            }
+            if (pattern == 5) {
+                ggml_tensor * wk_new = ggml_cpy(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, nk), wk);
+                q = ggml_concat(ctx, q, ggml_mul_mat(ctx, wk_new, act), 0);
             }
             ggml_tensor * kc = ggml_mul_mat(ctx, wk, act);
             ggml_tensor * vc = ggml_mul_mat(ctx, wv, act);
@@ -14622,6 +14625,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         test_cases.emplace_back(new test_mul_mat_vec_multi(type, 3, 2560, 1));
+        if (type == GGML_TYPE_Q8_0) {
+            for (int64_t m : { 2, 3, 8 }) {
+                test_cases.emplace_back(new test_mul_mat_vec_multi(type, m, 512, 5));
+            }
+        }
         // the unrolled K loop (few rows, long K) and the rows per block of a short K (rows a multiple of 4 or not)
         for (int64_t m : { 1, 3, 8 }) {
             test_cases.emplace_back(new test_mul_mat_vec_multi(type, m, 10240, 0));
