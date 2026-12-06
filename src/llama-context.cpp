@@ -1036,6 +1036,8 @@ bool llama_context::memory_update(bool optimize) {
                 }
         }
 
+        gf_small_epoch++;
+
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
@@ -1826,7 +1828,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = gf_small_select(ubatch, mctx, gtype);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -1855,6 +1857,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+        gf_small_save(res);
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -2965,6 +2968,118 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
+    static const bool enabled = getenv("LLAMA_GRAPH_SMALL_CACHE") == nullptr || atoi(getenv("LLAMA_GRAPH_SMALL_CACHE")) != 0;
+
+    const uint32_t n = ubatch.n_tokens;
+
+    gf_small_cur = nullptr;
+
+    // decodes, verify windows (every row an output) and MTP draft steps; prompt tails keep the shared graph
+    // a MoE cache plans its expert copies per graph, so it keeps the shared graph too
+    if (!enabled || graph_reuse_disable || moe_cache || gtype == LLM_GRAPH_TYPE_ENCODER || n == 0 || n > GF_SMALL_MAX ||
+        (n > 1 && (uint32_t) n_outputs != n && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP)) {
+        return get_gf_res_prev();
+    }
+
+    gf_small_entry * ways = &gf_small[(2*n + (n_outputs > 0))*GF_SMALL_WAYS];
+    gf_small_entry * e    = nullptr;
+
+    for (uint32_t w = 0; w < GF_SMALL_WAYS && !e; ++w) {
+        if (ways[w].res && ways[w].res.get() == gf_res_prev_active) {
+            e = &ways[w];
+        }
+    }
+
+    for (uint32_t w = 0; w < GF_SMALL_WAYS && !e; ++w) {
+        auto & c = ways[w];
+        if (!c.built || c.epoch != gf_small_epoch || c.sched != sched.get() ||
+            !c.res->can_reuse(graph_params(c.res.get(), ubatch, mctx, gtype))) {
+            continue;
+        }
+
+        // the same graph allocates to the same addresses, so the backend replays its captured graph
+        gf_res_prev_active = nullptr;
+
+        ggml_backend_sched_reset(sched.get());
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        for (const auto & st : c.state) {
+            memcpy(st.t->src, st.src, sizeof(st.src));
+            st.t->data   = st.data;
+            st.t->buffer = st.buffer;
+            st.t->extra  = st.extra;
+            st.t->flags  = st.flags;
+            if (st.backend) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), st.t, st.backend);
+            }
+        }
+
+        if (ggml_backend_sched_alloc_graph(sched.get(), c.res->get_gf())) {
+            gf_res_prev_active = c.res.get();
+        } else {
+            c.built = false;
+        }
+
+        e = &c;
+    }
+
+    if (!e) {
+        // least recently used, but not a way that may still be current in another scheduler's graph slot
+        for (uint32_t w = 0; w < GF_SMALL_WAYS; ++w) {
+            auto & c = ways[w];
+            if (c.res && c.sched != sched.get() && c.epoch == gf_small_epoch) {
+                continue;
+            }
+            if (!e || c.used < e->used) {
+                e = &c;
+            }
+        }
+
+        if (!e) {
+            return get_gf_res_prev();
+        }
+
+        if (!e->res) {
+            e->res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        e->res->set_max_nodes(graph_max_nodes());
+        e->built = false;
+        e->sched = sched.get();
+        e->epoch = gf_small_epoch;
+    }
+
+    e->used = ++gf_small_uses;
+    gf_small_cur = e;
+
+    return e->res.get();
+}
+
+void llama_context::gf_small_save(llm_graph_result * res) {
+    if (!gf_small_cur || gf_small_cur->res.get() != res) {
+        return;
+    }
+
+    auto & e = *gf_small_cur;
+
+    e.state.clear();
+    for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+        gf_small_tensor st;
+        st.t = t;
+        memcpy(st.src, t->src, sizeof(st.src));
+        st.data    = t->data;
+        st.buffer  = t->buffer;
+        st.extra   = t->extra;
+        st.flags   = t->flags;
+        st.backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+        e.state.push_back(st);
+    }
+
+    e.built = true;
+    e.epoch = gf_small_epoch;
+    e.sched = sched.get();
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3039,6 +3154,7 @@ ggml_cgraph * llama_context::graph_reserve(
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gf_small_epoch++;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
