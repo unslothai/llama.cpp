@@ -14935,6 +14935,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (int64_t ncols : {8192, 16387, 32768}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 1, 1, 1}, 1024));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 3, 1, 1}, 2048, true));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -14963,6 +14967,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1024, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1025, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16384, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32771, 3, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4099, 3, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 3, 1, 1}, k, true));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2047, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2048, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, k));
