@@ -1300,6 +1300,106 @@ static bool mul_mat_vec_q_wpr_launch(
     return ampere_ada ? launch(std::integral_constant<int, 2>{}) : launch(std::integral_constant<int, 4>{});
 }
 
+// RDNA4: rows of 1-4 warp passes run on 1 (warp per row), 2 or 4 warps instead of 8; only idle +0.0 partials are dropped, so output is bitwise unchanged.
+template <ggml_type type, int c_nwarps, int c_wpr>
+static void mul_mat_vec_q_rdna4_short_rows(
+        const int c_rows, const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const int ncols_x, const uint3 nchannels_y, const int nrows_x, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int nchannels_dst, const int nsamples_dst, const uint32_t ids_stride, const int warp_size, cudaStream_t stream) {
+    const dim3 block_nums(nrows_x / ((c_wpr > 0 ? c_wpr : 1) * c_rows), nchannels_dst, nsamples_dst);
+    const dim3 block_dims(warp_size, c_nwarps, 1);
+#define MMVQ_RDNA4_ROWS(RPB) mul_mat_vec_q_switch_fusion<type, 1, false, false, c_nwarps, RPB, c_wpr>( \
+        vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst, \
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, \
+        stride_sample_x, stride_sample_y, stride_sample_dst, block_nums, block_dims, 0, ids_stride, stream)
+    switch (c_rows) {
+        case 2:  MMVQ_RDNA4_ROWS(2); break;
+        case 4:  MMVQ_RDNA4_ROWS(4); break;
+        default: MMVQ_RDNA4_ROWS(1); break;
+    }
+#undef MMVQ_RDNA4_ROWS
+}
+
+template <ggml_type type>
+static bool mul_mat_vec_q_rdna4_short_launch(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+        const int ncols_x, const uint3 nchannels_y, const int nrows_x, const uint32_t stride_row_x, const uint32_t stride_col_y,
+        const uint32_t stride_col_dst, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int nchannels_dst, const int nsamples_dst, const uint32_t ids_stride,
+        const int cc, const mmvq_parameter_table_id table_id, const int warp_size, cudaStream_t stream) {
+    static const int env = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_RDNA4");
+        return e != nullptr ? atoi(e) : 1;
+    }();
+    // 2 rows per block hit slow grid shapes on gfx1201
+    static const int rows = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_IDS_WPR_ROWS");
+        const int v = e != nullptr ? atoi(e) : 1;
+        return v == 2 || v == 4 ? v : 1;
+    }();
+    // dense 2-pass rows at 2 rows per block are slower than the 8-warp launch, unless forced
+    static const bool dense2 = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_RDNA4_DENSE2");
+        return e != nullptr && atoi(e) != 0;
+    }();
+
+    if ((env & 1) == 0 || table_id != MMVQ_PARAMETERS_RDNA4 || !GGML_CUDA_CC_IS_RDNA4(cc) || warp_size != 32 ||
+            fusion.shared_up != nullptr) {
+        return false;
+    }
+
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+
+    const int nwarps_old            = calc_nwarps(type, 1, table_id);
+    const int blocks_per_iter_1warp = vdr * warp_size / qi;
+    const int needed                = (ncols_x / qk + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
+    if (nwarps_old < 2 || needed > 4 || needed >= nwarps_old) {
+        return false;
+    }
+
+    const char * shape = nullptr;
+    if (needed > 2) {
+        if (nrows_x % rows != 0 || nwarps_old <= 4) {
+            return false;
+        }
+        mul_mat_vec_q_rdna4_short_rows<type, 4, 0>(rows, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
+            stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
+            stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, ids_stride, warp_size, stream);
+        shape = "4-warp";
+    } else if (needed == 2) {
+        if (nrows_x % rows != 0 || (ids == nullptr && rows == 2 && !dense2)) {
+            return false;
+        }
+        mul_mat_vec_q_rdna4_short_rows<type, 2, 0>(rows, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
+            stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
+            stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, ids_stride, warp_size, stream);
+        shape = "2-warp";
+    } else {
+        if (nrows_x % (4*rows) != 0) {
+            return false;
+        }
+        mul_mat_vec_q_rdna4_short_rows<type, 4, 4>(rows, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
+            stride_col_y, stride_col_dst, channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio,
+            stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, ids_stride, warp_size, stream);
+        shape = "warp per row";
+    }
+
+    // thread-safe static init: logs once per type
+    [[maybe_unused]] static const bool logged = [&] {
+        GGML_LOG_INFO("%s: RDNA4 short-row mat-vec engaged (%s %s, K %d, %s launch, %d rows, was %d warps; GGML_CUDA_MMVQ_RDNA4=0 off)\n",
+            __func__, ggml_type_name(type), ids != nullptr ? "MUL_MAT_ID" : "dense", ncols_x, shape, rows, nwarps_old);
+        return true;
+    }();
+    return true;
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1433,6 +1533,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     break;
                 }
             }
+
+#if defined(GGML_USE_HIP)
+            if constexpr (mmvq_wpr_type(type)) {
+                if (mul_mat_vec_q_rdna4_short_launch<type>(
+                        vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x, stride_row_x, stride_col_y, stride_col_dst,
+                        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                        stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, ids_stride,
+                        cc, table_id, warp_size, stream)) {
+                    break;
+                }
+            }
+#endif // defined(GGML_USE_HIP)
 
             if (should_use_small_k(c_ncols_dst)) {
                 launch(std::true_type{},  std::false_type{});
