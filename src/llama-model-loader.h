@@ -139,14 +139,14 @@ struct llama_model_loader {
     size_t size_data = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
-    // file ranges of the tensors copied from a mapping into a device buffer, unmapped at the end of the load
+    // file ranges of tensors copied from the mapping to a device, and of tensors that stay mapped
     struct device_range {
         uint16_t idx;
         size_t   offs;
         size_t   size;
     };
     std::vector<device_range> device_ranges;
-    std::vector<device_range> mapped_ranges; // tensors that stay in the mapping (a tied weight can share its range with a device copy)
+    std::vector<device_range> mapped_ranges;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
