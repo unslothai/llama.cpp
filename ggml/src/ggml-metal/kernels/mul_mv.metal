@@ -1756,8 +1756,8 @@ void kernel_mul_mv_q5_K_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    // split (nb = 1 or 2): the 4 super-block lanes form 4/nb groups of nr0 rows each; the store shuffles every
-    // group onto group 0's lanes, so each row is reduced over the same lane values as without the split
+    // split (nb = 1 or 2): the 4 super-block lanes form 4/nb groups of nr0 rows each.
+    // The store shuffles every group onto group 0's lanes, so each row is reduced over the same lane values as without the split.
     const short nsplit = FC_mul_mv_split ? 4/nb : 1;
 
     const int first_row = (r0 * NSG + sgitg) * nr0 * nsplit;

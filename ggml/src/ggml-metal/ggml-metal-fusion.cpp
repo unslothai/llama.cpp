@@ -295,9 +295,10 @@ static bool ggml_metal_fusion_check_hc_post_norm_mul(
         if (!hp->data || !mul->data || !x->data || !res->data || !post->data || !w->data) {
             return false;
         }
-        // every stream's threadgroup reads all of x
-        if (ggml_metal_fusion_overlap(hp, x) || ggml_metal_fusion_overlap(hp, post) || ggml_metal_fusion_overlap(mul, hp) ||
-            ggml_metal_fusion_overlap(mul, x) || ggml_metal_fusion_overlap(mul, res) || ggml_metal_fusion_overlap(mul, post)) {
+        // threadgroups do not synchronize: each reads all of x and the broadcast rows of w
+        if (ggml_metal_fusion_overlap(hp, x) || ggml_metal_fusion_overlap(hp, post) || ggml_metal_fusion_overlap(hp, w) ||
+            ggml_metal_fusion_overlap(mul, hp) || ggml_metal_fusion_overlap(mul, x) || ggml_metal_fusion_overlap(mul, res) ||
+            ggml_metal_fusion_overlap(mul, post) || ggml_metal_fusion_overlap(mul, w)) {
             return false;
         }
     }

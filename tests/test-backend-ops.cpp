@@ -9649,12 +9649,13 @@ struct test_hc_post_norm_mul : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
     const bool    w_bcast;
+    const bool    w_alias;
 
-    test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false)
-        : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast) {}
+    test_hc_post_norm_mul(int64_t n_embd = 2048, int64_t n_tokens = 1, bool w_bcast = false, bool w_alias = false)
+        : n_embd(n_embd), n_tokens(n_tokens), w_bcast(w_bcast), w_alias(w_alias) {}
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_tokens, w_bcast);
+        return VARS_TO_STR4(n_embd, n_tokens, w_bcast, w_alias);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -9675,6 +9676,10 @@ struct test_hc_post_norm_mul : public test_case {
         ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, w_bcast ? 1 : 4);
 
         ggml_tensor * hp = ggml_dsv4_hc_post(ctx, x, res, post, nullptr);
+        if (w_alias) {
+            // the first stream of hp, broadcast: must not be read before hp is complete
+            w = ggml_view_2d(ctx, hp, n_embd, 1, hp->nb[1], 0);
+        }
         ggml_tensor * y  = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
 
         ggml_tensor * out = ggml_concat(ctx, y, hp, 0);
@@ -14149,6 +14154,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hc_post_norm_mul(2048, 3, false));
     test_cases.emplace_back(new test_hc_post_norm_mul(64,   2, true));
     test_cases.emplace_back(new test_hc_post_norm_mul(4096, 1, false));
+    test_cases.emplace_back(new test_hc_post_norm_mul(2048, 1, true, true));
 
     for (ggml_type type_a : {GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
         for (int64_t k : {256, 512, 768, 1024}) {

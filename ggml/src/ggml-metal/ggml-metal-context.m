@@ -604,7 +604,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-        if (ctx->prof_mode == 1 && !use_capture) {
+        if (ctx->prof_mode == 1 && ctx->abort_callback == NULL && !use_capture) {
             if (ctx->cmd_buf_last) {
                 [ctx->cmd_buf_last waitUntilCompleted];
                 ctx->cmd_buf_last = nil;
@@ -670,6 +670,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             enum { PROF_MAX_CB = 256 };
             id<MTLCommandBuffer> prof_cbs[PROF_MAX_CB];
             int n_prof_cbs = 0;
+            bool prof_overflow = false;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 const double t_prof_c0 = prof ? ggml_metal_host_time_s() : 0.0;
@@ -705,6 +706,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     t_prof_enc += ggml_metal_host_time_s() - t_prof_c0;
                     if (n_prof_cbs < PROF_MAX_CB) {
                         prof_cbs[n_prof_cbs++] = cmd_buf;
+                    } else {
+                        prof_overflow = true;
                     }
                 }
 
@@ -716,7 +719,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 i0 = i1;
             }
 
-            if (prof && n_prof_cbs > 0) {
+            if (prof && n_prof_cbs > 0 && !prof_overflow) {
                 // the queue runs the command buffers in order, so the last one completing means all did
                 [prof_cbs[n_prof_cbs - 1] waitUntilCompleted];
 
