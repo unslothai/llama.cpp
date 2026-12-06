@@ -9883,7 +9883,7 @@ struct test_gdn_step : public test_case {
             n += C*(3 + 1 + 4 + 3 + 1)*sizeof(float); // state, x, conv weights, new state, silu
         }
         if (part != 0) {
-            n += 2*D*D*h_v*sizeof(float);             // state in and out
+            n += 2*D*D*h_v*sizeof(float);
         }
         return n*n_tokens*n_seqs;
     }
@@ -9916,7 +9916,6 @@ struct test_gdn_step : public test_case {
         ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
         ggml_set_name(cur, "cur");
 
-        // qkv and z rows of one projection
         ggml_tensor * qkvz;
         if (part == 2) {
             ggml_tensor * w_qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, C + n_z);
@@ -9968,7 +9967,6 @@ struct test_gdn_step : public test_case {
             v = ggml_view_4d(ctx, silu, D, h_v, n_t, n_s, ggml_row_size(GGML_TYPE_F32, D), nb1_qkv, nb1_qkv*n_t,
                     ggml_row_size(GGML_TYPE_F32, 2*h_k*D));
 
-            // the l2 norm as the model builds it
             q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps/D), 1.0f/sqrtf((float) D));
             k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps/D), 1.0f/sqrtf((float) D));
             ggml_set_name(q, "q");
@@ -9997,7 +9995,6 @@ struct test_gdn_step : public test_case {
             return out;
         }
 
-        // gates: alpha and beta rows of one projection
         ggml_tensor * ba;
         if (part == 2) {
             ggml_tensor * w_ba = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 2*h_v);
@@ -10044,7 +10041,6 @@ struct test_gdn_step : public test_case {
                 ggml_view_2d(ctx, cache_s, D_s, n_s, cache_s->nb[1], head*cache_s->nb[1]));
         ggml_set_name(cpy_state, "cpy_state");
 
-        // gated norm: rms_norm(attn)*w * sigmoid(z)
         ggml_tensor * z_2d = ggml_view_4d(ctx, z, D, h_v, n_t, n_s, ggml_row_size(z->type, D), z->nb[1], z->nb[1]*n_t, 0);
 
         ggml_tensor * w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
@@ -10067,7 +10063,6 @@ struct test_gdn_step : public test_case {
             verify.push_back(fin);
         }
 
-        // keep the cache cpys in the graph, in the model's order
         ggml_tensor * out = ggml_add(ctx, ggml_view_1d(ctx, cpy_state, 1, 0), ggml_view_1d(ctx, fin, 1, 0));
         if (cpy_conv) {
             out = ggml_add(ctx, ggml_view_1d(ctx, cpy_conv, 1, 0), out);
@@ -10217,7 +10212,6 @@ struct test_qsa_select : public test_case {
                 for (int64_t p = 0; p < n_pool; ++p) {
                     const float frac = (rng() % 1000)/1000.0f;
                     const float c = top[p] ? 2.0f + frac : 0.5f + 0.5f*frac;
-                    // the pooled half of cache row 2*p + 1
                     float * row = cache ? data.data() + (2*p + 1)*256 + 128 : data.data() + p*128;
                     for (int64_t i = 0; i < 128; ++i) {
                         row[i] = c*u[i];
@@ -10231,7 +10225,6 @@ struct test_qsa_select : public test_case {
                     ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
                 }
             } else if (strcmp(t->name, "pm") == 0) {
-                // the same invisible pools in every row
                 std::vector<ggml_fp16_t> data(ggml_nelements(t));
                 for (int64_t r = 0; r < t->ne[1]; ++r) {
                     for (int64_t i = 0; i < n_pool; ++i) {
@@ -16812,7 +16805,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
-    // the qwen4exp linear-attention decode chain of one layer, one token: conv step, delta step, the whole layer
     for (int part : { 0, 1, 2 }) {
         test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1));
     }
@@ -16829,7 +16821,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, 1, 512));
     }
 
-    // qwen4exp QSA layer decode (one token): the block selection
     test_cases.emplace_back(new test_qsa_select(64,   64,  1, 3));
     test_cases.emplace_back(new test_qsa_select(2048, 512, 1, 3));
     test_cases.emplace_back(new test_qsa_select(8192, 512, 1, 3));

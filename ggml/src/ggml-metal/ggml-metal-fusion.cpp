@@ -303,7 +303,6 @@ static bool ggml_metal_fusion_check_mul_mv_scale_silu(
     return true;
 }
 
-// rn_idx: raw index of rn
 static bool ggml_metal_fusion_check_hc_post_norm_mul_nodes(
         const ggml_tensor * hp,
         const ggml_tensor * rn,
@@ -942,7 +941,6 @@ static bool ggml_metal_fusion_check_gdn_delta_step(
         return false;
     }
 
-    // float4 rows
     const ggml_tensor * z = nodes[8]->src[0];
     if (z->nb[1] % 16 != 0 || z->view_offs % 16 != 0 || m2->nb[1] % 16 != 0) {
         return false;
