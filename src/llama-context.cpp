@@ -3047,7 +3047,6 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     std::vector<std::vector<int>>               cuts(group.size()); // first node of each piece
     std::vector<std::vector<const ggml_tensor *>> cw(group.size());   // weight that starts each piece
     bool aligned = true;
-    size_t n_total = 0;
     for (size_t k = 0; k < group.size(); ++k) {
         ggml_cgraph * gf = group[k].gf;
         std::unordered_set<const ggml_tensor *> seen;
@@ -3073,7 +3072,6 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
-        n_total += (size_t) ggml_graph_n_nodes(gf) + group[k].n_leafs;
     }
     // a cut the first graph lacks (e.g. the lookup of a last layer narrowed to the outputs) goes right after the graph's previous one
     std::vector<const ggml_tensor *> order = cw[0];
