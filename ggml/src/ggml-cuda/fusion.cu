@@ -1961,6 +1961,8 @@ struct ggml_cuda_gdn_gates_chain {
     ggml_cuda_gdn_raw_gates gates;
     const ggml_tensor * a;
     const ggml_tensor * b;
+    const ggml_tensor * dt;
+    const ggml_tensor * A;
 };
 
 static bool ggml_cuda_gdn_gates_disabled() {
@@ -2036,6 +2038,8 @@ static bool ggml_cuda_gdn_gates_match(const ggml_cgraph * cgraph, const ggml_ten
     c.sigmoid  = sig;
     c.a        = a;
     c.b        = b;
+    c.dt       = dt;
+    c.A        = A;
     c.gates.a   = (const float *) a->data;
     c.gates.dt  = (const float *) dt->data;
     c.gates.A   = (const float *) A->data;
@@ -2078,9 +2082,13 @@ static int ggml_cuda_try_fuse_gdn_gates(ggml_backend_cuda_context * cuda_ctx, co
         }
     }
     ggml_tensor * gdn = cgraph->nodes[i_gdn];
-    if (!ggml_cuda_gated_delta_net_raw_gates_supported(cuda_ctx->device, gdn) || ggml_cuda_gdn_gates_overlap(gdn, c.a) ||
-        ggml_cuda_gdn_gates_overlap(gdn, c.b)) {
+    if (!ggml_cuda_gated_delta_net_raw_gates_supported(cuda_ctx->device, gdn)) {
         return 0;
+    }
+    for (const ggml_tensor * t : { c.a, c.b, c.dt, c.A }) {
+        if (ggml_cuda_gdn_gates_overlap(gdn, t)) {
+            return 0;
+        }
     }
     ggml_cuda_gated_delta_net_fused_cache cache;
     const int n_cache = ggml_cuda_try_gdn_cache_fusion(cgraph, i_gdn, cache);
@@ -2741,12 +2749,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
 
-    // the gated_delta_net reads a and b after their last consumer in the graph
+    // the gated_delta_net reads a, b, dt and A after their last consumer in the graph
     for (int i = 0; i < cgraph->n_nodes && !ggml_cuda_gdn_gates_disabled(); ++i) {
         ggml_cuda_gdn_gates_chain c;
         if (ggml_cuda_gdn_gates_match(cgraph, cgraph->nodes[i], c)) {
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(c.a->view_src ? c.a->view_src : c.a), cgraph->nodes[i]);
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(c.b->view_src ? c.b->view_src : c.b), cgraph->nodes[i]);
+            for (const ggml_tensor * t : { c.a, c.b, c.dt, c.A }) {
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t->view_src ? t->view_src : t), cgraph->nodes[i]);
+            }
         }
     }
 }
