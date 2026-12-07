@@ -137,3 +137,149 @@ void ggml_cuda_mul_mat_vec_q_f32(ggml_backend_cuda_context & ctx, const ggml_ten
     }
 #undef MMVQ_F32_LAUNCH
 }
+
+// up to MMVQ_F32_MULTI_MAX weights over one src1 column in one launch: block b belongs to the member whose block range holds it,
+// every row is summed exactly as by mul_mat_vec_q8_0_f32, so each dst is bitwise its own launch
+struct mmvq_f32_multi_args {
+    const char * vx[MMVQ_F32_MULTI_MAX];
+    float      * dst[MMVQ_F32_MULTI_MAX];
+    int64_t      stride_row[MMVQ_F32_MULTI_MAX];
+    int          nrows[MMVQ_F32_MULTI_MAX];
+    int          block_end[MMVQ_F32_MULTI_MAX];
+    int          n;
+};
+
+template <int rows_per_block, bool prefetch>
+__launch_bounds__(MMVQ_F32_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_q8_0_f32_multi(const mmvq_f32_multi_args args, const float * y, const int nblocks) {
+    constexpr int nthreads = MMVQ_F32_NWARPS*WARP_SIZE;
+    const int tid  = threadIdx.x;
+    const int part = tid % 4;
+    const int kb0  = tid / 4;
+
+    const char * vx         = args.vx[0];
+    float      * dst        = args.dst[0];
+    int64_t      stride_row = args.stride_row[0];
+    int          nrows      = args.nrows[0];
+    int          block0     = 0;
+#pragma unroll
+    for (int m = 1; m < MMVQ_F32_MULTI_MAX; ++m) {
+        if (m < args.n && (int) blockIdx.x >= args.block_end[m - 1]) {
+            vx         = args.vx[m];
+            dst        = args.dst[m];
+            stride_row = args.stride_row[m];
+            nrows      = args.nrows[m];
+            block0     = args.block_end[m - 1];
+        }
+    }
+    const int row0 = ((int) blockIdx.x - block0)*rows_per_block;
+
+    uint2 q[rows_per_block][MMVQ_F32_MAX_ITERS];
+    float d[rows_per_block][MMVQ_F32_MAX_ITERS];
+#define MMVQ_F32_MULTI_LOAD() \
+    _Pragma("unroll") \
+    for (int r = 0; r < rows_per_block; ++r) { \
+        const block_q8_0 * x = (const block_q8_0 *) (vx + (int64_t) min(row0 + r, nrows - 1)*stride_row); \
+        _Pragma("unroll") \
+        for (int it = 0; it < MMVQ_F32_MAX_ITERS; ++it) { \
+            const int kb = kb0 + it*(nthreads/4); \
+            if (kb < nblocks) { \
+                const uint16_t * q16 = (const uint16_t *) (x[kb].qs + 8*part); \
+                q[r][it].x = q16[0] | ((uint32_t) q16[1] << 16); \
+                q[r][it].y = q16[2] | ((uint32_t) q16[3] << 16); \
+                d[r][it]   = __half2float(x[kb].d); \
+            } \
+        } \
+    }
+
+    if constexpr (prefetch) {
+        MMVQ_F32_MULTI_LOAD();
+    }
+    ggml_cuda_pdl_sync();
+    if constexpr (!prefetch) {
+        MMVQ_F32_MULTI_LOAD();
+    }
+#undef MMVQ_F32_MULTI_LOAD
+
+    float sum[rows_per_block] = {0.0f};
+#pragma unroll
+    for (int it = 0; it < MMVQ_F32_MAX_ITERS; ++it) {
+        const int kb = kb0 + it*(nthreads/4);
+        if (kb < nblocks) {
+            const float4 * y4 = (const float4 *) (y + kb*QK8_0 + 8*part);
+            const float4 a = y4[0];
+            const float4 b = y4[1];
+#pragma unroll
+            for (int r = 0; r < rows_per_block; ++r) {
+                float p = mmvq_f32_i8(q[r][it].x, 0)*a.x;
+                p = fmaf(mmvq_f32_i8(q[r][it].x, 1), a.y, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].x, 2), a.z, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].x, 3), a.w, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].y, 0), b.x, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].y, 1), b.y, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].y, 2), b.z, p);
+                p = fmaf(mmvq_f32_i8(q[r][it].y, 3), b.w, p);
+                sum[r] = fmaf(d[r][it], p, sum[r]);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+
+    __shared__ float partial[rows_per_block][MMVQ_F32_NWARPS];
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+#pragma unroll
+    for (int r = 0; r < rows_per_block; ++r) {
+        sum[r] = warp_reduce_sum(sum[r]);
+        if (lane == 0) {
+            partial[r][warp] = sum[r];
+        }
+    }
+    __syncthreads();
+    if (tid < rows_per_block && row0 + tid < nrows) {
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < MMVQ_F32_NWARPS; ++w) {
+            v += partial[tid][w];
+        }
+        dst[row0 + tid] = v;
+    }
+}
+
+void ggml_cuda_mul_mat_vec_q_f32_multi(ggml_backend_cuda_context & ctx, const int n, const ggml_tensor * const * src0,
+        const ggml_tensor * src1, ggml_tensor * const * dst) {
+    GGML_ASSERT(n >= 2 && n <= MMVQ_F32_MULTI_MAX);
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+
+    int nrows_total = 0;
+    for (int m = 0; m < n; ++m) {
+        nrows_total += src0[m]->ne[1];
+    }
+    const int rpb = nrows_total >= 2*4*nsm ? 2 : 1;
+    bool prefetch = true;
+
+    mmvq_f32_multi_args args = {};
+    args.n = n;
+    int nblocks_grid = 0;
+    for (int m = 0; m < n; ++m) {
+        GGML_ASSERT(src0[m]->ne[0] == src0[0]->ne[0]);
+        args.vx[m]         = (const char *) src0[m]->data;
+        args.dst[m]        = (float *) dst[m]->data;
+        args.stride_row[m] = src0[m]->nb[1];
+        args.nrows[m]      = src0[m]->ne[1];
+        nblocks_grid      += (args.nrows[m] + rpb - 1)/rpb;
+        args.block_end[m]  = nblocks_grid;
+        prefetch = prefetch && src0[m]->buffer && ggml_backend_buffer_get_usage(src0[m]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    }
+    const float * y       = (const float *) src1->data;
+    const int     nblocks = src0[0]->ne[0] / QK8_0;
+
+    const ggml_cuda_kernel_launch_params lp(dim3(nblocks_grid, 1, 1), dim3(MMVQ_F32_NWARPS*WARP_SIZE, 1, 1), 0, ctx.stream());
+    if (rpb == 2) {
+        if (prefetch) { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_multi<2, true>,  lp, args, y, nblocks); }
+        else          { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_multi<2, false>, lp, args, y, nblocks); }
+    } else {
+        if (prefetch) { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_multi<1, true>,  lp, args, y, nblocks); }
+        else          { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_multi<1, false>, lp, args, y, nblocks); }
+    }
+}

@@ -6913,6 +6913,59 @@ static void init_mul_mat_id_tensors(ggml_context * ctx, int n_mats, bool skip = 
     init_mul_mat_id_ids(ctx, n_mats, skip);
 }
 
+// Q8_0 products over one F32 activation column (CUDA multi-matrix F32-activation mat-vec).
+// pattern 0: a large product, ops on it, then a small one (GDN in_proj and beta / alpha); 1: five products (more than one launch
+// takes); 2: a Q4_0 product between two Q8_0 ones; 3: a copy into the second weight between the products
+struct test_mul_mat_vec_f32_multi : public test_case {
+    const int64_t k;
+    const int64_t n_big;
+    const int pattern;
+
+    std::string vars() override {
+        return VARS_TO_STR3(k, n_big, pattern);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_VEC_F32_MULTI";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_vec_f32_multi(int64_t k, int64_t n_big, int pattern)
+        : k(k), n_big(n_big), pattern(pattern) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 1);
+        ggml_tensor * wn  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * act = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), wn);
+        ggml_tensor * wa  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, n_big);
+        ggml_tensor * wb  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, 64);
+        ggml_tensor * out = ggml_silu(ctx, ggml_mul_mat(ctx, wa, act));
+        out = ggml_rms_norm(ctx, out, 1e-6f);
+        if (pattern == 1) {
+            for (int64_t rows : { 33, 7, 512, 96 }) {
+                ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, rows);
+                out = ggml_concat(ctx, out, ggml_mul_mat(ctx, w, act), 0);
+            }
+        }
+        if (pattern == 2) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, k, 40);
+            out = ggml_concat(ctx, out, ggml_mul_mat(ctx, w, act), 0);
+        }
+        if (pattern == 3) {
+            wb = ggml_cpy(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 64), wb);
+        }
+        out = ggml_concat(ctx, out, ggml_scale(ctx, ggml_mul_mat(ctx, wb, act), 0.5f), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -14389,6 +14442,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, 1, 4128, {1, 1}, {1, 1}));
+    for (int64_t k : {2048, 4096}) {
+        for (int pattern : {0, 1, 2, 3}) {
+            test_cases.emplace_back(new test_mul_mat_vec_f32_multi(k, 1185, pattern));
+        }
+        test_cases.emplace_back(new test_mul_mat_vec_f32_multi(k, 12288, 0));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 4, 96, {3, 2}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));

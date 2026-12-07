@@ -2588,6 +2588,110 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     CUDA_CHECK(cudaGetLastError());
 }
 
+// mirrors the dispatch of ggml_cuda_mul_mat, so a member never changes kernels
+static bool ggml_cuda_mmvq_f32_multi_candidate(const ggml_backend_cuda_context * ctx, const ggml_tensor * node) {
+    if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->view_src != nullptr ||
+            node->data == nullptr || ggml_get_src_scale(node, 0) != nullptr || ggml_cuda_op_mul_mat_use_fwht(node)) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    if (src0->op != GGML_OP_NONE || src0->view_src != nullptr || src0->buffer == nullptr || src1->data == nullptr ||
+            !ggml_backend_buft_is_cuda(src0->buffer->buft) ||
+            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    const int cc        = ggml_cuda_info().devices[ctx->device].cc;
+    const int warp_size = ggml_cuda_info().devices[ctx->device].warp_size;
+    return ggml_cuda_should_use_mmvq_f32(src0, src1, node, cc) && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) &&
+        !ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false) &&
+        !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false);
+}
+
+static bool ggml_cuda_mmvq_f32_multi_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+}
+
+// later members run early, so no node in between may touch their output or src1; returns true if node i is done
+static bool ggml_cuda_mmvq_f32_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MMVQ_F32_MULTI");
+    static constexpr int lookahead = 64;
+    if (disabled) {
+        return false;
+    }
+
+    // members computed early in this pass; a new pass (lower or equal node index, other graph or context) starts empty
+    struct pass_state {
+        const ggml_backend_cuda_context * ctx    = nullptr;
+        const ggml_cgraph *               cgraph = nullptr;
+        int                               last_i = -1;
+        std::vector<const ggml_tensor *>  done;
+    };
+    static thread_local pass_state st;
+    if (st.ctx != ctx || st.cgraph != cgraph || i <= st.last_i) {
+        st.ctx    = ctx;
+        st.cgraph = cgraph;
+        st.done.clear();
+    }
+    st.last_i = i;
+
+    ggml_tensor * node = cgraph->nodes[i];
+    if (!st.done.empty()) {
+        const auto it = std::find(st.done.begin(), st.done.end(), node);
+        if (it != st.done.end()) {
+            st.done.erase(it);
+            return true;
+        }
+    }
+    if (node->op != GGML_OP_MUL_MAT || ctx->curr_stream_no != 0 || !ctx->stream_context().concurrent_events.empty() ||
+            !ggml_cuda_mmvq_f32_multi_candidate(ctx, node) || ggml_cuda_mmvq_f32_multi_overlap(node, node->src[1])) {
+        return false;
+    }
+
+    const ggml_tensor * act = node->src[1];
+    ggml_tensor *       dst[MMVQ_F32_MULTI_MAX]  = { node };
+    const ggml_tensor * src0[MMVQ_F32_MULTI_MAX] = { node->src[0] };
+    int n = 1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + lookahead && n < MMVQ_F32_MULTI_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == act && t->src[0]->ne[0] == node->src[0]->ne[0] &&
+                ggml_cuda_mmvq_f32_multi_candidate(ctx, t) && !ggml_cuda_mmvq_f32_multi_overlap(t, act)) {
+            bool ok = true;
+            for (int k = i + 1; k < j && ok; ++k) {
+                const ggml_tensor * u = cgraph->nodes[k];
+                ok = !ggml_cuda_mmvq_f32_multi_overlap(u, t) &&
+                    (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_f32_multi_overlap(u, t->src[0]));
+                for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
+                    ok = u->src[s] == nullptr || !ggml_cuda_mmvq_f32_multi_overlap(u->src[s], t);
+                }
+            }
+            for (int m = 0; m < n && ok; ++m) {
+                ok = !ggml_cuda_mmvq_f32_multi_overlap(dst[m], t);
+            }
+            if (ok) {
+                dst[n]  = t;
+                src0[n] = t->src[0];
+                n++;
+                continue;
+            }
+        }
+        if (!ggml_cuda_is_view_or_noop(t) && ggml_cuda_mmvq_f32_multi_overlap(t, act)) {
+            break;
+        }
+    }
+    if (n < 2) {
+        return false;
+    }
+    ggml_cuda_mul_mat_vec_q_f32_multi(*ctx, n, src0, act, dst);
+    st.done.insert(st.done.end(), dst + 1, dst + n);
+    return true;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -3453,6 +3557,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
                     i += nodes_to_skip;
+                    continue;
+                }
+                if (ggml_cuda_mmvq_f32_multi(cuda_ctx, cgraph, i)) {
                     continue;
                 }
 #ifndef NDEBUG
