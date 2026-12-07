@@ -466,8 +466,7 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // graphs of small decode, verify and MTP draft ubatches kept per size, so alternating sizes are re-allocated, not rebuilt
-    // env: LLAMA_GRAPH_SMALL_CACHE=0 disables
+    // small ubatch graphs kept per size so alternating sizes are re-allocated, not rebuilt (LLAMA_GRAPH_SMALL_CACHE=0 disables)
     static constexpr uint32_t GF_SMALL_MAX  = 8;
     static constexpr uint32_t GF_SMALL_WAYS = 2;
 

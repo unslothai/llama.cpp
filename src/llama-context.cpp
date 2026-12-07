@@ -2975,8 +2975,7 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
 
     gf_small_cur = nullptr;
 
-    // decodes, verify windows (every row an output) and MTP draft steps; prompt tails keep the shared graph
-    // a MoE cache plans its expert copies per graph, so it keeps the shared graph too
+    // a MoE cache plans its expert copies per graph, so it keeps the shared graph
     if (!enabled || graph_reuse_disable || moe_cache || gtype == LLM_GRAPH_TYPE_ENCODER || n == 0 || n > GF_SMALL_MAX ||
         (n > 1 && (uint32_t) n_outputs != n && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP)) {
         return get_gf_res_prev();
