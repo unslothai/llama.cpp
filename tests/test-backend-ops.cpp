@@ -14524,7 +14524,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 128,  8, false, 1280, 4096, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2560));
-    // tokens per expert at the column edges, odd expert counts, partial row blocks, padded src1, K not a multiple of 64
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
         test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200, 2048));
         test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5, false, 136,  192));
