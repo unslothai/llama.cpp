@@ -3432,6 +3432,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
     }
 
+    // the uploads read with direct I/O are only queued above: issue them before a seed copies the staged experts out of dst
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
+    }
+
     // st.used: the experts staged in dst, the only ones a seed may copy into the cache
     if (seed && !st.counts.empty()) {
         lctx->moe_cache->seed(backend, src, dst, st.counts, st.used);
@@ -3447,10 +3452,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->moe_cache_record && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) && lctx->moe_cache->get_experts(src) != nullptr &&
             std::none_of(lctx->moe_cache_ids.begin(), lctx->moe_cache_ids.end(), [&](const auto & r) { return r.second == ids; })) {
         lctx->moe_cache_ids.emplace_back(src, ids);
-    }
-
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
