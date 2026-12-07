@@ -419,10 +419,6 @@
 	$effect(() => {
 		void textHeight;
 
-		const content = inputRef?.getContentDOM();
-		const lineHeight = content ? parseFloat(getComputedStyle(content).lineHeight) : 0;
-		const lines = content && lineHeight ? content.offsetHeight / lineHeight : 0;
-		const fitsOneLine = lines < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
 		const length = value.length;
 
 		// an emptied form tries the one row again; one that wraps while empty keeps the two rows
@@ -430,9 +426,17 @@
 
 		lastLength = length;
 
+		// not a candidate for the one row: nothing to measure, and measuring would force a layout
+		// of the page on every keystroke for nothing
 		if (!canBeSingleRow) {
 			isSingleRow = false;
-		} else if (isSingleRow && !fitsOneLine) {
+
+			return;
+		}
+
+		const fitsOneLine = textLines() < CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES;
+
+		if (isSingleRow && !fitsOneLine) {
 			isSingleRow = false;
 			wrappedAtLength = length;
 		} else if (!isSingleRow && length < wrappedAtLength) {
@@ -491,9 +495,19 @@
 		micUnavailableReason = microphoneUnavailableReason();
 	});
 
-	/** Expands for the message as it stands, e.g. one put back after a send failed. */
+	/** Lines the text takes up as laid out now. */
+	function textLines(): number {
+		const content = inputRef?.getContentDOM();
+		const lineHeight = content ? parseFloat(getComputedStyle(content).lineHeight) : 0;
+
+		return content && lineHeight ? content.offsetHeight / lineHeight : 0;
+	}
+
+	/** Expands for a message put back after a send failed, unless it fits one line. */
 	export function expandForMessage() {
-		expansion.handleInput();
+		if (value.includes('\n') || textLines() >= CHAT_FORM_SINGLE_ROW_MAX_TEXT_LINES) {
+			expansion.expandForMessage();
+		}
 	}
 
 	export function focus() {
@@ -947,7 +961,7 @@
 			data-single-row={isSingleRow || undefined}
 			data-slot="input-area"
 		>
-			<!-- a single row has no room for it: a message expands once it has a second line -->
+			<!-- a single row has no room for it: a message that fits one row stays in it -->
 			{#if expandable && !isSingleRow}
 				<ActionIcon
 					class={expandToggleClass}
@@ -993,7 +1007,6 @@
 					expanded={isExpanded}
 					onInput={() => {
 						voice.handleUserInput();
-						expansion.handleInput();
 						pickers.handleInput();
 						onValueChange?.(value);
 					}}
