@@ -1342,7 +1342,7 @@ static bool mul_mat_vec_q_rdna4_short_launch(
         const int v = e != nullptr ? atoi(e) : 1;
         return v == 2 || v == 4 ? v : 1;
     }();
-    // dense 2-pass rows at 2 rows per block are slower than the 8-warp launch, unless forced
+    // dense rows of 2 to 4 passes are slower than the 8-warp launch on some gfx1201 models, unless forced
     static const bool dense2 = [] {
         const char * e = getenv("GGML_CUDA_MMVQ_RDNA4_DENSE2");
         return e != nullptr && atoi(e) != 0;
@@ -1366,7 +1366,7 @@ static bool mul_mat_vec_q_rdna4_short_launch(
 
     const char * shape = nullptr;
     if (needed > 2) {
-        if (nrows_x % rows != 0 || nwarps_old <= 4) {
+        if (nrows_x % rows != 0 || nwarps_old <= 4 || (ids == nullptr && !dense2)) {
             return false;
         }
         mul_mat_vec_q_rdna4_short_rows<type, 4, 0>(rows, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
@@ -1374,7 +1374,7 @@ static bool mul_mat_vec_q_rdna4_short_launch(
             stride_sample_x, stride_sample_y, stride_sample_dst, nchannels_dst, nsamples_dst, ids_stride, warp_size, stream);
         shape = "4-warp";
     } else if (needed == 2) {
-        if (nrows_x % rows != 0 || (ids == nullptr && rows == 2 && !dense2)) {
+        if (nrows_x % rows != 0 || (ids == nullptr && !dense2)) {
             return false;
         }
         mul_mat_vec_q_rdna4_short_rows<type, 2, 0>(rows, vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x,
