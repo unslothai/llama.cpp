@@ -114,6 +114,7 @@ struct gdn_conv_match {
     const ggml_tensor * norm[2];
     const ggml_tensor * scale[2];
     int n_norm;
+    int i_silu;
     int i_last;
 };
 
@@ -167,6 +168,7 @@ static bool gdn_conv_find(const ggml_cgraph * cgraph, int i, gdn_conv_match & m)
                 return false;
             }
             m.silu   = n;
+            m.i_silu = j;
             m.i_last = j;
             stage = 3;
         } else if (stage == 3 && m.n_norm < 2 && n->op == GGML_OP_RMS_NORM && n->src[0]->view_src == m.silu &&
@@ -290,7 +292,7 @@ int ggml_cuda_try_fuse_gdn_conv(ggml_backend_cuda_context & ctx, const ggml_cgra
     }
     p.n_norm = n_norm;
     if (n_norm < m.n_norm) {
-        i_last = n_norm == 0 ? m.i_last : (int) (std::find(cgraph->nodes + i, cgraph->nodes + cgraph->n_nodes, m.scale[n_norm - 1]) - cgraph->nodes);
+        i_last = n_norm == 0 ? m.i_silu : (int) (std::find(cgraph->nodes + i, cgraph->nodes + cgraph->n_nodes, m.scale[n_norm - 1]) - cgraph->nodes);
     }
 
     const dim3 blocks((unsigned) S, (unsigned) (C / gdn_conv_cols), 1);
@@ -313,8 +315,8 @@ void ggml_cuda_gdn_conv_add_alloc_deps(const ggml_cgraph * cgraph, ggml_backend_
             continue;
         }
         ggml_tensor * last = cgraph->nodes[m.i_last];
-        for (int k = 0; k < 2; ++k) {
-            ggml_tensor * src = m.concat->src[k];
+        // the weights too: under op offload they are allocator-owned copies
+        for (ggml_tensor * src : { m.concat->src[0], m.concat->src[1], m.conv->src[1] }) {
             params->add_alloc_dep(params->user_data, src->view_src ? src->view_src : src, last);
         }
     }

@@ -5592,6 +5592,7 @@ struct test_gdn_conv_l2 : public test_case {
     const int64_t n_v;   // heads of v
     const int64_t n_t;
     const int64_t n_s;
+    const int64_t hd;    // head width, the kernel norms only 128-wide heads
 
     ggml_tensor * silu_node  = nullptr;
     ggml_tensor * q_node     = nullptr;
@@ -5606,18 +5607,17 @@ struct test_gdn_conv_l2 : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR5(d_conv, n_qk, n_v, n_t, n_s);
+        return VARS_TO_STR6(d_conv, n_qk, n_v, n_t, n_s, hd);
     }
 
     std::vector<ggml_tensor *> fusion_test_nodes() override {
         return { silu_node, q_node, k_node, state_node };
     }
 
-    test_gdn_conv_l2(int64_t d_conv, int64_t n_qk, int64_t n_v, int64_t n_t, int64_t n_s)
-        : d_conv(d_conv), n_qk(n_qk), n_v(n_v), n_t(n_t), n_s(n_s) {}
+    test_gdn_conv_l2(int64_t d_conv, int64_t n_qk, int64_t n_v, int64_t n_t, int64_t n_s, int64_t hd = 128)
+        : d_conv(d_conv), n_qk(n_qk), n_v(n_v), n_t(n_t), n_s(n_s), hd(hd) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t hd = 128;
         const int64_t C  = (2*n_qk + n_v)*hd;
         const int64_t sc = d_conv - 1;
 
@@ -13735,6 +13735,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // too many tokens for the fused kernel
     test_cases.emplace_back(new test_gdn_conv_l2(4, 2, 4, 16, 1));
+    // 64-wide heads: the convolution fuses, the norms run separately
+    test_cases.emplace_back(new test_gdn_conv_l2(4, 2, 4, 1, 1, 64));
 
     for (bool use_silu : {false, true}) {
         for (bool has_state_cpy : {false, true}) {
