@@ -7058,6 +7058,80 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with fixed per-expert token counts around the 16 / 64 / 128 column edges of the CUDA kernels and optionally
+// padded src1 rows. BF16 weights get a tight tolerance: every BF16 path accumulates in FP32.
+struct test_mul_mat_id_tiles : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const bool b;       // broadcast b matrix
+    const int64_t m;
+    const int64_t k;
+    const int64_t pad_k; // extra elements per src1 row
+    std::vector<int> counts; // tokens per expert
+    int64_t n;
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, n_mats, n_used, b, m, n, k, pad_k);
+    }
+
+    double max_nmse_err() override {
+        return type_a == GGML_TYPE_BF16 ? 1e-5 : 5e-4;
+    }
+
+    test_mul_mat_id_tiles(ggml_type type_a, int n_mats, int n_used, bool b, int64_t m, int64_t k, int64_t pad_k = 0)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), b(b), m(m), k(k), pad_k(pad_k) {
+        static const int edges[] = { 64, 65, 0, 63, 1, 128, 129, 127, 16, 15, 17, 192, 191, 2, 193 };
+        int64_t total = 0;
+        for (int e = 0; e < n_mats; e++) {
+            counts.push_back(edges[e % (sizeof(edges)/sizeof(edges[0]))]);
+            total += counts.back();
+        }
+        n = (total + n_used - 1)/n_used;
+        counts[n_mats - 1] += int(n*n_used - total);
+        GGML_ASSERT(*std::max_element(counts.begin(), counts.end()) <= n);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+
+        const int64_t ne11 = b ? 1 : n_used;
+        ggml_tensor * bt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k + pad_k, ne11, n);
+        ggml_set_name(bt, "b_storage");
+        if (pad_k != 0) {
+            bt = ggml_view_3d(ctx, bt, k, ne11, n, bt->nb[1], bt->nb[2], 0);
+            ggml_set_name(bt, "b");
+        }
+
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as, bt, ids);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // slot-major runs of counts[e] slots per expert: a run never covers one token twice, so ids within a token are distinct
+        std::vector<int32_t> data(n*n_used);
+        int64_t pos = 0;
+        for (int e = 0; e < n_mats; e++) {
+            for (int i = 0; i < counts[e]; i++, pos++) {
+                data[(pos % n)*n_used + pos / n] = e;
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (!ggml_is_view_op(t->op)) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
 struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
@@ -14450,6 +14524,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 128,  8, false, 1280, 4096, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 10, false,  640, 8192, 2560));
+    // tokens per expert at the column edges, odd expert counts, partial row blocks, padded src1, K not a multiple of 64
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5, false, 136,  192));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5,  true, 128,   64));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 33, 4, false,  72,  256));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200,  512, 3));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5,  true, 136,  512, 3));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200,   96));
+    }
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
