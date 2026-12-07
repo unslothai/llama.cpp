@@ -5024,6 +5024,31 @@ static bool ggml_cuda_copy_queue_kernel(int device) {
 #define GGML_CUDA_COPY_BATCH_API
 #endif
 
+#if defined(GGML_CUDA_COPY_BATCH_API) && CUDART_VERSION < 13000
+// cudaMemcpyBatchAsync is new in the 12.8 runtime. A direct call makes this library fail to load next to an
+// older libcudart.so.12 (the 12.6 runtime of a cu126 PyTorch, for one), so ggml registers no CUDA device and
+// runs on the CPU. Look it up in the loaded runtime instead; without it the uploads go region by region.
+typedef cudaError_t (CUDARTAPI * ggml_cuda_memcpy_batch_async_t)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
+
+static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
+    static const auto fn = [] {
+        void * sym = nullptr;
+#if defined(_WIN32)
+        HMODULE lib = GetModuleHandleW(L"cudart64_12.dll");
+        sym = lib ? reinterpret_cast<void *>(GetProcAddress(lib, "cudaMemcpyBatchAsync")) : nullptr;
+#else
+        void * lib = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (lib) {
+            sym = dlsym(lib, "cudaMemcpyBatchAsync");
+            dlclose(lib);
+        }
+#endif // defined(_WIN32)
+        return reinterpret_cast<ggml_cuda_memcpy_batch_async_t>(sym);
+    }();
+    return fn;
+}
+#endif
+
 // many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
 // Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
 // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
@@ -5042,6 +5067,11 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool batch_api = [] {
         int driver = 0;
+#if CUDART_VERSION < 13000
+        if (ggml_cuda_memcpy_batch_async_fn() == nullptr) {
+            return false;
+        }
+#endif
         return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
     }();
 #else
@@ -5146,7 +5176,7 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
 #else
         size_t fail_idx = 0;
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+        CUDA_CHECK(ggml_cuda_memcpy_batch_async_fn()(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
     }
 #else
