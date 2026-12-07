@@ -10,3 +10,9 @@
 bool ggml_cuda_should_use_mmvq_f32(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc);
 
 void ggml_cuda_mul_mat_vec_q_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
+#define MMVQ_F32_MULTI_MAX 4
+
+// n Q8_0 weights of equal ne[0] over the same src1 column in one launch, each dst bitwise its own ggml_cuda_mul_mat_vec_q_f32
+void ggml_cuda_mul_mat_vec_q_f32_multi(ggml_backend_cuda_context & ctx, int n, const ggml_tensor * const * src0, const ggml_tensor * src1,
+    ggml_tensor * const * dst);
