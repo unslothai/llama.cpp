@@ -3298,9 +3298,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
-    const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
-        concurrent_event = stream_ctx.fork_at(node);
+    const auto try_launch_concurrent_event = [&](int i_node) {
+        concurrent_event = stream_ctx.fork_at(cgraph->nodes[i_node]);
+        // an eval callback can end the evaluated view inside a region: fork only if the join is in this view
+        ggml_tensor ** end = cgraph->nodes + cgraph->n_nodes;
+        if (concurrent_event != nullptr && std::find(cgraph->nodes + i_node + 1, end, concurrent_event->join_node) == end) {
+            concurrent_event = nullptr;
+        }
         if (concurrent_event != nullptr) {
+            const ggml_tensor * node = cgraph->nodes[i_node];
             is_concurrent_event_active = true;
 
             GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
@@ -3425,8 +3431,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 } else if (i - prev_i > 1) {
                     //the previous node was fused
-                    const ggml_tensor * prev_node = cgraph->nodes[i - 1];
-                    try_launch_concurrent_event(prev_node);
+                    try_launch_concurrent_event(i - 1);
 
                     if (is_concurrent_event_active) {
                         set_concurrent_stream(node);
@@ -3479,7 +3484,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_ASSERT(ok);
 
                 if (!is_concurrent_event_active) {
-                    try_launch_concurrent_event(node);
+                    try_launch_concurrent_event(i);
                }
             }
         }
@@ -3623,9 +3628,8 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
-// The shared expert of a MoE layer (gate / up products of the FFN input x, their GLU, the down product) does not depend on
-// the routed experts, but the graph runs it after them. Move it right after x's producer and keep its tensors allocated
-// until the routed experts are done, so that a CUDA graph can run it on a second stream beside them. Same kernels, same values.
+// Move the MoE shared expert (it reads only the FFN input x) before the routed experts and keep it allocated until they
+// finish, so a CUDA graph can run it on a second stream beside them. Same kernels, same values.
 static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
                                         ggml_backend_graph_optimize_params * params, bool use_cuda_graph) {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SHEXP_STREAM");
@@ -3668,8 +3672,7 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
             }
             return false;
         };
-        // the routed experts run in between and do not write x; neither the shared expert nor the join node reads them,
-        // so no fused launch reaches across the join
+        // routed part must not write x; neither the shared expert nor the join node may read it (no fusion across the join)
         bool routed = false;
         bool ok     = true;
         for (int j = p + 1; j < s && ok; ++j) {
