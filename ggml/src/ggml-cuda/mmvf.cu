@@ -14,7 +14,7 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 }
 
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false,
-    typename T_y = float>
+    typename T_y = float, int block_size_v = block_size>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const T_y * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
@@ -131,7 +131,7 @@ static __global__ void mul_mat_vec_f(
         buf_iw_gate = (float *) (data_mmv + warp_size*sizeof(float));
     }
 
-    if (block_size > warp_size) {
+    if (block_size_v > warp_size) {
         if (tid < warp_size) {
             buf_iw[tid] = 0.0f;
             if constexpr (has_fusion) {
@@ -152,6 +152,22 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
+    // Each thread runs threads tid + v*block_size of a block_size_v block in turn: the sums are those of a block_size_v launch.
+    constexpr int nv = block_size_v / block_size;
+    static_assert(nv*block_size == block_size_v, "block_size_v must be a multiple of block_size");
+    float sumf_v[nv][ncols_dst];
+    [[maybe_unused]] float sumf_gate_v[nv][ncols_dst];
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+    const int tid_v = tid + v*block_size;
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf[j] = 0.0f;
+        if constexpr (has_fusion) {
+            sumf_gate[j] = 0.0f;
+        }
+    }
+
     if (channel_x >= 0) {
         if constexpr (std::is_same_v<T, float>) {
             const float2 * y2 = (const float2 *) y;
@@ -163,7 +179,7 @@ static __global__ void mul_mat_vec_f(
                 }
             }
 
-            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                 const float2 tmpx = x2[col2];
                 float2 tmpx_gate = make_float2(0.0f, 0.0f);
                 if constexpr (has_fusion) {
@@ -197,7 +213,7 @@ static __global__ void mul_mat_vec_f(
             }
 
             if (std::is_same_v<type_acc, float>) {
-                for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                     const float2 tmpx = __half22float2(x2[col2]);
                     float2 tmpx_gate = make_float2(0.0f, 0.0f);
                     if constexpr (has_fusion) {
@@ -224,7 +240,7 @@ static __global__ void mul_mat_vec_f(
                 half2 sumh2[ncols_dst] = {{0.0f, 0.0f}};
                 half2 sumh2_gate[ncols_dst] = {{0.0f, 0.0f}};
 
-                for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                     const half2 tmpx = x2[col2];
                     half2 tmpx_gate = make_half2(0.0f, 0.0f);
                     if constexpr (has_fusion) {
@@ -273,7 +289,7 @@ static __global__ void mul_mat_vec_f(
                     gate_x2 = (const int *) gate_x;
                 }
             }
-            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                 const int tmpx = x2[col2];
                 int tmpx_gate = 0;
                 if constexpr (has_fusion) {
@@ -307,7 +323,7 @@ static __global__ void mul_mat_vec_f(
                     gate_x2 = (const nv_bfloat162 *) gate_x;
                 }
             }
-            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                 const nv_bfloat162 tmpx = x2[col2];
                 [[maybe_unused]] nv_bfloat162 tmpx_gate;
                 if constexpr (has_fusion) {
@@ -332,7 +348,7 @@ static __global__ void mul_mat_vec_f(
 #endif
         } else if constexpr (std::is_same_v<T, ggml_fp8_e4m3_t>) {
             const T_y2 * y2 = (const T_y2 *) y;
-            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            for (int col2 = tid_v; col2 < ncols2; col2 += block_size_v) {
                 const float2 tmpx = mmvf_load_fp8x2(x, col2);
                 float2 tmpx_gate = {};
                 if constexpr (has_fusion) {
@@ -357,27 +373,42 @@ static __global__ void mul_mat_vec_f(
         }
     }
 
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+        sumf_v[v][j] = sumf[j];
+        if constexpr (has_fusion) {
+            sumf_gate_v[v][j] = sumf_gate[j];
+        }
+    }
+    }
+
     ggml_cuda_pdl_lc();
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
-        sumf[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf[j]);
+#pragma unroll
+    for (int v = 0; v < nv; ++v) {
+        sumf[j] = warp_reduce_sum<warp_size, (block_size_v > warp_size || ncols_dst == 1)>(sumf_v[v][j]);
 
         if constexpr (has_fusion) {
             if (use_gate) {
-                sumf_gate[j] = warp_reduce_sum<warp_size, (block_size > warp_size || ncols_dst == 1)>(sumf_gate[j]);
+                sumf_gate[j] = warp_reduce_sum<warp_size, (block_size_v > warp_size || ncols_dst == 1)>(sumf_gate_v[v][j]);
             }
         }
 
-        if (block_size > warp_size) {
+        if (block_size_v > warp_size) {
             // one write per warp
             if (tid % warp_size == 0) {
-                buf_iw[tid/warp_size] = sumf[j];
+                buf_iw[(tid + v*block_size)/warp_size] = sumf[j];
                 if constexpr (has_fusion) {
                     if (use_gate) {
-                        buf_iw_gate[tid/warp_size] = sumf_gate[j];
+                        buf_iw_gate[(tid + v*block_size)/warp_size] = sumf_gate[j];
                     }
                 }
             }
+        }
+    }
+
+        if (block_size_v > warp_size) {
             __syncthreads();
             if (tid < warp_size) {
                 sumf[j] = buf_iw[tid];
@@ -453,7 +484,8 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
-template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
+template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
+    int block_size_v = block_size>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const T_y * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int64_t ncols, const uint3 nchannels_y,
@@ -468,7 +500,7 @@ static void mul_mat_vec_f_switch_fusion(
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     if constexpr (ncols_dst == 1) {
         if (has_fusion) {
-            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, true, is_multi_token_id, T_y, block_size_v>, launch_params,
                 x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -478,7 +510,7 @@ static void mul_mat_vec_f_switch_fusion(
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
-    ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, T_y, block_size_v>, launch_params,
         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -519,6 +551,17 @@ void launch_mul_mat_vec_f_cuda(
             block_size_best = block_size;
         }
     }
+    // RDNA4: 256-thread blocks over 256 to 1024 rows (a multiple of 256) hit a slow grid shape; 64 threads, each doing the work
+    // of 4 threads of the 256-thread block, give the same sums.
+    static const bool rdna4_bs = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_RDNA4_BS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool v256 = rdna4_bs && GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[device].cc) && warp_size == 32 &&
+        block_size_best == 256 && nrows >= 256 && nrows <= 1024 && nrows % 256 == 0;
+    if (v256) {
+        block_size_best = 64;
+    }
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
@@ -533,6 +576,13 @@ void launch_mul_mat_vec_f_cuda(
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
         } break;
         case   64: {
+            if (v256) {
+                mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 64, is_multi_token_id, T_y, 256>
+                    (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
+                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                break;
+            }
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 64, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
