@@ -20,12 +20,14 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -52,6 +54,10 @@
 #else
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 
 #if !defined(_WIN32)
@@ -2421,6 +2427,45 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+// checkpoints and cached prompts get a fresh state buffer of tens of MiB: with 4 KiB pages its first touch costs more than the copy
+static bool common_state_use_huge_pages(size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_STATE_HUGEPAGE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && size >= (size_t(4) << 20);
+#else
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+void * common_state_alloc(size_t size) {
+    if (!common_state_use_huge_pages(size)) {
+        return ::operator new(size);
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    const size_t align = size_t(2) << 20;
+    void * ptr = nullptr;
+    if (posix_memalign(&ptr, align, size) != 0) {
+        throw std::bad_alloc();
+    }
+    madvise(ptr, size, MADV_HUGEPAGE);
+    return ptr;
+#else
+    return nullptr;
+#endif
+}
+
+void common_state_free(void * ptr, size_t size) {
+    if (!common_state_use_huge_pages(size)) {
+        ::operator delete(ptr);
+        return;
+    }
+    free(ptr);
 }
 
 size_t common_prompt_checkpoint::size() const {

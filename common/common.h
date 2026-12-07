@@ -1327,6 +1327,9 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+void * common_state_alloc(size_t size);
+void   common_state_free(void * ptr, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1336,6 +1339,9 @@ struct common_no_init_allocator : std::allocator<T> {
     template <typename U> common_no_init_allocator(const common_no_init_allocator<U> &) {}
 
     template <typename U> void construct(U * p) { ::new ((void *) p) U; }
+
+    T *  allocate(size_t n)          { return static_cast<T *>(common_state_alloc(n * sizeof(T))); }
+    void deallocate(T * p, size_t n) { common_state_free(p, n * sizeof(T)); }
 };
 
 // sequence state data, filled by llama_state_seq_get_data_ext()
