@@ -14,6 +14,23 @@ struct ggml_cuda_gated_delta_net_fused_cache {
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// g = softplus(a + dt) * A and beta = sigmoid(b) per head h, token t, sequence s; strides in elements
+struct ggml_cuda_gdn_raw_gates {
+    const float * a  = nullptr;
+    const float * dt = nullptr;
+    const float * A  = nullptr;
+    const float * b  = nullptr;
+    int64_t sa1 = 0, sa2 = 0, sa3 = 0;
+    int64_t sb1 = 0, sb2 = 0, sb3 = 0;
+};
+
+// no replay, scalar gates and the recurrent kernel: the chunked kernel reads the computed gates
+bool ggml_cuda_gated_delta_net_raw_gates_supported(int device, const ggml_tensor * dst);
+
+// src[3] and src[4] are not read; cache may be null
+void ggml_cuda_op_gated_delta_net_raw_gates(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                            const ggml_cuda_gated_delta_net_fused_cache * cache, const ggml_cuda_gdn_raw_gates & gates);
+
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);

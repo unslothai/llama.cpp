@@ -6161,6 +6161,70 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET whose scalar gates come from one [beta | alpha] projection: beta = sigmoid(b),
+// g = softplus(a + dt) * A, as a qwen35 / qwen4exp delta net layer builds them
+struct test_gated_delta_net_gates : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_GATES";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(head_count, head_size, n_seq_tokens, n_seqs);
+    }
+
+    test_gated_delta_net_gates(int64_t head_count, int64_t head_size, int64_t n_seq_tokens, int64_t n_seqs)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t H = head_count;
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H, n_seq_tokens, n_seqs);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H, n_seq_tokens, n_seqs);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, H, n_seq_tokens, n_seqs);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_size, H, n_seqs);
+        ggml_tensor * ba = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*H, n_seq_tokens, n_seqs);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * A  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_set_name(ba, "ba");
+        ggml_set_name(dt, "dt");
+        ggml_set_name(A,  "A");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+
+        ggml_tensor * b = ggml_view_4d(ctx, ba, 1, H, n_seq_tokens, n_seqs, ggml_element_size(ba), ba->nb[1], ba->nb[2], 0);
+        ggml_tensor * a = ggml_view_3d(ctx, ba, H, n_seq_tokens, n_seqs, ba->nb[1], ba->nb[2], ggml_row_size(ba->type, H));
+        b = ggml_sigmoid(ctx, b);
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, a, dt)), A);
+        g = ggml_reshape_4d(ctx, g, 1, H, n_seq_tokens, n_seqs);
+
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, b, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "ba") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else if (strcmp(t->name, "dt") == 0) {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            } else if (strcmp(t->name, "A") == 0) {
+                init_tensor_uniform(t, -2.0f, -0.05f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
     const int64_t head_count; // k heads
@@ -15814,6 +15878,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    for (int64_t n_seq_tokens : { 1, 3 }) {
+        test_cases.emplace_back(new test_gated_delta_net_gates(32, 128, n_seq_tokens, 1));
+        test_cases.emplace_back(new test_gated_delta_net_gates(16, 64, n_seq_tokens, 2));
+    }
+    // many tokens take the chunked kernel, which reads the computed gates
+    test_cases.emplace_back(new test_gated_delta_net_gates(32, 128, 64, 1));
     for (bool keep : { true, false }) {
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  4, 1, 1, false, 4, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  2, 3, 3, false, 4, keep));

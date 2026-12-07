@@ -1952,6 +1952,142 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// g = MUL(SOFTPLUS(ADD(a, dt)), A) and beta = SIGMOID(b) of a delta net, computed by the gated_delta_net kernel from a and b
+struct ggml_cuda_gdn_gates_chain {
+    const ggml_tensor * add;
+    const ggml_tensor * softplus;
+    const ggml_tensor * mul;
+    const ggml_tensor * sigmoid;
+    ggml_cuda_gdn_raw_gates gates;
+    const ggml_tensor * a;
+    const ggml_tensor * b;
+};
+
+static bool ggml_cuda_gdn_gates_disabled() {
+    static const bool disabled = [] {
+        const char * e = getenv("GGML_CUDA_DISABLE_GDN_GATE_FUSION");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return disabled;
+}
+
+static int32_t ggml_cuda_gdn_gates_uses(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
+    if (pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos) || cgraph->visited_hash_set.keys[pos] != t) {
+        return -1;
+    }
+    return cgraph->use_counts[pos];
+}
+
+static bool ggml_cuda_gdn_gates_single(const ggml_cgraph * cgraph, const ggml_tensor * t) {
+    return t != nullptr && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && t->type == GGML_TYPE_F32 && ggml_cuda_gdn_gates_uses(cgraph, t) == 1;
+}
+
+static bool ggml_cuda_gdn_gates_match(const ggml_cgraph * cgraph, const ggml_tensor * gdn, ggml_cuda_gdn_gates_chain & c) {
+    if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 || gdn->src[6] != nullptr || gdn->src[3]->ne[0] != 1) {
+        return false;
+    }
+    const int64_t H = gdn->src[2]->ne[1];
+    const int64_t T = gdn->src[2]->ne[2];
+    const int64_t S = gdn->src[2]->ne[3];
+
+    const ggml_tensor * g = gdn->src[3];
+    for (int k = 0; k < 2 && (g->op == GGML_OP_RESHAPE || g->op == GGML_OP_VIEW); ++k) {
+        if (!ggml_cuda_gdn_gates_single(cgraph, g) || g->src[0] == nullptr || g->data != g->src[0]->data ||
+            ggml_nelements(g) != ggml_nelements(g->src[0]) || !ggml_is_contiguous(g->src[0])) {
+            return false;
+        }
+        g = g->src[0];
+    }
+    if (g->op != GGML_OP_MUL || !ggml_cuda_gdn_gates_single(cgraph, g)) {
+        return false;
+    }
+    const ggml_tensor * sp = g->src[0];
+    const ggml_tensor * A  = g->src[1];
+    if (sp->op != GGML_OP_UNARY) {
+        std::swap(sp, A);
+    }
+    if (sp->op != GGML_OP_UNARY || ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS || !ggml_cuda_gdn_gates_single(cgraph, sp) ||
+        A->type != GGML_TYPE_F32 || A->ne[0] != H || ggml_nelements(A) != H || !ggml_is_contiguous(A) ||
+        !ggml_are_same_shape(sp, g)) {
+        return false;
+    }
+    const ggml_tensor * add = sp->src[0];
+    if (add->op != GGML_OP_ADD || !ggml_cuda_gdn_gates_single(cgraph, add)) {
+        return false;
+    }
+    const ggml_tensor * a  = add->src[0];
+    const ggml_tensor * dt = add->src[1];
+    if (a->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || a->ne[0] != H || a->ne[1] != T || a->ne[2] != S || a->ne[3] != 1 ||
+        a->nb[0] != sizeof(float) || dt->ne[0] != H || ggml_nelements(dt) != H || !ggml_is_contiguous(dt)) {
+        return false;
+    }
+    const ggml_tensor * sig = gdn->src[4];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || !ggml_cuda_gdn_gates_single(cgraph, sig)) {
+        return false;
+    }
+    const ggml_tensor * b = sig->src[0];
+    if (b->type != GGML_TYPE_F32 || b->ne[0] != 1 || b->ne[1] != H || b->ne[2] != T || b->ne[3] != S) {
+        return false;
+    }
+    c.add      = add;
+    c.softplus = sp;
+    c.mul      = g;
+    c.sigmoid  = sig;
+    c.a        = a;
+    c.b        = b;
+    c.gates.a   = (const float *) a->data;
+    c.gates.dt  = (const float *) dt->data;
+    c.gates.A   = (const float *) A->data;
+    c.gates.b   = (const float *) b->data;
+    c.gates.sa1 = 1;
+    c.gates.sa2 = a->nb[1] / sizeof(float);
+    c.gates.sa3 = a->nb[2] / sizeof(float);
+    c.gates.sb1 = b->nb[1] / sizeof(float);
+    c.gates.sb2 = b->nb[2] / sizeof(float);
+    c.gates.sb3 = b->nb[3] / sizeof(float);
+    return true;
+}
+
+static bool ggml_cuda_gdn_gates_overlap(const ggml_tensor * x, const ggml_tensor * y) {
+    const char * x0 = (const char *) x->data;
+    const char * y0 = (const char *) y->data;
+    return x0 < y0 + ggml_nbytes(y) && y0 < x0 + ggml_nbytes(x);
+}
+
+static int ggml_cuda_try_fuse_gdn_gates(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_ADD || ggml_cuda_gdn_gates_disabled() || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    int i_gdn = -1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + 16; ++j) {
+        if (cgraph->nodes[j]->op == GGML_OP_GATED_DELTA_NET) {
+            i_gdn = j;
+            break;
+        }
+    }
+    ggml_cuda_gdn_gates_chain c;
+    if (i_gdn < 0 || !ggml_cuda_gdn_gates_match(cgraph, cgraph->nodes[i_gdn], c) || c.add != cgraph->nodes[i]) {
+        return 0;
+    }
+    // nothing else may run between the ADD and the gated_delta_net
+    for (int j = i + 1; j < i_gdn; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (!ggml_cuda_is_view_or_noop(n) && n != c.softplus && n != c.mul && n != c.sigmoid) {
+            return 0;
+        }
+    }
+    ggml_tensor * gdn = cgraph->nodes[i_gdn];
+    if (!ggml_cuda_gated_delta_net_raw_gates_supported(cuda_ctx->device, gdn) || ggml_cuda_gdn_gates_overlap(gdn, c.a) ||
+        ggml_cuda_gdn_gates_overlap(gdn, c.b)) {
+        return 0;
+    }
+    ggml_cuda_gated_delta_net_fused_cache cache;
+    const int n_cache = ggml_cuda_try_gdn_cache_fusion(cgraph, i_gdn, cache);
+    ggml_cuda_op_gated_delta_net_raw_gates(*cuda_ctx, gdn, n_cache > 0 ? &cache : nullptr, c.gates);
+    return i_gdn - i + n_cache;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2155,6 +2291,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
             return 4;
         }
+    }
+
+    if (const int n_gdn_gates = ggml_cuda_try_fuse_gdn_gates(cuda_ctx, cgraph, i)) {
+        return n_gdn_gates;
     }
 
     // multi-(add or mul)
@@ -2598,6 +2738,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     }
                 }
             }
+        }
+    }
+
+    // the gated_delta_net reads a and b after their last consumer in the graph
+    for (int i = 0; i < cgraph->n_nodes && !ggml_cuda_gdn_gates_disabled(); ++i) {
+        ggml_cuda_gdn_gates_chain c;
+        if (ggml_cuda_gdn_gates_match(cgraph, cgraph->nodes[i], c)) {
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(c.a->view_src ? c.a->view_src : c.a), cgraph->nodes[i]);
+            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(c.b->view_src ? c.b->view_src : c.b), cgraph->nodes[i]);
         }
     }
 }
