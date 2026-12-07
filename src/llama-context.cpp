@@ -4177,6 +4177,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // only MTP graphs read the restricted draft head, so a fit sharing the weights with the target still counts it
+        for (const auto & [buft, size] : model.draft_head_memory()) {
+            ret[buft].context += size;
+        }
+    }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;

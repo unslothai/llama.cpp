@@ -1479,6 +1479,9 @@ struct llama_model::impl {
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
 
+    // the restricted MTP draft head, kept apart from the weights: it is accounted to the MTP context that made it
+    std::pair<ggml_context_ptr, ggml_backend_buffer_ptr> draft_head_buf;
+
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
@@ -2232,20 +2235,19 @@ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_ten
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
     if (!draft_head_done) {
+        ggml_tensor * src = draft_head_source();
+        if (src == nullptr || src != w) {
+            return nullptr;
+        }
         draft_head_done = true;
-        init_draft_head();
+        init_draft_head(src);
     }
     return draft_head.w != nullptr && draft_head.src == w ? &draft_head : nullptr;
 }
 
-void llama_model::init_draft_head() const {
+ggml_tensor * llama_model::draft_head_source() const {
     if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
-        return;
-    }
-    const char * env = getenv("LLAMA_MTP_DRAFT_VOCAB");
-    const int32_t n_max = env ? atoi(env) : 98304;
-    if (n_max <= 0 || hparams.n_layer_nextn == 0 || params.split_mode == LLAMA_SPLIT_MODE_ROW) {
-        return;
+        return nullptr;
     }
     ggml_tensor * src = nullptr;
     for (const auto & layer : layers) {
@@ -2253,15 +2255,39 @@ void llama_model::init_draft_head() const {
             src = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output;
         }
     }
-    const int32_t n_vocab = (int32_t) vocab.n_tokens();
-    if (src == nullptr || src->buffer == nullptr || src->ne[1] != n_vocab || ggml_n_dims(src) != 2 || !ggml_is_contiguous(src)) {
+    return src;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_model::draft_head_memory() const {
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    const auto & [ctx, buf] = pimpl->draft_head_buf;
+    if (ctx && buf) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+        ret[buft] += no_alloc() ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft) : ggml_backend_buffer_get_size(buf.get());
+    }
+    return ret;
+}
+
+void llama_model::init_draft_head(ggml_tensor * src) const {
+    const char * env = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const int32_t n_max = env ? atoi(env) : 98304;
+    if (n_max <= 0 || hparams.n_layer_nextn == 0 || params.split_mode == LLAMA_SPLIT_MODE_ROW) {
         return;
     }
-    // rows are read back in their plain layout: a device buffer or the plain CPU buffer (not a repacked or split one)
+    const int32_t n_vocab = (int32_t) vocab.n_tokens();
+    if (src->buffer == nullptr || src->extra != nullptr || src->ne[1] != n_vocab || ggml_n_dims(src) != 2 || !ggml_is_contiguous(src)) {
+        return;
+    }
+    // rows are sliced from ranged reads, so only buffers that store and return plain rows qualify: the plain CPU buffer and the
+    // CUDA / ROCm / MUSA / Vulkan device buffers (SYCL, OpenCL and CANN can keep quantized weights in a reordered layout)
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-    const bool plain = buft == ggml_backend_cpu_buffer_type() || (!ggml_backend_buft_is_host(buft) && dev != nullptr &&
-            (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU));
+    bool plain = buft == ggml_backend_cpu_buffer_type();
+    if (!plain && !ggml_backend_buft_is_host(buft) && dev != nullptr &&
+            (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        plain = reg == "CUDA" || reg == "ROCm" || reg == "MUSA" || reg == "Vulkan";
+    }
     if (!plain) {
         return;
     }
@@ -2323,9 +2349,7 @@ void llama_model::init_draft_head() const {
     draft_head.src = src;
     draft_head.w   = sub;
     draft_head.d2t = d2t;
-    std::vector<ggml_backend_buffer_ptr> bufs;
-    bufs.emplace_back(std::move(buf));
-    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

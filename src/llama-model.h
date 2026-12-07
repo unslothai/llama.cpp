@@ -1085,7 +1085,9 @@ struct llama_model {
 
     // the restricted draft head for the LM head w, made by the first MTP graph of the model; nullptr if none
     const llama_draft_head * get_draft_head(const ggml_tensor * w) const;
-    void init_draft_head() const;
+    ggml_tensor * draft_head_source() const;
+    void init_draft_head(ggml_tensor * src) const;
+    std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;

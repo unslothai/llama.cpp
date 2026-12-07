@@ -1912,11 +1912,7 @@ ggml_tensor * llm_graph_context::build_draft_head(
     if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cur->ne[2] != 1 || cur->ne[3] != 1) {
         return nullptr;
     }
-    const auto * dh = model.get_draft_head(w);
-    if (dh == nullptr) {
-        return nullptr;
-    }
-    // an adapter delta and per-row scales cover the full vocabulary
+    // an adapter delta and per-row scales cover the full vocabulary; checked first so an unusable head is never built
     for (const auto & lora : *loras) {
         if (lora.first->get_weight(w) != nullptr) {
             return nullptr;
@@ -1924,6 +1920,10 @@ ggml_tensor * llm_graph_context::build_draft_head(
     }
     ggml_tensor * w_s = get_weight_scale(w);
     if (w_s != nullptr && ggml_nelements(w_s) != 1) {
+        return nullptr;
+    }
+    const auto * dh = model.get_draft_head(w);
+    if (dh == nullptr) {
         return nullptr;
     }
 
