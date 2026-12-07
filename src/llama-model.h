@@ -830,6 +830,15 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    // restricted MTP draft head: the rows of src for a token subset and their token ids (LLAMA_MTP_DRAFT_VOCAB=0: off)
+    struct llama_draft_head {
+        ggml_tensor * src = nullptr;
+        ggml_tensor * w   = nullptr;
+        ggml_tensor * d2t = nullptr;
+    };
+    mutable llama_draft_head draft_head;
+    mutable bool draft_head_done = false;
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -1073,6 +1082,10 @@ struct llama_model {
     virtual void load_hparams(llama_model_loader & ml) = 0;
     virtual void load_vocab  (llama_model_loader & ml) = 0;
     virtual bool load_tensors(llama_model_loader & ml) = 0; // returns false if cancelled by progress_callback
+
+    // the restricted draft head for the LM head w, made by the first MTP graph of the model; nullptr if none
+    const llama_draft_head * get_draft_head(const ggml_tensor * w) const;
+    void init_draft_head() const;
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
