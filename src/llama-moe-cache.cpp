@@ -57,6 +57,9 @@
 #    include <unistd.h>
 #endif
 
+// smallest pool, in tokens worth of experts per layer group, that keeps the device lookup
+#define LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS 2
+
 bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev) {
     if (dev == nullptr) {
         return false;
@@ -1136,6 +1139,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     bool device_lookup = false;
+    bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
     std::vector<std::pair<void (*)(void *), void *>> mapped;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1161,6 +1165,7 @@ struct llama_moe_cache::impl {
         {
             const char * env = getenv("LLAMA_MOE_CACHE_DEVICE");
             device_lookup = env == nullptr || atoi(env) != 0;
+            device_lookup_forced = env != nullptr && atoi(env) != 0;
         }
         {
             const char * env = getenv("LLAMA_MOE_CACHE_SEED");
@@ -1302,6 +1307,7 @@ struct llama_moe_cache::impl {
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
+        size_t n_dev_small = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -1335,6 +1341,17 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
+            // the device lookup evicts with CLOCK from one pool shared by the group's layers, which thrashes when the pool holds
+            // little more than one token's experts (Qwen4-35B-A3B on an 8 GB card, 0.9 tokens worth: 2.7% hits vs 43% for the
+            // host lookup, decode -22%); from 2 tokens worth on both lookups decode at the same speed
+            if (g.dev_ok && !device_lookup_forced &&
+                    (int64_t) g.n_slots < LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS*(int64_t) g.layers.size()*n_expert_used) {
+                g.dev_ok = false;
+                n_dev_small += g.layers.size();
+                while (g.n_slots < max_slots && total_size(g.n_slots + 1) <= budget) {
+                    g.n_slots++;
+                }
+            }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -1342,6 +1359,10 @@ struct llama_moe_cache::impl {
             }
             n_tensors[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar + n_biases + (g.dev_ok ? 2 : 0);
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
+        }
+        if (n_dev_small > 0 && !no_alloc) {
+            LLAMA_LOG_INFO("%s: MoE cache lookups stay on the host for %zu layers whose cache holds less than %d tokens worth of experts "
+                "(LLAMA_MOE_CACHE_DEVICE=1 to force the device lookup)\n", __func__, n_dev_small, LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS);
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
