@@ -5341,6 +5341,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
+    const bool    prescaled;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5348,14 +5349,15 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
+        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, prescaled);
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
+    // prescaled: post = 2*sigmoid(post), the 1/hc already folded into post, as the current qwen4exp graph builds it
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool prescaled = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), prescaled(prescaled) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -5368,7 +5370,8 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_set_name(post, "post");
 
         if (gated) {
-            post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
+            ggml_tensor * gate_in = prescaled ? post : ggml_scale(ctx, post, 1.0f / (float) hc);
+            post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
         }
 
         ggml_tensor * comb = nullptr;
@@ -12487,6 +12490,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
+    // the gate input scale already folded into post: SIGMOID -> SCALE -> DSV4_HC_POST
+    test_cases.emplace_back(new test_dsv4_hc_post(1, 1, false, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true, true)); // Qwen4-Exp decode
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -16116,6 +16125,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_dsv4_hc_post(4096, n_tokens));             // DeepSeek-V4-Flash
         test_cases.emplace_back(new test_dsv4_hc_post(7168, n_tokens));             // DeepSeek-V4-Pro
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true)); // Qwen4-Exp, with the post gate chain
+        test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true, true, true)); // Qwen4-Exp, with the prescaled post gate chain
         test_cases.emplace_back(new test_dsv4_hc_post(2560, n_tokens, true));       // synthetic, Qwen4-Exp kernel without the gate chain
     }
 
