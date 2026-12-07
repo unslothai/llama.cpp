@@ -279,6 +279,72 @@
       "checks": [
         { "kind": "backend-op", "op": "HC_MIX_FUSED" }
       ]
+    },
+    "cuda-mmid-grouped-gemm": {
+      "owner": "unslothai#510",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=(f16|bf16),type_b=f32,n_mats=(512|256|128),n_used=(10|8),b=[01],m=(640|1280|2048|2560),n=(512|600|1024|2048|4096|8192)," }
+      ]
+    },
+    "cuda-mmvq-row-bound": {
+      "owner": "unslothai#511",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "type_a=(q4_0|iq4_xs|q4_K|q8_0),type_b=f32,n_mats=(32|40),n_used=(16|32),b=[01],m=(66|70),n=[124],k=(1024|2048)," }
+      ]
+    },
+    "cuda-li-gather-rows": {
+      "owner": "unslothai#515",
+      "checks": [
+        { "kind": "backend-op", "op": "LIGHTNING_INDEXER_GATHER" }
+      ]
+    },
+    "cuda-topk-few-rows": {
+      "owner": "unslothai#519",
+      "checks": [
+        { "kind": "backend-op", "op": "TOP_K", "params": "ne=\\[(16387|32771|4099),[13],1,1\\]" }
+      ]
+    },
+    "cuda-qsa-topk-sparse-fa": {
+      "owner": "unslothai#520",
+      "checks": [
+        { "kind": "backend-op", "op": "QSA_TOPK_FA" }
+      ]
+    },
+    "cuda-mmvq-multi": {
+      "owner": "unslothai#523",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_VEC_MULTI" }
+      ]
+    },
+    "cuda-gdn-conv-l2": {
+      "owner": "unslothai#532",
+      "checks": [
+        { "kind": "backend-op", "op": "GDN_CONV_L2" }
+      ]
+    },
+    "cuda-gdn-gates": {
+      "owner": "unslothai#533",
+      "checks": [
+        { "kind": "backend-op", "op": "GATED_DELTA_NET_GATES" }
+      ]
+    },
+    "cuda-rms-norm-mul-gate": {
+      "owner": "unslothai#534",
+      "checks": [
+        { "kind": "backend-op", "op": "RMS_NORM_MUL_GATE" }
+      ]
+    },
+    "cuda-gate-mul-add": {
+      "owner": "unslothai#535",
+      "checks": [
+        { "kind": "backend-op", "op": "GATE_MUL_ADD" }
+      ]
+    },
+    "cuda-mmvq-f32-multi": {
+      "owner": "unslothai#539",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_VEC_F32_MULTI" }
+      ]
     }
   },
   "unchecked": {
@@ -307,7 +373,7 @@
     "unslothai#464": "loader only: an NVFP4 / F8_E4M3 weight whose GGUF has no .scale tensor gets a scalar scale of 1.0 instead of failing to load; test-llama-archs builds its models from metadata, where upstream's error is kept, so there is no arch, backend-op or mtmd surface to probe. Covered by a tiny NVFP4 GGUF without scales loaded on the merged tree, with logits identical to the same file with .scale = 1.0",
     "unslothai#469": "greedy chains take the argmax of the logits row instead of building the n_vocab candidate array; identical tokens, covered by the ctest test-sampling-greedy-argmax (default and both kill switches LLAMA_SAMPLE_GREEDY_FAST=0 / LLAMA_SAMPLE_GREEDY_PENALTY=0), no feature surface of its own to probe",
     "unslothai#470": "CPU multi-row MUL_MAT_ID kernels for few-row experts on AVX2, bit-identical to the per-row path; covered by the ctest test-mmid-multi and test-backend-ops -b CPU MUL_MAT_ID (a CPU kernel has no second backend to compare against in the feature matrix), no feature surface of its own",
-    "unslothai#268": "scheduler host-weight prefetch and the MoE cache prompt, device-lookup and seed paths; they engage only on a GPU with host-resident weights (partial -ngl, -ot/--cpu-moe, --moe-cache-mib) and never change results; GGML_OP_MOE_CACHE_LOOKUP is CUDA-only (CPU supports_op is false, so a CPU backend-op check cannot run). Covered by the PR's GPU gate (perplexity logits and greedy text byte-identical to upstream with GGML_SCHED_PREFETCH=0, LLAMA_MOE_CACHE_DEVICE=0, LLAMA_MOE_CACHE_SEED=0) and test-alloc / test-moe-cache-*",
+    "unslothai#268": "scheduler host-weight prefetch and the MoE cache prompt, device-lookup and seed paths; they engage only on a GPU with host-resident weights (partial -ngl, -ot/--cpu-moe, --moe-cache-mib) and never change results; GGML_OP_MOE_CACHE_LOOKUP is CUDA-only (CPU supports_op is false, so a CPU backend-op check cannot run). Covered by the PR's GPU gate (perplexity logits and greedy text byte-identical to upstream with GGML_SCHED_PREFETCH=0, LLAMA_MOE_CACHE_DEVICE=0, LLAMA_MOE_CACHE_SEED=0) and test-alloc / test-moe-cache-*. A cache pool under 2 tokens worth of experts per layer group keeps the lookup on the host (LLAMA_MOE_CACHE_DEVICE=1 forces the device lookup), which also only engages on a GPU",
     "unslothai#486": "the CUDA VMM pool retries cuMemSetAccess when the driver returns a transient CUDA_ERROR_NOT_READY; an error-path retry with no op, arch or mtmd surface, and it needs a CUDA host",
     "unslothai#487": "MoE expert cache banks are capped at the device's largest allocation; allocation sizing only, it engages with --moe-cache-mib on a GPU host, which the pipeline does not have",
     "unslothai#489": "--fit caps an integrated GPU at the host memory left after the resident input layer; covered by the ctest test-fit-uma, and the real path needs a UMA / integrated GPU host",
@@ -323,6 +389,22 @@
     "unslothai#259": "the MoE cache hit rate in the perf output and in llama-server /metrics; the counters only move with a MoE cache on a GPU (--moe-cache-mib), and no runner in the pipeline has one",
     "unslothai#321": "--fit grows the ubatch of a MoE model into the device memory left after the fit (-fitu off or an explicit -ub keeps the default); it only acts with --fit on a GPU, and no runner in the pipeline has one. The flag parsing is covered by test-arg-parser",
     "unslothai#492": "mapped tensors are uploaded through pinned staging buffers on ROCm when available RAM is below the mapped device tensors (LLAMA_LOAD_MMAP_STAGED); a load path that needs a ROCm device, and no runner in the pipeline has one",
-    "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one"
+    "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one",
+    "unslothai#499": "Metal qwen4exp decode kernels (short-row Q8_0 / Q5_K mat-vec, fused hyper-connection, norm and gated delta net steps); needs a Metal device, and no runner in the pipeline has one. Covered by the PR's test-backend-ops cases (MUL_MV_SCALE_SILU, MUL_MV_HC_PRE, HC_POST_NORM_MUL, HC_TAIL, NORM_MUL_SIGMUL, QSA_SELECT and the gated delta net step) on macOS. Those cases are plain ggml graphs that CPU and CUDA also run, so a backend-op check here would pass without this pin",
+    "unslothai#508": "CUDA mul_mat_vec_f keeps four BF16 weight loads in flight (same arithmetic and results); covered by the cuda-mmvf-rows MUL_MAT bf16 x f32 cases on CUDA, and no pipeline runner has a GPU",
+    "unslothai#512": "CUDA single-column MMVQ uses 2 rows per block on Turing only (cc 7.5); covered by test-backend-ops MUL_MAT on CUDA, and no pipeline runner has a Turing GPU",
+    "unslothai#514": "--fit loads a model that one GPU can hold on that GPU alone; a fit placement default with no arch, backend-op or mtmd surface, and it needs a multi-GPU host, which no pipeline runner has",
+    "unslothai#516": "CUDA internal AllReduce writes directly to peer memory over P2P; needs two or more CUDA GPUs with peer access, and no pipeline runner has a GPU",
+    "unslothai#517": "layer-major MoE cache prompts (one graph per batch, each host expert copied once); it engages only on a GPU with host-resident experts and the MoE cache on, and never changes results; same surface as #268, covered by the PR's GPU gate",
+    "unslothai#521": "the MoE cache seeds a long first prompt chunk from the last prompt's routing; it engages only on a GPU with host-resident experts and the MoE cache on, and never changes results; same surface as #268, covered by the PR's GPU gate",
+    "unslothai#522": "exact int-to-float product in the q8_0-family MMQ vec_dot, bit-identical sums, on by default only on cc 8.0 (GGML_CUDA_MMQ_EXACT_CVT); covered by test-backend-ops MUL_MAT on an A100, and no pipeline runner has one",
+    "unslothai#526": "llama-server keeps speculative blocks whole across sub-batches and shifts their indices; a server scheduling path with no arch, backend-op or mtmd surface, covered by the server unit test test_spec_kv_full.py, which needs a draft model",
+    "unslothai#527": "llama-server terminates one slot instead of every slot on a full KV cache; a server error path with no arch, backend-op or mtmd surface, covered by the server unit test test_kv_full.py",
+    "unslothai#528": "qwen4exp loads a row-paired per_layer_token_embd for 256-block table types; test-llama-archs builds its synthetic qwen4exp with neither that table layout nor a 256-block table type, so it needs a real qwen4exp GGUF",
+    "unslothai#529": "few-row MMQ from 2 columns for MTP verify batches, on by default only on cc 8.0 (GGML_CUDA_MMQ_FEW_ARCH); covered by test-backend-ops MUL_MAT on an A100, and no pipeline runner has one",
+    "unslothai#531": "small decode, verify and MTP draft ubatches (at most 8 tokens) keep their graphs per size and output kind; a graph reuse path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's MTP output comparison on a GPU",
+    "unslothai#536": "large sequence state buffers (context checkpoints, prompt cache) are allocated with transparent huge pages; a host allocation path in common with no arch, backend-op or mtmd surface, and it only pays off with a GPU, which no pipeline runner has",
+    "unslothai#537": "the MoE shared expert runs on a second CUDA stream beside the routed experts; it changes no op, the single-op graphs of test-backend-ops never contain the pattern, and no pipeline runner has a GPU",
+    "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output"
   }
 }
