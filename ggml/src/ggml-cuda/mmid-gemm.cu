@@ -315,8 +315,13 @@ void ggml_cuda_mul_mat_id_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     CUDA_CHECK(cudaMemsetAsync(ids_dst.get(),   0xFF, n_slots*sizeof(int32_t), stream));
     CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0,    n_tiles*sizeof(ggml_cuda_mm_id_tile_spec), stream));
 
+    const int64_t stride_slot_dst  = nb1 / sizeof(float);
+    const int64_t stride_token_dst = nb2 / sizeof(float);
+
+    // the helper also zeroes the dst rows of the skipped slots (id -1), their tiles are empty
     mmid_gemm_ids_helper(0, ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        n_experts, n_tokens, n_expert_used, ne11, MMID_GEMM_BN, si1, sis1, /*write_inverse =*/ false, stream);
+        n_experts, n_tokens, n_expert_used, ne11, MMID_GEMM_BN, si1, sis1, /*write_inverse =*/ false,
+        (float *) dst->data, ne0, stride_slot_dst, stride_token_dst, stream);
     CUDA_CHECK(cudaGetLastError());
 
     // src1 rounded to the type of src0, as the per-expert cuBLAS path does
@@ -331,8 +336,6 @@ void ggml_cuda_mul_mat_id_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const bool broadcast_y = ne11 == 1;
     const int64_t stride_row_x    = nb01 / ts;
     const int64_t stride_expert_x = nb02 / ts;
-    const int64_t stride_slot_dst  = nb1 / sizeof(float);
-    const int64_t stride_token_dst = nb2 / sizeof(float);
 
     if (src0->type == GGML_TYPE_BF16) {
         launch_mmid_gemm<nv_bfloat162>((const nv_bfloat162 *) src0->data, (const nv_bfloat162 *) src1_sorted.ptr,
