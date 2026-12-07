@@ -32,6 +32,7 @@
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
+#include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -2221,9 +2222,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
+    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
     ggml_cuda_mm_fusion_args_host fusion = {};
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
@@ -2244,7 +2245,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
-    if (ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
+    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
+    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+
+    if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
         ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
@@ -2268,8 +2272,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
@@ -2943,6 +2945,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
+            break;
+        case GGML_OP_CUSTOM:
+            if (!ggml_cuda_op_internal(ctx, dst)) {
+                return false;
+            }
             break;
         default:
             return false;
@@ -4784,6 +4791,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_CUSTOM:
+            return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
             return false;
@@ -5015,6 +5024,31 @@ static bool ggml_cuda_copy_queue_kernel(int device) {
 #define GGML_CUDA_COPY_BATCH_API
 #endif
 
+#if defined(GGML_CUDA_COPY_BATCH_API) && CUDART_VERSION < 13000
+// cudaMemcpyBatchAsync is new in the 12.8 runtime. A direct call makes this library fail to load next to an
+// older libcudart.so.12 (the 12.6 runtime of a cu126 PyTorch, for one), so ggml registers no CUDA device and
+// runs on the CPU. Look it up in the loaded runtime instead; without it the uploads go region by region.
+typedef cudaError_t (CUDARTAPI * ggml_cuda_memcpy_batch_async_t)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
+
+static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
+    static const auto fn = [] {
+        void * sym = nullptr;
+#if defined(_WIN32)
+        HMODULE lib = GetModuleHandleW(L"cudart64_12.dll");
+        sym = lib ? reinterpret_cast<void *>(GetProcAddress(lib, "cudaMemcpyBatchAsync")) : nullptr;
+#else
+        void * lib = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (lib) {
+            sym = dlsym(lib, "cudaMemcpyBatchAsync");
+            dlclose(lib);
+        }
+#endif // defined(_WIN32)
+        return reinterpret_cast<ggml_cuda_memcpy_batch_async_t>(sym);
+    }();
+    return fn;
+}
+#endif
+
 // many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
 // Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
 // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
@@ -5033,6 +5067,11 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
     static const bool batch_api = [] {
         int driver = 0;
+#if CUDART_VERSION < 13000
+        if (ggml_cuda_memcpy_batch_async_fn() == nullptr) {
+            return false;
+        }
+#endif
         return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
     }();
 #else
@@ -5137,7 +5176,7 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
         CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
 #else
         size_t fail_idx = 0;
-        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+        CUDA_CHECK(ggml_cuda_memcpy_batch_async_fn()(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
 #endif
     }
 #else

@@ -44,6 +44,9 @@ class llama_moe_cache {
 public:
     static constexpr int64_t n_small_max = 32;
 
+    // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
+    // cpu_share is the share of the misses computed on the CPU instead of uploaded
+    // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
     llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
     ~llama_moe_cache();
 
@@ -91,6 +94,16 @@ public:
     const std::vector<int32_t> * get_seed_counts(const ggml_tensor * w) const;
     void clear_seed_counts();
     bool has_seed_counts() const;
+
+    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
+    // returns false if direct I/O is not enabled
+    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+
+    // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
+    void flush_uploads(ggml_backend_t backend);
+
+    // true if upload_experts reads with direct I/O
+    bool direct_io() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
