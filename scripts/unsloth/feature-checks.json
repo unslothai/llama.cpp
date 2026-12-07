@@ -319,6 +319,10 @@
     "unslothai#494": "llama-server defaults MTP drafts to 2 for the Qwen4-35B-A3B shape; a server default with no arch, backend-op or mtmd surface",
     "unslothai#497": "JSON schema false subschemas for items, properties and anyOf; covered by the ctests test-json-schema-to-grammar and test-json-schema, and there is no feature surface of its own to probe",
     "unslothai#498": "the default thread count is capped at the CPUs this process may use (affinity and cgroup quota); a host-environment default with no arch, backend-op or mtmd surface",
-    "unslothai#502": "multi-stream KV caches are written per stream when a layer tensor exceeds 4 GiB; it only engages with a very large unified KV cache on a GPU host, which the pipeline does not have"
+    "unslothai#502": "multi-stream KV caches are written per stream when a layer tensor exceeds 4 GiB; it only engages with a very large unified KV cache on a GPU host, which the pipeline does not have",
+    "unslothai#259": "the MoE cache hit rate in the perf output and in llama-server /metrics; the counters only move with a MoE cache on a GPU (--moe-cache-mib), and no runner in the pipeline has one",
+    "unslothai#321": "--fit grows the ubatch of a MoE model into the device memory left after the fit (-fitu off or an explicit -ub keeps the default); it only acts with --fit on a GPU, and no runner in the pipeline has one. The flag parsing is covered by test-arg-parser",
+    "unslothai#492": "mapped tensors are uploaded through pinned staging buffers on ROCm when available RAM is below the mapped device tensors (LLAMA_LOAD_MMAP_STAGED); a load path that needs a ROCm device, and no runner in the pipeline has one",
+    "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one"
   }
 }
