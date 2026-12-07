@@ -4543,7 +4543,6 @@ struct test_relu_sqr : public test_case {
     }
 };
 
-// GGML_OP_UNARY(GELU|SILU|SIGMOID|SOFTPLUS) + GGML_OP_MUL (fused operation).
 // ADD(a, MUL(x, UNARY(g))) with one gate value per row of x: a shared expert gate added to the routed experts
 struct test_gate_mul_add : public test_case {
     const ggml_unary_op op;
@@ -4576,6 +4575,7 @@ struct test_gate_mul_add : public test_case {
     }
 };
 
+// GGML_OP_UNARY(GELU|SILU|SIGMOID|SOFTPLUS) + GGML_OP_MUL (fused operation).
 struct test_unary_mul : public test_case {
     const ggml_unary_op op;
     const ggml_type type;
