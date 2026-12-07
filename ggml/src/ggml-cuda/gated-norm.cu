@@ -105,6 +105,12 @@ int ggml_cuda_try_fuse_rms_norm_mul_gate(ggml_backend_cuda_context & ctx, const 
     if (w == nullptr || w == rn || !((mg->src[0] == mw && mg->src[1] == un) || (mg->src[0] == un && mg->src[1] == mw))) {
         return 0;
     }
+    // the kernel never writes rn / mw, so a gate reading them would see stale data
+    for (const ggml_tensor * t = z; t != nullptr; t = t->view_src) {
+        if (t == rn || t == mw) {
+            return 0;
+        }
+    }
     const int64_t ncols = x->ne[0];
     if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || z->type != GGML_TYPE_F32 || rn->type != GGML_TYPE_F32 ||
         mw->type != GGML_TYPE_F32 || un->type != GGML_TYPE_F32 || mg->type != GGML_TYPE_F32) {
