@@ -209,8 +209,6 @@ class SettingsStore {
 		// Restore user overrides (derived state — may be stale if server defaults differ)
 		this.userOverrides = new Set(data.userOverrides ?? []);
 
-		this.enforceDiscoverCoupling();
-
 		// Persist to localStorage
 		this.saveConfig();
 
@@ -230,7 +228,6 @@ class SettingsStore {
 		try {
 			this.loadConfig();
 			this.migrateLegacyTheme();
-			this.enforceDiscoverCoupling();
 			// Apply the persisted theme from config on initial load
 			setMode(this.config[SETTINGS_KEYS.THEME] as ColorMode);
 			this.isInitialized = true;
@@ -254,7 +251,6 @@ class SettingsStore {
 	resetConfig() {
 		this.config = { ...SETTING_CONFIG_DEFAULT };
 
-		this.enforceDiscoverCoupling();
 		this.saveConfig();
 	}
 
@@ -422,23 +418,6 @@ class SettingsStore {
 	}
 
 	/**
-	 * Discover needs the hub metadata reads and opens from the Models page, so a
-	 * checked Discover Models keeps the hub setting and Models on; call wherever
-	 * stored or reset state may disagree.
-	 */
-	private enforceDiscoverCoupling(): void {
-		if (
-			this.config[SETTINGS_KEYS.ENABLE_DISCOVER_MODELS] &&
-			(!this.config[SETTINGS_KEYS.USE_HUGGING_FACE_HUB] ||
-				!this.config[SETTINGS_KEYS.SHOW_MODELS_MANAGER])
-		) {
-			setConfigValue(this.config, SETTINGS_KEYS.USE_HUGGING_FACE_HUB, true);
-			setConfigValue(this.config, SETTINGS_KEYS.SHOW_MODELS_MANAGER, true);
-			this.saveConfig();
-		}
-	}
-
-	/**
 	 * Values applied by "Reset to Default": admin ui_settings first, then server
 	 * defaults from /props for sampling params, then the factory defaults
 	 */
@@ -521,13 +500,13 @@ class SettingsStore {
 			}
 		}
 
-		// MCP shows by default for someone who already added a server, from before it moved
-		// behind its setting, so they keep the way to manage their servers
+		// MCP is on by default for someone who already added a server, from before it had
+		// its setting, so their servers keep working
 		if (
-			!(SETTINGS_KEYS.SHOW_MCP in savedVal) &&
+			!(SETTINGS_KEYS.ENABLE_MCP in savedVal) &&
 			parseMcpServerSettings(savedVal[SETTINGS_KEYS.MCP_SERVERS]).length > 0
 		) {
-			this.config[SETTINGS_KEYS.SHOW_MCP] = true;
+			this.config[SETTINGS_KEYS.ENABLE_MCP] = true;
 		}
 
 		// Load user overrides
