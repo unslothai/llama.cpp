@@ -5584,6 +5584,71 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+// the short convolution of a delta net layer at decode: CONCAT(state, x^T), the state store CPY, SSM_CONV, SILU and the q / k
+// L2 norms (RMS_NORM + SCALE of 128-wide heads)
+struct test_gdn_conv_l2 : public test_case {
+    const int64_t d_conv;
+    const int64_t n_qk;  // heads of q and of k
+    const int64_t n_v;   // heads of v
+    const int64_t n_t;
+    const int64_t n_s;
+
+    ggml_tensor * silu_node  = nullptr;
+    ggml_tensor * q_node     = nullptr;
+    ggml_tensor * k_node     = nullptr;
+    ggml_tensor * state_node = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_CONV_L2";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_conv, n_qk, n_v, n_t, n_s);
+    }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        return { silu_node, q_node, k_node, state_node };
+    }
+
+    test_gdn_conv_l2(int64_t d_conv, int64_t n_qk, int64_t n_v, int64_t n_t, int64_t n_s)
+        : d_conv(d_conv), n_qk(n_qk), n_v(n_v), n_t(n_t), n_s(n_s) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hd = 128;
+        const int64_t C  = (2*n_qk + n_v)*hd;
+        const int64_t sc = d_conv - 1;
+
+        ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, sc, C, n_s);
+        ggml_tensor * x     = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_t, n_s), 1.0f);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv, C);
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sc*C, n_s + 2);
+        ggml_set_name(state, "state");
+        ggml_set_name(w, "w");
+
+        ggml_tensor * conv_x = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+        ggml_tensor * tail   = ggml_view_3d(ctx, conv_x, sc, C, n_s, conv_x->nb[1], conv_x->nb[2], ggml_row_size(conv_x->type, n_t));
+        ggml_tensor * cell   = ggml_view_2d(ctx, cache, sc*C, n_s, cache->nb[1], cache->nb[1]);
+        state_node = ggml_cpy(ctx, tail, cell);
+        ggml_build_forward_expand(gf, state_node);
+
+        silu_node = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, w));
+        const size_t nb1 = silu_node->nb[1];
+        ggml_tensor * q = ggml_view_4d(ctx, silu_node, hd, n_qk, n_t, n_s, hd*sizeof(float), nb1, nb1*n_t, 0);
+        ggml_tensor * k = ggml_view_4d(ctx, silu_node, hd, n_qk, n_t, n_s, hd*sizeof(float), nb1, nb1*n_t, n_qk*hd*sizeof(float));
+        q_node = ggml_scale(ctx, ggml_rms_norm(ctx, q, 1e-6f/hd), 1.0f/sqrtf((float) hd));
+        k_node = ggml_scale(ctx, ggml_rms_norm(ctx, k, 1e-6f/hd), 1.0f/sqrtf((float) hd));
+        ggml_build_forward_expand(gf, q_node);
+        ggml_build_forward_expand(gf, k_node);
+
+        ggml_tensor * out = ggml_add(ctx, q_node, k_node);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
     const ggml_type type;
@@ -13662,6 +13727,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    for (int64_t conv_n_t : { 1, 3 }) {
+        test_cases.emplace_back(new test_gdn_conv_l2(4, 16, 32, conv_n_t, 1));
+        test_cases.emplace_back(new test_gdn_conv_l2(4, 2, 4, conv_n_t, 2));
+        test_cases.emplace_back(new test_gdn_conv_l2(3, 2, 2, conv_n_t, 1));
+    }
+    // too many tokens for the fused kernel
+    test_cases.emplace_back(new test_gdn_conv_l2(4, 2, 4, 16, 1));
 
     for (bool use_silu : {false, true}) {
         for (bool has_state_cpy : {false, true}) {

@@ -15,6 +15,7 @@
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
+#include "gdn-conv.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
@@ -2447,6 +2448,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (const int n_gdn_conv = ggml_cuda_try_fuse_gdn_conv(*cuda_ctx, cgraph, i)) {
+        return n_gdn_conv;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -2497,6 +2502,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_gdn_conv_add_alloc_deps(cgraph, params);
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
             continue;
