@@ -98,6 +98,100 @@ static __global__ void mul_mat_vec_q8_0_f32(
     }
 }
 
+// Rows of at most MMVQ_F32_WPR_MAX_SPANS*WARP_SIZE/4 blocks (K <= 512): there mul_mat_vec_q8_0_f32 leaves all but the
+// first one or two warps of a block idle, since thread t only takes block t / 4. Here every warp takes rows_per_warp rows
+// alone: for span v its lane l does what thread v*WARP_SIZE + l does there, each span is reduced as that warp was, and the
+// spans are summed in warp order. The idle warps only added +0.0 there, so every output is bitwise the same.
+#define MMVQ_F32_WPR_MAX_SPANS 2
+
+template <int rows_per_warp, int nspans, bool prefetch>
+__launch_bounds__(MMVQ_F32_NWARPS*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_q8_0_f32_wpr(
+        const char * vx, const float * y, float * dst, const int nblocks, const int64_t stride_row, const int nrows) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int part = lane % 4;
+    const int kb0  = lane / 4;
+    const int row0 = (blockIdx.x*MMVQ_F32_NWARPS + threadIdx.x / WARP_SIZE)*rows_per_warp;
+
+    uint2 q[rows_per_warp][nspans];
+    float d[rows_per_warp][nspans];
+
+#define MMVQ_F32_WPR_LOAD() \
+    _Pragma("unroll") \
+    for (int r = 0; r < rows_per_warp; ++r) { \
+        const block_q8_0 * x = (const block_q8_0 *) (vx + (int64_t) min(row0 + r, nrows - 1)*stride_row); \
+        _Pragma("unroll") \
+        for (int v = 0; v < nspans; ++v) { \
+            const int kb = kb0 + v*(WARP_SIZE/4); \
+            if (kb < nblocks) { \
+                const uint16_t * q16 = (const uint16_t *) (x[kb].qs + 8*part); \
+                q[r][v].x = q16[0] | ((uint32_t) q16[1] << 16); \
+                q[r][v].y = q16[2] | ((uint32_t) q16[3] << 16); \
+                d[r][v]   = __half2float(x[kb].d); \
+            } \
+        } \
+    }
+
+    if constexpr (prefetch) {
+        MMVQ_F32_WPR_LOAD();
+    }
+    ggml_cuda_pdl_sync();
+    if constexpr (!prefetch) {
+        MMVQ_F32_WPR_LOAD();
+    }
+#undef MMVQ_F32_WPR_LOAD
+
+    float sum[rows_per_warp][nspans];
+#pragma unroll
+    for (int v = 0; v < nspans; ++v) {
+        const int kb = kb0 + v*(WARP_SIZE/4);
+#pragma unroll
+        for (int r = 0; r < rows_per_warp; ++r) {
+            sum[r][v] = 0.0f;
+        }
+        if (kb < nblocks) {
+            const float4 * y4 = (const float4 *) (y + kb*QK8_0 + 8*part);
+            const float4 a = y4[0];
+            const float4 b = y4[1];
+#pragma unroll
+            for (int r = 0; r < rows_per_warp; ++r) {
+                float p = mmvq_f32_i8(q[r][v].x, 0)*a.x;
+                p = fmaf(mmvq_f32_i8(q[r][v].x, 1), a.y, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].x, 2), a.z, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].x, 3), a.w, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].y, 0), b.x, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].y, 1), b.y, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].y, 2), b.z, p);
+                p = fmaf(mmvq_f32_i8(q[r][v].y, 3), b.w, p);
+                sum[r][v] = fmaf(d[r][v], p, sum[r][v]);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+
+#pragma unroll
+    for (int r = 0; r < rows_per_warp; ++r) {
+        float out = 0.0f;
+#pragma unroll
+        for (int v = 0; v < nspans; ++v) {
+            out += warp_reduce_sum(sum[r][v]);
+        }
+        if (lane == r && row0 + r < nrows) {
+            dst[row0 + r] = out;
+        }
+    }
+}
+
+// GGML_CUDA_MMVQ_F32_WPR: unset = 2 rows per warp, 0 = off (the 4-warp kernel above), 1 / 2 / 4 = rows per warp
+static int mmvq_f32_wpr_rows() {
+    static const int rows = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_F32_WPR");
+        const int v = e == nullptr || *e == '\0' ? 2 : atoi(e);
+        return v == 0 || v == 1 || v == 2 || v == 4 ? v : 2;
+    }();
+    return rows;
+}
+
 bool ggml_cuda_should_use_mmvq_f32(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, int cc) {
     static const bool disabled = [] {
         const char * v = getenv("GGML_CUDA_DISABLE_MMVQ_F32_ACT");
@@ -123,6 +217,24 @@ void ggml_cuda_mul_mat_vec_q_f32(ggml_backend_cuda_context & ctx, const ggml_ten
     const float * y = (const float *) src1->data;
     float       * d = (float *) dst->data;
     cudaStream_t  stream = ctx.stream();
+
+    const int wpr = mmvq_f32_wpr_rows();
+    if (wpr > 0 && nblocks <= MMVQ_F32_WPR_MAX_SPANS*WARP_SIZE/4) {
+        const bool two = nblocks > WARP_SIZE/4;
+#define MMVQ_F32_WPR_LAUNCH(R, S) do { \
+            const ggml_cuda_kernel_launch_params lp(dim3((nrows + MMVQ_F32_NWARPS*R - 1)/(MMVQ_F32_NWARPS*R), 1, 1), \
+                dim3(MMVQ_F32_NWARPS*WARP_SIZE, 1, 1), 0, stream); \
+            if (prefetch) { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_wpr<R, S, true>,  lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
+            else          { ggml_cuda_kernel_launch(mul_mat_vec_q8_0_f32_wpr<R, S, false>, lp, x, y, d, nblocks, (int64_t) src0->nb[1], nrows); } \
+        } while (0)
+        switch (wpr) {
+            case 1:  if (two) { MMVQ_F32_WPR_LAUNCH(1, 2); } else { MMVQ_F32_WPR_LAUNCH(1, 1); } break;
+            case 4:  if (two) { MMVQ_F32_WPR_LAUNCH(4, 2); } else { MMVQ_F32_WPR_LAUNCH(4, 1); } break;
+            default: if (two) { MMVQ_F32_WPR_LAUNCH(2, 2); } else { MMVQ_F32_WPR_LAUNCH(2, 1); } break;
+        }
+#undef MMVQ_F32_WPR_LAUNCH
+        return;
+    }
 
 #define MMVQ_F32_LAUNCH(RPB) do { \
         const ggml_cuda_kernel_launch_params lp(dim3((nrows + RPB - 1)/RPB, 1, 1), dim3(MMVQ_F32_NWARPS*WARP_SIZE, 1, 1), 0, stream); \
