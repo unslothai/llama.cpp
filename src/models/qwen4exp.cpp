@@ -342,15 +342,18 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
-// DFlash drafters read the layer inputs as [n_embd, T] rows. They were trained on the block input of the
-// layer: the mixed rows of its hyper-connection read (after PLE), not on the hc-wide residual.
-// LLAMA_DFLASH2_HC_MEAN=1 restores the older tap, the plain mean of the hc streams before PLE.
-static bool hc_tap_stream_mean() {
-    static const bool v = [] {
+// DFlash drafters read the layer inputs as [n_embd, T] rows, in one of two forms, depending on how the drafter was trained:
+// - the block input of the layer, the mixed rows of its hyper-connection read (after PLE). RadixArk's
+//   Qwen4-35B-A3B DFlash2 drafter was trained on these, so they are the default for Qwen4-35B-A3B.
+// - the plain mean of the hc streams before PLE. The public Qwen3.8-Flash-Next DFlash2 drafter accepts more drafts with
+//   this form, so it stays the default for Flash-Next.
+// LLAMA_DFLASH2_HC_MEAN=1 forces the stream mean, =0 forces the mixed rows.
+static bool hc_tap_stream_mean(llm_type type) {
+    static const int env = [] {
         const char * e = getenv("LLAMA_DFLASH2_HC_MEAN");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : -1;
     }();
-    return v;
+    return env >= 0 ? env == 1 : type != LLM_TYPE_35B_A3B;
 }
 
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
@@ -515,9 +518,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    const bool tap_mean = hc_tap_stream_mean(model.type);
+
     for (int il = 0; il < n_layer; ++il) {
         const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
-        if (tap && hc_tap_stream_mean()) {
+        if (tap && tap_mean) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -536,7 +541,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_mix.cur;
 
-        if (tap && !hc_tap_stream_mean()) {
+        if (tap && !tap_mean) {
             res->t_layer_inp[il] = cur; // keeps its hc_mixed name
         }
 
