@@ -139,7 +139,7 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
-        // pooled keys of the first n_pool pools read in place: [n_embd, 1, n_pool], valid when pool p sits in cells kpool*p ..
+        // [n_embd, 1, n_pool] read in place, valid only when kpool_identity()
         ggml_tensor * view_pooled(int64_t n_pool, int64_t kpool) const;
 
     private:

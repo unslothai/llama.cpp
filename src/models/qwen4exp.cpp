@@ -773,7 +773,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    bool     identity = false; // pool p is cells kpool*p .., see llama_memory_hybrid_idx_context::kpool_identity
+    bool     identity = false;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -804,7 +804,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
-    // decode over one in-order sequence scores the pooled keys in place, see build_qsa_sel
     inp->identity = n_tokens <= 8 && mctx_hyb->kpool_identity();
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -875,7 +874,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    // in the plain single-sequence layout the pooled keys are scored in place, a strided view of the cache
     ggml_tensor * pooled = inp_kpool->identity ?
         kpool_cache.view_pooled(n_pool, kpool) :
         ggml_reshape_3d(ctx0, kpool_cache.gather_pooled(inp_kpool->pool_cells), idx_dim, 1, n_pool);
