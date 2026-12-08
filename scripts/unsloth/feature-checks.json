@@ -323,6 +323,7 @@
     "unslothai#259": "the MoE cache hit rate in the perf output and in llama-server /metrics; the counters only move with a MoE cache on a GPU (--moe-cache-mib), and no runner in the pipeline has one",
     "unslothai#321": "--fit grows the ubatch of a MoE model into the device memory left after the fit (-fitu off or an explicit -ub keeps the default); it only acts with --fit on a GPU, and no runner in the pipeline has one. The flag parsing is covered by test-arg-parser",
     "unslothai#492": "mapped tensors are uploaded through pinned staging buffers on ROCm when available RAM is below the mapped device tensors (LLAMA_LOAD_MMAP_STAGED); a load path that needs a ROCm device, and no runner in the pipeline has one",
-    "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one"
+    "unslothai#495": "the tensors copied to a device are unmapped after an mmap load (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them); it only engages when weights are uploaded to a GPU, and no runner in the pipeline has one",
+    "unslothai#544": "Qwen4-35B-A3B DFlash2 drafters read the next layer's block input (the hyper-connection mixed rows) instead of the stream mean, and the DFlash converter accepts a Qwen4 target; only draft acceptance moves, since every draft is verified against the target, and with no drafter loaded no tap is built. LLAMA_DFLASH2_HC_MEAN=1 restores the stream mean (=0 forces the mixed rows on other qwen4exp models). An end-to-end check needs a qwen4exp target plus a DFlash2 drafter GGUF and a GPU host the pipeline does not have; the qwen4exp graph itself stays covered by the qwen4-model arch check"
   }
 }
