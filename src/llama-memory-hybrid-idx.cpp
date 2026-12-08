@@ -338,6 +338,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
         std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
         std::vector<uint32_t> pools;
 
+        // leading cells with cells[i].second == i
+        size_t n_inorder = 0;
+
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
     };
@@ -422,6 +425,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             if (stale != POS_CLEAN) {
                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
                 sq.cells.erase(cut, sq.cells.end());
+                sq.n_inorder = std::min(sq.n_inorder, sq.cells.size());
                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
                     sq.pools.pop_back();
                 }
@@ -437,9 +441,14 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
         if (!keep) {
             sq.cells.assign(sp.begin(), sp.end());
+            sq.n_inorder = 0;
             sq.pools.clear();
             sq.j_next  = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+        }
+
+        while (sq.n_inorder < sq.cells.size() && sq.cells[sq.n_inorder].second == sq.n_inorder) {
+            ++sq.n_inorder;
         }
 
         // Pools start at the first valid token
@@ -595,6 +604,56 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     // https://github.com/ggml-org/llama.cpp/pull/27773#discussion_r4130905603
     key_gate = ggml_view_2d(ctx, k, n_tok,  n_cells, k->nb[1], 0);
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
+    k_src         = k;
+    n_embd_pooled = n_embd;
+}
+
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled(int64_t n_pool, int64_t kpool) const {
+    const int64_t n_tok = k_src->ne[0] - n_embd_pooled;
+    return ggml_view_3d(ctx, k_src, n_embd_pooled, 1, n_pool,
+            ggml_row_size(k_src->type, n_embd_pooled), kpool*k_src->nb[1],
+            (kpool - 1)*k_src->nb[1] + ggml_row_size(k_src->type, n_tok));
+}
+
+bool llama_memory_hybrid_idx_context::kpool_identity() const {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_QSA_VIEW");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || mem == nullptr || mem->get_mem_idx() == nullptr || kpool_st == nullptr) {
+        return false;
+    }
+    if (mem->get_mem_idx()->get_n_stream() != 1) {
+        return false;
+    }
+    const auto & lay = mem->kpool_layout_get();
+    const uint32_t kpool = mem->get_kpool();
+
+    const llama_memory_hybrid_idx::kpool_layout::seq * one = nullptr;
+    for (const auto & sq : lay.seqs) {
+        if (!sq.cells.empty()) {
+            if (one != nullptr) {
+                return false;
+            }
+            one = &sq;
+        }
+    }
+    // the padded pool list must stay inside the storage
+    if (kpool_st != nullptr && i_kpool == i_cur && (uint64_t) kpool_pad(kpool_cur().n_pool_ub)*kpool > mem->get_mem_idx()->get_size()) {
+        return false;
+    }
+    if (one == nullptr) {
+        return true;
+    }
+    const auto & c = one->cells;
+    // checking only the ends misses a sequence that refilled cells freed by another one
+    if (one->strm != 0 || one->n_inorder != c.size()) {
+        return false;
+    }
+    if (!one->pools.empty() && one->pools.back() != kpool*(one->pools.size() - 1)) {
+        return false;
+    }
+    return true;
 }
 
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
