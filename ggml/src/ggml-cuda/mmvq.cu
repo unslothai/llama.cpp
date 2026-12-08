@@ -31,6 +31,14 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
 }
 #endif
 
+// bytes per quant block, 0 for a type whose traits do not give it (such types skip the PDL weight prefetch)
+template <ggml_type type, typename = void>
+struct mmvq_block_bytes { static constexpr int value = 0; };
+template <ggml_type type>
+struct mmvq_block_bytes<type, std::void_t<decltype(ggml_cuda_type_traits<type>::bs)>> {
+    static constexpr int value = ggml_cuda_type_traits<type>::bs;
+};
+
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
 static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) {
@@ -759,6 +767,38 @@ static __global__ void mul_mat_vec_q(
     uint32_t channel_x;
     uint32_t channel_y;
     uint32_t sample_dst;
+
+#if defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    // PDL: the next kernel may start launching now, it reads this kernel's result only after its own ggml_cuda_pdl_sync().
+    // While the previous kernel finishes, pull the first weight blocks of this block's rows into L2.
+    // L2 is coherent, so this only warms the cache. With ids the rows depend on the previous kernel's output.
+    // Single-column launches only: for several columns (MTP verify batches) it cost ~1% on H100.
+    ggml_cuda_pdl_lc();
+    constexpr int bs = ncols_dst == 1 ? mmvq_block_bytes<type>::value : 0;
+    if (bs > 0 && (!ids || shared_expert)) {
+        constexpr int nthreads_row = blocks_per_iter*(qi/vdr); // threads that work on the same rows
+        const uint32_t channel_pf  = shared_expert ? 0 : fastdiv(channel_dst, channel_ratio);
+        const int64_t  kbx_pf      = int64_t(fastdiv(blockIdx.z, sample_ratio))*stride_sample_x
+            + int64_t(channel_pf)*stride_channel_x + int64_t(row0)*stride_row_x;
+        const int nbytes_pf = min(blocks_per_row_x, 2*blocks_per_iter) * bs; // what the first two iterations read
+        [[maybe_unused]] const void * vgate_pf = nullptr;
+        if constexpr (has_fusion) {
+            vgate_pf = shared_expert ? fusion.shared_gate : fusion.gate;
+        }
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            const size_t row_off = (size_t) (kbx_pf + i*stride_row_x) * bs;
+            for (int off = 128*tid; off < nbytes_pf; off += 128*nthreads_row) {
+                ggml_cuda_prefetch_l2((const char *) vx + row_off + off);
+                if constexpr (has_fusion) {
+                    if (vgate_pf) {
+                        ggml_cuda_prefetch_l2((const char *) vgate_pf + row_off + off);
+                    }
+                }
+            }
+        }
+    }
+#endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 
     ggml_cuda_pdl_sync();
     sample_dst = blockIdx.z;
