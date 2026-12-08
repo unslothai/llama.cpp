@@ -404,7 +404,6 @@
     "unslothai#528": "qwen4exp loads a row-paired per_layer_token_embd for 256-block table types; test-llama-archs builds its synthetic qwen4exp with neither that table layout nor a 256-block table type, so it needs a real qwen4exp GGUF",
     "unslothai#529": "few-row MMQ from 2 columns for MTP verify batches, on by default only on cc 8.0 (GGML_CUDA_MMQ_FEW_ARCH); covered by test-backend-ops MUL_MAT on an A100, and no pipeline runner has one",
     "unslothai#531": "small decode, verify and MTP draft ubatches (at most 8 tokens) keep their graphs per size and output kind; a graph reuse path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's MTP output comparison on a GPU",
-    "unslothai#536": "large sequence state buffers (context checkpoints, prompt cache) are allocated with transparent huge pages; a host allocation path in common with no arch, backend-op or mtmd surface, and it only pays off with a GPU, which no pipeline runner has",
     "unslothai#537": "the MoE shared expert runs on a second CUDA stream beside the routed experts; it changes no op, the single-op graphs of test-backend-ops never contain the pattern, and no pipeline runner has a GPU",
     "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output"
   }
