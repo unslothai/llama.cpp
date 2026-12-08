@@ -45,11 +45,27 @@ static constexpr size_t HCM_TOKB     = HCM_OFF_XP   + hcm_align(HCM_HC*QK8_1*siz
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if defined(CP_ASYNC_AVAILABLE)
+// fast: the two q8_1 reductions as one redux.sync each instead of 5 shuffles; the max of |x| as the max of its bit pattern
+// (the order of non-negative floats) and the integer sum of the quants are exact, so the result is bitwise the same
+template <bool fast>
+static __device__ __forceinline__ float hcm_amax(const float x) {
+    if constexpr (fast) {
+        return __uint_as_float(__reduce_max_sync(0xFFFFFFFF, __float_as_uint(fabsf(x))));
+    } else {
+        return warp_reduce_max<QK8_1>(fabsf(x));
+    }
+}
+
 // same arithmetic as quantize_q8_1, so the fused activations quantize exactly like the unfused ones
+template <bool fast>
 static __device__ __forceinline__ int8_t hcm_q8_1_lane(const float x, const float amax, float & d, float & sum) {
     d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(x / d);
-    sum = d * warp_reduce_sum<QK8_1>((int) q);
+    if constexpr (fast) {
+        sum = d * __reduce_add_sync(0xFFFFFFFF, (int) q);
+    } else {
+        sum = d * warp_reduce_sum<QK8_1>((int) q);
+    }
     return q;
 }
 
@@ -65,7 +81,7 @@ static __device__ __forceinline__ float hcm_dot_q8_0(const block_q8_0 * bq, cons
 }
 #endif // defined(CP_ASYNC_AVAILABLE)
 
-template <int T>
+template <int T, bool fast>
 static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_hc_mix_args a) {
 #if defined(CP_ASYNC_AVAILABLE)
     namespace cg = cooperative_groups;
@@ -135,21 +151,26 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
                 pw[s] = a.post_out * (1.0f / (1.0f + expf(-(a.post_in * a.post_w[t*a.spw1 + s]))));
             }
         }
-        constexpr int NK = HCM_NE/HCM_NT;
+        constexpr int NK = fast ? 1 : HCM_NE/HCM_NT;
         float xv[HCM_HC][NK];
         float mv[HCM_HC][NK];
+        float4 mv4[HCM_HC];
 #pragma unroll
         for (int s = 0; s < HCM_HC; ++s) {
+            if constexpr (fast) {
+                mv4[s] = ((const float4 *) (a.w_norm + s*HCM_NE))[tid];
+            } else {
 #pragma unroll
-            for (int k = 0; k < NK; ++k) {
-                const int col = tid + k*HCM_NT;
-                if (a.post_bo != nullptr) {
-                    xv[s][k] = bot[col] * pw[s];
-                    xv[s][k] += rt[s*a.sr1 + col];
-                } else {
-                    xv[s][k] = xt[s*a.sx1 + col];
+                for (int k = 0; k < NK; ++k) {
+                    const int col = tid + k*HCM_NT;
+                    if (a.post_bo != nullptr) {
+                        xv[s][k] = bot[col] * pw[s];
+                        xv[s][k] += rt[s*a.sr1 + col];
+                    } else {
+                        xv[s][k] = xt[s*a.sx1 + col];
+                    }
+                    mv[s][k] = a.w_norm[s*HCM_NE + col];
                 }
-                mv[s][k] = a.w_norm[s*HCM_NE + col];
             }
         }
         float4 xs4[HCM_HC];
@@ -194,8 +215,46 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
         }
         __syncthreads();
 
+        // fast: thread tid quantizes the 4 columns of its float4 (8 threads per q8_1 block) with the same arithmetic per value;
+        // the block max and the integer quant sum do not depend on the order, so every block is bitwise the same
+        if constexpr (fast) {
 #pragma unroll
-        for (int s = 0; s < HCM_HC; ++s) {
+            for (int s = 0; s < HCM_HC; ++s) {
+                const float4 xs = xs4[s];
+                const float4 m  = mv4[s];
+                const float xi[4] = { scale[s] * xs.x * m.x, scale[s] * xs.y * m.y, scale[s] * xs.z * m.z, scale[s] * xs.w * m.w };
+                const int c0 = 4*tid;
+                const int i0 = s*HCM_NE + c0;
+                if (has_e && c0 / QK8_1 == g) {
+                    const int   e0    = s*QK8_1 + c0 % QK8_1;
+                    const float xr[4] = { xs.x, xs.y, xs.z, xs.w };
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        xpost[e0 + j] = xr[j];
+                        xown[e0 + j]  = xi[j];
+                    }
+                    *(float4 *) (a.xn + (int64_t) t*HCM_K + i0) = make_float4(xi[0], xi[1], xi[2], xi[3]);
+                }
+                float amax = fmaxf(fmaxf(fabsf(xi[0]), fabsf(xi[1])), fmaxf(fabsf(xi[2]), fabsf(xi[3])));
+                amax = warp_reduce_max<QK8_1/4>(amax);
+                const float d = amax / 127.0f;
+                int8_t q[4];
+                int    qsum = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    q[j] = amax == 0.0f ? 0 : roundf(xi[j] / d);
+                    qsum += (int) q[j];
+                }
+                qsum = warp_reduce_sum<QK8_1/4>(qsum);
+                const float sum = d * qsum;
+                *(char4 *) (xq[i0 / QK8_1].qs + c0 % QK8_1) = make_char4(q[0], q[1], q[2], q[3]);
+                if (c0 % QK8_1 == 0) {
+                    xq[i0 / QK8_1].ds = make_half2(d, sum);
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < HCM_HC && !fast; ++s) {
 #pragma unroll
             for (int k = 0; k < NK; ++k) {
                 const int col = tid + k*HCM_NT;
@@ -206,10 +265,10 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
                     xown[s*QK8_1 + lane]  = xi;
                     a.xn[(int64_t) t*HCM_K + i0] = xi;
                 }
-                const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+                const float amax = hcm_amax<fast>(xi);
                 float d;
                 float sum;
-                const int8_t q = hcm_q8_1_lane(xi, amax, d, sum);
+                const int8_t q = hcm_q8_1_lane<fast>(xi, amax, d, sum);
                 xq[i0 / QK8_1].qs[lane] = q;
                 if (lane == 0) {
                     xq[i0 / QK8_1].ds = make_half2(d, sum);
@@ -282,10 +341,10 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
             float v = __ldcg(a.part + (int64_t) t*n_rows + r);
             v = a.lo_scale * v + a.lo_bias;
             v = v / (1.0f + expf(-v));
-            const float amax = warp_reduce_max<QK8_1>(fabsf(v));
+            const float amax = hcm_amax<fast>(v);
             float d;
             float sum;
-            const int8_t q = hcm_q8_1_lane(v, amax, d, sum);
+            const int8_t q = hcm_q8_1_lane<fast>(v, amax, d, sum);
             loq[r / QK8_1].qs[lane] = q;
             if (lane == 0) {
                 loq[r / QK8_1].ds = make_half2(d, sum);
@@ -349,16 +408,25 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
 }
 
 template <int T>
-static void * hcm_kernel() {
-    return (void *) hc_mix_f32<T>;
+static void * hcm_kernel(const bool fast) {
+    return fast ? (void *) hc_mix_f32<T, true> : (void *) hc_mix_f32<T, false>;
+}
+
+// GGML_CUDA_HC_MIX_FAST=0: the original activation pass and q8_1 reductions (bitwise the same result)
+static bool hcm_fast() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_MIX_FAST");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return on;
 }
 
 static void * hcm_kernel_t(const int T) {
     switch (T) {
-        case 1: return hcm_kernel<1>();
-        case 2: return hcm_kernel<2>();
-        case 3: return hcm_kernel<3>();
-        case 4: return hcm_kernel<4>();
+        case 1: return hcm_kernel<1>(hcm_fast());
+        case 2: return hcm_kernel<2>(hcm_fast());
+        case 3: return hcm_kernel<3>(hcm_fast());
+        case 4: return hcm_kernel<4>(hcm_fast());
         default: return nullptr;
     }
 }
@@ -541,7 +609,8 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     const ggml_tensor * w_norm = mul->src[1];
     if (mul->op != GGML_OP_MUL || mul->src[0] != rn || mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
             w_norm == nullptr || w_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_norm) || ggml_nelements(w_norm) != n_embd*hc ||
-            w_norm->ne[0] != n_embd || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            w_norm->ne[0] != n_embd || (mul->flags & GGML_TENSOR_FLAG_OUTPUT) || ((uintptr_t) mul->data) % 16 != 0 ||
+            ((uintptr_t) w_norm->data) % 16 != 0) {
         return 0;
     }
     const int i_down = hcm_next(cgraph, i_mul);
