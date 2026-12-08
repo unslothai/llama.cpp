@@ -342,12 +342,8 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
-// DFlash drafters read the layer inputs as [n_embd, T] rows, in one of two forms, depending on how the drafter was trained:
-// - the block input of the layer, the mixed rows of its hyper-connection read (after PLE). RadixArk's
-//   Qwen4-35B-A3B DFlash2 drafter was trained on these, so they are the default for Qwen4-35B-A3B.
-// - the plain mean of the hc streams before PLE. The public Qwen3.8-Flash-Next DFlash2 drafter accepts more drafts with
-//   this form, so it stays the default for Flash-Next.
-// LLAMA_DFLASH2_HC_MEAN=1 forces the stream mean, =0 forces the mixed rows.
+// the Qwen4-35B-A3B DFlash2 drafter was trained on the mixed hc rows, the Flash-Next one accepts more drafts with the stream mean
+// LLAMA_DFLASH2_HC_MEAN=1 forces the stream mean, =0 the mixed rows
 static bool hc_tap_stream_mean(llm_type type) {
     static const int env = [] {
         const char * e = getenv("LLAMA_DFLASH2_HC_MEAN");
@@ -356,6 +352,7 @@ static bool hc_tap_stream_mean(llm_type type) {
     return env >= 0 ? env == 1 : type != LLM_TYPE_35B_A3B;
 }
 
+// DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];

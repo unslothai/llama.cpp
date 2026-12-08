@@ -59,7 +59,7 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     def set_vocab(self):
         # no tokenizer.json at the root: load the one in tokenizer-compat/
-        # a DFlash drafter calls this with its own self (DFlashModel.set_vocab), so no zero-arg super()
+        # DFlashModel.set_vocab calls this with its own self, so no zero-arg super()
         compat = self.dir_model / "tokenizer-compat"
         if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
             TextModel.set_vocab(self)
