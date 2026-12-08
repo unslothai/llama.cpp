@@ -9,7 +9,7 @@ from torch import Tensor
 import gguf
 import numpy as np
 
-from .base import LazyTorchTensor, ModelBase
+from .base import LazyTorchTensor, ModelBase, TextModel
 from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
@@ -59,14 +59,15 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     def set_vocab(self):
         # no tokenizer.json at the root: load the one in tokenizer-compat/
+        # DFlashModel.set_vocab calls this with its own self, so no zero-arg super()
         compat = self.dir_model / "tokenizer-compat"
         if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file():
-            super().set_vocab()
+            TextModel.set_vocab(self)
             return
         dir_model = self.dir_model
         self.dir_model = compat
         try:
-            super().set_vocab()
+            TextModel.set_vocab(self)
         finally:
             self.dir_model = dir_model
 
