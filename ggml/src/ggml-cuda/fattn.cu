@@ -618,27 +618,6 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
-// sparse decode of 1-2 rows (Ada+ sends 2 rows to vec) over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
-static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-    GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);
-    return false;
-#else
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-
-    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] > 2 ||
-            !ggml_cuda_fattn_sparse_qkv_types(dst)) {
-        return false;
-    }
-
-    const int gqa_ratio = Q->ne[2] / K->ne[2];
-    return gqa_ratio > 4 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
-        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
-#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
-}
-
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
@@ -815,19 +794,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
-            if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
-                // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
-                const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
-                    ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
-                    ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+            const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
+
+            // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
+            const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
+                (!quantized || (ggml_cuda_fattn_get_to_fp16_rows(K->type) && ggml_cuda_fattn_get_to_fp16_rows(V->type))) &&
+                ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+            if (!quantized) {
                 if (!sparse_decode && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] == 1 && Q->ne[3] == 1 &&
                         !(gqa_ratio > 4 && (Q->ne[0] >= 256 || K->ne[1] >= 8192))) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
-            } else {
-                if (ggml_cuda_fattn_sparse_qkv_decode(cc, dst, gqa_opt_applies)) {
-                    return BEST_FATTN_KERNEL_MMA_F16;
-                }
+            } else if (!sparse_decode) {
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
