@@ -319,12 +319,6 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
     return true;
 }
 
-static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
-    return t->buffer != nullptr &&
-        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_backend_buffer_is_host(t->buffer);
-}
-
 // the weight whose data t reads: t itself, or the weight it views whole (a later visit of a looped layer can hold such a view)
 static const ggml_tensor * llama_moe_cache_weight_of(const ggml_tensor * t) {
     while (t->view_src != nullptr && t->view_offs == 0 && t->view_src->type == t->type &&
@@ -338,6 +332,12 @@ static const ggml_tensor * llama_moe_cache_weight_of(const ggml_tensor * t) {
 static bool llama_moe_cache_dedupe() {
     const char * env = getenv("LLAMA_MOE_CACHE_DEDUPE");
     return env == nullptr || strcmp(env, "0") != 0;
+}
+
+static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
+    return t->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_backend_buffer_is_host(t->buffer);
 }
 
 }
