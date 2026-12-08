@@ -139,6 +139,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // pooled keys of the first n_pool pools read in place: [n_embd, 1, n_pool], valid when pool p sits in cells kpool*p ..
+        ggml_tensor * view_pooled(int64_t n_pool, int64_t kpool) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -148,7 +150,12 @@ public:
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * k_src;
+        int64_t        n_embd_pooled;
     };
+
+    // one sequence whose cells are 0..n-1 in position order: pool p is cells kpool*p .. kpool*p + kpool - 1
+    bool kpool_identity() const;
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
