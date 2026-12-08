@@ -2545,11 +2545,33 @@ struct common_state_pool {
     size_t free_bytes = 0;
     size_t limit;
 
+    // default: 1 GiB, at most 1/32 of physical memory (512 MiB on a 16 GiB machine); LLAMA_STATE_POOL_MIB overrides, 0 disables
     common_state_pool() {
         const char * env = getenv("LLAMA_STATE_POOL_MIB");
-        limit = (env ? (size_t) std::max(0, atoi(env)) : size_t(1024)) << 20;
+        if (env) {
+            limit = (size_t) std::max(0, atoi(env)) << 20;
+            return;
+        }
+        limit = size_t(1024) << 20;
+        const long pages     = sysconf(_SC_PHYS_PAGES);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_size > 0) {
+            limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+        }
     }
 };
+
+// MemAvailable from /proc/meminfo in bytes, SIZE_MAX if it cannot be read
+static size_t common_state_mem_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return (size_t) std::strtoull(line.c_str() + 13, nullptr, 10) << 10;
+        }
+    }
+    return SIZE_MAX;
+}
 
 static common_state_pool & common_state_get_pool() {
     // never destroyed: state buffers may be freed by other static destructors
@@ -2605,13 +2627,20 @@ void common_state_free(void * ptr, size_t size) {
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
+    // keep nothing back when the system is short of memory
+    const bool keep = pool.limit > 0 && common_state_mem_available() >= (size_t(2) << 30);
     std::vector<void *> release;
     {
         std::lock_guard<std::mutex> lock(pool.mutex);
         auto it = pool.capacity.find(ptr);
         GGML_ASSERT(it != pool.capacity.end());
-        pool.free_list.emplace_back(ptr, it->second);
-        pool.free_bytes += it->second;
+        if (!keep) {
+            pool.capacity.erase(it);
+            release.push_back(ptr);
+        } else {
+            pool.free_list.emplace_back(ptr, it->second);
+            pool.free_bytes += it->second;
+        }
         while (pool.free_bytes > pool.limit) {
             auto & oldest = pool.free_list.front();
             pool.free_bytes -= oldest.second;
