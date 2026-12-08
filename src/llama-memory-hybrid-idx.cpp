@@ -338,6 +338,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
         std::vector<std::pair<llama_pos, uint32_t>> cells; // Position and stream local cell pairs, sorted by position.
         std::vector<uint32_t> pools;
 
+        // leading cells with cells[i].second == i
+        size_t n_inorder = 0;
+
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
     };
@@ -422,6 +425,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             if (stale != POS_CLEAN) {
                 const auto cut = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(stale, uint32_t(0)));
                 sq.cells.erase(cut, sq.cells.end());
+                sq.n_inorder = std::min(sq.n_inorder, sq.cells.size());
                 while (!sq.pools.empty() && sq.pools.back() + kpool > sq.cells.size()) {
                     sq.pools.pop_back();
                 }
@@ -437,9 +441,14 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
         // a new sequence, an edit at or before pos_min, or cells that do not match: group the whole sequence again
         if (!keep) {
             sq.cells.assign(sp.begin(), sp.end());
+            sq.n_inorder = 0;
             sq.pools.clear();
             sq.j_next  = 0;
             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+        }
+
+        while (sq.n_inorder < sq.cells.size() && sq.cells[sq.n_inorder].second == sq.n_inorder) {
+            ++sq.n_inorder;
         }
 
         // Pools start at the first valid token
@@ -637,7 +646,8 @@ bool llama_memory_hybrid_idx_context::kpool_identity() const {
         return true;
     }
     const auto & c = one->cells;
-    if (one->strm != 0 || c.front().second != 0 || c.back().second != c.size() - 1) {
+    // checking only the ends misses a sequence that refilled cells freed by another one
+    if (one->strm != 0 || one->n_inorder != c.size()) {
         return false;
     }
     if (!one->pools.empty() && one->pools.back() != kpool*(one->pools.size() - 1)) {
