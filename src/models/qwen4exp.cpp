@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -341,7 +342,17 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
-// DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
+// DFlash drafters read the layer inputs as [n_embd, T] rows. They were trained on the block input of the
+// layer: the mixed rows of its hyper-connection read (after PLE), not on the hc-wide residual.
+// LLAMA_DFLASH2_HC_MEAN=1 restores the older tap, the plain mean of the hc streams before PLE.
+static bool hc_tap_stream_mean() {
+    static const bool v = [] {
+        const char * e = getenv("LLAMA_DFLASH2_HC_MEAN");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return v;
+}
+
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
@@ -505,7 +516,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap && hc_tap_stream_mean()) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -523,6 +535,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+
+        if (tap && !hc_tap_stream_mean()) {
+            res->t_layer_inp[il] = cur; // keeps its hc_mixed name
+        }
 
         ggml_build_forward_expand(gf, cur);
 
