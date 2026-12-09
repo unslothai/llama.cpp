@@ -20,6 +20,22 @@ static bool qsa_topk_sparse_enabled() {
     return enabled;
 }
 
+// above this many cells the TOP_K_MASK node runs and the attention compacts its mask over many blocks instead (two launches of
+// a few us each at 64k cells): the list kernel walks the bitmap of the whole cache in one block per query
+// (GGML_CUDA_QSA_TOPK_SPARSE_MAX_NKV, 0: no limit)
+// (only with the chunked compaction on: GGML_CUDA_FA_COMPACT_CHUNKS=0 keeps the plan at every length)
+static int64_t qsa_topk_sparse_max_nkv() {
+    static const int64_t v = [] {
+        const char * c = getenv("GGML_CUDA_FA_COMPACT_CHUNKS");
+        if (c != nullptr && atoi(c) == 0) {
+            return (int64_t) 0;
+        }
+        const char * e = getenv("GGML_CUDA_QSA_TOPK_SPARSE_MAX_NKV");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) 16384;
+    }();
+    return v;
+}
+
 // per host thread: graphs are evaluated on one thread, the plan is made and consumed in the same evaluation
 static thread_local std::unordered_map<const ggml_tensor *, ggml_tensor *> qsa_plans; // attention node -> TOP_K_MASK node
 static thread_local std::unordered_set<const ggml_tensor *>                qsa_skip;
@@ -114,6 +130,9 @@ bool ggml_cuda_qsa_topk_sparse_plan(ggml_backend_cuda_context & ctx, const ggml_
     }
     const ggml_tensor * mask = t->src[0];
     const int64_t n_kv = t->ne[0];
+    if (qsa_topk_sparse_max_nkv() > 0 && n_kv > qsa_topk_sparse_max_nkv()) {
+        return false;
+    }
     if (t->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || t->ne[1] > QSA_TOPK_SPARSE_MAX_ROWS || t->ne[2] != 1 ||
             t->ne[3] != 1 || !ggml_is_contiguous(t) || size_t((n_kv + 31)/32)*sizeof(uint32_t) > QSA_TOPK_SPARSE_MAX_BITS_SMEM) {
         return false;
