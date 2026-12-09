@@ -322,12 +322,6 @@
         { "kind": "backend-op", "op": "GDN_CONV_L2" }
       ]
     },
-    "cuda-gdn-gates": {
-      "owner": "unslothai#533",
-      "checks": [
-        { "kind": "backend-op", "op": "GATED_DELTA_NET_GATES" }
-      ]
-    },
     "cuda-rms-norm-mul-gate": {
       "owner": "unslothai#534",
       "checks": [
