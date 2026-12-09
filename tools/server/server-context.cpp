@@ -271,6 +271,9 @@ struct server_batch {
 struct server_slot {
     int id;
 
+    // the current task restored a context checkpoint, i.e. the client did not resend the cached tokens verbatim
+    bool ckpt_restored = false;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -1144,6 +1147,12 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
+    // env: LLAMA_SERVER_CKPT_TAIL_FUSE (default 512, 0 = off)
+    // with context checkpoints on, a rest of the prompt of at most this many tokens (and at most n_ubatch) is
+    // decoded in one batch instead of being cut at the last user message and 4 tokens before the end.
+    // the checkpoint created at the start of that batch then bounds a rollback to the size of the rest
+    int ckpt_tail_fuse = 512;
+
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -1615,6 +1624,12 @@ private:
 
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+            }
+
+            const char * LLAMA_SERVER_CKPT_TAIL_FUSE = getenv("LLAMA_SERVER_CKPT_TAIL_FUSE");
+            if (LLAMA_SERVER_CKPT_TAIL_FUSE) {
+                ckpt_tail_fuse = std::max(0, atoi(LLAMA_SERVER_CKPT_TAIL_FUSE));
+                SRV_WRN("LLAMA_SERVER_CKPT_TAIL_FUSE = %d\n", ckpt_tail_fuse);
             }
         }
 
@@ -4017,6 +4032,7 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+                        slot.ckpt_restored = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -4260,6 +4276,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        slot.ckpt_restored = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4438,6 +4455,27 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a short rest of the prompt (a typical chat turn) goes in one batch: the checkpoint splits below would
+                    // add one or two passes over all weights for a few tokens each. the checkpoint created at the start of
+                    // this batch still bounds a rollback to n_rest tokens, which a later request re-processes in the pass
+                    // it runs anyway. only when this request extends the cached tokens without a checkpoint restore: a client
+                    // that rewrites the end of the previous prompt (e.g. a template dropping the reasoning of past turns)
+                    // keeps the split, so the checkpoint 4 tokens before the end stays available to its next request.
+                    // also kept off for a prompt decoded from the start, when the rest holds an mtmd chunk, or when this
+                    // batch gets no checkpoint
+                    bool fuse_rest = false;
+                    if (do_checkpoint && ckpt_tail_fuse > 0 && !has_mtmd && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            slot.prompt.n_tokens() > 0 && !slot.ckpt_restored) {
+                        const int32_t n_rest = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        fuse_rest = n_rest > 4 && n_rest <= std::min(ckpt_tail_fuse, n_ubatch) && n_rest <= n_batch - batch.size();
+                        for (int32_t i = slot.prompt.n_tokens(); fuse_rest && i < slot.task->n_tokens(); ++i) {
+                            fuse_rest = input_tokens[i] != LLAMA_TOKEN_NULL;
+                        }
+                        if (fuse_rest) {
+                            SLT_DBG(slot, "decoding the last %d prompt tokens in one batch (LLAMA_SERVER_CKPT_TAIL_FUSE = %d)\n", n_rest, ckpt_tail_fuse);
+                        }
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4476,7 +4514,7 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !fuse_rest && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4490,7 +4528,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !fuse_rest) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
