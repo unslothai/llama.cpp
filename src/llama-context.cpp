@@ -618,6 +618,11 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (n_small_plan_saves > 0) {
+        LLAMA_LOG_INFO("%s: kept graph plans (LLAMA_SCHED_SIZE_CACHE): %" PRIu64 " saved, %" PRIu64 " restored, %" PRIu64 " no longer valid\n",
+            __func__, n_small_plan_saves, n_small_plan_restores, n_small_plan_stale);
+    }
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2971,7 +2976,16 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
     static const bool enabled = getenv("LLAMA_GRAPH_SMALL_CACHE") == nullptr || atoi(getenv("LLAMA_GRAPH_SMALL_CACHE")) != 0;
 
+    static const bool plans = getenv("LLAMA_SCHED_SIZE_CACHE") == nullptr || atoi(getenv("LLAMA_SCHED_SIZE_CACHE")) != 0;
+
     const uint32_t n = ubatch.n_tokens;
+
+    // the scheduler still holds the split and allocation of the kept graph that ran last: keep them for when it is swapped in again
+    if (plans && gf_small_cur && gf_small_cur->built && !gf_small_cur->plan && gf_small_cur->res.get() == gf_res_prev_active &&
+        gf_small_cur->sched == sched.get() && gf_small_cur->epoch == gf_small_epoch) {
+        gf_small_cur->plan.reset(ggml_backend_sched_plan_save(sched.get()));
+        n_small_plan_saves += gf_small_cur->plan != nullptr;
+    }
 
     gf_small_cur = nullptr;
 
@@ -3002,6 +3016,18 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        // the tensors are as the saved allocation left them: no other graph writes them
+        if (c.plan) {
+            if (ggml_backend_sched_plan_restore(sched.get(), c.plan.get())) {
+                n_small_plan_restores++;
+                gf_res_prev_active = c.res.get();
+                e = &c;
+                continue;
+            }
+            c.plan.reset();
+            n_small_plan_stale++;
+        }
 
         for (const auto & st : c.state) {
             memcpy(st.t->src, st.src, sizeof(st.src));
@@ -3061,6 +3087,7 @@ void llama_context::gf_small_save(llm_graph_result * res) {
 
     auto & e = *gf_small_cur;
 
+    e.plan.reset();
     e.state.clear();
     for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
         gf_small_tensor st;
