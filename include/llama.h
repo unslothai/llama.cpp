@@ -1220,6 +1220,13 @@ extern "C" {
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+
+    // How many of the tokens are outside the token subset of the model's restricted MTP draft head (LLAMA_MTP_DRAFT_VOCAB),
+    // 0 when it has none
+    LLAMA_API int32_t llama_model_draft_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
+
+    // Draft seq_id with the full output head instead of the restricted one (MTP contexts), until set back to false
+    LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.

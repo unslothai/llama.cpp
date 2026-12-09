@@ -1909,7 +1909,7 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 ggml_tensor * llm_graph_context::build_draft_head(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cur->ne[2] != 1 || cur->ne[3] != 1) {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.draft_head_full || cur->ne[2] != 1 || cur->ne[3] != 1) {
         return nullptr;
     }
     // an adapter delta and per-row scales cover the full vocabulary; checked first so an unusable head is never built

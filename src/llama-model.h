@@ -835,6 +835,7 @@ struct llama_model {
         ggml_tensor * src = nullptr;
         ggml_tensor * w   = nullptr;
         ggml_tensor * d2t = nullptr;
+        std::vector<uint8_t> in; // [n_vocab] 1 for the tokens of the subset
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
@@ -1087,6 +1088,7 @@ struct llama_model {
     const llama_draft_head * get_draft_head(const ggml_tensor * w) const;
     ggml_tensor * draft_head_source() const;
     void init_draft_head(ggml_tensor * src) const;
+    int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
 
     // model must define these

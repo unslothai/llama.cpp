@@ -985,6 +985,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.draft_head_full != other.cparams.draft_head_full) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&

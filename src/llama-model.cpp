@@ -2349,7 +2349,31 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     draft_head.src = src;
     draft_head.w   = sub;
     draft_head.d2t = d2t;
+    draft_head.in.assign(n_vocab, 0);
+    for (const llama_token t : ids) {
+        draft_head.in[t] = 1;
+    }
     pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+}
+
+// tokens outside the subset the restricted head really carries (its membership bitmap, not an id cutoff); builds the head on
+// first use like a graph would
+int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
+    ggml_tensor * src = draft_head_source();
+    const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
+    if (dh == nullptr || dh->in.empty()) {
+        return 0;
+    }
+    int32_t n_out = 0;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const llama_token t = tokens[i];
+        n_out += t < 0 || t >= (llama_token) dh->in.size() || !dh->in[t];
+    }
+    return n_out;
+}
+
+int32_t llama_model_draft_head_n_outside(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
+    return model->draft_head_n_outside(tokens, n_tokens);
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
