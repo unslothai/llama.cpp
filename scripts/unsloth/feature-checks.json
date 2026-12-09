@@ -340,6 +340,25 @@
         { "kind": "backend-op", "op": "MUL_MAT_VEC_F32_MULTI" }
       ]
     }
+ ,
+    "cuda-mmid-large-n-mats": {
+      "owner": "unslothai#556",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_ID", "params": "n_mats=6400," }
+      ]
+    },
+    "cuda-mmvq-iq-exact-scale": {
+      "owner": "unslothai#559",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT_IQ_EXACT" }
+      ]
+    },
+    "cuda-unary-q8-1-producer": {
+      "owner": "unslothai#560",
+      "checks": [
+        { "kind": "backend-op", "op": "PRODUCER_MMVQ" }
+      ]
+    }
   },
   "unchecked": {
     "unslothai#447": "dist sampler softmax with the same arithmetic in fewer passes (bit-identical probabilities and sampled tokens); behaviour is covered by test-sampling, and there is no feature surface of its own to probe",
@@ -404,6 +423,7 @@
     "unslothai#548": "one warp per row for the batch-1 Q8_0 x F32 mat-vec at K <= 512 on NVIDIA cc >= 10.0 only (GGML_CUDA_MMVQ_F32_WPR=0 turns it off); covered by the test-backend-ops MUL_MAT cases the PR adds on a Blackwell device, and no pipeline runner has one",
     "unslothai#550": "CUDA decode kernels release the next kernel early and prefetch mat-vec weights into L2 before the programmatic dependent launch wait, on cc >= 9.0 only (GGML_CUDA_PDL=0 turns off all PDL); scheduling only with bit-identical results, no new op, and no pipeline runner has a GPU",
     "unslothai#553": "kept small graphs (#531) also keep their scheduler split and allocation, so a swap between the decode, verify and MTP draft graphs restores them instead of splitting and allocating again (LLAMA_SCHED_SIZE_CACHE=0 turns it off, LLAMA_GRAPH_SMALL_CACHE=0 turns off #531 too); host scheduling only with bit-identical results, no new op, and it only engages on repeated small ubatches of a GPU decode with drafting, which no pipeline runner has",
-    "unslothai#555": "CUDA fusion overlap check only; covered by test-backend-ops fusion tests on a CUDA device"
+    "unslothai#555": "CUDA fusion overlap check only; covered by test-backend-ops fusion tests on a CUDA device",
+    "unslothai#557": "llama-server decodes a short prompt rest in one batch when context checkpoints are on (LLAMA_SERVER_CKPT_TAIL_FUSE=0 turns it off); a server scheduling path with no arch, backend-op or mtmd surface, covered by the server unit test in test_completion.py the PR adds"
   }
 }
