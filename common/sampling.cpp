@@ -183,6 +183,11 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // greedy chains without biases or penalties: the argmax as a backend sampler, so the host reads one token instead of the logits row
+    struct llama_sampler * gpu_argmax = nullptr;
+    bool                   gpu_argmax_ok = false; // the backend runs it (set by its backend_init)
+    uint64_t               n_gpu_argmax  = 0;
 };
 
 std::string common_params_sampling::print() const {
@@ -305,6 +310,101 @@ static bool common_sampler_can_argmax(const common_params_sampling & params, con
         }
     }
     return true;
+}
+
+// GGML_DISABLE_AUTO_GPU_SAMPLE=1: greedy chains copy the logits row to the host and take the argmax there
+static bool common_sampler_gpu_argmax_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_DISABLE_AUTO_GPU_SAMPLE");
+        return e == nullptr || atoi(e) == 0;
+    }();
+    return on;
+}
+
+// the greedy sampler on the backend, minus the logits row it would otherwise return with the token
+struct common_gpu_argmax_ctx {
+    llama_sampler * greedy;
+    bool          * ok; // the owning common_sampler's gpu_argmax_ok, or nullptr
+};
+
+static const char * common_gpu_argmax_name(const struct llama_sampler * /*smpl*/) {
+    return "gpu-argmax";
+}
+
+static void common_gpu_argmax_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    llama_sampler_apply(((common_gpu_argmax_ctx *) smpl->ctx)->greedy, cur_p);
+}
+
+static struct llama_sampler * common_gpu_argmax_init(bool * ok);
+
+static struct llama_sampler * common_gpu_argmax_clone(const struct llama_sampler * /*smpl*/) {
+    return common_gpu_argmax_init(nullptr);
+}
+
+static void common_gpu_argmax_free(struct llama_sampler * smpl) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    llama_sampler_free(sctx->greedy);
+    delete sctx;
+}
+
+// the CUDA argmax (also built for HIP and MUSA) gives an exact tie to the lowest token id, as common_sampler_sample_argmax does;
+// other backends break ties their own way (the CPU takes the highest id), and gain no copy on a host buffer
+static bool common_gpu_argmax_backend_ok(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr || ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(reg);
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 || strcmp(name, "MUSA") == 0;
+}
+
+static bool common_gpu_argmax_backend_init(struct llama_sampler * smpl, ggml_backend_buffer_type_t buft, uint32_t n_outputs_max_per_seq) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    const bool res = common_gpu_argmax_backend_ok(buft) && sctx->greedy->iface->backend_init(sctx->greedy, buft, n_outputs_max_per_seq);
+    if (sctx->ok) {
+        *sctx->ok = res;
+    }
+    return res;
+}
+
+static void common_gpu_argmax_backend_apply(struct llama_sampler * smpl, struct ggml_context * ctx, struct ggml_cgraph * gf, struct llama_sampler_data * data) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    sctx->greedy->iface->backend_apply(sctx->greedy, ctx, gf, data);
+    // only the token goes back to the host
+    data->logits = nullptr;
+}
+
+static struct llama_sampler_i common_gpu_argmax_i = {
+    /* .name              = */ common_gpu_argmax_name,
+    /* .accept            = */ nullptr,
+    /* .apply             = */ common_gpu_argmax_apply,
+    /* .reset             = */ nullptr,
+    /* .clone             = */ common_gpu_argmax_clone,
+    /* .free              = */ common_gpu_argmax_free,
+    /* .backend_init      = */ common_gpu_argmax_backend_init,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ common_gpu_argmax_backend_apply,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ nullptr,
+};
+
+// a chain, as llama_set_sampler takes only chains
+static struct llama_sampler * common_gpu_argmax_init(bool * ok) {
+    llama_sampler * greedy = llama_sampler_init_greedy();
+    if (greedy == nullptr || greedy->iface->backend_init == nullptr || greedy->iface->backend_apply == nullptr) {
+        llama_sampler_free(greedy);
+        return nullptr;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+
+    llama_sampler * chain = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(chain, llama_sampler_init(&common_gpu_argmax_i, new common_gpu_argmax_ctx { greedy, ok }));
+
+    return chain;
 }
 
 struct common_sampler * common_sampler_init(
@@ -586,6 +686,11 @@ struct common_sampler * common_sampler_init(
         });
     }
 
+    // the argmax of the raw logits is the token: no bias or penalty changes a logit first
+    if (result->greedy.on && !result->greedy.penalties && result->greedy.bias.empty() && common_sampler_gpu_argmax_enabled()) {
+        result->gpu_argmax = common_gpu_argmax_init(&result->gpu_argmax_ok);
+    }
+
     return result;
 }
 
@@ -597,6 +702,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
+    llama_sampler_free(gsmpl->gpu_argmax);
 
     delete gsmpl;
 }
@@ -659,7 +765,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -670,6 +776,10 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rng     = */ gsmpl->rng,
         /* .greedy  = */ gsmpl->greedy,
     };
+    if (gsmpl->gpu_argmax) {
+        result->gpu_argmax = common_gpu_argmax_init(&result->gpu_argmax_ok);
+    }
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -750,6 +860,18 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
 
 uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
     return gsmpl ? gsmpl->greedy.n_sampled : 0;
+}
+
+struct llama_sampler * common_sampler_get_gpu_argmax(const struct common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->gpu_argmax : nullptr;
+}
+
+bool common_sampler_gpu_argmax_ok(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->gpu_argmax && gsmpl->gpu_argmax_ok;
+}
+
+uint64_t common_sampler_n_gpu_argmax(const struct common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->n_gpu_argmax : 0;
 }
 
 // the largest of x[i0, i1), kept in 16 independent lanes (a single running max is one dependency chain as long as the range)
@@ -890,6 +1012,19 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // the argmax ran on the backend and returned only the token
+    if (gsmpl->greedy.on && gsmpl->gpu_argmax && llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        const llama_token id_dev = llama_get_sampled_token_ith(ctx, idx);
+        if (id_dev != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{id_dev, 0.0f, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            gsmpl->n_gpu_argmax++;
+
+            return id_dev;
+        }
+    }
 
     if (gsmpl->greedy.on && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
             llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {

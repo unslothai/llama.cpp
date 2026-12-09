@@ -4773,8 +4773,13 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // the padding row gives the chains without a row of the ubatch a valid input when there is no output at all;
+    // with outputs they read the first row, so the logits are not copied (GGML_DISABLE_AUTO_GPU_SAMPLE=1: always padded)
+    static const bool pad_always = [] {
+        const char * e = getenv("GGML_DISABLE_AUTO_GPU_SAMPLE");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    ggml_tensor * logits_t = pad_always || res->t_logits->ne[1] == 0 ? ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0) : res->t_logits;
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {

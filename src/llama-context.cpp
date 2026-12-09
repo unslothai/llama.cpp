@@ -773,6 +773,11 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    sampling.reserved_nodes.clear();
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        sampling.reserved_nodes[seq_id] = llama_sampler_backend_n_nodes(smpl);
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -1703,6 +1708,15 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+// GGML_DISABLE_AUTO_GPU_SAMPLE=1: every sampler change re-reserves the scheduler, as before
+static bool llama_sampler_keep_reserve() {
+    static const bool keep = [] {
+        const char * e = getenv("GGML_DISABLE_AUTO_GPU_SAMPLE");
+        return e == nullptr || atoi(e) == 0;
+    }();
+    return keep;
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -1736,7 +1750,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        // a sequence that had a sampler at least this large at the last reserve keeps it: a new reserve per
+        // request rebuilds the scheduler and costs the first token about 10 ms on a large model
+        const auto it = sampling.reserved_nodes.find(seq_id);
+        if (!llama_sampler_keep_reserve() || it == sampling.reserved_nodes.end() || llama_sampler_backend_n_nodes(sampler) > it->second) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -1755,7 +1774,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     sampling.samplers.erase(seq_id);
 
-    sched_need_reserve = true;
+    // fewer nodes than reserved: the graphs are rebuilt (they key on the samplers), the reserve still fits
+    if (!llama_sampler_keep_reserve()) {
+        sched_need_reserve = true;
+    }
 
     return true;
 }

@@ -371,6 +371,10 @@ private:
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
+        // the backend graph nodes of each sequence's sampler at the last scheduler reserve: a later sampler of
+        // that sequence with no more nodes fits the reserve, and attaching it does not need a new one
+        std::map<llama_seq_id, uint32_t> reserved_nodes;
+
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
         buffer_view<float>       probs      = {nullptr, 0};

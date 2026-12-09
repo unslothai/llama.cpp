@@ -2052,7 +2052,8 @@ private:
             }
         }
 
-        // initialize samplers
+        // initialize samplers (the context must not keep a backend sampler of the sampler freed here)
+        llama_set_sampler(ctx_tgt, slot.id, nullptr);
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2075,6 +2076,11 @@ private:
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+            } else if (llama_sampler * gpu_argmax = need_pre_sample_logits || task.type == SERVER_TASK_TYPE_TTS ? nullptr : common_sampler_get_gpu_argmax(slot.smpl.get())) {
+                // a greedy chain: take the argmax on the device, and copy one token per output instead of its logits row
+                if (!llama_set_sampler(ctx_tgt, slot.id, gpu_argmax) || !common_sampler_gpu_argmax_ok(slot.smpl.get())) {
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                }
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
