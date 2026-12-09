@@ -491,6 +491,134 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
+// eight lanes score one key against every head and token, each lane holding the four-element partials of
+// one butterfly position l, so the xor butterfly over the eight lanes sums them in the order of the thread kernel
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+__launch_bounds__(WARPS_PER_BLOCK*WARP_SIZE, 2)
+static __global__ void lightning_indexer_kernel_lanes(
+        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb2, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk1, size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw2, size_t nbw3,
+        size_t nbm1, size_t nbm2, size_t nbm3,
+        int64_t nem3, const int32_t * K_rows
+    ) {
+    static_assert(N_EMBD == 4*WARP_SIZE, "one float4 per lane of the vec kernel");
+    constexpr int NL       = N_EMBD/4;
+    constexpr int LANES    = NL/4;
+    constexpr int N_TOKENS = LIGHTNING_INDEXER_TILE_TOKENS;
+    constexpr int THREADS  = WARPS_PER_BLOCK*WARP_SIZE;
+    constexpr int KEYS_PER_PASS = THREADS/LANES;
+    constexpr int N_PASSES = K_VECS_PER_BLOCK/KEYS_PER_PASS;
+    static_assert(K_VECS_PER_BLOCK % KEYS_PER_PASS == 0, "whole passes");
+
+    const int i_stream = blockIdx.z;
+    const int tid      = threadIdx.y*WARP_SIZE + threadIdx.x;
+    const int l        = tid % LANES;
+
+    __shared__ float4 q_shared[N_TOKENS][N_HEAD][NL];
+    __shared__ float  w_shared[N_TOKENS][N_HEAD];
+
+    float4 kv[N_PASSES][4];
+#pragma unroll
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        const int     i_kv  = blockIdx.x*K_VECS_PER_BLOCK + pass*KEYS_PER_PASS + tid/LANES;
+        const int64_t i_row = i_kv < n_kv ? (K_rows ? K_rows[i_kv] : i_kv) : 0;
+        const char *  k_base = K + i_row*nbk2 + i_stream*nbk3;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int L = l + j*LANES;
+            if constexpr (TYPE_K == GGML_TYPE_F32) {
+                kv[pass][j] = ((const float4 *) k_base)[L];
+            } else {
+                constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, float, 4>();
+                dequantize_k(k_base, &kv[pass][j], 4*L);
+            }
+        }
+    }
+
+    float m_val[N_PASSES];
+#pragma unroll
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        const int i_kv = blockIdx.x*K_VECS_PER_BLOCK + pass*KEYS_PER_PASS + tid/LANES;
+        const half * m_base = (const half *) ((const char *) M + l*nbm1 + (i_stream%nem3)*nbm3);
+        m_val[pass] = l < n_batch && i_kv < n_kv ? __half2float(m_base[i_kv]) : 0.0f;
+    }
+
+    for (int i = tid; i < n_batch*N_HEAD*NL; i += THREADS) {
+        const int t = i / (N_HEAD*NL);
+        const int h = (i / NL) % N_HEAD;
+        const int c = i % NL;
+        q_shared[t][h][c] = *(const float4 *) ((const char *) Q + t*nbq2 + i_stream*nbq3 + h*nbq1 + c*sizeof(float4));
+    }
+    if (tid < n_batch*N_HEAD) {
+        const int t = tid / N_HEAD;
+        w_shared[t][tid % N_HEAD] = *(const float *) ((const char *) W + t*nbw1 + i_stream*nbw3 + (tid % N_HEAD)*sizeof(float));
+    }
+    __syncthreads();
+
+    float out[N_PASSES];
+#pragma unroll
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        out[pass] = 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < N_TOKENS; ++t) {
+        if (t >= n_batch) {
+            break;
+        }
+        float score[N_PASSES];
+#pragma unroll
+        for (int pass = 0; pass < N_PASSES; ++pass) {
+            score[pass] = 0.0f;
+        }
+#pragma unroll
+        for (int h = 0; h < N_HEAD; ++h) {
+            float4 q_vec[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q_vec[j] = q_shared[t][h][l + j*LANES];
+            }
+#pragma unroll
+            for (int pass = 0; pass < N_PASSES; ++pass) {
+                float p[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    p[j] = 0.0f;
+                    ggml_cuda_mad(p[j], q_vec[j].x, kv[pass][j].x);
+                    ggml_cuda_mad(p[j], q_vec[j].y, kv[pass][j].y);
+                    ggml_cuda_mad(p[j], q_vec[j].z, kv[pass][j].z);
+                    ggml_cuda_mad(p[j], q_vec[j].w, kv[pass][j].w);
+                }
+                float sum = (p[0] + p[2]) + (p[1] + p[3]);
+#pragma unroll
+                for (int off = LANES/2; off > 0; off >>= 1) {
+                    sum = sum + ggml_cuda_shfl_xor(sum, off, WARP_SIZE);
+                }
+                sum = (sum > 0.0f) ? sum : 0.0f;
+                score[pass] += sum * w_shared[t][h];
+            }
+        }
+#pragma unroll
+        for (int pass = 0; pass < N_PASSES; ++pass) {
+            if (t == l) {
+                out[pass] = score[pass];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        const int i_kv = blockIdx.x*K_VECS_PER_BLOCK + pass*KEYS_PER_PASS + tid/LANES;
+        if (l < n_batch && i_kv < n_kv) {
+            float * dst_base = (float *) ((char *) dst + l*nb1 + i_stream*nb3);
+            dst_base[i_kv] = out[pass] + m_val[pass];
+        }
+    }
+}
+
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
@@ -505,6 +633,19 @@ static __global__ void lightning_indexer_kernel_tile(
             nem3                                                                            \
         );                                                                                  \
     } else
+
+// NVIDIA only: the lanes kernel was measured and checked there; HIP and MUSA keep the vector kernel
+static bool ggml_cuda_lightning_indexer_lanes_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_LI_LANES");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
 
 void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0];
@@ -702,6 +843,33 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_Q8_0)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
+        GGML_ABORT("fatal error");
+    } else if (n_embd == 128 && n_head == 4 && n_kv >= 2048 && ggml_cuda_lightning_indexer_lanes_enabled() &&
+            k->type != GGML_TYPE_F8_E4M3) {
+        // a decode / verify batch over a long cache: eight lanes per key, the queries of all tokens kept in shared memory,
+        // the same sums in the same order as the vector kernel (GGML_CUDA_LI_LANES=0: the vector kernel)
+        constexpr int WARPS_PER_BLOCK  = 8;
+        constexpr int K_VECS_PER_BLOCK = 64;
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid(num_kv_blocks, 1, n_stream);
+        static_assert(LIGHTNING_INDEXER_TILE_TOKENS <= 8, "the lanes kernel writes one token per lane of eight");
+#define LIGHTNING_INDEXER_LANES_CASE(type_K)                                                           \
+        if (k->type == (type_K)) {                                                                     \
+            lightning_indexer_kernel_lanes<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, type_K>              \
+                <<<grid, block, 0, ctx.stream()>>>(q_d, k_d, w_d, m_d, dst_d, n_stream, n_batch, n_kv,     \
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3, k_ids); \
+            return;                                                                                    \
+        }
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_F16)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_BF16)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_F32)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_Q4_0)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_Q4_1)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_Q5_0)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_Q5_1)
+        LIGHTNING_INDEXER_LANES_CASE(GGML_TYPE_Q8_0)
+#undef LIGHTNING_INDEXER_LANES_CASE
         GGML_ABORT("fatal error");
     } else if (n_embd == 128 && n_head == 4) {
         // a batch smaller than a token tile, use vector kernel
