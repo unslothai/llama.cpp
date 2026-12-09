@@ -5,7 +5,9 @@
 
 template <typename T>
 static __global__ void fill_kernel(T * dst, const int64_t k, const T value) {
+    ggml_cuda_pdl_lc();
     const int64_t i = (int64_t)blockDim.x * blockIdx.x + threadIdx.x;
+    ggml_cuda_pdl_sync(); // dst may still be read by an earlier kernel
     if (i >= k) {
         return;
     }
@@ -24,12 +26,13 @@ void ggml_cuda_op_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t k = ggml_nelements(dst);
     const int64_t num_blocks = (k + CUDA_FILL_BLOCK_SIZE - 1) / CUDA_FILL_BLOCK_SIZE;
 
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream);
     switch (dst->type) {
         case GGML_TYPE_F32:
-            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((float *)dst_d, k, value);
+            ggml_cuda_kernel_launch(fill_kernel<float>, launch_params, (float *)dst_d, k, value);
             break;
         case GGML_TYPE_F16:
-            fill_kernel<<<num_blocks, CUDA_FILL_BLOCK_SIZE, 0, stream>>>((half *)dst_d, k, ggml_cuda_cast<half>(value));
+            ggml_cuda_kernel_launch(fill_kernel<half>, launch_params, (half *)dst_d, k, ggml_cuda_cast<half>(value));
             break;
         default:
             GGML_ABORT("unsupported type");

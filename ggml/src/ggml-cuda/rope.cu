@@ -255,6 +255,7 @@ static __global__ void rope_multi(const T *            x,
                                   const int64_t *      row_indices,
                                   const int            set_rows_stride,
                                   const bool           inplace) {
+    ggml_cuda_pdl_lc();
     const int i0 = 2 * (blockDim.y * blockIdx.y + threadIdx.y);
 
     if (i0 >= ne00) {
