@@ -3362,7 +3362,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // batched (e.g. CUDA >= 12.8): every cached run is copied from the MoE cache in one call with the uploads
     // otherwise only long cached runs are copied from the cache (many small copies cost more than they save), before the uploads
     // with direct I/O the uploads are read from the model files, not copied from the mapping
+    // split: when the host experts cannot go in the batch (pageable memory, e.g. mmap without the CUDA 12.8 batch API, as on HIP),
+    // the cached runs are still copied from device memory in one batched call and only the misses are uploaded
+    // LLAMA_MOE_CACHE_PROMPT_REUSE=0 disables the split (only cached runs of at least 4 MiB are copied then)
+    static const bool split_enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_PROMPT_REUSE");
+        return env == nullptr || atoi(env) != 0;
+    }();
     const bool batch = lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+        ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
+    const bool split = split_enabled && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr &&
         ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
 
     auto plan = [&](bool batched) {
@@ -3420,6 +3429,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         // fails (nothing copied) e.g. when the host weights are not pinned
         if (ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
             lctx->moe_cache->count_batch(src, st.regions);
+            done = true;
+        }
+    }
+    if (!done && split) {
+        // st.regions: the cached runs (device to device), st.uploads: the misses
+        plan(true);
+        if (st.regions.empty() || ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
+            if (!st.regions.empty()) {
+                lctx->moe_cache->count_batch(src, st.regions);
+            }
+            for (const auto & [offset, size] : st.uploads) {
+                if (!lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                }
+                lctx->moe_cache->count_upload(src, size/expert_size, size);
+            }
             done = true;
         }
     }
