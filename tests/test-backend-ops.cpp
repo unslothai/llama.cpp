@@ -4751,6 +4751,154 @@ struct test_add_unary_mul : public test_case {
     }
 };
 
+// MUL_MATs sharing one src1 (CUDA src1 cache); mode 1: unrelated MUL_MAT in between, mode 2: src1 overwritten in between
+struct test_mul_mat_shared_src1 : public test_case {
+    const ggml_type type_a;
+    const ggml_type type_b;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int mode;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHARED_SRC1";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type_a, type_b, m, n, k, mode);
+    }
+
+    test_mul_mat_shared_src1(ggml_type type_a = GGML_TYPE_Q8_0, ggml_type type_b = GGML_TYPE_Q4_0,
+            int64_t m = 64, int64_t n = 1, int64_t k = 256, int mode = 0)
+        : type_a(type_a), type_b(type_b), m(m), n(n), k(k), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a0 = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * a1 = ggml_new_tensor_2d(ctx, type_b, k, m);
+        ggml_tensor * a2 = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * y  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(a0, "a0");
+        ggml_set_name(a1, "a1");
+        ggml_set_name(a2, "a2");
+        ggml_set_name(y,  "y");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a0, y);
+        if (mode == 1) {
+            ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_set_name(z, "z");
+            out = ggml_add(ctx, out, ggml_mul_mat(ctx, a1, ggml_scale(ctx, z, 0.5f)));
+        } else if (mode == 2) {
+            ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+            ggml_set_name(z, "z");
+            ggml_tensor * w = ggml_cpy(ctx, ggml_scale(ctx, z, -2.0f), y);
+            out = ggml_add(ctx, out, ggml_sum_rows(ctx, w));
+        }
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, a1, y));
+        out = ggml_add(ctx, out, ggml_mul_mat(ctx, a2, y));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// A UNARY (silu) read by a quantized mat-vec product (MUL_MAT, or MUL_MAT_ID over n_used rows as a MoE projection): the CUDA unary
+// kernel writes the q8_1 src1 of a MUL_MAT. view: the silu reads a strided view of a SCALE output (the qwen4exp hyper-connection down
+// projection). mode 1: the output is overwritten before the product reads it; mode 2: a quantized MUL_MAT of another activation
+// runs in between
+struct test_producer_mmvq : public test_case {
+    const ggml_type   type;
+    const std::string producer; // "silu", "silu_view"
+    const int64_t     k;
+    const int64_t     m;
+    const bool        moe;
+    const int         mode;
+
+    static constexpr int n_mats = 8;
+    static constexpr int n_used = 4;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "PRODUCER_MMVQ";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, producer, k, m, moe, mode);
+    }
+
+    test_producer_mmvq(ggml_type type = GGML_TYPE_Q4_0, std::string producer = "silu", int64_t k = 1024, int64_t m = 1,
+            bool moe = false, int mode = 0)
+        : type(type), producer(std::move(producer)), k(k), m(m), moe(moe), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t rows = moe ? 1 : m; // MUL_MAT_ID: one shared row per token, read by n_used experts
+        ggml_tensor * cur;
+        if (producer == "silu") {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+            cur = ggml_silu(ctx, ggml_scale(ctx, a, 0.5f));
+        } else {
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k + 32, m);
+            ggml_tensor * s = ggml_scale(ctx, a, 0.25f);
+            cur = ggml_silu(ctx, ggml_view_2d(ctx, s, k, m, s->nb[1], 0));
+        }
+        ggml_tensor * extra = nullptr;
+        if (mode == 1) {
+            cur = ggml_cpy(ctx, ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m), -0.5f), cur);
+        } else if (mode == 2) {
+            ggml_tensor * w2 = ggml_new_tensor_2d(ctx, type, k, 64);
+            extra = ggml_mul_mat(ctx, w2, ggml_scale(ctx, cur, 0.5f));
+        }
+        ggml_tensor * out;
+        if (moe) {
+            ggml_tensor * w   = ggml_new_tensor_3d(ctx, type, k, 64, n_mats);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, m);
+            out = ggml_mul_mat_id(ctx, w, ggml_reshape_3d(ctx, cur, k, rows, m), ids);
+        } else {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, type, k, 64);
+            out = ggml_mul_mat(ctx, w, ggml_reshape_2d(ctx, cur, k, m));
+        }
+        if (extra) {
+            out = ggml_add(ctx, out, moe ? ggml_reshape_3d(ctx, extra, 64, 1, m) : extra); // MUL_MAT_ID: broadcast over the experts
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) {
+                    continue;
+                }
+                // each token picks n_used distinct matrices
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> data(n_mats);
+                    for (int i = 0; i < n_mats; i++) {
+                        data[i] = i;
+                    }
+                    std::shuffle(data.begin(), data.end(), rng);
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_unary_scale_fusion : public test_case {
     const ggml_unary_op op;
     const ggml_type type;
@@ -11744,6 +11892,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 1}));   // ne[2] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 1, 2}));   // ne[3] > 1
         test_cases.emplace_back(new test_snake_fuse(type, {  64,  32, 2, 3}));   // ne[2] > 1 and ne[3] > 1
+    }
+
+    // MMVQ (1-8 columns) and MMQ (64 columns) paths; mixed weight types and q8_1 layouts
+    for (int mode : { 0, 1, 2 }) {
+        for (int64_t n : { 1, 2, 3, 4, 5, 8, 64 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, n, 256, mode));
+        }
+        test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, 128, 1, 512, mode));
+        test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 128, 64, 512, mode));
+        test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 128, 256, mode));
+    }
+
+    // producer + quantized mat-vec: k = 1024 rows carry no q8_1 padding, 768 do; m = 1 (decode) and 3 (a verify batch)
+    for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS }) {
+        for (const char * producer : { "silu", "silu_view" }) {
+            for (int64_t k : { 768, 1024 }) {
+                for (int64_t m : { 1, 3 }) {
+                    test_cases.emplace_back(new test_producer_mmvq(type, producer, k, m, false));
+                    test_cases.emplace_back(new test_producer_mmvq(type, producer, k, m, true));
+                }
+            }
+        }
+    }
+    for (int mode : { 1, 2 }) {
+        for (bool moe : { false, true }) {
+            test_cases.emplace_back(new test_producer_mmvq(GGML_TYPE_Q4_0, "silu_view", 1024, 1, moe, mode));
+            test_cases.emplace_back(new test_producer_mmvq(GGML_TYPE_Q4_K, "silu", 768, 3, moe, mode));
+        }
     }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
