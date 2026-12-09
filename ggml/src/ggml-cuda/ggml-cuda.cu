@@ -3328,6 +3328,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     src1_cache.release();
                 }
                 src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
+                src1_cache.produce = src1_cache_disabled || is_concurrent_event_active || stream_ctx.concurrent_events.count(node) ? nullptr :
+                    ggml_cuda_q8_1_producer_reader(cuda_ctx, cgraph, i);
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
@@ -3339,6 +3341,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    src1_cache.produce = nullptr;
+                    src1_cache.fresh   = false;
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3369,6 +3373,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 src1_cache.enabled = false;
                 src1_cache.invalidate_if_written(node);
+                src1_cache.produce = nullptr;
+                src1_cache.fresh   = false;
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }

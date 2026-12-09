@@ -1403,6 +1403,8 @@ struct ggml_cuda_stream_context;
 
 struct ggml_cuda_src1_cache {
     bool                enabled = false;
+    const ggml_tensor * produce = nullptr; // src1 of the mat-vec reader whose q8_1 copy the running node writes, see ggml_cuda_src1_cache_put
+    bool                fresh   = false;   // the entry was written by the running node: its own output does not invalidate it
     const ggml_tensor * src1    = nullptr;
     const void        * data    = nullptr;
     int64_t             ne[GGML_MAX_DIMS] = {};
@@ -1427,6 +1429,9 @@ struct ggml_cuda_src1_cache {
 
     void invalidate_if_written(const ggml_tensor * node) {
         if (!src1 || !node->data) {
+            return;
+        }
+        if (fresh) {
             return;
         }
         const char * lo  = (const char *) data;
@@ -1566,6 +1571,32 @@ static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, c
     c.n_miss++;
     return c.ptr;
 }
+
+// Cache-owned q8_1 (layout 0) buffer that the running node fills together with its F32 output, for the mat-vec that reads
+// that output as c.produce (nullptr if none). The entry stays valid until a later node overwrites the output.
+static inline void * ggml_cuda_src1_cache_put(ggml_backend_cuda_context & ctx, const ggml_tensor * out, int64_t * ne10) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    const ggml_tensor * src1 = c.produce;
+    if (!src1 || src1->data != out->data || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
+            ggml_nbytes(src1) != ggml_nbytes(out)) {
+        return nullptr;
+    }
+    c.release();
+    c.pool   = &ctx.pool();
+    c.ptr    = c.pool->alloc(ggml_nrows(src1)*GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1), &c.size);
+    c.src1   = src1;
+    c.data   = src1->data;
+    c.layout = 0;
+    c.fresh  = true;
+    memcpy(c.ne, src1->ne, sizeof(c.ne));
+    memcpy(c.nb, src1->nb, sizeof(c.nb));
+    c.produce = nullptr;
+    *ne10 = src1->ne[0];
+    return c.ptr;
+}
+
+// The src1 whose q8_1 copy node i of cgraph writes into the src1 cache when it is a unary op read by a mat-vec, see mmvq.cu
+const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;
