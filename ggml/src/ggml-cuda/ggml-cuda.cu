@@ -3155,6 +3155,164 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
+// GGML_CUDA_GRAPH_STABLE=0: a graph whose properties changed runs eagerly, and is captured again on the next evaluation, as before
+static bool ggml_cuda_graph_stable_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_STABLE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// captures kept per graph beside the current one (GGML_CUDA_GRAPH_STABLE_VARIANTS, default 4)
+static size_t ggml_cuda_graph_stable_max_variants() {
+    static const size_t n = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_STABLE_VARIANTS");
+        return env != nullptr ? (size_t) std::max(0, atoi(env)) : (size_t) 4;
+    }();
+    return n;
+}
+
+static uint64_t ggml_cuda_graph_stable_hash(const std::vector<ggml_cuda_graph::node_properties> & props) {
+    // FNV-1a over 64-bit words: only decides whether to capture, a replay always compares the properties byte for byte
+    const size_t bytes = props.size()*sizeof(ggml_cuda_graph::node_properties);
+    const uint8_t * p = (const uint8_t *) props.data();
+    uint64_t h = 0xcbf29ce484222325ull ^ bytes;
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+    }
+    for (; i < bytes; ++i) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+// free device memory needed to keep an executable (GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB, default the larger of 1024 MiB and 4% of the device)
+static bool ggml_cuda_graph_stable_memory_ok() {
+    size_t free_b = 0, total = 0;
+    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static const int64_t min_mb = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB");
+        return env != nullptr ? (int64_t) atoll(env) : (int64_t) -1;
+    }();
+    const size_t need = min_mb >= 0 ? (size_t) min_mb*1024*1024 : std::max<size_t>((size_t) 1024*1024*1024, total/25);
+    return free_b >= need;
+}
+
+// called before node_props is overwritten by a change: keep the properties the current capture belongs to
+static void ggml_cuda_graph_stable_stash(ggml_cuda_graph * graph) {
+    ggml_cuda_graph::stable_state & st = graph->stable;
+    st.stashed = ggml_cuda_graph_stable_enabled() && st.match && !graph->instances.empty() && ggml_cuda_graph_stable_max_variants() > 0;
+    if (st.stashed) {
+        st.stash = graph->node_props;
+    }
+}
+
+// after the property check: 0 = the warmup logic below decides, 1 = replay graph->instances (a kept capture of exactly these
+// properties was swapped in), 2 = capture now. A change keeps the outgoing capture as a variant. A graph that ran unchanged at
+// least twice since its last change is captured again at once, without the eager pass; one that changes on every evaluation
+// warms up as before.
+static int ggml_cuda_graph_stable_select(ggml_cuda_graph * graph, bool properties_changed) {
+    if (!ggml_cuda_graph_stable_enabled()) {
+        return 0;
+    }
+    ggml_cuda_graph::stable_state & st = graph->stable;
+    if (!properties_changed) {
+        // the warmup logic captures or replays: either way the instances hold these properties afterwards
+        st.n_stable++;
+        st.match = true;
+        return 0;
+    }
+
+    const bool was_stable = st.n_stable >= 2;
+    st.n_stable = 0;
+    st.match    = false;
+
+    if (st.stashed && !ggml_cuda_graph_stable_memory_ok()) {
+        // a kept executable holds device memory: close to the limit (a --fit placement) none is kept, as before
+        st.stashed = false;
+        st.stash.clear();
+        for (ggml_cuda_graph::stable_variant & v : st.variants) {
+            for (ggml_cuda_graph_instance & inst : v.instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+            }
+        }
+        st.variants.clear();
+    }
+    if (st.stashed) {
+        ggml_cuda_graph::stable_variant v;
+        v.instances  = std::move(graph->instances);
+        v.node_props = std::move(st.stash);
+        graph->instances.clear();
+        st.stash.clear();
+        st.variants.push_back(std::move(v));
+        st.stashed = false;
+    }
+
+    int res = 0;
+    const size_t n_props = graph->node_props.size();
+    for (size_t k = 0; k < st.variants.size(); ++k) {
+        ggml_cuda_graph::stable_variant & v = st.variants[k];
+        if (v.node_props.size() == n_props &&
+            memcmp(v.node_props.data(), graph->node_props.data(), n_props*sizeof(ggml_cuda_graph::node_properties)) == 0) {
+            for (ggml_cuda_graph_instance & inst : graph->instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+            }
+            graph->instances = std::move(v.instances);
+            st.variants.erase(st.variants.begin() + k);
+            res = 1;
+            break;
+        }
+    }
+
+    // the least recently used variants go; the oldest one left over becomes the target of the next capture's update
+    while (st.variants.size() > ggml_cuda_graph_stable_max_variants()) {
+        ggml_cuda_graph::stable_variant & v = st.variants.front();
+        if (graph->instances.empty() && res == 0) {
+            graph->instances = std::move(v.instances);
+        } else {
+            for (ggml_cuda_graph_instance & inst : v.instances) {
+                CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+            }
+        }
+        st.variants.erase(st.variants.begin());
+    }
+
+    if (res == 0 && was_stable) {
+        res = 2;
+    }
+    if (res == 0 && ggml_cuda_graph_stable_max_variants() > 0) {
+        // a graph that changes on every evaluation but returns to recent properties (a draft graph that reads its input from one of
+        // two buffers in turn) is captured on the return, so it becomes a kept capture; one that never returns warms up as before
+        const uint64_t h = ggml_cuda_graph_stable_hash(graph->node_props);
+        auto it = std::find(st.recent.begin(), st.recent.end(), h);
+        if (it != st.recent.end()) {
+            st.recent.erase(it);
+            res = 2;
+        } else {
+            st.recent.push_back(h);
+            if (st.recent.size() > 4) {
+                st.recent.erase(st.recent.begin());
+            }
+        }
+    }
+    if (res != 0) {
+        graph->warmup_complete = true;
+        st.match = true;
+    }
+    if (ggml_cuda_graph_debug_enabled()) {
+        GGML_LOG_DEBUG("%s: properties changed: %s, %zu kept captures\n", __func__,
+            res == 1 ? "replaying a kept capture" : res == 2 ? "capturing again" : "warming up", st.variants.size());
+    }
+    return res;
+}
+
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
 
@@ -3174,6 +3332,7 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
 
     // Check if the graph size has changed
     if ((int)graph->node_props.size() != cgraph->n_nodes) {
+        ggml_cuda_graph_stable_stash(graph);
         res = true;
         graph->node_props.resize(cgraph->n_nodes);
     }
@@ -3191,6 +3350,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         }
 
         if (res || memcmp(&graph->node_props[i], &prop, sizeof(prop)) != 0) {
+            if (!res) {
+                ggml_cuda_graph_stable_stash(graph);
+            }
             graph->node_props[i] = prop;
             res = true;
         }
@@ -3569,8 +3731,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const int  stable             = ggml_cuda_graph_stable_select(graph, properties_changed);
 
-            if (!graph->warmup_complete) {
+            if (stable != 0) {
+                use_cuda_graph = true;
+                cuda_graph_update_required = stable == 2 || graph->instances.empty();
+            } else if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
                 if (!properties_changed) {
                     graph->warmup_complete = true;
