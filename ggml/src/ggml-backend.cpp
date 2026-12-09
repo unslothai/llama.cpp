@@ -2592,6 +2592,14 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sche
     if (!sched->is_alloc || sched->n_copies != 1 || sched->ctx == NULL || sched->copies_weights) {
         return NULL;
     }
+    // a meta backend (-sm tensor) maps each tensor to its per-device tensors when the graph is allocated: a restored graph would read
+    // the maps of the graph allocated last
+    for (int b = 0; b < sched->n_backends; b++) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+        if (dev != NULL && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+            return NULL;
+        }
+    }
 
     auto * p = new ggml_backend_sched_plan();
     p->sched      = sched;
