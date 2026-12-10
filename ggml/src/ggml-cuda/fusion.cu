@@ -1373,6 +1373,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
 // fused op chains of the Inkling 2 graph (inkling2.cuh, ggml_cuda_op_l2_clip)
 
+// the graph shares the RMS norms of the loop-controller inputs and the transposed short-conv input between their users;
+// GGML_CUDA_DISABLE_INKLING_SHARED_LOOP_CTRL=1 and GGML_CUDA_DISABLE_INKLING_SHARED_CONV=1 keep those forms unfused
+static bool ggml_cuda_inkling_shared_loop_ctrl_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_DISABLE_INKLING_SHARED_LOOP_CTRL");
+        return env == nullptr || atoi(env) == 0;
+    }();
+    return enabled;
+}
+
+static bool ggml_cuda_inkling_shared_conv_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_DISABLE_INKLING_SHARED_CONV");
+        return env == nullptr || atoi(env) == 0;
+    }();
+    return enabled;
+}
+
 static bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * a0 = (const char *) a->data;
     const char * b0 = (const char *) b->data;
@@ -1744,6 +1762,143 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     return n_pre + n - 1;
 }
 
+// loop controller over shared norms: [RMS_NORM(cur) -> VIEW(norm(msgs))] -> CONCAT(norm(cur), norm(msg), axis 0) -> MUL_MAT(down) ->
+// MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur), MUL_MAT(gain) -> TANH -> [VIEW(msgs)] -> MUL(msg) -> ADD, where msg is a [n, T]
+// view of the message rows msgs and norm(msg) the same view of RMS_NORM(msgs). The kernels normalize cur and msg themselves, so
+// the norm of cur is part of the group when it comes right before and has no other user; the norm of msgs is shared and stays
+static int ggml_cuda_try_fuse_loop_ctrl_shared(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_inkling_shared_loop_ctrl_enabled()) {
+        return 0;
+    }
+
+    // the index of the CONCAT, and whether the norm of cur is in the group
+    int  ic      = i;
+    bool with_cn = false;
+    if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+        if (i + 2 >= cgraph->n_nodes || cgraph->nodes[i + 1]->op != GGML_OP_VIEW || cgraph->nodes[i + 2]->op != GGML_OP_CONCAT ||
+            cgraph->nodes[i + 2]->src[0] != cgraph->nodes[i] || cgraph->nodes[i + 2]->src[1] != cgraph->nodes[i + 1]) {
+            return 0;
+        }
+        ic      = i + 2;
+        with_cn = true;
+    } else if (cgraph->nodes[i]->op != GGML_OP_CONCAT) {
+        return 0;
+    }
+
+    // CONCAT, down, forget, tanh, mul, sub, gain, tanh, [view], mul, add
+    if (ic + 10 > cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor ** nd = cgraph->nodes + ic;
+    const int      im = nd[8]->op == GGML_OP_VIEW ? 9 : 8; // the gain MUL
+    if (ic + im + 2 > cgraph->n_nodes) {
+        return 0;
+    }
+    static constexpr ggml_op ops_main[] = {
+        GGML_OP_CONCAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB, GGML_OP_MUL_MAT, GGML_OP_UNARY,
+    };
+    for (int k = 0; k < 8; ++k) {
+        if (nd[k]->op != ops_main[k]) {
+            return 0;
+        }
+    }
+    if (nd[im]->op != GGML_OP_MUL || nd[im + 1]->op != GGML_OP_ADD) {
+        return 0;
+    }
+
+    const ggml_tensor * cc   = nd[0];
+    const ggml_tensor * cn   = cc->src[0];
+    const ggml_tensor * mn   = cc->src[1];
+    const ggml_tensor * down = nd[1];
+    const ggml_tensor * mulg = nd[im];
+    ggml_tensor *       dst  = nd[im + 1];
+    if (ggml_get_op_params_i32(cc, 0) != 0 || cn->op != GGML_OP_RMS_NORM || mn->op != GGML_OP_VIEW) {
+        return 0;
+    }
+    const ggml_tensor * cur  = cn->src[0];
+    const ggml_tensor * msg  = mulg->src[1];
+    const ggml_tensor * mnrm = mn->view_src;
+    const ggml_tensor * rows = msg->view_src;
+    const float         eps  = ggml_get_op_params_f32(cn, 0);
+    if (msg->op != GGML_OP_VIEW || !mnrm || !rows || mnrm->op != GGML_OP_RMS_NORM || mnrm->src[0] != rows || mnrm->view_src ||
+        ggml_get_op_params_f32(mnrm, 0) != eps || !ggml_is_contiguous(rows) || !ggml_are_same_shape(rows, mnrm) ||
+        !ggml_is_contiguous(mnrm) || msg->view_offs != mn->view_offs) {
+        return 0;
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (msg->ne[d] != mn->ne[d] || msg->nb[d] != mn->nb[d]) {
+            return 0;
+        }
+    }
+
+    const ggml_tensor * wd = down->src[0];
+    const ggml_tensor * wf = nd[2]->src[0];
+    const ggml_tensor * wg = nd[6]->src[0];
+    if (down->src[1] != cc || nd[2]->src[1] != down || ggml_get_unary_op(nd[3]) != GGML_UNARY_OP_TANH || nd[3]->src[0] != nd[2] ||
+        nd[4]->src[0] != nd[3] || nd[4]->src[1] != cur || nd[5]->src[0] != cur || nd[5]->src[1] != nd[4] ||
+        nd[6]->src[1] != down || ggml_get_unary_op(nd[7]) != GGML_UNARY_OP_TANH || nd[7]->src[0] != nd[6] ||
+        mulg->src[0] != nd[7] || dst->src[0] != nd[5] || dst->src[1] != mulg) {
+        return 0;
+    }
+
+    const int64_t ne   = cur->ne[0];
+    const int64_t T    = cur->ne[1];
+    const int64_t rank = wd->ne[1];
+    if (T > GGML_CUDA_LOOP_CTRL_MAX_TOKENS || cur->nb[0] != sizeof(float) || cur->nb[1] % sizeof(float) != 0 || cur->ne[2] != 1 ||
+        cur->ne[3] != 1 || msg->ne[0] != ne || msg->ne[1] != T || msg->ne[2] != 1 || msg->ne[3] != 1 || msg->nb[0] != sizeof(float) ||
+        msg->nb[1] % sizeof(float) != 0 || cc->ne[0] != 2*ne || cc->ne[1] != T || !ggml_are_same_shape(cur, dst) ||
+        !ggml_is_contiguous(dst) || !ggml_is_contiguous(down) || down->ne[0] != rank || down->ne[1] != T) {
+        return 0;
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ cur, msg, wd, wf, wg, down, dst, cc }) {
+        if (t->type != GGML_TYPE_F32) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * w : { wd, wf, wg }) {
+        if (!ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1) {
+            return 0;
+        }
+    }
+    if (wd->ne[0] != 2*ne || wf->ne[0] != rank || wg->ne[0] != rank || wf->ne[1] != ne || wg->ne[1] != ne) {
+        return 0;
+    }
+
+    // the group without the views of the norms and the rows, which are outside of it
+    int     idxs[11];
+    ggml_op sub_ops[11];
+    int     count = 0;
+    if (with_cn) {
+        idxs[count]    = i;
+        sub_ops[count] = GGML_OP_RMS_NORM;
+        count++;
+    }
+    for (int k = 0; k < 8; ++k) {
+        idxs[count]    = ic + k;
+        sub_ops[count] = ops_main[k];
+        count++;
+    }
+    idxs[count] = ic + im;     sub_ops[count] = GGML_OP_MUL; count++;
+    idxs[count] = ic + im + 1; sub_ops[count] = GGML_OP_ADD; count++;
+
+    const int n_range = ic + im + 2 - i;
+
+    // dst may be cur: both kernels read each element of cur before it is overwritten; down is written by the first kernel and
+    // read by the second, so neither may overlap anything the kernels read
+    const bool in_place = dst->data == cur->data && ggml_is_contiguous(cur);
+    const int  outs[]   = { ic + 1, ic + im + 1 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, count, sub_ops, outs, 2) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_range, &outs[0], 1) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_range, &outs[1], 1, in_place ? cur : nullptr) ||
+        ggml_cuda_tensors_overlap(dst, down) || ggml_cuda_tensors_overlap(down, cur) || ggml_cuda_tensors_overlap(down, rows) ||
+        ggml_cuda_tensors_overlap(dst, rows) || (!in_place && ggml_cuda_tensors_overlap(dst, cur))) {
+        return 0;
+    }
+
+    ggml_cuda_op_loop_ctrl(*cuda_ctx, cur, msg, eps, wd, wg, wf, nd[1], dst);
+    return n_range - 1;
+}
+
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
 static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -1923,6 +2078,68 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
                 mul->src[0] != wr || mul->src[1] != tap || term->src[0] != mul || add->src[0] != out || add->src[1] != term) {
                 return 0;
             }
+            add_node(k + 1);
+            add_node(k + 2);
+            add_node(k + 3);
+            k += 4;
+            out = add;
+        }
+    } else if (cgraph->nodes[k]->op == GGML_OP_TRANSPOSE && cgraph->nodes[k]->src[0] == cc && ggml_cuda_inkling_shared_conv_enabled()) {
+        // the inputs channel-major once, xt = CONT(TRANSPOSE(x)) [C, K - 1 + Ts, S], and each tap a 4D window of xt:
+        // TRANSPOSE -> CONT, then per tap VIEW(xt), [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
+        if (k + 2 > cgraph->n_nodes) {
+            return 0;
+        }
+        const ggml_tensor * xt = cgraph->nodes[k + 1];
+        if (xt->op != GGML_OP_CONT || xt->src[0] != cgraph->nodes[k] || xt->type != GGML_TYPE_F32 || !ggml_is_contiguous(xt) ||
+            xt->ne[0] != C || xt->ne[1] != K1 + Ts || xt->ne[2] != S) {
+            return 0;
+        }
+        add_node(k);
+        add_node(k + 1);
+        k += 2;
+
+        for (int64_t lag = 0; lag < K; ++lag) {
+            if (k + 6 > cgraph->n_nodes) {
+                return 0;
+            }
+            const ggml_tensor * win = cgraph->nodes[k];
+            if (win->op != GGML_OP_VIEW || win->view_src != xt) {
+                return 0;
+            }
+            const int win_idx = k;
+            k += 1;
+
+            if (lag == 0) {
+                const ggml_tensor * d3 = cgraph->nodes[k];
+                if (d3->op != GGML_OP_RESHAPE || d3->ne[0] != K || d3->ne[2] != Ts*S) {
+                    return 0;
+                }
+                dyn     = d3->src[0];
+                n_heads = d3->ne[1];
+                if (dyn->type != GGML_TYPE_F32 || !ggml_is_contiguous(dyn) || dyn->ne[0] != K*n_heads || n_heads < 1 || C % n_heads != 0) {
+                    return 0;
+                }
+                k += 1; // a view of the taps input outside the group
+            }
+
+            const ggml_tensor * tap  = cgraph->nodes[k];
+            const ggml_tensor * mul  = cgraph->nodes[k + 1];
+            const ggml_tensor * term = cgraph->nodes[k + 2];
+            const ggml_tensor * add  = cgraph->nodes[k + 3];
+            const int64_t       hd   = C/n_heads;
+            // window: [C/n_heads, n_heads, Ts, S] at row K - 1 - lag of xt; tap: [1, n_heads, Ts, S] at column lag of dyn
+            if (tap->op != GGML_OP_VIEW || mul->op != GGML_OP_MUL || term->op != GGML_OP_RESHAPE || add->op != GGML_OP_ADD ||
+                win->view_offs != (size_t) (K1 - lag)*xt->nb[1] || win->ne[0] != hd || win->ne[1] != n_heads || win->ne[2] != Ts ||
+                win->ne[3] != S || win->nb[1] != (size_t) hd*sizeof(float) || win->nb[2] != xt->nb[1] || win->nb[3] != xt->nb[2] ||
+                tap->view_src != dyn || tap->view_offs != dyn->view_offs + (size_t) lag*sizeof(float) || tap->ne[0] != 1 ||
+                tap->ne[1] != n_heads || tap->ne[2] != Ts || tap->ne[3] != S || tap->nb[1] != dyn->nb[0]*K || tap->nb[2] != dyn->nb[1] ||
+                tap->nb[3] != (size_t) Ts*dyn->nb[1] ||
+                mul->src[0] != win || mul->src[1] != tap || term->src[0] != mul || term->ne[0] != C || term->ne[1] != Ts*S ||
+                add->src[0] != out || add->src[1] != term) {
+                return 0;
+            }
+            add_node(win_idx);
             add_node(k + 1);
             add_node(k + 2);
             add_node(k + 3);
@@ -2575,10 +2792,16 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
             if (int n = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i)) {
                 return n;
             }
+            if (int n = ggml_cuda_try_fuse_loop_ctrl_shared(cuda_ctx, cgraph, i)) {
+                return n;
+            }
             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
         case GGML_OP_CONT:
             return ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
         case GGML_OP_RMS_NORM:
+            if (int n = ggml_cuda_try_fuse_loop_ctrl_shared(cuda_ctx, cgraph, i)) {
+                return n;
+            }
             return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
         case GGML_OP_MUL:
         case GGML_OP_L2_NORM:

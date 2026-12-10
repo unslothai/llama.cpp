@@ -513,6 +513,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     auto message = [&](ggml_tensor * t, int ctrl) {
         return ggml_view_2d(ctx0, t, n_embd, n_tokens, t->nb[2], ctrl*t->nb[1]);
     };
+    // the message norms first, so that each controller's ops, from the norm of its input on, are consecutive and backends can fuse them
+    if (messages_norm) {
+        ggml_build_forward_expand(gf, messages_norm);
+    }
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
     ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
