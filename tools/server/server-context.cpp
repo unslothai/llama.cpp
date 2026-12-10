@@ -2708,6 +2708,70 @@ private:
         return true;
     }
 
+    // checkpoint the generated tokens of a completion every N tokens, before the next batch
+    // the count stays bounded: past n_ctx_checkpoints / 8 of them, every other one is dropped and the spacing doubles
+    // a follow-up request whose history differs from the cache inside the last answer (a sampled token sequence that
+    // does not survive detokenize + tokenize) then restores a checkpoint near the difference instead of the one at the
+    // end of the prompt; LLAMA_SERVER_GEN_CHECKPOINT_EVERY sets the spacing (default 1024), 0 turns it off
+    void create_gen_checkpoint(server_slot & slot) {
+        static const int32_t every = [] {
+            const char * env = getenv("LLAMA_SERVER_GEN_CHECKPOINT_EVERY");
+            return env == nullptr ? 1024 : std::max(0, atoi(env));
+        }();
+        if (every <= 0 || params_base.n_ctx_checkpoints <= 0) {
+            return;
+        }
+
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->is_child() || slot.task->is_stateless()) {
+            return;
+        }
+
+        // the same models as the prompt checkpoints: the memory cannot be rolled back far enough
+        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_swa <= 0) {
+            return;
+        }
+
+        const int64_t n_tokens = slot.prompt.n_tokens();
+        const int64_t n_prompt = slot.task->n_tokens();
+
+        // the generation checkpoints of this task, oldest first
+        auto & ckpts = slot.prompt.checkpoints;
+        std::vector<decltype(ckpts.begin())> gen;
+        for (auto it = ckpts.begin(); it != ckpts.end(); ++it) {
+            if ((*it)->id_task == slot.task->id && (*it)->n_tokens > n_prompt) {
+                gen.push_back(it);
+            }
+        }
+
+        const int64_t n_last = gen.empty() ? n_prompt : (*gen.back())->n_tokens;
+        int64_t step = every;
+        if (gen.size() >= 2) {
+            step = std::max(step, n_last - (*gen[gen.size() - 2])->n_tokens);
+        }
+        if (n_tokens - n_last < step) {
+            return;
+        }
+
+        const size_t n_max = std::max(2, params_base.n_ctx_checkpoints / 8);
+        if (gen.size() >= n_max) {
+            for (size_t i = 0; i + 1 < gen.size(); i += 2) {
+                ckpts.erase(gen[i]);
+            }
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+        if (pos_min < 0) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        create_checkpoint(slot, 0, pos_min, pos_max);
+
+        SLT_INF(slot, "generation checkpoint at n_tokens = %" PRId64 " took %.2f ms\n", n_tokens, (ggml_time_us() - t_start) / 1000.0);
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -3862,6 +3926,8 @@ private:
             }
 
             generating.push_back(&slot);
+
+            create_gen_checkpoint(slot);
 
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
