@@ -24,14 +24,39 @@ static constexpr int HCM_UB    = HCM_UKB*(int) sizeof(block_q8_0);
 static constexpr int HCM_DNW   = 4;
 static constexpr int HCM_DBPI  = 2*HCM_DNW*WARP_SIZE/8;
 static constexpr int HCM_NLO   = 256;
-static constexpr int HCM_UPKB  = HCM_NLO/QK8_0;
-static constexpr int HCM_UPRB  = HCM_UPKB*(int) sizeof(block_q8_0);
+static constexpr int HCM_UPKB  = HCM_NLO/QK8_1;
 static constexpr int HCM_EU    = HCM_NE/QK8_1;
-static constexpr int HCM_UPB   = HCM_HC*QK8_1*HCM_UPRB;
 
-static_assert(HCM_UB % 16 == 0 && HCM_UPRB % 16 == 0 && (QK8_1*HCM_UPRB) % 16 == 0, "16 byte copies");
+// the up weight (n_lo = 256 columns) may be Q8_0 or one 256-wide super-block per row (Q6_K, Q5_K, Q4_K, IQ4_XS: the UD quants)
+static constexpr __host__ __device__ int hcm_up_rb(const ggml_type t) {
+    return t == GGML_TYPE_Q8_0   ? (HCM_NLO/QK8_0)*(int) sizeof(block_q8_0) :
+           t == GGML_TYPE_Q6_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q6_K) :
+           t == GGML_TYPE_Q5_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q5_K) :
+           t == GGML_TYPE_Q4_K   ? (HCM_NLO/QK_K)*(int) sizeof(block_q4_K) :
+           t == GGML_TYPE_IQ4_XS ? (HCM_NLO/QK_K)*(int) sizeof(block_iq4_xs) : 0;
+}
+
+static constexpr __host__ __device__ int hcm_upb(const ggml_type t) {
+    return HCM_HC*QK8_1*hcm_up_rb(t);
+}
+
+static int hcm_up_index(const ggml_type t) {
+    switch (t) {
+        case GGML_TYPE_Q8_0:   return 0;
+        case GGML_TYPE_Q6_K:   return 1;
+        case GGML_TYPE_Q5_K:   return 2;
+        case GGML_TYPE_Q4_K:   return 3;
+        case GGML_TYPE_IQ4_XS: return 4;
+        default:               return -1;
+    }
+}
+
+static_assert(HCM_UB % 16 == 0, "16 byte copies");
+static_assert((QK8_1*hcm_up_rb(GGML_TYPE_Q8_0)) % 16 == 0 && (QK8_1*hcm_up_rb(GGML_TYPE_Q6_K)) % 16 == 0 &&
+              (QK8_1*hcm_up_rb(GGML_TYPE_Q5_K)) % 16 == 0 && (QK8_1*hcm_up_rb(GGML_TYPE_Q4_K)) % 16 == 0 &&
+              (QK8_1*hcm_up_rb(GGML_TYPE_IQ4_XS)) % 16 == 0, "16 byte copies of a block's up rows");
 static_assert(HCM_NKB % HCM_DBPI == 0, "whole iterations");
-static_assert(HCM_UPKB*4 == WARP_SIZE, "the up row: one int pair per lane");
+static_assert((HCM_NLO/QK8_0)*4 == WARP_SIZE, "the Q8_0 up row: one int pair per lane");
 
 static constexpr size_t hcm_align(size_t n) {
     return (n + 15) & ~(size_t) 15;
@@ -63,9 +88,36 @@ static __device__ __forceinline__ float hcm_dot_q8_0(const block_q8_0 * bq, cons
     }
     return vec_dot_q8_0_q8_1_impl<float, 2>(v, u, bq->d, __low2half(by->ds));
 }
+
+// one up row (n_lo = 256 = one super-block) against the q8_1 activations, summed over a warp: the lanes split the
+// super-block exactly as the batch-1 MMVQ threads do (iqs = vdr*lane, qi/vdr lanes), so each lane's partial is the same
+template <ggml_type TU>
+static __device__ __forceinline__ float hcm_dot_up(const char * wr, const block_q8_1 * loq, const int lane) {
+    if constexpr (TU == GGML_TYPE_Q8_0) {
+        return hcm_dot_q8_0((const block_q8_0 *) wr + lane/4, loq + lane/4, 2*(lane % 4));
+    } else {
+        constexpr int qi  = ggml_cuda_type_traits<TU>::qi;
+        constexpr int vdr = TU == GGML_TYPE_Q6_K ? VDR_Q6_K_Q8_1_MMVQ : TU == GGML_TYPE_Q5_K ? VDR_Q5_K_Q8_1_MMVQ :
+                            TU == GGML_TYPE_Q4_K ? VDR_Q4_K_Q8_1_MMVQ : VDR_IQ4_XS_Q8_1_MMVQ;
+        static_assert(qi % vdr == 0 && qi/vdr <= WARP_SIZE, "one super-block per warp pass");
+        if (lane >= qi/vdr) {
+            return 0.0f;
+        }
+        const int kqs = vdr*lane;
+        if constexpr (TU == GGML_TYPE_Q6_K) {
+            return vec_dot_q6_K_q8_1(wr, loq, 0, kqs);
+        } else if constexpr (TU == GGML_TYPE_Q5_K) {
+            return vec_dot_q5_K_q8_1(wr, loq, 0, kqs);
+        } else if constexpr (TU == GGML_TYPE_Q4_K) {
+            return vec_dot_q4_K_q8_1(wr, loq, 0, kqs);
+        } else {
+            return vec_dot_iq4_xs_q8_1(wr, loq, 0, kqs);
+        }
+    }
+}
 #endif // defined(CP_ASYNC_AVAILABLE)
 
-template <int T>
+template <int T, ggml_type TU>
 static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_hc_mix_args a) {
 #if defined(CP_ASYNC_AVAILABLE)
     namespace cg = cooperative_groups;
@@ -92,8 +144,10 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
     nu = max(0, min(nu, n_rows - u0));
 
     char * s_up   = hcm_smem;
-    char * s_down = hcm_smem + (has_e ? HCM_UPB : 0);
-    const size_t wbytes = max((size_t) (HCM_UPB + a.da*HCM_UB), (size_t) a.db*HCM_UB);
+    constexpr int UPRB = hcm_up_rb(TU);
+    constexpr int UPB  = hcm_upb(TU);
+    char * s_down = hcm_smem + (has_e ? UPB : 0);
+    const size_t wbytes = max((size_t) (UPB + a.da*HCM_UB), (size_t) a.db*HCM_UB);
     char * s_tok  = hcm_smem + ((wbytes + 15) & ~(size_t) 15);
 
     // weights are staged after the first activation loads are issued, so they arrive while the norm runs
@@ -104,12 +158,12 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
             cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(s_down + 16*i), src + 16*i);
         }
         if (has_e) {
-            constexpr int n16s = QK8_1*HCM_UPRB/16;
+            constexpr int n16s = QK8_1*UPRB/16;
 #pragma unroll
             for (int s = 0; s < HCM_HC; ++s) {
-                const char * srcs = a.w_up + ((size_t) s*HCM_NE + (size_t) g*QK8_1)*HCM_UPRB;
+                const char * srcs = a.w_up + ((size_t) s*HCM_NE + (size_t) g*QK8_1)*UPRB;
                 for (int i = tid; i < n16s; i += HCM_NT) {
-                    cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(s_up + s*QK8_1*HCM_UPRB + 16*i), srcs + 16*i);
+                    cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(s_up + s*QK8_1*UPRB + 16*i), srcs + 16*i);
                 }
             }
         }
@@ -295,8 +349,6 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
     __syncthreads();
 
     {
-        const int kb  = lane / 4;
-        const int kqs = 2*(lane % 4);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const block_q8_1 * loq = (const block_q8_1 *) (s_tok + t*HCM_TOKB + HCM_OFF_LOQ);
@@ -305,9 +357,8 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
 #pragma unroll
             for (int j = 0; j < HCM_HC*QK8_1/HCM_NW; ++j) {
                 const int rl = warp*(HCM_HC*QK8_1/HCM_NW) + j;
-                const block_q8_0 * wr = (const block_q8_0 *) (s_up + rl*HCM_UPRB);
                 float tmp = 0.0f;
-                tmp += hcm_dot_q8_0(wr + kb, loq + kb, kqs);
+                tmp += hcm_dot_up<TU>(s_up + rl*UPRB, loq, lane);
                 v[j] = tmp;
             }
 #pragma unroll
@@ -348,18 +399,25 @@ static __global__ void __launch_bounds__(HCM_NT, 1) hc_mix_f32(const ggml_cuda_h
 #endif // defined(CP_ASYNC_AVAILABLE)
 }
 
-template <int T>
-static void * hcm_kernel() {
-    return (void *) hc_mix_f32<T>;
-}
-
+template <ggml_type TU>
 static void * hcm_kernel_t(const int T) {
     switch (T) {
-        case 1: return hcm_kernel<1>();
-        case 2: return hcm_kernel<2>();
-        case 3: return hcm_kernel<3>();
-        case 4: return hcm_kernel<4>();
+        case 1: return (void *) hc_mix_f32<1, TU>;
+        case 2: return (void *) hc_mix_f32<2, TU>;
+        case 3: return (void *) hc_mix_f32<3, TU>;
+        case 4: return (void *) hc_mix_f32<4, TU>;
         default: return nullptr;
+    }
+}
+
+static void * hcm_kernel_t(const int T, const ggml_type up_type) {
+    switch (up_type) {
+        case GGML_TYPE_Q8_0:   return hcm_kernel_t<GGML_TYPE_Q8_0>(T);
+        case GGML_TYPE_Q6_K:   return hcm_kernel_t<GGML_TYPE_Q6_K>(T);
+        case GGML_TYPE_Q5_K:   return hcm_kernel_t<GGML_TYPE_Q5_K>(T);
+        case GGML_TYPE_Q4_K:   return hcm_kernel_t<GGML_TYPE_Q4_K>(T);
+        case GGML_TYPE_IQ4_XS: return hcm_kernel_t<GGML_TYPE_IQ4_XS>(T);
+        default:               return nullptr;
     }
 }
 
@@ -386,7 +444,7 @@ bool ggml_cuda_hc_mix_plan(const int device, const int64_t n_embd, const int64_t
     return false;
 #else
     const ggml_cuda_device_info::cuda_device_info & info = ggml_cuda_info().devices[device];
-    if (n_embd != HCM_NE || hc != HCM_HC || n_lo != HCM_NLO || (n_inj != 0 && n_inj != HCM_HC) || T < 1 || T > GGML_CUDA_HC_MIX_MAX_T ||
+    if (hcm_up_index(a.up_type) < 0 || n_embd != HCM_NE || hc != HCM_HC || n_lo != HCM_NLO || (n_inj != 0 && n_inj != HCM_HC) || T < 1 || T > GGML_CUDA_HC_MIX_MAX_T ||
             !GGML_CUDA_CC_IS_NVIDIA(info.cc) || info.cc < GGML_CUDA_CC_AMPERE || !info.supports_cooperative_launch ||
             info.physical_share_count > 1 || info.nsm < HCM_EU) {
         return false;
@@ -407,7 +465,7 @@ bool ggml_cuda_hc_mix_plan(const int device, const int64_t n_embd, const int64_t
             }
             db = (rest + B - 1)/B;
         }
-        const size_t m = std::max((size_t) HCM_UPB + (size_t) da*HCM_UB, (size_t) db*HCM_UB);
+        const size_t m = std::max((size_t) hcm_upb(a.up_type) + (size_t) da*HCM_UB, (size_t) db*HCM_UB);
         if (m < best) {
             best    = m;
             best_da = da;
@@ -423,10 +481,10 @@ bool ggml_cuda_hc_mix_plan(const int device, const int64_t n_embd, const int64_t
     }
     // a cooperative launch needs one resident block per SM
     {
-        static int fits[GGML_CUDA_MAX_DEVICES][GGML_CUDA_HC_MIX_MAX_T + 1] = {};
-        int & f = fits[device][T];
+        static int fits[GGML_CUDA_MAX_DEVICES][GGML_CUDA_HC_MIX_MAX_T + 1][5] = {};
+        int & f = fits[device][T][hcm_up_index(a.up_type)];
         if (f == 0) {
-            void * kernel = hcm_kernel_t(T);
+            void * kernel = hcm_kernel_t(T, a.up_type);
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) info.smpbo - 1024));
             int nb = 0;
@@ -453,7 +511,7 @@ void ggml_cuda_hc_mix_launch(ggml_backend_cuda_context & ctx, ggml_cuda_hc_mix_a
     GGML_UNUSED_VARS(ctx, a, T);
     GGML_ABORT("hc mix: not available");
 #else
-    void * kernel = hcm_kernel_t(T);
+    void * kernel = hcm_kernel_t(T, a.up_type);
     GGML_ASSERT(kernel != nullptr);
     ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) T*(HCM_NLO + a.n_inj));
     a.part = part.get();
@@ -484,11 +542,21 @@ static bool hcm_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a0 < b1 && b0 < a1;
 }
 
+// GGML_CUDA_HC_MIX_UP_TYPES=0: only a Q8_0 up weight is fused (as before the K-quant / IQ4_XS readers)
+static bool hcm_up_types_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_HC_MIX_UP_TYPES");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
 // the fused kernel applies no weight or input scale (ggml_mul_mat_ext)
-static bool hcm_mm_ok(const ggml_tensor * mm, const int device) {
+static bool hcm_mm_ok(const ggml_tensor * mm, const int device, const bool up) {
     const ggml_tensor * w = mm->src[0];
-    return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && w != nullptr &&
-        w->type == GGML_TYPE_Q8_0 && w->view_src == nullptr && w->buffer != nullptr &&
+    const bool type_ok = w != nullptr && (w->type == GGML_TYPE_Q8_0 || (up && hcm_up_types_enabled() && hcm_up_index(w->type) >= 0));
+    return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && type_ok &&
+        w->view_src == nullptr && w->buffer != nullptr &&
         w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
         ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && ggml_is_contiguous(w) && ggml_is_matrix(w) &&
         ((uintptr_t) w->data) % 16 == 0;
@@ -553,7 +621,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     const ggml_tensor * w   = down->src[0];
     if (down->op != GGML_OP_MUL_MAT || down->type != GGML_TYPE_F32 || act == nullptr || act->data != mul->data ||
             (act != mul && act->view_src != mul) || !ggml_is_contiguous(act) || act->ne[0] != n_embd*hc || act->ne[1] != nt ||
-            act->ne[2] != 1 || act->ne[3] != 1 || !hcm_mm_ok(down, cuda_ctx->device) || w->ne[0] != n_embd*hc || w->ne[1] <= hc ||
+            act->ne[2] != 1 || act->ne[3] != 1 || !hcm_mm_ok(down, cuda_ctx->device, false) || w->ne[0] != n_embd*hc || w->ne[1] <= hc ||
             !ggml_is_contiguous(down) || !ggml_node_has_n_uses(cgraph, i_down, 1)) {
         return 0;
     }
@@ -585,7 +653,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
     ggml_tensor * up = cgraph->nodes[i_up];
     const ggml_tensor * w_up = up->src[0];
-    if (up->op != GGML_OP_MUL_MAT || up->src[1] != si || up->type != GGML_TYPE_F32 || !hcm_mm_ok(up, cuda_ctx->device) ||
+    if (up->op != GGML_OP_MUL_MAT || up->src[1] != si || up->type != GGML_TYPE_F32 || !hcm_mm_ok(up, cuda_ctx->device, true) ||
             w_up->ne[0] != n_lo || w_up->ne[1] != n_embd*hc || !ggml_is_contiguous(up) || (up->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
@@ -664,6 +732,7 @@ static int hcm_try_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_cuda_hc_mix_args a = {};
+    a.up_type = w_up->type;
     if (!ggml_cuda_hc_mix_plan(cuda_ctx->device, n_embd, hc, n_lo, (int) hc, (int) nt, a)) {
         return 0;
     }

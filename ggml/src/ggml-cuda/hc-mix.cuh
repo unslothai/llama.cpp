@@ -36,6 +36,7 @@ struct ggml_cuda_hc_mix_args {
     float         post_in;
     float         post_out;
     float       * x_out;
+    ggml_type     up_type;   // Q8_0, Q6_K, Q5_K, Q4_K or IQ4_XS (one 256-wide super-block per up row)
     int           grid;
     int           da;
     int           db;

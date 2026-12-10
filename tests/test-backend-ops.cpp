@@ -5508,6 +5508,7 @@ struct test_hc_mix_fused : public test_case {
     const int64_t lr;
     const int64_t n_tokens;
     const bool    post;
+    const ggml_type type_up;
 
     ggml_tensor * xpost = nullptr;
     ggml_tensor * xn    = nullptr;
@@ -5516,7 +5517,7 @@ struct test_hc_mix_fused : public test_case {
     ggml_tensor * mm    = nullptr;
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, hc, lr, n_tokens, post);
+        return VARS_TO_STR6(n_embd, hc, lr, n_tokens, post, type_up);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5533,17 +5534,20 @@ struct test_hc_mix_fused : public test_case {
         return { xn, mixed, injs, mm };
     }
 
-    double max_nmse_err() override { return 5e-4; }
+    // K-quant / IQ4_XS up weights: CUDA quantizes the silu output to q8_1, the CPU reference to q8_K, so both the fused and
+    // the unfused CUDA paths land around 5e-4 .. 1.1e-3 against the CPU on random data
+    double max_nmse_err() override { return type_up == GGML_TYPE_Q8_0 ? 5e-4 : 2e-3; }
 
-    test_hc_mix_fused(int64_t n_embd = 2048, int64_t hc = 4, int64_t lr = 256, int64_t n_tokens = 1, bool post = false)
-        : n_embd(n_embd), hc(hc), lr(lr), n_tokens(n_tokens), post(post) {}
+    test_hc_mix_fused(int64_t n_embd = 2048, int64_t hc = 4, int64_t lr = 256, int64_t n_tokens = 1, bool post = false,
+            ggml_type type_up = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), hc(hc), lr(lr), n_tokens(n_tokens), post(post), type_up(type_up) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t hc_dim = n_embd*hc;
         ggml_tensor * x0     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
         ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
         ggml_tensor * w_di   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc_dim, lr + hc);
-        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, lr, hc_dim);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, type_up, lr, hc_dim);
         ggml_tensor * w_out  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 64);
         ggml_set_name(x0, "x0");
 
@@ -12549,6 +12553,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nt : {1, 2, 3, 4, 5}) {
         for (bool post : {false, true}) {
             test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, nt, post));
+        }
+    }
+    for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (bool post : {false, true}) {
+            test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, 1, post, type_up));
         }
     }
 
