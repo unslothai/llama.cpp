@@ -1473,6 +1473,10 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
+    // indexers whose key gather was skipped: they read the source rows through the gather's ids
+    struct li_gather_src { const ggml_tensor * rows; const int32_t * ids; };
+    std::unordered_map<const ggml_tensor *, li_gather_src> li_gather;
+
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
