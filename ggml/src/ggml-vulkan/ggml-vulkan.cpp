@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include <atomic>
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -15105,6 +15106,8 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
     ggml_vk_destroy_buffer(ctx->sync_staging);
+    ggml_vk_destroy_buffer(ctx->upload_ring);
+    ctx->upload_ring_used = 0;
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
     ctx->prealloc_y_last_tensor_used = nullptr;
@@ -15467,6 +15470,61 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+// Uploads from pageable host memory (e.g. mmap'd expert weights that the scheduler copies to the GPU for an offloaded op)
+// cannot be copied by the GPU directly. They used to be staged through sync_staging with a full ggml_vk_synchronize per
+// upload, which drains the GPU thousands of times per ubatch with experts in host memory. Instead they are memcpy'd now
+// into a bounded host-visible ring and the copy is recorded asynchronously; the ring is only drained (one synchronize)
+// when it is full. GGML_VK_UPLOAD_RING_MIB sets its size, 0 restores the synchronous staging. Without it the ring is
+// on (512 MiB) only for integrated (UMA) AMD devices on Linux, where it was measured a clean win; on NVIDIA the
+// per-upload staging measured faster and on Windows spilled decode measured slower.
+static bool ggml_vk_upload_ring_default_on(uint32_t vendor_id, bool uma) {
+#ifdef _WIN32
+    GGML_UNUSED(vendor_id);
+    GGML_UNUSED(uma);
+    return false;
+#else
+    return vendor_id == VK_VENDOR_ID_AMD && uma;
+#endif
+}
+
+static size_t ggml_vk_upload_ring_size(const vk_device & device) {
+    static const long env_mib = [] {
+        const char * env = getenv("GGML_VK_UPLOAD_RING_MIB");
+        return env ? std::max(0L, atol(env)) : -1L;
+    }();
+    if (env_mib >= 0) {
+        return (size_t) env_mib << 20;
+    }
+    return ggml_vk_upload_ring_default_on(device->vendor_id, device->uma) ? (size_t) 512 << 20 : 0;
+}
+
+// Returns the ring offset of `size` bytes the caller may fill now, or SIZE_MAX when the ring is off or too small.
+static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t size) {
+    const size_t ring_size = ggml_vk_upload_ring_size(ctx->device);
+    const size_t align = std::max<size_t>(16, ctx->device->properties.limits.optimalBufferCopyOffsetAlignment);
+    if (ring_size == 0 || size > ring_size) {
+        return SIZE_MAX;
+    }
+    if (ctx->upload_ring == nullptr) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("ggml_vulkan: upload ring %zu MiB for pageable host uploads (GGML_VK_UPLOAD_RING_MIB=0 disables)\n", ring_size >> 20);
+        }
+        ctx->upload_ring = ggml_vk_create_buffer_check(ctx->device, ring_size,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        ctx->upload_ring_used = 0;
+    }
+    size_t offset = (ctx->upload_ring_used + align - 1) / align * align;
+    if (offset + size > ring_size) {
+        // full: wait for the recorded copies that read it, then start over
+        ggml_vk_synchronize(ctx);
+        offset = 0;
+    }
+    ctx->upload_ring_used = offset + size;
+    return offset;
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -15494,6 +15552,31 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
     if (!ret) {
+        // a full ring synchronizes, which ends the current contexts: get them again afterwards
+        const size_t ring_offset = ggml_vk_upload_ring_alloc(ctx, size * n_copies);
+        if (ring_offset != SIZE_MAX) {
+            cpy_ctx = ctx->device->async_use_transfer_queue ? ggml_vk_get_transfer_ctx(ctx) : ggml_vk_get_compute_ctx(ctx);
+            uint8_t * ring = (uint8_t *) ctx->upload_ring->ptr + ring_offset;
+            if (size == stride_data) {
+                memcpy(ring, data, size * n_copies);
+            } else {
+                for (size_t i = 0; i < n_copies; i++) {
+                    memcpy(ring + i * size, (const uint8_t *) data + i * stride_data, size);
+                }
+            }
+            std::vector<vk::BufferCopy> slices;
+            if (size == stride_tensor) {
+                slices.push_back({ ring_offset, dst_offset, size * n_copies });
+            } else {
+                for (size_t i = 0; i < n_copies; i++) {
+                    slices.push_back({ ring_offset + i * size, dst_offset + i * stride_tensor, size });
+                }
+            }
+            ggml_vk_sync_buffers(nullptr, cpy_ctx);
+            cpy_ctx->s->buffer->buf.copyBuffer(ctx->upload_ring->buffer, buf->buffer, slices);
+            return;
+        }
+
         const size_t staging_size = size * n_copies;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
         ggml_vk_sync_buffers(nullptr, cpy_ctx);
@@ -15726,6 +15809,18 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         ctx->compute_ctx.reset();
     }
+
+    // every recorded copy has executed: the upload ring is free again
+    if (ctx->upload_ring != nullptr) {
+        // released after a long stretch without uploads (decode with the experts computed on the CPU), so the
+        // host-visible allocation is not held through phases that do not need it
+        ctx->upload_ring_idle = ctx->upload_ring_used == 0 ? ctx->upload_ring_idle + 1 : 0;
+        if (ctx->upload_ring_idle > 64) {
+            ggml_vk_destroy_buffer(ctx->upload_ring);
+            ctx->upload_ring_idle = 0;
+        }
+    }
+    ctx->upload_ring_used = 0;
 }
 
 static void ggml_backend_vk_synchronize(ggml_backend_t backend) {
