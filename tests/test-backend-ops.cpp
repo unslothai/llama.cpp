@@ -9434,6 +9434,9 @@ struct test_topk_moe : public test_case {
     ggml_tensor * logits {};
     ggml_tensor * exp_probs_b {};
     const bool norm_bias;
+    const int64_t router_k; // > 0: the logits come from a F32 router MUL_MAT [router_k, n_expert] x [router_k, 1]
+    ggml_tensor * router_w {};
+    ggml_tensor * router_x {};
     ggml_tensor * weights {};
     ggml_tensor * selected_experts {};
 
@@ -9444,7 +9447,8 @@ struct test_topk_moe : public test_case {
                   MoeGatingFunc          gating_func     = GATING_FUNC_SOFTMAX,
                   float                  scale_w         = 0.0f,
                   int                    n_expert_groups = 1,
-                  bool                   norm_bias       = false) :
+                  bool                   norm_bias       = false,
+                  int64_t                router_k        = 0) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
@@ -9452,18 +9456,26 @@ struct test_topk_moe : public test_case {
         gating_func(gating_func),
         scale_w(scale_w),
         n_expert_groups(n_expert_groups),
-        norm_bias(norm_bias) {
+        norm_bias(norm_bias),
+        router_k(router_k) {
         GGML_ASSERT(n_expert_used <= ne[0]);
+        GGML_ASSERT(router_k == 0 || (ne[1] == 1 && ne[2] == 1 && ne[3] == 1 && router_k % 2 == 0));
         GGML_ASSERT(ne[0] % n_expert_groups == 0);
         GGML_ASSERT(n_expert_used <= ne[0] / n_expert_groups);
         GGML_ASSERT(!norm_bias || with_norm);
     }
 
-    std::string vars() override { return VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups); }
+    std::string vars() override {
+        std::string v = VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups);
+        if (router_k > 0) {
+            v += "," + VAR_TO_STR(router_k);
+        }
+        return v;
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return "TOPK_MOE";
+        return router_k > 0 ? "ROUTER_TOPK_MOE" : "TOPK_MOE";
     }
 
     bool run_whole_graph() override { return true; }
@@ -9550,11 +9562,31 @@ struct test_topk_moe : public test_case {
                                                                     p;
             }
         }
-        ggml_backend_tensor_set(logits, x.data(), 0, ggml_nbytes(logits));
+        if (router_k > 0) {
+            // one token: w row e = logit_e * xin / |xin|^2, so w x reproduces the logits up to rounding, far below
+            // the grid step of the selection scores
+            std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+            std::vector<float> xin(router_k);
+            double norm2 = 0.0;
+            for (float & v : xin) {
+                v = udist(rng);
+                norm2 += (double) v * v;
+            }
+            std::vector<float> w((size_t) router_k * n_expert);
+            for (int e = 0; e < n_expert; ++e) {
+                for (int64_t c = 0; c < router_k; ++c) {
+                    w[(size_t) e*router_k + c] = (float) (x[e] * xin[c] / norm2);
+                }
+            }
+            ggml_backend_tensor_set(router_x, xin.data(), 0, ggml_nbytes(router_x));
+            ggml_backend_tensor_set(router_w, w.data(), 0, ggml_nbytes(router_w));
+        } else {
+            ggml_backend_tensor_set(logits, x.data(), 0, ggml_nbytes(logits));
+        }
 
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             const ggml_tensor * src = t->view_src ? t->view_src : t;
-            if (src != logits && src != exp_probs_b) {
+            if (src != logits && src != exp_probs_b && src != router_w && src != router_x) {
                 init_tensor_uniform(t);
             }
         }
@@ -9566,7 +9598,16 @@ struct test_topk_moe : public test_case {
         const int n_exp_per_group = n_expert / n_expert_groups;
         const int n_group_used = n_expert_groups / 2;
 
-        logits      = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        if (router_k > 0) {
+            router_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, router_k, ne[0]);
+            router_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, router_k, 1);
+            ggml_set_name(router_w, "ffn_gate_inp");
+            ggml_set_name(router_x, "ffn_norm");
+            logits = ggml_mul_mat(ctx, router_w, router_x); // [n_expert, 1]
+            ggml_set_name(logits, "ffn_moe_logits");
+        } else {
+            logits = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        }
         exp_probs_b = nullptr;
         ggml_tensor * probs            =
             (gating_func == GATING_FUNC_SOFTMAX) ? ggml_soft_max(ctx, logits) :
@@ -16355,6 +16396,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
+
+    // router MUL_MAT + topk-moe at one token (CUDA: one launch). router_k 2048 / 4096 take MMVF block 256, 256 takes 128,
+    // 600 takes 160 (not fused, the two-launch path)
+    for (int64_t router_k : {2048, 4096, 256, 600}) {
+        for (int64_t n_expert : {128, 256}) {
+            for (float scale_w : {0.0f, 2.5f}) {
+                // Qwen3 / Qwen3.5 / Qwen4 MoE: softmax, normalized top-8
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 8, true, false, GATING_FUNC_SOFTMAX, scale_w, 1, false, router_k));
+                // softmax without normalization (Qwen2 MoE, gemma-4 style)
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 8, false, false, GATING_FUNC_SOFTMAX, scale_w, 1, false, router_k));
+                // sigmoid + selection bias + normalization (DeepSeek-V3 / GLM style), with and without expert groups
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, scale_w, 1, false, router_k));
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, scale_w, 8, false, router_k));
+                // sqrt(softplus) + bias + biased sum (DeepSeek-V4 style)
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, scale_w, 1, true, router_k));
+                // delayed softmax (gpt-oss style): not fused with the router, must still be correct
+                test_cases.emplace_back(new test_topk_moe({n_expert, 1, 1, 1}, 4, false, false, GATING_FUNC_SOFTMAX_WEIGHT, scale_w, 1, false, router_k));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, 1, false, 2048));
+    test_cases.emplace_back(new test_topk_moe({64, 1, 1, 1}, 8, true, false, GATING_FUNC_SOFTMAX, 0.0f, 1, false, 2048));
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
