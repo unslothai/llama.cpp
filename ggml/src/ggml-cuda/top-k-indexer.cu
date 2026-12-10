@@ -28,7 +28,7 @@ struct alignas(128) top_k_indexer_state {
 // the digit of the previous pass, every block of the row selects it from the histograms of all blocks of the row
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __device__ __forceinline__ top_k_indexer_state top_k_radix_select_block(
-        const int * __restrict__ block_histograms, const top_k_indexer_state state, int blocks_per_row, int shift, int row) {
+        const int * __restrict__ block_histograms, const top_k_indexer_state & state, int blocks_per_row, int shift, int row) {
     constexpr int NBINS     = 1 << RADIX_BITS;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = BLOCK_SIZE / warp_size;
