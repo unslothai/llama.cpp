@@ -3217,6 +3217,119 @@ struct test_argmax : public test_case {
     }
 };
 
+// GGML_OP_ARGMAX over single rows, as the backend samplers build them: a view and an ARGMAX per sampled row, in one graph
+// mode 0: few distinct values, the maximum tied several times in each row; mode 1: every value -INFINITY; mode 2: unique values
+// the CUDA argmax gives an exact tie to the lowest column, like the host argmax of common_sampler; the CPU reference
+// gives it to the highest, so a tie is checked against the lowest column of the row the CPU answer identifies
+struct test_argmax_rows : public test_case {
+    const int64_t ne0;
+    const int     n_rows;
+    const int     mode;
+
+    std::vector<ggml_tensor *> verify;
+    std::unordered_map<int64_t, int64_t> lowest; // highest column of the maximum -> lowest column of the maximum, per row
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ARGMAX_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne0, n_rows, mode);
+    }
+
+    test_argmax_rows(int64_t ne0 = 248320, int n_rows = 6, int mode = 0)
+        : ne0(ne0), n_rows(n_rows), mode(mode) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne0, n_rows);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = nullptr;
+        for (int r = 0; r < n_rows; ++r) {
+            ggml_tensor * row = ggml_reshape_1d(ctx, ggml_view_1d(ctx, a, ne0, r*a->nb[1]), ne0);
+            out = ggml_argmax(ctx, row);
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+            }
+            verify.push_back(out);
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234 + (unsigned) (ne0 + 131*n_rows + 7*mode));
+        std::uniform_int_distribution<int>     small(0, 6);
+        std::uniform_int_distribution<int64_t> col(0, ne0/2 - 1);
+        lowest.clear();
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "a") != 0) {
+                init_tensor_uniform(t); // the sentinels
+                continue;
+            }
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                std::vector<float> data(t->ne[0]);
+                if (mode == 0) {
+                    // the maximum 7 at a random column of the first half, a few more after it, and last at a column unique to the row
+                    for (int64_t i = 0; i < t->ne[0]; i++) {
+                        data[i] = (float) small(rng);
+                    }
+                    const int64_t lo = col(rng);
+                    const int64_t hi = t->ne[0] - 1 - 3*r;
+                    data[lo] = 7.0f;
+                    data[hi] = 7.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        data[lo + (col(rng) % (hi - lo))] = 7.0f;
+                    }
+                    lowest[hi] = lo;
+                } else if (mode == 1) {
+                    std::fill(data.begin(), data.end(), -INFINITY);
+                    lowest[t->ne[0] - 1] = 0;
+                } else {
+                    for (int64_t i = 0; i < t->ne[0]; i++) {
+                        data[i] = (float) i;
+                    }
+                    std::shuffle(data.begin(), data.end(), rng);
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+
+    // a: the backend under test, b: the CPU reference
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = lowest.find((int64_t) b[i]);
+            const float expected = it != lowest.end() ? (float) it->second : b[i];
+            if (a[i] != expected) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    // the lowest-column tie rule is that of the CUDA (and HIP, MUSA) argmax, whose result the server samples with
+    double max_nmse_err(ggml_backend_t backend) override {
+        const std::string name = ggml_backend_name(backend);
+        const bool cuda = name.rfind("CUDA", 0) == 0 || name.rfind("ROCm", 0) == 0 || name.rfind("MUSA", 0) == 0;
+        return cuda || mode == 2 ? 0.0 : INFINITY;
+    }
+};
+
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
     const ggml_type type;
@@ -13003,6 +13116,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4, 5000, 1, 1}, same_src));
     }
 
+    for (int64_t ne0 : {4096, 5437, 151936, 248320, 262145}) {
+        for (int n_rows : {1, 2, 6, 16, 17}) {
+            for (int mode : {0, 1, 2}) {
+                test_cases.emplace_back(new test_argmax_rows(ne0, n_rows, mode));
+            }
+        }
+    }
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));
