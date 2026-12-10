@@ -33,6 +33,30 @@ class common_params_fit_exception : public std::runtime_error {
 // --moe-cache-mib auto keeps the layer split instead of a MoE cache when the split would hold at least this share of the expert weights in device memory (calibrated in the measurements on the pull request)
 static constexpr double MOE_CACHE_AUTO_MAX_RESIDENT = 0.80;
 
+// with a draft model every decode step verifies several tokens: the split runs its CPU expert layers for all of them, while the
+// cache uploads a missed expert once per step, so on CUDA the split is kept only when it holds nearly every expert
+// (RTX 4090, Qwen4-35B-A3B UD-Q4_K_XL + DFlash, 83% resident: the cache decodes 16-29% faster and reads 8K prompts 6% faster,
+// 512-token prompts 47% slower); LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT sets that share, 0 keeps MOE_CACHE_AUTO_MAX_RESIDENT
+static constexpr double MOE_CACHE_AUTO_DRAFT_MAX_RESIDENT = 0.95;
+
+static double common_fit_moe_cache_max_resident(const common_fit_extra_model * extra, ggml_backend_dev_t dev) {
+    if (extra == nullptr || dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return MOE_CACHE_AUTO_MAX_RESIDENT;
+    }
+    double share = MOE_CACHE_AUTO_DRAFT_MAX_RESIDENT;
+    if (const char * env = getenv("LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT"); env != nullptr && *env != '\0') {
+        char * end = nullptr;
+        const double v = strtod(env, &end);
+        if (end == env || *end != '\0' || !(v >= 0.0)) {
+            LOG_WRN("%s: ignoring LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT=%s\n", __func__, env);
+        } else {
+            share = v;
+        }
+    }
+    return share > 0.0 ? std::max(share, MOE_CACHE_AUTO_MAX_RESIDENT) : MOE_CACHE_AUTO_MAX_RESIDENT;
+}
+
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
     common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
@@ -856,10 +880,16 @@ static void common_params_fit_impl(
     // compare model memory only: dmds_full can be measured at a larger context than the one the fit settled on
     const int64_t mem_experts    = int64_t(dmds_full[0].mb.model) - mem_cpu_moe_model;
     const double  frac_resident  = mem_experts > 0 ? double(target_moe - mem_cpu_moe) / double(mem_experts) : 1.0;
-    if (moe_cache_auto && global_surplus_cpu_moe > 0 && frac_resident >= MOE_CACHE_AUTO_MAX_RESIDENT) {
+    const double  max_resident   = common_fit_moe_cache_max_resident(extra, devs.empty() ? nullptr : devs[0]);
+    if (moe_cache_auto && global_surplus_cpu_moe > 0 && frac_resident >= max_resident) {
         LOG_INF("%s: moe cache auto: the layer split keeps %.0f%% of the expert weights in device memory, not using a MoE cache\n",
             __func__, 100.0*frac_resident);
     } else if (moe_cache_auto && global_surplus_cpu_moe > 0) {
+        if (frac_resident >= MOE_CACHE_AUTO_MAX_RESIDENT) {
+            LOG_INF("%s: moe cache auto: the layer split would keep %.0f%% of the expert weights in device memory, the draft model "
+                "prefers the MoE cache below %.0f%% (LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT=0 keeps the split)\n",
+                __func__, 100.0*frac_resident, 100.0*max_resident);
+        }
         const int64_t target = target_moe;
 
         // on any error, do not load the model with a partially applied MoE cache
