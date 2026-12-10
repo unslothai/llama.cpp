@@ -1298,6 +1298,68 @@ static int64_t common_host_memory_available() {
 #endif
 }
 
+// MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1): with experts in host memory and a MoE cache that does not hold them all, each prompt
+// ubatch uploads the experts the cache misses, so the ubatch grows (to LLAMA_MOE_CACHE_V2_UB_MAX, 2048) and the cache gives up the
+// growth, at most LLAMA_MOE_CACHE_V2_UB_FRAC (0.15) of it. Single GPU only, not with a draft model or an MTP head.
+// 4096 is opt-in: on an RTX 4090 (Qwen3.8-Flash-Next, 24 GB) the fitted -ub 4096 ran out of memory in the first prompt ubatch (the
+// backend pools of a 4096-token MoE ubatch are not in the measured compute buffers), so above 2048 the cache also gives up the growth
+// once more as headroom for them
+static void common_fit_apply_moe_cache_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
+        bool has_spec_model, ggml_log_level log_level) {
+    const char * env = getenv("LLAMA_MOE_CACHE_V2");
+    if (env == nullptr || atoi(env) == 0) {
+        return;
+    }
+    if (!params.fit_ubatch || params.n_ubatch_set || has_spec_model || cparams.moe_cache_size == 0) {
+        return;
+    }
+    if (!params.lora_adapters.empty() || (!params.mmproj.path.empty() && !params.mmproj_use_gpu)) {
+        return;
+    }
+    const uint32_t n_ubatch_def = common_params().n_ubatch;
+    if ((uint32_t) params.n_ubatch != cparams.n_ubatch || (params.n_ubatch != (int32_t) n_ubatch_def && !params.n_ubatch_grown)) {
+        return;
+    }
+    // n_batch grows with n_ubatch only from its default
+    const bool batch_default = params.n_batch == common_params().n_batch;
+    uint32_t n_ubatch_max = 2048;
+    if (const char * e = getenv("LLAMA_MOE_CACHE_V2_UB_MAX")) {
+        n_ubatch_max = (uint32_t) std::max(0, atoi(e));
+    }
+    if (!batch_default) {
+        n_ubatch_max = std::min<uint32_t>(n_ubatch_max, (uint32_t) params.n_batch);
+    }
+    double frac = 0.15;
+    if (const char * e = getenv("LLAMA_MOE_CACHE_V2_UB_FRAC")) {
+        frac = std::max(0.0, atof(e));
+    }
+    if (n_ubatch_max <= cparams.n_ubatch) {
+        return;
+    }
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
+    const int64_t host_free = has_gpu ? common_host_memory_available() : -1;
+    if (host_free < 0) {
+        return;
+    }
+    const size_t * margins = params.fit_params_target.data();
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
+        margins += mparams.main_gpu;
+    }
+    const uint32_t n_ubatch_prev = cparams.n_ubatch;
+    const size_t   cache_prev    = cparams.moe_cache_size;
+    common_fit_n_ubatch_moe_cache(params.model.get_paths(), &mparams, &cparams, margins, n_ubatch_max, frac, host_free, log_level);
+    if (cparams.n_ubatch != n_ubatch_prev) {
+        params.n_ubatch       = cparams.n_ubatch;
+        params.n_ubatch_grown = true;
+        params.n_batch        = std::max<int32_t>(params.n_batch, (int32_t) cparams.n_batch);
+        COM_INF("MoE cache v2: n_ubatch = %u, n_batch = %u, MoE cache %zu -> %zu MiB (LLAMA_MOE_CACHE_V2=0 or -ub to override)\n",
+            cparams.n_ubatch, cparams.n_batch, cache_prev/(1024*1024), cparams.moe_cache_size/(1024*1024));
+    }
+}
+
 // a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
 // grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
 static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
@@ -1394,6 +1456,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         }
         // after the one-GPU placement, so the ubatch grows into what is left on the GPU the model loads on
         common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
+        common_fit_apply_moe_cache_ubatch(params, mparams, cparams, has_draft || spec_mtp, log_level);
     }
 }
 

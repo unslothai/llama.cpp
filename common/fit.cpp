@@ -1345,6 +1345,124 @@ uint32_t common_fit_n_ubatch(
     return cparams->n_ubatch;
 }
 
+uint32_t common_fit_n_ubatch_moe_cache(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        llama_context_params * cparams,
+        const size_t * margins,
+        uint32_t n_ubatch_max,
+        double frac,
+        int64_t host_free,
+        ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    constexpr int64_t host_margin = 1024*MiB;
+
+    const uint32_t n_ubatch_ref = cparams->n_ubatch;
+    const int64_t  cache        = int64_t(cparams->moe_cache_size);
+    if (cache <= 0 || n_ubatch_max <= n_ubatch_ref) {
+        return n_ubatch_ref;
+    }
+
+    struct probe {
+        bool ok = false;
+        std::vector<ggml_backend_dev_t> devs;
+        std::vector<llama_device_memory_data> dmds;
+        int64_t host_used = 0;
+    };
+    auto measure = [&](const llama_context_params & cp) {
+        probe p;
+        try {
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nsk = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+            common_fit_cpu_extra cpu_extra;
+            {
+                common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+                p.dmds = common_get_device_memory_data_impl(paths_model, mparams, &cp, p.devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            }
+            const bool mapped = common_fit_loads_mapped(mparams, p.devs);
+            const llama_memory_breakdown_data & host = p.dmds.back().mb;
+            p.host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
+            p.ok = !p.devs.empty() && p.dmds.size() == p.devs.size() + 1;
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cp.n_ubatch, e.what());
+        }
+        return p;
+    };
+    auto dev_total = [](const probe & p) {
+        return int64_t(p.dmds[0].mb.total());
+    };
+
+    const probe ref = measure(*cparams);
+    // one device only: the growth is taken from the share of the cache on that device
+    if (!ref.ok || ref.devs.size() != 1 || common_fit_dev_shares_host_memory(ref.devs[0])) {
+        return n_ubatch_ref;
+    }
+    // the cache must be in use: the experts are in host memory and the cache takes device memory
+    {
+        llama_context_params cp = *cparams;
+        cp.moe_cache_size = 0;
+        const probe nc = measure(cp);
+        if (!nc.ok || dev_total(ref) - dev_total(nc) <= 0) {
+            return n_ubatch_ref;
+        }
+    }
+
+    // at least 2048: n_ubatch 1024 measured +15% on an 8K prompt for -7% decode (Qwen4-35B-A3B, 8 GB on an RTX 4090)
+    for (uint32_t n_ubatch = n_ubatch_max; n_ubatch >= 2048 && n_ubatch > n_ubatch_ref; n_ubatch /= 2) {
+        llama_context_params cp = *cparams;
+        cp.n_ubatch = n_ubatch;
+        cp.n_batch  = std::max(cp.n_batch, n_ubatch);
+        const probe m = measure(cp);
+        if (!m.ok || m.devs.size() != 1) {
+            continue;
+        }
+        // a context that grows with the ubatch is a sliding-window cache, which every decode step reads
+        if (m.dmds[0].mb.context > ref.dmds[0].mb.context + size_t(MiB)) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " grows the context memory, skipped\n", __func__, n_ubatch);
+            continue;
+        }
+        int64_t growth = std::max<int64_t>(0, dev_total(m) - dev_total(ref));
+        if (n_ubatch > 2048) {
+            growth *= 2; // headroom for the backend pools of a large MoE ubatch, which the compute buffers do not hold
+        }
+        growth += (MiB - growth % MiB) % MiB;
+        if (double(growth) > frac*double(cache)) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " takes %" PRId64 " of %" PRId64 " MiB of the MoE cache, more than %.2f\n",
+                __func__, n_ubatch, growth/MiB, cache/MiB, frac);
+            continue;
+        }
+        if (host_free >= 0 && host_free - m.host_used < host_margin) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " leaves less than %" PRId64 " MiB of system memory\n", __func__, n_ubatch, host_margin/MiB);
+            continue;
+        }
+        // the cache gives up the growth; checked again with the smaller cache (its slots are sized in whole experts)
+        cp.moe_cache_size = size_t(cache - growth);
+        bool fits = false;
+        for (int it = 0; it < 3 && int64_t(cp.moe_cache_size) > 0; it++) {
+            const probe c = measure(cp);
+            if (!c.ok) {
+                break;
+            }
+            const int64_t over = int64_t(margins[0]) - (c.dmds[0].free - dev_total(c));
+            if (over <= 0) {
+                fits = true;
+                break;
+            }
+            cp.moe_cache_size -= size_t(over + (MiB - over % MiB) % MiB);
+        }
+        if (!fits || double(cache - int64_t(cp.moe_cache_size)) > frac*double(cache)) {
+            continue;
+        }
+        cparams->n_ubatch       = cp.n_ubatch;
+        cparams->n_batch        = cp.n_batch;
+        cparams->moe_cache_size = cp.moe_cache_size;
+        return cparams->n_ubatch;
+    }
+    return n_ubatch_ref;
+}
+
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
     const auto * model = llama_get_model(ctx);
 
