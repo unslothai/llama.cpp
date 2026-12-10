@@ -3306,9 +3306,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
@@ -3362,7 +3361,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // batched (e.g. CUDA >= 12.8): every cached run is copied from the MoE cache in one call with the uploads
     // otherwise only long cached runs are copied from the cache (many small copies cost more than they save), before the uploads
     // with direct I/O the uploads are read from the model files, not copied from the mapping
+    // split: when the host experts cannot go in the batch (pageable memory, e.g. mmap without the CUDA 12.8 batch API, as on HIP),
+    // the cached runs are still copied from device memory in one batched call and only the misses are uploaded
+    // LLAMA_MOE_CACHE_PROMPT_REUSE=0 disables the split (only cached runs of at least 4 MiB are copied then)
+    static const bool split_enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_PROMPT_REUSE");
+        return env == nullptr || atoi(env) != 0;
+    }();
     const bool batch = lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+        ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
+    const bool split = split_enabled && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr &&
         ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
 
     auto plan = [&](bool batched) {
@@ -3423,6 +3431,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             done = true;
         }
     }
+    if (!done && split) {
+        // st.regions: the cached runs (device to device), st.uploads: the misses
+        plan(true);
+        if (st.regions.empty() || ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
+            if (!st.regions.empty()) {
+                lctx->moe_cache->count_batch(src, st.regions);
+            }
+            for (const auto & [offset, size] : st.uploads) {
+                if (!lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                }
+                lctx->moe_cache->count_upload(src, size/expert_size, size);
+            }
+            done = true;
+        }
+    }
     if (!done) {
         plan(false);
         for (const auto & [offset, size] : st.uploads) {
@@ -3430,6 +3454,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
             }
         }
+    }
+
+    // the uploads read with direct I/O are only queued above: issue them before a seed copies the staged experts out of dst
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
 
     // st.used: the experts staged in dst, the only ones a seed may copy into the cache
@@ -3447,10 +3476,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->moe_cache_record && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) && lctx->moe_cache->get_experts(src) != nullptr &&
             std::none_of(lctx->moe_cache_ids.begin(), lctx->moe_cache_ids.end(), [&](const auto & r) { return r.second == ids; })) {
         lctx->moe_cache_ids.emplace_back(src, ids);
-    }
-
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
