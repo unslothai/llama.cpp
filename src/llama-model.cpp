@@ -2296,6 +2296,26 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
         return;
     }
+    // the copy only speeds up drafting: on a nearly full card keep the full head rather than take the last free memory that
+    // later compute buffers, the backend runtime and other processes (a desktop) still need. The target KV cache and compute
+    // buffers are already allocated here. LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB (default 1024; 0: no check) is the free memory
+    // the device must keep after the copy.
+    if (!no_alloc() && dev != nullptr && !ggml_backend_buft_is_host(buft)) {
+        const char * mf = getenv("LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB");
+        const int64_t min_free = (int64_t) (mf ? atoll(mf) : 1024) << 20;
+        const int64_t need = n_sub * (int64_t) src->nb[1] + n_sub * (int64_t) sizeof(int64_t);
+        size_t free = 0;
+        size_t total = 0;
+        if (min_free > 0) {
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
+        if (min_free > 0 && total > 0 && (int64_t) free < need + min_free) {
+            LLAMA_LOG_INFO("%s: keeping the full MTP draft head: %s has %.1f MiB free, the restricted head needs %.1f MiB and %.1f MiB "
+                    "must stay free (LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB)\n", __func__, ggml_backend_dev_name(dev), free / 1048576.0,
+                    need / 1048576.0, min_free / 1048576.0);
+            return;
+        }
+    }
 
     ggml_init_params ip = {
         /*.mem_size   =*/ 2*ggml_tensor_overhead(),
