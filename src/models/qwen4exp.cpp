@@ -776,7 +776,8 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
-        if (allfit_mask) {
+        // graphs that do not read the mask (the MTP draft's K/V-append pass) leave it unallocated
+        if (allfit_mask && allfit_mask->buffer) {
             set_input_allfit_mask();
         }
     }
