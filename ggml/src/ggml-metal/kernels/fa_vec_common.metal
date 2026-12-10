@@ -14,6 +14,42 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_rel    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+constant int32_t FC_flash_attn_ext_vec_rel_type   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
+
+// banded relative bias (FLASH_ATTN_EXT_BANDED): rel row of one (head, query), indexed by the distance
+static inline float flash_attn_ext_vec_rel_load(device const char * rel, int32_t i) {
+    if (FC_flash_attn_ext_vec_rel_type == 2) {
+        // BF16 by bit shift: exact, and independent of GGML_METAL_HAS_BF16, which a precompiled library or Metal < 3.1 lacks
+        return as_type<float>(((uint) ((device const ushort *) rel)[i]) << 16);
+    }
+    if (FC_flash_attn_ext_vec_rel_type == 1) {
+        return ((device const half *) rel)[i];
+    }
+    return ((device const float *) rel)[i];
+}
+
+// the distance of query iq to key ik: queries align to the tail of K (FA4 seqlen_k - seqlen_q convention)
+static inline int32_t flash_attn_ext_vec_rel_dist(int32_t iq, int32_t ik, int32_t q_off) {
+    return iq + q_off - ik;
+}
+
+template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
+struct fa_vec_dequant {
+    static inline void apply(device const block_q * x, short il, thread T & reg, threadgroup const half * lut) {
+        (void) lut;
+        deq_t4(x, il, reg);
+    }
+};
+
+template<void (*deq_t4)(device const block_f8_e4m3 *, short, thread half4 &)>
+struct fa_vec_dequant<half4, block_f8_e4m3, deq_t4> {
+    static inline void apply(device const block_f8_e4m3 * x, short il, thread half4 & reg, threadgroup const half * lut) {
+        device const uint8_t * q = x->qs + 4*il;
+        reg = half4(lut[q[0]], lut[q[1]], lut[q[2]], lut[q[3]]);
+    }
+};
+
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -43,6 +79,7 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * rel,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -101,6 +138,13 @@ kernel void kernel_flash_attn_ext_vec(
         ? (threadgroup int *) (shmem_f16 + SMEM) + sgitg*C
         : nullptr;
 
+    constexpr bool use_f8_lut =
+        (is_same<kd4_t, block_f8_e4m3>::value && is_same<k_t, half>::value) ||
+        (is_same<vd4_t, block_f8_e4m3>::value && is_same<v_t, half>::value);
+
+    const int SMEM_SPIDX = (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) ? 2*NSG*C : 0;
+    threadgroup half * f8_lut = use_f8_lut ? (shmem_f16 + SMEM + SMEM_SPIDX) : nullptr;
+
     // store the result for all queries in shared memory (the O matrix from the paper)
     so4 += tiisg;
 
@@ -147,6 +191,12 @@ kernel void kernel_flash_attn_ext_vec(
     // zero out shared memory SH
     for (short i = tiisg; i < SH/4; i += NW) {
         ss4[i] = (s4_t) 0.0f;
+    }
+
+    if (use_f8_lut) {
+        for (short i = sgitg*NW + tiisg; i < 256; i += NSG*NW) {
+            f8_lut[i] = f8_e4m3_to_fp16((uint8_t) i);
+        }
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -338,7 +388,7 @@ kernel void kernel_flash_attn_ext_vec(
                                 FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                                     const short i = ii*NL + tx;
 
-                                    deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+                                    fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -361,7 +411,7 @@ kernel void kernel_flash_attn_ext_vec(
                         FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
                             const short i = ii*NL + tx;
 
-                            deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+                            fa_vec_dequant<k4_t, kd4_t, deq_k_t4>::apply(pk + i/nl_k, i%nl_k, mk, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 mqk[qq][cc] += dot((float4) mk, (float4) sq4[qq*PK4 + i]);
@@ -401,7 +451,25 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (FC_flash_attn_ext_vec_has_mask &&
+                    if (FC_flash_attn_ext_vec_has_rel) {
+                        // banded: score = scale*qk + rel[dist] (0 <= dist < ne_r0) + mask, the CPU reference order
+                        const int32_t iq = iq1*Q + qq;
+
+                        mqk[qq][tx] *= args.scale;
+
+                        if (iq < args.ne01) {
+                            const int32_t d = flash_attn_ext_vec_rel_dist(iq, ic0*C + NE*tx + ty, args.q_off);
+
+                            if (d >= 0 && d < args.ne_r0) {
+                                mqk[qq][tx] += flash_attn_ext_vec_rel_load(rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3, d);
+                            }
+                        }
+
+                        mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+
+                        // the padded keys past ne11 are out of the softmax whatever the band adds (the pad mask is finite)
+                        ss[qq*C + NE*tx + ty] = ic0*C + NE*tx + ty < args.ne11 ? mqk[qq][tx] : -FLT_MAX/2;
+                    } else if (FC_flash_attn_ext_vec_has_mask &&
                        !FC_flash_attn_ext_vec_has_scap &&
                        !FC_flash_attn_ext_vec_has_bias) {
                         ss[qq*C + NE*tx + ty] = fma(mqk[qq][tx], args.scale, (qk_t) sm[qq*C + NE*tx + ty]);
@@ -485,7 +553,7 @@ kernel void kernel_flash_attn_ext_vec(
 
                                     v4_t mv;
 
-                                    deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+                                    fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
 
                                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                         lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + cc*NE + ty]));
@@ -515,7 +583,7 @@ kernel void kernel_flash_attn_ext_vec(
                             const short i = ii*NL + tx;
 
                             v4_t mv;
-                            deq_v_t4(pv4 + i/nl_v, i%nl_v, mv);
+                            fa_vec_dequant<v4_t, vd4_t, deq_v_t4>::apply(pv4 + i/nl_v, i%nl_v, mv, f8_lut);
 
                             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                                 lo[qq][ii] += o4_t(float4(mv)*float4(ss[qq*C + NE*cc + ty]));
@@ -576,7 +644,11 @@ kernel void kernel_flash_attn_ext_vec(
         if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 const float m = M[qq];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                // per-query sinks (banded only): nb_s1/nb_s2 are 0 for one sink per head; plain FA keeps the per-head load
+                const int32_t jq = min(iq1*Q + qq, args.ne01 - 1);
+                const float s = tiisg != 0 ? -FLT_MAX/2 : FC_flash_attn_ext_vec_has_rel
+                    ? *((device const float *) (sinks + iq2*sizeof(float) + jq*args.nb_s1 + iq3*args.nb_s2))
+                    : ((device const float *) sinks)[iq2];
 
                 M[qq] = simd_max(max(M[qq], s));
 
