@@ -814,7 +814,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "iq4_nl" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
@@ -842,6 +842,19 @@ void process_shaders() {
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_id_" + tname + "_f32_f32_subgroup_no_shmem", shader, merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
+        // the generic mat-vec for iq4_nl, kept for the GGML_VK_IQ4_NL_MMV=0 kill switch
+        if (tname == "iq4_nl") {
+            const std::string gs = "mul_mat_vec.comp";
+            for (const char * sfx : { "", "_subgroup", "_subgroup_no_shmem" }) {
+                std::map<std::string, std::string> extra;
+                if (std::string(sfx) == "_subgroup") { extra["USE_SUBGROUP_ADD"] = "1"; }
+                if (std::string(sfx) == "_subgroup_no_shmem") { extra["USE_SUBGROUP_ADD_NO_SHMEM"] = "1"; }
+                string_to_spv(std::string("mul_mat_vec_iq4_nl_generic_f32_f32") + sfx, gs, merge_maps(merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), extra));
+                string_to_spv(std::string("mul_mat_vec_iq4_nl_generic_f16_f32") + sfx, gs, merge_maps(merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}), extra));
+                string_to_spv(std::string("mul_mat_vec_id_iq4_nl_generic_f32_f32") + sfx, gs, merge_maps(merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), extra));
+            }
+        }
 
         // mul mat vec with integer dot product
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
@@ -1375,6 +1388,16 @@ void write_output_files() {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     btypes.push_back("q8_1");
 #endif
+
+    for (const char * pre : { "arr_dmmv_iq4_nl_generic_f32_f32", "arr_dmmv_iq4_nl_generic_f16_f32", "arr_dmmv_id_iq4_nl_generic_f32_f32" }) {
+        const std::string p = pre, n = "mul_mat_vec" + p.substr(8);   // arr_dmmv... -> mul_mat_vec...
+        hdr << "extern const void * " << p << "_data[3];\n";
+        hdr << "extern const uint64_t " << p << "_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * " << p << "_data[3] = {" << n << "_data, " << n << "_subgroup_data, " << n << "_subgroup_no_shmem_data};\n";
+            src << "const uint64_t " << p << "_len[3] = {" << n << "_len, " << n << "_subgroup_len, " << n << "_subgroup_no_shmem_len};\n";
+        }
+    }
 
     for (const std::string& btype : btypes) {
     for (const auto& tname : type_names) {
