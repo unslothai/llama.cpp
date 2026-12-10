@@ -89,7 +89,7 @@ public:
     bool has_seed_counts() const;
 
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
-    // returns false if direct I/O is not enabled
+    // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
