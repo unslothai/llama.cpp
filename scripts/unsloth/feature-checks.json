@@ -376,6 +376,24 @@
       "checks": [
         { "kind": "backend-op", "op": "INDEXER_TOP_K" }
       ]
+    },
+    "cuda-router-topk-moe": {
+      "owner": "unslothai#583",
+      "checks": [
+        { "kind": "backend-op", "op": "ROUTER_TOPK_MOE" }
+      ]
+    },
+    "cuda-moe-tail": {
+      "owner": "unslothai#584",
+      "checks": [
+        { "kind": "backend-op", "op": "MOE_TAIL" }
+      ]
+    },
+    "cuda-fa-vec-gqa-share": {
+      "owner": "unslothai#586",
+      "checks": [
+        { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "hsk=128,hsv=128,nh=4,nr23=\\[6,[12]\\],kv=2048,nb=1,.*type_K=q8_0,type_V=q8_0" }
+      ]
     }
   },
   "unchecked": {
@@ -437,7 +455,7 @@
     "unslothai#529": "few-row MMQ from 2 columns for MTP verify batches, on by default only on cc 8.0 (GGML_CUDA_MMQ_FEW_ARCH); covered by test-backend-ops MUL_MAT on an A100, and no pipeline runner has one",
     "unslothai#531": "small decode, verify and MTP draft ubatches (at most 8 tokens) keep their graphs per size and output kind; a graph reuse path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's MTP output comparison on a GPU",
     "unslothai#537": "the MoE shared expert runs on a second CUDA stream beside the routed experts; it changes no op, the single-op graphs of test-backend-ops never contain the pattern, and no pipeline runner has a GPU",
-    "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output. A request whose prompt or generated text is mostly outside the subset drafts with the full head (LLAMA_MTP_DRAFT_FALLBACK=0 keeps the restricted head, LLAMA_MTP_DRAFT_VOCAB=0 turns the subset off)",
+    "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output. A request whose prompt or generated text is mostly outside the subset drafts with the full head (LLAMA_MTP_DRAFT_FALLBACK=0 keeps the restricted head, LLAMA_MTP_DRAFT_VOCAB=0 turns the subset off). The restricted head is used only when the device keeps at least 512 MiB free after it (LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB), so a nearly full card keeps the full head",
     "unslothai#536": "Linux sequence state buffers of 4 MiB or more get transparent huge pages when the THP defrag mode cannot stall, and freed buffers go to a capped pool (LLAMA_STATE_HUGEPAGE=0 restores operator new, LLAMA_STATE_POOL_MIB=0 turns the pool off); a host allocation path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's time to first token and greedy text comparison on a GPU host",
     "unslothai#548": "one warp per row for the batch-1 Q8_0 x F32 mat-vec at K <= 512 on NVIDIA cc >= 10.0 only (GGML_CUDA_MMVQ_F32_WPR=0 turns it off); covered by the test-backend-ops MUL_MAT cases the PR adds on a Blackwell device, and no pipeline runner has one",
     "unslothai#550": "CUDA decode kernels release the next kernel early and prefetch mat-vec weights into L2 before the programmatic dependent launch wait, on cc >= 9.0 only (GGML_CUDA_PDL=0 turns off all PDL); scheduling only with bit-identical results, no new op, and no pipeline runner has a GPU",
@@ -447,6 +465,15 @@
     "unslothai#562": "qwen4exp MTP ubatches with no output rows build only the MTP block's cache writes (LLAMA_MTP_KV_ONLY=0 builds the whole block); it needs a real Qwen4 model with an MTP head (test-llama-archs builds none), and the saved draft-context state is byte-identical with and without it",
     "unslothai#564": "CUDA graphs keep up to 4 earlier captures per graph and capture a changed graph at once (GGML_CUDA_GRAPH_STABLE=0 restores the previous behaviour; off by default on HIP, =1 turns it on there); a graph replay path with no arch, backend-op or mtmd surface that never changes results, and it only engages on a GPU decode, which no pipeline runner has",
     "unslothai#565": "optional adaptive draft length for DFlash2, off by default (--spec-draft-adaptive turns it on, LLAMA_DFLASH2_ADAPT=0 turns it off even with the flag); observing it needs a real DFlash2 drafter on a GPU, which no pipeline runner has",
-    "unslothai#567": "opt-in MoE cache v2 (LLAMA_MOE_CACHE_V2=1; unset or 0 returns at the first line): --fit gives a spilling MoE cache's memory to a larger prompt ubatch; a fit placement path with no arch, backend-op or mtmd surface, and it needs a GPU with a MoE model that spills, which no pipeline runner has"
+    "unslothai#567": "opt-in MoE cache v2 (LLAMA_MOE_CACHE_V2=1; unset or 0 returns at the first line): --fit gives a spilling MoE cache's memory to a larger prompt ubatch; a fit placement path with no arch, backend-op or mtmd surface, and it needs a GPU with a MoE model that spills, which no pipeline runner has",
+    "unslothai#575": "the MTP drafter zeroes its pending hidden row when a sequence restarts at position 0, so a warm server drafts exactly like a fresh one; it only changes which draft tokens are proposed, never the accepted output, and it needs a real model with an MTP head (test-llama-archs builds none). Covered by the server unit test in test_speculative.py the PR adds, which needs a draft model",
+    "unslothai#577": "CUDA/HIP gated delta net prologue fusion limited to ubatches of at most 16 tokens (GGML_CUDA_GDN_PROLOGUE_MAX_TOKENS=-1 restores no limit, GGML_CUDA_DISABLE_GDN_PROLOGUE_FUSION=1 turns it off); a kernel selection threshold with no new op, arch or mtmd surface, which only engages on a GPU, and no pipeline runner has one",
+    "unslothai#578": "Metal MUL_MAT_ID id map instantiated for n_expert_used 1-24 and 32, mat-vec for the rest (only shapes that used to crash change kernel); needs a Metal device, and no runner in the pipeline has one. Covered by test-backend-ops MUL_MAT_ID on MTL0 (1826/1826 on an M5 Max)",
+    "unslothai#579": "llama-server rolls the cache back to before a stopping token that fell inside an accepted draft, so a hybrid or recurrent model does not evaluate the last answer again on the next turn (LLAMA_SPEC_STOP_TRIM=0 turns it off); a server speculative path with no arch, backend-op or mtmd surface, and it needs a draft model",
+    "unslothai#581": "llama-server creates a context checkpoint every 1024 generated tokens for recurrent, hybrid and SWA models (only with --ctx-checkpoints above 0, bounded per answer; LLAMA_SERVER_GEN_CHECKPOINT_EVERY sets the interval, 0 turns it off); a server scheduling path with no arch, backend-op or mtmd surface",
+    "unslothai#582": "top-k candidates read straight from the logits row when the chain starts with top_k (k <= 128) and every earlier sampler is a no-op (LLAMA_SAMPLER_TOPK_SCAN=0 turns it off); the candidate array is identical to the full path, and ties, NaN, grammar and forcing reasoning budgets take the full path, so there is no feature surface of its own to probe",
+    "unslothai#580": "the DFlash family drafters fill the draft KV gap an M-RoPE image chunk leaves with zero feature rows (LLAMA_DFLASH_NO_GAP_FILL=1 turns it off); it needs a DFlash drafter, an M-RoPE vision model and its projector, which no pipeline runner has, and text-only requests return at once",
+    "unslothai#585": "qwen4exp QSA all-fit bypass: while every visible block fits the indexer top-k, the selection mask is built on the host instead of by the block scorer (LLAMA_QSA_ALLFIT_BYPASS=0 turns it off); graph level with no new op, CPU logits byte-identical on vs off, and it needs a real Qwen4 model (test-llama-archs builds none)",
+    "unslothai#569": "ggml-alloc in-place reuse of view parents can be turned off per backend; Metal and Vulkan turn it off from graph_optimize (GGML_ALLOC_VIEW_REUSE=1 forces the reuse everywhere, =0 turns it off everywhere), CPU, CUDA and HIP are unchanged; covered by the test-alloc case the PR adds, and the Metal and Vulkan effect needs a device no pipeline runner has"
   }
 }
