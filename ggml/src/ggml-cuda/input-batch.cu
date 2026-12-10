@@ -80,9 +80,14 @@ static __global__ void k_input_scatter(const char * __restrict__ base, const ggm
 }
 
 bool ggml_cuda_input_batch_set(ggml_backend_cuda_context & ctx, int n, ggml_tensor ** tensors, const void ** data, const size_t * sizes) {
+    // measured on NVIDIA only: HIP / MUSA builds need GGML_CUDA_INPUT_BATCH=1
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_INPUT_BATCH");
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        return e != nullptr && atoi(e) != 0;
+#else
         return e == nullptr || atoi(e) != 0;
+#endif
     }();
     if (!enabled || n < 2 || n > INPUT_BATCH_MAX_SEGS) {
         return false;
