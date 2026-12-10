@@ -10,22 +10,6 @@
     float, \
     float
 
-#define FA_TYPES_BF \
-    bfloat, \
-    bfloat, \
-    bfloat, \
-    float,  \
-    float,  \
-    half
-
-#define FA_TYPES_F32 \
-    half,  \
-    float, \
-    float, \
-    float, \
-    float, \
-    float
-
 typedef decltype(kernel_flash_attn_ext<FA_TYPES, half4x4, 1, dequantize_f16, half4x4, 1, dequantize_f16, 64, 64>) flash_attn_ext_t;
 
 template [[host_name("kernel_flash_attn_ext_q4_0_dk32_dv32"  )]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES,    block_q4_0, 2, dequantize_q4_0, block_q4_0, 2, dequantize_q4_0, 32,  32>;
@@ -48,5 +32,3 @@ template [[host_name("kernel_flash_attn_ext_q4_0_q8_0_dk64_dv64")]] kernel flash
 template [[host_name("kernel_flash_attn_ext_q4_0_q8_0_dk128_dv128")]] kernel flash_attn_ext_t kernel_flash_attn_ext<FA_TYPES, block_q4_0, 2, dequantize_q4_0, block_q8_0, 2, dequantize_q8_0, 128, 128>;
 
 #undef FA_TYPES
-#undef FA_TYPES_BF
-#undef FA_TYPES_F32
