@@ -1140,6 +1140,51 @@ protected:
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
+    // An M-RoPE image chunk pins all its rows to one position and advances the target position
+    // by its grid span. process() skips those rows, so the 1-D draft KV cache is left with a hole
+    // and the next draft decode would present a non-consecutive position (llama_batch aborts with
+    // "Y = X + 1"). Fill the hole with zero feature rows, the same substitution draft-simple uses
+    // for multimodal rows. Drafts right after an image attend over zeros and accept poorly, but
+    // decoding no longer fails. The rows are placeholders, so store_context_features is not called.
+    // No-op when the cache is already contiguous. LLAMA_DFLASH_NO_GAP_FILL=1 disables it.
+    bool ensure_contiguous_to(llama_seq_id seq_id, llama_pos target_pos) {
+        static const bool disabled = [] {
+            const char * env = getenv("LLAMA_DFLASH_NO_GAP_FILL");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        if (disabled) {
+            return true;
+        }
+
+        auto * ctx_dft = params.ctx_dft;
+
+        const llama_pos p = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        if (p + 1 >= target_pos) {
+            return true;
+        }
+
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        const std::vector<float> z((size_t) n_embd_enc, 0.0f);
+
+        LOG_DBG("%s: seq_id=%d zero-fill draft KV positions [%d, %d)\n", __func__, (int) seq_id, (int) (p + 1), (int) target_pos);
+
+        for (llama_pos pos = p + 1; pos < target_pos; ) {
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_ubatch && pos < target_pos; ++i, ++pos) {
+                const llama_pos pos_arr[4] = { pos, pos, pos, 0 };
+                batch_inject.add_embd({ z.data(), 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: draft KV zero-fill failed rc=%d (seq_id=%d, target_pos=%d)\n",
+                        __func__, rc, (int) seq_id, (int) target_pos);
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
@@ -1230,6 +1275,12 @@ public:
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
+                    // a preceding image chunk may have been skipped (pinned rows), leaving a hole in the
+                    // draft KV cache: fill it so this chunk's positions stay consecutive
+                    if (offset == 0 && !ensure_contiguous_to(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0])) {
+                        return false;
+                    }
+
                     // the features are the target batch rows in the target's device buffer
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
@@ -1247,6 +1298,12 @@ public:
                     }
                     store_context_features(seq_id, n_chunk);
                     continue;
+                }
+
+                // a preceding image chunk may have been skipped (pinned rows), leaving a hole in the
+                // draft KV cache: fill it so this chunk's positions stay consecutive
+                if (offset == 0 && !ensure_contiguous_to(seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0])) {
+                    return false;
                 }
 
                 // gather target features per extract layer; the fused decode encodes and
@@ -1300,6 +1357,11 @@ public:
             }
 
             common_sampler_reset(smpls[seq_id].get());
+
+            // if an image was the last prompt chunk, the draft KV cache has a hole up to pos0: fill it
+            if (!ensure_contiguous_to(seq_id, dp.pos0)) {
+                continue;
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 
@@ -1510,6 +1572,11 @@ public:
 
             common_sampler_reset(smpls[seq_id].get());
 
+            // if an image was the last prompt chunk, the draft KV cache has a hole up to pos0: fill it
+            if (!ensure_contiguous_to(seq_id, dp.pos0)) {
+                continue;
+            }
+
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t n_draft = params.n_max;
@@ -1677,6 +1744,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
 
             common_sampler_reset(smpls[seq_id].get());
+
+            // if an image was the last prompt chunk, the draft KV cache has a hole up to pos0: fill it
+            if (!ensure_contiguous_to(seq_id, dp.pos0)) {
+                continue;
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 
@@ -1856,6 +1928,11 @@ public:
             }
 
             common_sampler_reset(smpls[seq_id].get());
+
+            // if an image was the last prompt chunk, the draft KV cache has a hole up to pos0: fill it
+            if (!ensure_contiguous_to(seq_id, dp.pos0)) {
+                continue;
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 
