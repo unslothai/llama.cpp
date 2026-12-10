@@ -358,6 +358,24 @@
       "checks": [
         { "kind": "backend-op", "op": "PRODUCER_MMVQ" }
       ]
+    },
+    "cuda-argmax-rows": {
+      "owner": "unslothai#566",
+      "checks": [
+        { "kind": "backend-op", "op": "ARGMAX_ROWS" }
+      ]
+    },
+    "cuda-hc-mix2-cluster": {
+      "owner": "unslothai#563",
+      "checks": [
+        { "kind": "backend-op", "op": "HC_MIX2" }
+      ]
+    },
+    "cuda-indexer-top-k": {
+      "owner": "unslothai#568",
+      "checks": [
+        { "kind": "backend-op", "op": "INDEXER_TOP_K" }
+      ]
     }
   },
   "unchecked": {
@@ -418,12 +436,16 @@
     "unslothai#529": "few-row MMQ from 2 columns for MTP verify batches, on by default only on cc 8.0 (GGML_CUDA_MMQ_FEW_ARCH); covered by test-backend-ops MUL_MAT on an A100, and no pipeline runner has one",
     "unslothai#531": "small decode, verify and MTP draft ubatches (at most 8 tokens) keep their graphs per size and output kind; a graph reuse path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's MTP output comparison on a GPU",
     "unslothai#537": "the MoE shared expert runs on a second CUDA stream beside the routed experts; it changes no op, the single-op graphs of test-backend-ops never contain the pattern, and no pipeline runner has a GPU",
-    "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output",
+    "unslothai#538": "MTP draft heads of qwen35, qwen35moe and qwen4exp project onto a restricted vocabulary subset; it needs a real model with an MTP head (test-llama-archs builds none), and it only changes which draft tokens are proposed, never the accepted output. A request whose prompt or generated text is mostly outside the subset drafts with the full head (LLAMA_MTP_DRAFT_FALLBACK=0 keeps the restricted head, LLAMA_MTP_DRAFT_VOCAB=0 turns the subset off)",
     "unslothai#536": "Linux sequence state buffers of 4 MiB or more get transparent huge pages when the THP defrag mode cannot stall, and freed buffers go to a capped pool (LLAMA_STATE_HUGEPAGE=0 restores operator new, LLAMA_STATE_POOL_MIB=0 turns the pool off); a host allocation path with no arch, backend-op or mtmd surface that never changes results, covered by the PR's time to first token and greedy text comparison on a GPU host",
     "unslothai#548": "one warp per row for the batch-1 Q8_0 x F32 mat-vec at K <= 512 on NVIDIA cc >= 10.0 only (GGML_CUDA_MMVQ_F32_WPR=0 turns it off); covered by the test-backend-ops MUL_MAT cases the PR adds on a Blackwell device, and no pipeline runner has one",
     "unslothai#550": "CUDA decode kernels release the next kernel early and prefetch mat-vec weights into L2 before the programmatic dependent launch wait, on cc >= 9.0 only (GGML_CUDA_PDL=0 turns off all PDL); scheduling only with bit-identical results, no new op, and no pipeline runner has a GPU",
     "unslothai#553": "kept small graphs (#531) also keep their scheduler split and allocation, so a swap between the decode, verify and MTP draft graphs restores them instead of splitting and allocating again (LLAMA_SCHED_SIZE_CACHE=0 turns it off, LLAMA_GRAPH_SMALL_CACHE=0 turns off #531 too); host scheduling only with bit-identical results, no new op, and it only engages on repeated small ubatches of a GPU decode with drafting, which no pipeline runner has",
     "unslothai#555": "CUDA fusion overlap check only; covered by test-backend-ops fusion tests on a CUDA device",
-    "unslothai#557": "llama-server decodes a short prompt rest in one batch when context checkpoints are on (LLAMA_SERVER_CKPT_TAIL_FUSE=0 turns it off); a server scheduling path with no arch, backend-op or mtmd surface, covered by the server unit test in test_completion.py the PR adds"
+    "unslothai#557": "llama-server decodes a short prompt rest in one batch when context checkpoints are on (LLAMA_SERVER_CKPT_TAIL_FUSE=0 turns it off); a server scheduling path with no arch, backend-op or mtmd surface, covered by the server unit test in test_completion.py the PR adds",
+    "unslothai#562": "qwen4exp MTP ubatches with no output rows build only the MTP block's cache writes (LLAMA_MTP_KV_ONLY=0 builds the whole block); it needs a real Qwen4 model with an MTP head (test-llama-archs builds none), and the saved draft-context state is byte-identical with and without it",
+    "unslothai#564": "CUDA graphs keep up to 4 earlier captures per graph and capture a changed graph at once (GGML_CUDA_GRAPH_STABLE=0 restores the previous behaviour); a graph replay path with no arch, backend-op or mtmd surface that never changes results, and it only engages on a GPU decode, which no pipeline runner has",
+    "unslothai#565": "optional adaptive draft length for DFlash2, off by default (--spec-draft-adaptive turns it on, LLAMA_DFLASH2_ADAPT=0 turns it off even with the flag); observing it needs a real DFlash2 drafter on a GPU, which no pipeline runner has",
+    "unslothai#567": "opt-in MoE cache v2 (LLAMA_MOE_CACHE_V2=1; unset or 0 returns at the first line): --fit gives a spilling MoE cache's memory to a larger prompt ubatch; a fit placement path with no arch, backend-op or mtmd surface, and it needs a GPU with a MoE model that spills, which no pipeline runner has"
   }
 }
