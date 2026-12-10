@@ -1160,7 +1160,7 @@ extern "C" {
     // the device and copies only the k largest logits of each row, their token ids and whether the row is finite.
     // A row is copied in full on the first llama_get_logits_ith / llama_get_logits that reads it.
     // k = 0 turns it off. Returns false (and leaves it off) when the output device cannot run top-k on the logits.
-    // LLAMA_LOGITS_TOPK=0 in the environment keeps it off.
+    // By default it is used only on CUDA devices; LLAMA_LOGITS_TOPK=1 allows any GPU backend, LLAMA_LOGITS_TOPK=0 keeps it off.
     LLAMA_API bool llama_set_logits_topk(struct llama_context * ctx, int32_t k);
 
     // the k largest logits of output i (unordered) and their token ids, when the last decode kept its rows on the device

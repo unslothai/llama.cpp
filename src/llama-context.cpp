@@ -1637,10 +1637,12 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
 }
 
 bool llama_context::set_logits_topk(int32_t k) {
-    static const bool disabled = [] {
+    // LLAMA_LOGITS_TOPK=0 keeps it off, =1 allows it on any GPU backend; by default only on CUDA, where it is measured
+    static const int env = [] {
         const char * e = getenv("LLAMA_LOGITS_TOPK");
-        return e != nullptr && atoi(e) == 0;
+        return e == nullptr ? -1 : atoi(e);
     }();
+    const bool disabled = env == 0;
 
     const int64_t n_vocab = model.vocab.n_tokens();
 
@@ -1650,6 +1652,10 @@ bool llama_context::set_logits_topk(int32_t k) {
     ggml_backend_dev_t dev = model.dev_output();
     if (ok) {
         ok = dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    }
+    if (ok && env != 1) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        ok = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
     }
     if (ok) {
         ggml_init_params ip = { ggml_tensor_overhead()*8, nullptr, true };
