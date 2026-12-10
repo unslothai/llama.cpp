@@ -4924,6 +4924,10 @@ bool llama_set_sampler_parked(llama_context * ctx, llama_seq_id seq_id, bool par
     return ctx->set_sampler_parked(seq_id, parked);
 }
 
+void llama_sampler_reserve(llama_context * ctx) {
+    ctx->sched_reserve();
+}
+
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
     ctx->synchronize();
 

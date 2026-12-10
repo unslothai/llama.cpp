@@ -68,6 +68,9 @@ bool common_gpu_argmax_ok(const struct llama_sampler * chain);
 // greedy chains without biases or penalties can take their token from the device argmax (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
 bool common_sampler_gpu_argmax_eligible(const struct common_sampler * gsmpl);
 
+// whether the device argmax is on at all (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
+bool common_gpu_argmax_enabled();
+
 // the device argmax of the sampler's sequence is attached and unparked: common_sampler_sample reads its token
 void common_sampler_set_gpu_argmax(struct common_sampler * gsmpl, bool on);
 

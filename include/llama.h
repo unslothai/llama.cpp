@@ -1479,6 +1479,10 @@ extern "C" {
     // returns false if seq_id has no sampler
     LLAMA_API bool llama_set_sampler_parked(struct llama_context * ctx, llama_seq_id seq_id, bool parked);
 
+    // [EXPERIMENTAL]
+    // run now the scheduler reserve that attaching samplers asked for, instead of at the next decode (no-op if none is pending)
+    LLAMA_API void llama_sampler_reserve(struct llama_context * ctx);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);

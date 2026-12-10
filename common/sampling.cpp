@@ -321,6 +321,10 @@ static bool common_sampler_gpu_argmax_enabled() {
     return on;
 }
 
+bool common_gpu_argmax_enabled() {
+    return common_sampler_gpu_argmax_enabled();
+}
+
 // the greedy sampler on the backend, minus the logits row it would otherwise return with the token
 struct common_gpu_argmax_ctx {
     llama_sampler * greedy;

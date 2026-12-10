@@ -1631,6 +1631,30 @@ private:
             slot.reset();
         }
 
+        // attach every slot's device argmax now and park it, then run the scheduler reserve that asks for here, during
+        // the load: otherwise the first greedy request of each slot attaches it, and its decode re-reserves the scheduler
+        // (the pinned host compute buffer is freed and allocated again, ~200 ms on a large-vocab model such as gemma-4)
+        // GGML_DISABLE_ARGMAX_LOAD_RESERVE=1: attach at the first greedy request, as before
+        {
+            const char * e = getenv("GGML_DISABLE_ARGMAX_LOAD_RESERVE");
+            const bool at_load = (e == nullptr || atoi(e) == 0) && common_gpu_argmax_enabled() &&
+                !params_base.embedding && !params_base.sampling.backend_sampling && !has_cap_tts();
+            if (at_load) {
+                int n_attached = 0;
+                for (auto & slot : slots) {
+                    if (slot.gpu_argmax_attach()) {
+                        slot.sampler_park_or_detach();
+                        n_attached++;
+                    }
+                }
+                // also when no slot kept it (no device output): the failed attach asked for a reserve as well
+                const int64_t t0 = ggml_time_us();
+                llama_sampler_reserve(ctx_tgt);
+                SRV_INF("device argmax attached and parked on %d slot(s), scheduler reserve %.1f ms\n",
+                        n_attached, (ggml_time_us() - t0) / 1000.0);
+            }
+        }
+
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
             trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
