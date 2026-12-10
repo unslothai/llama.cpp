@@ -9379,6 +9379,73 @@ struct test_moe_reduce : public test_case {
     }
 };
 
+// MoE tail with a sigmoid-gated shared expert (Qwen3-Next, Qwen3.5/3.6 MoE, qwen4exp), in the node order of the CUDA
+// shared-expert stream plan: expert reduction, then out = reduce + shexp * sigmoid(gate_w . x)
+// (the CUDA backend fuses it into one kernel, GGML_CUDA_MOE_TAIL_FUSION=0 turns that off)
+struct test_moe_tail : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert_used;
+    const int64_t n_tokens;
+    const bool with_expert_scale;
+    const bool swap_add;
+
+    test_moe_tail(int64_t n_embd, int64_t n_expert_used, int64_t n_tokens, bool with_expert_scale = false, bool swap_add = false) :
+        n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens), with_expert_scale(with_expert_scale), swap_add(swap_add) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_embd, n_expert_used, n_tokens, with_expert_scale, swap_add);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_TAIL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, n_tokens);
+        ggml_set_name(experts, "experts");
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+        ggml_set_name(weights, "weights");
+
+        ggml_tensor * scaled = experts;
+        if (with_expert_scale) {
+            ggml_tensor * expert_scale = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
+            ggml_set_name(expert_scale, "expert_scale");
+            scaled = ggml_mul(ctx, experts, expert_scale);
+        }
+        ggml_tensor * weighted = ggml_mul(ctx, scaled, weights);
+        ggml_set_name(weighted, "weighted_experts");
+
+        // views first, then the adds, as build_moe_ffn expands them
+        std::vector<ggml_tensor *> views(n_expert_used);
+        for (int64_t expert = 0; expert < n_expert_used; ++expert) {
+            views[expert] = ggml_view_2d(ctx, weighted, n_embd, n_tokens, weighted->nb[2], expert * weighted->nb[1]);
+            ggml_build_forward_expand(gf, views[expert]);
+        }
+        ggml_tensor * moe_out = views[0];
+        for (int64_t expert = 1; expert < n_expert_used; ++expert) {
+            moe_out = ggml_add(ctx, moe_out, views[expert]);
+            ggml_build_forward_expand(gf, moe_out);
+        }
+        ggml_set_name(moe_out, "moe_out");
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(shexp, "shexp");
+        ggml_tensor * gate_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(gate_w, "gate_inp_shexp");
+
+        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, gate_w, x));
+        ggml_tensor * gated = ggml_mul(ctx, shexp, gate);
+        ggml_tensor * out = swap_add ? ggml_add(ctx, gated, moe_out) : ggml_add(ctx, moe_out, gated);
+        ggml_set_name(out, "ffn_out");
+        return out;
+    }
+};
+
 // mul_mat with src1 in [0, 1]: a zero-mean src1 hides errors in the zero point or the min of a quantized src0
 struct test_mul_mat_pos : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
@@ -15812,6 +15879,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+
+    // fused MoE tail: decode (1 token) to the MMVF batch limit, then unfused shapes (more tokens, a single-warp MMVF block)
+    for (int64_t n_tokens : { 1, 2, 3, 4, 8, 9 }) {
+        test_cases.emplace_back(new test_moe_tail(2048, 8, n_tokens));
+    }
+    test_cases.emplace_back(new test_moe_tail(2048, 8, 1, true));
+    test_cases.emplace_back(new test_moe_tail(2048, 8, 1, false, true));
+    test_cases.emplace_back(new test_moe_tail(4096, 10, 1));
+    test_cases.emplace_back(new test_moe_tail(3000, 2, 2));
+    test_cases.emplace_back(new test_moe_tail(64, 4, 1));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     for (bool keep : { true, false }) {
