@@ -1944,11 +1944,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             state.alloc_deps[last].push_back(t);
             return t;
         },
+        /* .user_data     = */ &opt_state,
         /* .disable_view_parent_reuse = */ [](void * user_data) {
             auto & state = *(optimize_state *) user_data;
             state.no_view_parent_reuse[state.backend_id] = true;
         },
-        /* .user_data     = */ &opt_state,
     };
 
     for (int i = 0; i < sched->n_splits; i++) {
