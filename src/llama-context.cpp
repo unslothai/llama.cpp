@@ -1614,6 +1614,16 @@ bool llama_context::h_nextn_dev_alloc() {
     return true;
 }
 
+void llama_context::set_draft_head_full(llama_seq_id seq_id, bool value) {
+    if (seq_id < 0 || seq_id >= (llama_seq_id) cparams.n_seq_max) {
+        return;
+    }
+    if (draft_head_full_seq.empty()) {
+        draft_head_full_seq.assign(cparams.n_seq_max, 0);
+    }
+    draft_head_full_seq[seq_id] = value;
+}
+
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1828,6 +1838,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
+
+    // one sequence drafting with the full head takes the ubatch off the restricted one (part of the topology, see allow_reuse)
+    if (!draft_head_full_seq.empty()) {
+        bool full = false;
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            const llama_seq_id id = ubatch.seq_id_unq[s];
+            full |= id >= 0 && id < (llama_seq_id) draft_head_full_seq.size() && draft_head_full_seq[id];
+        }
+        cparams.draft_head_full = full;
+    }
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -4177,6 +4197,12 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // only MTP graphs read the restricted draft head, so a fit sharing the weights with the target still counts it
+        for (const auto & [buft, size] : model.draft_head_memory()) {
+            ret[buft].context += size;
+        }
+    }
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
@@ -4765,6 +4791,10 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
     return ctx->set_embeddings_nextn_dev(value);
+}
+
+void llama_set_draft_head_full(llama_context * ctx, llama_seq_id seq_id, bool value) {
+    ctx->set_draft_head_full(seq_id, value);
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {

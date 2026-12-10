@@ -1944,6 +1944,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
 
+    // a request with at least 1/8 of its tokens outside the restricted draft head's subset (Chinese, Japanese, Korean,
+    // Cyrillic, ...) drafts with the full head until it ends: the subset head drafts those scripts worse. Checked on the
+    // prompt in begin(), so the first draft already uses it, then on the generated tokens (an English prompt asking for
+    // another language) once 16 are in. Latched, so the draft graph is rebuilt at most once per request.
+    // LLAMA_MTP_DRAFT_FALLBACK=0: always the restricted head
+    bool    draft_head_fallback = true;
+    std::vector<uint8_t> draft_full;   // [n_seq] latched for the current request
+    std::vector<size_t>  gen_beg;      // [n_seq] prompt size at begin()
+    std::vector<size_t>  gen_seen;     // [n_seq] tokens of the request already counted
+    std::vector<int32_t> gen_out;      // [n_seq] generated tokens outside the subset
+
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
@@ -2018,6 +2029,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+
+        if (const char * env = getenv("LLAMA_MTP_DRAFT_FALLBACK")) {
+            draft_head_fallback = atoi(env) != 0;
+        }
+        draft_full.assign(n_seq, 0);
+        gen_beg.assign(n_seq, 0);
+        gen_seen.assign(n_seq, 0);
+        gen_out.assign(n_seq, 0);
         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
@@ -2079,11 +2098,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
 
         const int32_t N = (int32_t) prompt.size();
+        auto * ctx_dft = this->params.ctx_dft;
+
+        if (draft_head_fallback) {
+            const int32_t n_out = N > 0 ? llama_model_draft_head_n_outside(llama_get_model(ctx_dft), prompt.data(), N) : 0;
+            const bool full = n_out > 0 && (int64_t) n_out * 8 >= N;
+            llama_set_draft_head_full(ctx_dft, seq_id, full);
+            draft_full[seq_id] = full;
+            gen_beg[seq_id]    = prompt.size();
+            gen_seen[seq_id]   = prompt.size();
+            gen_out[seq_id]    = 0;
+            if (full) {
+                SPC_INF("seq %d: %d of %d prompt tokens outside the draft head subset, drafting with the full head\n", (int) seq_id, n_out, N);
+            }
+        }
+
         if (N <= 0) {
             return;
         }
 
-        auto * ctx_dft = this->params.ctx_dft;
         const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
 
         if (pos_max < N - 1 && !is_mem_shared) {
@@ -2260,6 +2293,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+
+            if (draft_head_fallback && !draft_full[seq_id] && dp.prompt != nullptr && dp.prompt->size() >= gen_seen[seq_id]) {
+                const llama_tokens & toks = *dp.prompt;
+                const size_t n_new = toks.size() - gen_seen[seq_id];
+                if (n_new > 0) {
+                    gen_out[seq_id] += llama_model_draft_head_n_outside(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
+                    gen_seen[seq_id] = toks.size();
+                }
+                const int64_t n_gen = (int64_t) (gen_seen[seq_id] - gen_beg[seq_id]);
+                if (n_gen >= 16 && gen_out[seq_id] > 0 && (int64_t) gen_out[seq_id] * 8 >= n_gen) {
+                    draft_full[seq_id] = 1;
+                    llama_set_draft_head_full(ctx_dft, seq_id, true);
+                    SPC_INF("seq %d: %d of %d generated tokens outside the draft head subset, drafting with the full head\n",
+                            (int) seq_id, gen_out[seq_id], (int) n_gen);
+                }
+            }
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
