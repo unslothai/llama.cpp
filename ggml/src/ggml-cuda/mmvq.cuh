@@ -20,6 +20,7 @@ void ggml_cuda_op_mul_mat_vec_q(
 #define MMVQ_MULTI_MAX 3 // max. matrices in one multi-matrix mat-vec launch
 
 bool ggml_cuda_mul_mat_vec_q_multi_supported(ggml_type type, int64_t ne11, int cc);
+bool ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(ggml_type type, int64_t ne00, int64_t nrows_total, int cc);
 
 // n matrices of one type and K over the same src1 in one launch, each dst bitwise its own ggml_cuda_mul_mat_vec_q
 void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, int n, const ggml_tensor * const * src0, const ggml_tensor * src1,

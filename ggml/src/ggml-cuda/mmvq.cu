@@ -1341,7 +1341,8 @@ static bool mmvq_dense(
         break;
         switch (ncols_dst) {
             case 1:
-                if (rpb != 0 || !unroll || n != 1) {
+                // one column: only the unrolled shape, which is also what each matrix alone takes, so every row keeps its bytes
+                if (rpb != 0 || !unroll) {
                     return false;
                 }
                 MMVQ_DENSE_LAUNCH(1, 0, 8);
@@ -1966,10 +1967,60 @@ void ggml_cuda_op_mul_mat_vec_q(
 bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_type type, const int64_t ne11, const int cc) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const mmvq_parameter_table_id table_id = get_device_table_id(cc);
-    return mmvq_dense_type(type) && ne11 >= 2 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
+    return mmvq_dense_type(type) && ne11 >= 1 && ne11 <= MMVQ_MAX_BATCH_SIZE &&
         (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_TURING);
 #else
     GGML_UNUSED_VARS(type, ne11, cc);
+    return false;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+// The src1 q8_1 cache of the CUDA context, where this build has one (a context without src1_cache: no reuse).
+// The call depends on the context type, so it is only looked up where the member exists.
+template <typename C, typename = void>
+struct mmvq_has_src1_cache : std::false_type {};
+template <typename C>
+struct mmvq_has_src1_cache<C, std::void_t<decltype(std::declval<C &>().src1_cache)>> : std::true_type {};
+
+template <typename C>
+static void * mmvq_multi_src1_cache_get(C & ctx, const ggml_tensor * src1, const size_t nbytes, bool * hit) {
+    *hit = false;
+    if constexpr (mmvq_has_src1_cache<C>::value) {
+        static const bool reuse_disabled = [] { const char * e = getenv("GGML_CUDA_DISABLE_Q8_1_REUSE"); return e != nullptr && atoi(e) != 0; }();
+        if (reuse_disabled) {
+            return nullptr;
+        }
+        const bool enabled = ctx.src1_cache.enabled;
+        ctx.src1_cache.enabled = true;
+        void * ptr = ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes, hit);
+        ctx.src1_cache.enabled = enabled;
+        return ptr;
+    } else {
+        GGML_UNUSED_VARS(ctx, src1, nbytes);
+        return nullptr;
+    }
+}
+
+// One column: matrices that each take the unrolled few-row launch alone (at most 512 rows in all, a long K) share one launch.
+bool ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(const ggml_type type, const int64_t ne00, const int64_t nrows_total, const int cc) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool disabled = [] { const char * e = getenv("GGML_CUDA_MMVQ_MULTI_NCOLS1"); return e != nullptr && atoi(e) == 0; }();
+    if (disabled || !mmvq_dense_type(type)) {
+        return false;
+    }
+    const mmvq_parameter_table_id table_id = get_device_table_id(cc);
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    switch (type) {
+        case GGML_TYPE_Q8_0:    return mmvq_dense_unroll<GGML_TYPE_Q8_0>   (ne00, nrows_total, 1, table_id, warp_size);
+        case GGML_TYPE_Q4_K:    return mmvq_dense_unroll<GGML_TYPE_Q4_K>   (ne00, nrows_total, 1, table_id, warp_size);
+        case GGML_TYPE_Q5_K:    return mmvq_dense_unroll<GGML_TYPE_Q5_K>   (ne00, nrows_total, 1, table_id, warp_size);
+        case GGML_TYPE_Q6_K:    return mmvq_dense_unroll<GGML_TYPE_Q6_K>   (ne00, nrows_total, 1, table_id, warp_size);
+        case GGML_TYPE_IQ4_XS:  return mmvq_dense_unroll<GGML_TYPE_IQ4_XS> (ne00, nrows_total, 1, table_id, warp_size);
+        case GGML_TYPE_IQ3_XXS: return mmvq_dense_unroll<GGML_TYPE_IQ3_XXS>(ne00, nrows_total, 1, table_id, warp_size);
+        default:                return false;
+    }
+#else
+    GGML_UNUSED_VARS(type, ne00, nrows_total, cc);
     return false;
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
@@ -1997,21 +2048,28 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const int n,
     cudaStream_t stream = ctx.stream();
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+    const size_t  nbytes_q8_1 = ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    // one column: reuse the q8_1 copy of src1 that a mat-vec before made, as a single mul_mat_vec_q would, where the build has a src1 cache
+    bool   src1_q8_1_cached = false;
+    void * src1_q8_1_reuse  = ne11 == 1 ? mmvq_multi_src1_cache_get(ctx, src1, nbytes_q8_1, &src1_q8_1_cached) : nullptr;
+    ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());
+    char * src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_q8_1);
     const int64_t s11 = src1->nb[1] / sizeof(float);
-    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s11*ne11, s11*ne11, ne10_padded, ne11, 1, 1, stream);
+    if (!src1_q8_1_cached) {
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s11*ne11, s11*ne11, ne10_padded, ne11, 1, 1, stream);
+    }
 
     const int stride_row_x = src0[0]->nb[1] / ggml_type_size(type);
     const int stride_col_y = ne10_padded / QK8_1;
 
     bool ok = false;
     switch (type) {
-        case GGML_TYPE_Q8_0:    ok = mmvq_dense<GGML_TYPE_Q8_0>   (args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
-        case GGML_TYPE_Q4_K:    ok = mmvq_dense<GGML_TYPE_Q4_K>   (args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
-        case GGML_TYPE_Q5_K:    ok = mmvq_dense<GGML_TYPE_Q5_K>   (args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
-        case GGML_TYPE_Q6_K:    ok = mmvq_dense<GGML_TYPE_Q6_K>   (args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
-        case GGML_TYPE_IQ4_XS:  ok = mmvq_dense<GGML_TYPE_IQ4_XS> (args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
-        case GGML_TYPE_IQ3_XXS: ok = mmvq_dense<GGML_TYPE_IQ3_XXS>(args, n, src1_q8_1.get(), ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_Q8_0:    ok = mmvq_dense<GGML_TYPE_Q8_0>   (args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_Q4_K:    ok = mmvq_dense<GGML_TYPE_Q4_K>   (args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_Q5_K:    ok = mmvq_dense<GGML_TYPE_Q5_K>   (args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_Q6_K:    ok = mmvq_dense<GGML_TYPE_Q6_K>   (args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_IQ4_XS:  ok = mmvq_dense<GGML_TYPE_IQ4_XS> (args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
+        case GGML_TYPE_IQ3_XXS: ok = mmvq_dense<GGML_TYPE_IQ3_XXS>(args, n, src1_q8_1, ne10, ne11, stride_row_x, stride_col_y, stream); break;
         default: break;
     }
     GGML_ASSERT(ok);

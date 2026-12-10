@@ -3110,7 +3110,8 @@ static bool ggml_cuda_mmvq_multi_candidate(const ggml_backend_cuda_context * ctx
     return !ggml_cuda_op_mul_mat_use_fwht(node) &&
         !ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ne11, /*mul_mat_id =*/ false) &&
         !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) &&
-        !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) && ggml_cuda_should_use_mmvq(src0->type, cc, ne11);
+        !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) && ggml_cuda_should_use_mmvq(src0->type, cc, ne11) &&
+        (ne11 > 1 || ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(src0->type, src0->ne[0], src0->ne[1], cc));
 }
 
 static bool ggml_cuda_mmvq_multi_overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -3181,6 +3182,17 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
     }
     if (n < 2) {
         return false;
+    }
+    if (act->ne[1] == 1) {
+        // one launch only where every member alone takes the same unrolled few-row kernel: the rows of all members count
+        int64_t nrows_total = 0;
+        for (int m = 0; m < n; ++m) {
+            nrows_total += src0[m]->ne[1];
+        }
+        const int cc = ggml_cuda_info().devices[ctx->device].cc;
+        if (!ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(src0[0]->type, src0[0]->ne[0], nrows_total, cc)) {
+            return false;
+        }
     }
     ggml_cuda_mul_mat_vec_q_multi(*ctx, n, src0, act, dst);
     done.insert(done.end(), dst + 1, dst + n);
