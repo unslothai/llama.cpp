@@ -11578,6 +11578,140 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// TOP_K_MASK feeding FLASH_ATTN_EXT as its mask (QSA): picked pools of kpool cells plus a tail of extra cells
+struct test_qsa_topk_fa : public test_case {
+    const int64_t     n_kv;
+    const int64_t     nb;     // query rows
+    const int64_t     kpool;  // cells per pool
+    const int64_t     n_top;  // picked pools per row
+    const std::string mode;   // "pools", "tail" (no live pick), "overlap" (picks include the pools under the tail), "masked" (mask with -inf cells)
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QSA_TOPK_FA";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_kv, nb, kpool, n_top, mode);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_qsa_topk_fa(int64_t n_kv, int64_t nb, std::string mode = "pools", int64_t kpool = 16, int64_t n_top = 128)
+        : n_kv(n_kv), nb(nb), kpool(kpool), n_top(n_top), mode(std::move(mode)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hs = 256, nh_kv = 2, gqa = 12;
+        const int64_t n_pick  = n_kv / kpool;
+        const int64_t n_extra = kpool - 1;
+
+        ggml_tensor * m = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, n_kv);
+        ggml_set_name(m, "m");
+        ggml_tensor * top_k = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top, nb);
+        ggml_set_name(top_k, "top_k");
+        ggml_tensor * score = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pick, nb);
+        ggml_set_name(score, "score");
+        ggml_tensor * blocks = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pick);
+        ggml_set_name(blocks, "blocks");
+        ggml_tensor * extra = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_extra, nb);
+        ggml_set_name(extra, "extra");
+
+        ggml_tensor * sel = ggml_top_k_mask(ctx, m, top_k, score, blocks, extra);
+        sel = ggml_reshape_4d(ctx, sel, n_kv, nb, 1, 1);
+
+        ggml_tensor * q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh_kv*gqa, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, 2*n_kv, nh_kv, 1);
+        ggml_tensor * k  = ggml_view_4d(ctx, k0, hs, n_kv, nh_kv, 1, k0->nb[1], k0->nb[2], k0->nb[3], 0);
+        ggml_set_name(k, "k");
+        ggml_tensor * v0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, 2*n_kv, nh_kv, 1);
+        ggml_tensor * v  = ggml_view_4d(ctx, v0, hs, n_kv, nh_kv, 1, v0->nb[1], v0->nb[2], v0->nb[3], 0);
+        ggml_set_name(v, "v");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, sel, 1.0f/sqrtf((float) hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(out, kpool*n_top + n_extra);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5E1);
+        const int64_t n_pick  = n_kv / kpool;
+        const int64_t n_extra = kpool - 1;
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m") == 0) {
+                // the last cell stays finite, so every row keeps at least one cell
+                std::vector<ggml_fp16_t> data(n_kv);
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    const bool masked = mode == "masked" && c != n_kv - 1 && gen() % 4 == 0;
+                    data[c] = ggml_fp32_to_fp16(masked ? -INFINITY : mode == "masked" ? dis(gen) : 0.0f);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                std::vector<int32_t> order(n_pick);
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t i = 0; i < n_pick; ++i) {
+                        order[i] = (int32_t) i;
+                    }
+                    std::shuffle(order.begin(), order.end(), gen);
+                    for (int64_t j = 0; j < n_top; ++j) {
+                        int32_t p = order[j % n_pick];
+                        if (mode == "tail") {
+                            p = j % 2 ? -1 : (int32_t) n_pick;
+                        } else if (mode == "overlap" && j < 2) {
+                            p = (int32_t) (n_pick - 1 - j);
+                        } else if (j == 0 && r % 3 == 1) {
+                            p = -1;
+                        }
+                        data[r*n_top + j] = p;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "score") == 0) {
+                // -inf marks a pool the row cannot see
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(0.0f, 1.0f);
+                for (auto & x : data) {
+                    x = gen() % 8 == 0 ? -INFINITY : dis(gen);
+                }
+                if (mode == "overlap") {
+                    for (int64_t r = 0; r < nb; ++r) {
+                        data[r*n_pick + n_pick - 1] = 1.0f;
+                        data[r*n_pick + n_pick - 2] = 1.0f;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "blocks") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t i = 0; i < (int64_t) data.size(); ++i) {
+                    data[i] = (int32_t) i;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "extra") == 0) {
+                // the newest cells, missing ones point past the cache
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < nb; ++r) {
+                    for (int64_t e = 0; e < n_extra; ++e) {
+                        data[r*n_extra + e] = e <= r % 4 ? (int32_t) (n_kv - 1 - e) : (int32_t) n_kv;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -12495,6 +12629,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // one mask row for all rows and streams (QSA)
         test_cases.emplace_back(new test_top_k_mask(type, 1001, 4, 70, 16, 3, true, 7, 1, 1, false, true));
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
+    }
+
+    // TOP_K_MASK as the mask of sparse flash attention: one-query gathers (1 / 3 rows at 16k / 64k) and dense mask paths
+    for (int64_t n_kv : { 4096, 16384, 65536 }) {
+        for (int64_t nb : { 1, 3, 8, 16 }) {
+            test_cases.emplace_back(new test_qsa_topk_fa(n_kv, nb));
+        }
+        for (const char * mode : { "tail", "overlap", "masked" }) {
+            test_cases.emplace_back(new test_qsa_topk_fa(n_kv, 1, mode));
+            test_cases.emplace_back(new test_qsa_topk_fa(n_kv, 3, mode));
+        }
     }
 
     // glu ops
