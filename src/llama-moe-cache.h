@@ -80,6 +80,9 @@ public:
 
     void seed_end();
 
+    // fills the empty cache at load (LLAMA_MOE_CACHE_WARM=0 disables)
+    void warm();
+
     bool seed_check() const;
     void seed_verify();
 
