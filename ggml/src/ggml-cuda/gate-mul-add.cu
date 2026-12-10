@@ -15,8 +15,18 @@ static __global__ void gate_mul_add_f32(const float * g, const float * x, const 
     ggml_cuda_pdl_sync();
     const float gv = g[row*sg];
     const float s  = silu ? ggml_cuda_op_silu_single(gv) : 1.0f / (1.0f + expf(-gv));
-    // rounded like the separate MUL and ADD: no contraction into an fma
-    dst[i] = __fadd_rn(a[i], __fmul_rn(x[row*sx + i % n], s));
+    const float xv = x[row*sx + i % n];
+    // rounded like the separate MUL and ADD: no contraction into an fma.
+    // HIP's __fmul_rn/__fadd_rn are plain ops that -ffp-contract=fast still fuses.
+#if defined(GGML_USE_HIP)
+    {
+#pragma clang fp contract(off)
+        const float p = xv * s;
+        dst[i] = a[i] + p;
+    }
+#else
+    dst[i] = __fadd_rn(a[i], __fmul_rn(xv, s));
+#endif
 }
 
 static bool gate_mul_add_overlap(const ggml_tensor * a, const ggml_tensor * b) {
