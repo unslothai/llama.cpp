@@ -16,13 +16,18 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_exps;
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
-    bool          weight_before_ffn;
+    bool          weight_before_ffn; // the router weights scale the expert input
+    bool          biases;            // the gate or up projection of the experts has a bias
 };
 
 struct llama_moe_cache_lookup {
     int32_t       il      = -1;
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+
+    // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
+    // the first pass reads the cache while the experts are copied, the second pass follows the copies
+    ggml_tensor * slots_miss = nullptr;
 };
 
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
@@ -40,6 +45,7 @@ struct llama_moe_cache_stats {
 };
 
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+// for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
 class llama_moe_cache {
 public:
     static constexpr int64_t n_small_max = 32;
