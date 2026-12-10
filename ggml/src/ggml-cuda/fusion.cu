@@ -2467,66 +2467,6 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     return n - 1 + skip;
 }
 
-// gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
-// in their place until the gdn. no batch size checks here (see ggml_cuda_gather_ssm_conv_state)
-static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
-    ggml_tensor * gdn = cgraph->nodes[gdn_idx];
-    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
-        return;
-    }
-
-    const ggml_tensor * q    = gdn->src[0];
-    const ggml_tensor * k    = gdn->src[1];
-    const ggml_tensor * gate = gdn->src[3];
-    const ggml_tensor * beta = gdn->src[4];
-    if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
-        gate->op != GGML_OP_RESHAPE || gate->src[0]->op != GGML_OP_MUL || gate->src[0]->src[0]->op != GGML_OP_UNARY ||
-        gate->src[0]->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
-        return;
-    }
-    const ggml_tensor * mul = gate->src[0];
-    const ggml_tensor * add = mul->src[0]->src[0];
-
-    std::vector<int> moved;
-    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ q->src[0], q, k->src[0], k, add, mul->src[0], mul, gate, beta }) {
-        const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? gdn_idx - 128 : moved.back() + 1, gdn_idx);
-        if (idx < 0) {
-            return;
-        }
-        moved.push_back(idx);
-    }
-
-    if (ggml_cuda_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
-        for (ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0], beta->src[0] }) {
-            params->add_alloc_dep(params->user_data, t, gdn);
-        }
-    }
-}
-
-static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    switch (cgraph->nodes[i]->op) {
-        case GGML_OP_CONCAT:
-            if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
-                return n;
-            }
-            if (int n = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i)) {
-                return n;
-            }
-            return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
-        case GGML_OP_CONT:
-            return ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
-        case GGML_OP_RMS_NORM:
-            return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
-        case GGML_OP_MUL:
-        case GGML_OP_L2_NORM:
-            return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
-        case GGML_OP_SCALE:
-            return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
-        default:
-            return 0;
-    }
-}
-
 // the weights on this device of the matmuls between a hc mix and the next hc_post or hc_pre, up to GGML_CUDA_HC_MIX_PREFETCH_KB in all
 static hc_mix2_prefetch ggml_cuda_hc_mix2_find_prefetch(const ggml_cgraph * cgraph, int j0, const int device) {
     static const int64_t cap = (getenv("GGML_CUDA_HC_MIX_PREFETCH_KB") ? atoll(getenv("GGML_CUDA_HC_MIX_PREFETCH_KB")) : 4096)*1024;
@@ -2648,6 +2588,66 @@ static int ggml_cuda_try_fuse_hc_mix2(ggml_backend_cuda_context * cuda_ctx, ggml
 
     ggml_cuda_op_hc_mix2(*cuda_ctx, rms, mul, mmd, sc, mmu, pre, ggml_cuda_hc_mix2_find_prefetch(cgraph, i + n, cuda_ctx->device));
     return n - 1;
+}
+
+// gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
+// in their place until the gdn. no batch size checks here (see ggml_cuda_gather_ssm_conv_state)
+static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
+    ggml_tensor * gdn = cgraph->nodes[gdn_idx];
+    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
+        return;
+    }
+
+    const ggml_tensor * q    = gdn->src[0];
+    const ggml_tensor * k    = gdn->src[1];
+    const ggml_tensor * gate = gdn->src[3];
+    const ggml_tensor * beta = gdn->src[4];
+    if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
+        gate->op != GGML_OP_RESHAPE || gate->src[0]->op != GGML_OP_MUL || gate->src[0]->src[0]->op != GGML_OP_UNARY ||
+        gate->src[0]->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
+        return;
+    }
+    const ggml_tensor * mul = gate->src[0];
+    const ggml_tensor * add = mul->src[0]->src[0];
+
+    std::vector<int> moved;
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ q->src[0], q, k->src[0], k, add, mul->src[0], mul, gate, beta }) {
+        const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? gdn_idx - 128 : moved.back() + 1, gdn_idx);
+        if (idx < 0) {
+            return;
+        }
+        moved.push_back(idx);
+    }
+
+    if (ggml_cuda_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
+        for (ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0], beta->src[0] }) {
+            params->add_alloc_dep(params->user_data, t, gdn);
+        }
+    }
+}
+
+static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    switch (cgraph->nodes[i]->op) {
+        case GGML_OP_CONCAT:
+            if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
+                return n;
+            }
+            if (int n = ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i)) {
+                return n;
+            }
+            return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
+        case GGML_OP_CONT:
+            return ggml_cuda_try_fuse_loop_ctrl(cuda_ctx, cgraph, i);
+        case GGML_OP_RMS_NORM:
+            return ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i);
+        case GGML_OP_MUL:
+        case GGML_OP_L2_NORM:
+            return ggml_cuda_try_fuse_l2_clip(cuda_ctx, cgraph, i);
+        case GGML_OP_SCALE:
+            return ggml_cuda_try_fuse_situ(cuda_ctx, cgraph, i);
+        default:
+            return 0;
+    }
 }
 
 // try and fuse nodes and return the number of nodes to skip
