@@ -62,6 +62,33 @@ struct ggml_cuda_graph {
     };
     std::vector<node_properties> node_props;
 
+    // GGML_CUDA_GRAPH_STABLE (on by default, =0 for the previous behaviour): earlier captures of this graph, each with the node
+    // properties it was captured for, so a graph whose properties return to an earlier state (the next request at the same KV
+    // size, a verify width used again) is replayed instead of run eagerly and captured again
+    struct stable_variant {
+        std::vector<ggml_cuda_graph_instance> instances;
+        std::vector<node_properties>          node_props;
+    };
+    struct stable_state {
+        std::vector<stable_variant>  variants;        // least recently used first
+        std::vector<node_properties> stash;           // node_props before the current change, while instances still hold their capture
+        bool                         stashed  = false;
+        bool                         match    = false; // instances hold the capture of node_props
+        int64_t                      n_stable = 0;     // evaluations since the last change of the properties
+        std::vector<uint64_t>        recent;          // hashes of properties recently run eagerly, to catch graphs that alternate
+        std::vector<std::pair<uint64_t, int>> seen;   // fingerprint -> times it became current, least recent first
+        int                          cur_seen = 0;    // that count for the current properties
+
+        ~stable_state() {
+            for (stable_variant & v : variants) {
+                for (ggml_cuda_graph_instance & inst : v.instances) {
+                    CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+                }
+            }
+        }
+    };
+    stable_state stable;
+
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
         return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || ggml_cuda_pool_debug_enabled());
