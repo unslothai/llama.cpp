@@ -2497,10 +2497,12 @@ static hc_mix2_prefetch ggml_cuda_hc_mix2_find_prefetch(const ggml_cgraph * cgra
     return pf;
 }
 
-static bool ggml_cuda_hc_mix2_weight_ok(const ggml_tensor * mm, const int device) {
+// the down|inject weight is Q8_0, the up weight also Q6_K / Q5_K / Q4_K / IQ4_XS (one 256-wide super-block per row)
+static bool ggml_cuda_hc_mix2_weight_ok(const ggml_tensor * mm, const int device, const bool up) {
     const ggml_tensor * w = mm->src[0];
+    const bool type_ok = up ? ggml_cuda_hc_mix2_up_type_ok(w->type) : w->type == GGML_TYPE_Q8_0;
     return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && mm->src[2] == nullptr && mm->src[3] == nullptr &&
-        w->type == GGML_TYPE_Q8_0 && w->buffer != nullptr && w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
+        type_ok && w->buffer != nullptr && w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
         ggml_is_contiguous(w) && ggml_is_matrix(w);
 }
 
@@ -2559,7 +2561,7 @@ static int ggml_cuda_try_fuse_hc_mix2(ggml_backend_cuda_context * cuda_ctx, ggml
         xn3->ne[0] != n_embd || xn3->ne[1] != hc || xn3->ne[2] != nt) {
         return 0;
     }
-    if (mmd->src[1] != xn2 || !ggml_cuda_hc_mix2_weight_ok(mmd, cuda_ctx->device) || w_down->ne[0] != n_embd*hc ||
+    if (mmd->src[1] != xn2 || !ggml_cuda_hc_mix2_weight_ok(mmd, cuda_ctx->device, false) || w_down->ne[0] != n_embd*hc ||
         w_down->ne[1] <= w_up->ne[0] || mmd->type != GGML_TYPE_F32) {
         return 0;
     }
@@ -2573,7 +2575,7 @@ static int ggml_cuda_try_fuse_hc_mix2(ggml_backend_cuda_context * cuda_ctx, ggml
     if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || act->src[0] != lo || act->type != GGML_TYPE_F32) {
         return 0;
     }
-    if (mmu->src[1] != act || !ggml_cuda_hc_mix2_weight_ok(mmu, cuda_ctx->device) || w_up->ne[1] != n_embd*hc || mmu->type != GGML_TYPE_F32) {
+    if (mmu->src[1] != act || !ggml_cuda_hc_mix2_weight_ok(mmu, cuda_ctx->device, true) || w_up->ne[1] != n_embd*hc || mmu->type != GGML_TYPE_F32) {
         return 0;
     }
     if (g3->src[0] != mmu || pre->src[0] != xn3 || pre->src[1] != g3 || ggml_get_op_params_i32(pre, 1) == 0 ||

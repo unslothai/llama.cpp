@@ -22,5 +22,8 @@ struct hc_mix2_prefetch {
 
 bool ggml_cuda_hc_mix2_supported(int device, int64_t n_embd, int64_t hc, int64_t n_lo, int64_t n_tokens);
 
+// Q8_0, and with GGML_CUDA_HC_MIX_UP_TYPES unset or != 0 also Q6_K, Q5_K, Q4_K and IQ4_XS (up weight only)
+bool ggml_cuda_hc_mix2_up_type_ok(ggml_type type);
+
 void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix2_prefetch & pf);

@@ -4826,6 +4826,7 @@ struct test_hc_mix2 : public test_case {
     const int64_t hc;
     const int64_t n_lo;
     const int64_t n_tokens;
+    const ggml_type type_up;
 
     ggml_tensor * lo_inject = nullptr;
     ggml_tensor * mixed     = nullptr;
@@ -4842,11 +4843,11 @@ struct test_hc_mix2 : public test_case {
     double max_nmse_err() override { return 2e-3; }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, hc, n_lo, n_tokens);
+        return VARS_TO_STR5(n_embd, hc, n_lo, n_tokens, type_up);
     }
 
-    test_hc_mix2(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 5)
-        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_hc_mix2(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 5, ggml_type type_up = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens), type_up(type_up) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
@@ -4855,7 +4856,7 @@ struct test_hc_mix2 : public test_case {
         ggml_set_name(w_norm, "w_norm");
         ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, n_lo + hc);
         ggml_set_name(w_down, "w_down");
-        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd*hc);
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, type_up, n_lo, n_embd*hc);
         ggml_set_name(w_up, "w_up");
 
         ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
@@ -12830,6 +12831,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the qwen4exp hc mix, 9 tokens: past the fused kernels, unfused
     for (int64_t n_tokens : { 1, 2, 5, 8, 9 }) {
         test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens));
+    }
+    // the K-quant / IQ4_XS up weights of the UD quants (down|inject stays Q8_0)
+    for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n_tokens : { 1, 2, 3, 4 }) {
+            test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens, type_up));
+        }
     }
 
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
