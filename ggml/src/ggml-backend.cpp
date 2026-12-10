@@ -1919,6 +1919,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> alloc_deps;
         // node -> scratch tensors allocated before the node is computed
         std::unordered_map<ggml_tensor *, std::vector<ggml_tensor *>> scratch;
+        // backend of the split being optimized, and the backends that turned off view parent reuse
+        int backend_id = -1;
+        bool no_view_parent_reuse[GGML_SCHED_MAX_BACKENDS] = {};
     } opt_state;
     opt_state.ctx = sched->ctx;
 
@@ -1941,6 +1944,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             state.alloc_deps[last].push_back(t);
             return t;
         },
+        /* .disable_view_parent_reuse = */ [](void * user_data) {
+            auto & state = *(optimize_state *) user_data;
+            state.no_view_parent_reuse[state.backend_id] = true;
+        },
         /* .user_data     = */ &opt_state,
     };
 
@@ -1948,7 +1955,12 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
+        opt_state.backend_id = split->backend_id;
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+    }
+
+    for (int b = 0; b < sched->n_backends; b++) {
+        ggml_gallocr_set_view_parent_reuse(sched->galloc, b, !opt_state.no_view_parent_reuse[b]);
     }
 
     const auto & alloc_deps = opt_state.alloc_deps;

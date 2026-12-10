@@ -491,6 +491,8 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    bool * view_parent_reuse; // [n_buffers]
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -506,9 +508,13 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
+    galloc->view_parent_reuse = calloc(n_bufs, sizeof(bool));
+    GGML_ASSERT(galloc->view_parent_reuse != NULL);
+
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
         galloc->buffers[i] = NULL;
+        galloc->view_parent_reuse[i] = true;
 
         // check if the same buffer type is used multiple times and reuse the same allocator
         for (int j = 0; j < i; j++) {
@@ -574,7 +580,23 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    free(galloc->view_parent_reuse);
     free(galloc);
+}
+
+void ggml_gallocr_set_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id, bool enable) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    galloc->view_parent_reuse[buffer_id] = enable;
+}
+
+// GGML_ALLOC_VIEW_REUSE=1: reuse view parents in place on every buffer, even where the backend opted out
+static bool ggml_gallocr_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id) {
+    static int force = -1;
+    if (force < 0) {
+        const char * env = getenv("GGML_ALLOC_VIEW_REUSE");
+        force = env != NULL && atoi(env) != 0;
+    }
+    return force || galloc->view_parent_reuse[buffer_id];
 }
 
 typedef struct ggml_gallocr * ggml_gallocr_t;
@@ -656,7 +678,8 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
                     if (ggml_impl_is_view(parent)) {
                         struct ggml_tensor * view_src = parent->view_src;
                         struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
-                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0) {
+                        if (view_src_hn->n_views == 1 && view_src_hn->n_children == 0 && parent->view_offs == 0 &&
+                            ggml_gallocr_view_parent_reuse(galloc, view_src_hn->buffer_id)) {
                             AT_PRINTF("reusing view parent %s (%s) for %s\n", parent->name, view_src->name, node->name);
                             hn->buffer_id = view_src_hn->buffer_id;
                             hn->addr = view_src_hn->addr;

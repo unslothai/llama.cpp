@@ -648,6 +648,13 @@ static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgrap
     // allocator cannot reuse them while the fused kernel is still reading them
     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
 
+    // the fused kernels read and write all of a pattern's tensors at once: a node computed in place over a view parent can make a fused
+    // output alias another fused tensor, and the fusion is then declined (e.g. the gated delta net decode step), so keep the allocator
+    // from doing that in the Metal compute buffer (GGML_ALLOC_VIEW_REUSE=1 turns it back on)
+    if (params->disable_view_parent_reuse) {
+        params->disable_view_parent_reuse(params->user_data);
+    }
+
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
     ggml_metal_graph_optimize(ctx, cgraph);

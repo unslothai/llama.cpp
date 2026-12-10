@@ -134,6 +134,10 @@ extern "C" {
         // the backend can keep references to the tensor itself until the scheduler splits the next graph
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
+        // do not compute nodes in place over a view parent in the compute buffer of this backend (see ggml_gallocr_set_view_parent_reuse),
+        // for backends whose fused kernels cannot have a fused output alias a tensor that the same kernel still reads
+        void (*disable_view_parent_reuse)(void * user_data);
+
         void * user_data;
     };
 
