@@ -2678,10 +2678,16 @@ struct llama_moe_cache::impl {
     // fill the empty cache once at load, so the first prompt finds as many experts in device memory as a layer split would keep
     // (without it the first prompt uploads nearly every expert): every cached layer gets an equal share of the slots, its lowest
     // expert ids (no routing is known yet, a later prompt seeds the experts it uses); LLAMA_MOE_CACHE_WARM=0 disables
+    // only for a group whose slots hold at least LLAMA_MOE_CACHE_WARM_MIN (default 0.75) of its experts: an unrouted fill hits about
+    // that share, below it the first prompt still uploads most experts (RTX 5060 Ti, 58-65%: no gain, and 1-2% slower later prompts)
     void warm() {
         static const bool enabled = [] {
             const char * env = getenv("LLAMA_MOE_CACHE_WARM");
             return env == nullptr || atoi(env) != 0;
+        }();
+        static const double min_share = [] {
+            const char * env = getenv("LLAMA_MOE_CACHE_WARM_MIN");
+            return env != nullptr ? atof(env) : 0.75;
         }();
         if (!enabled || no_alloc) {
             return;
@@ -2690,7 +2696,13 @@ struct llama_moe_cache::impl {
         const size_t bytes0 = stats_seed.bytes;
         int32_t n_layers = 0;
         for (group & g : groups) {
-            if (g.n_slots == 0 || g.lru.n_filled > 0 || g.dev_newer) {
+            if (g.n_slots == 0 || g.lru.n_filled > 0 || g.dev_newer || g.n_owners == 0) {
+                continue;
+            }
+            const double share = (double) g.n_slots/((double) g.n_owners*g.ref[0]->ne[2]);
+            if (share < min_share) {
+                LLAMA_LOG_INFO("%s: the MoE cache holds %.0f%% of the experts of %d layers, below %.0f%%: not filled at load\n",
+                    __func__, 100.0*share, g.n_owners, 100.0*min_share);
                 continue;
             }
             ggml_backend_t backend = devices[g.id].backend;
