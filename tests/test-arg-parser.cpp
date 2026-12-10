@@ -371,6 +371,31 @@ static void test(void) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
     }
 
+    for (const char * flag : {"--lora-scaled", "--control-vector-scaled"}) {
+        const bool lora = std::string(flag) == "--lora-scaled";
+        common_params scaled;
+        argv = {"binary_name", flag, R"("C:\My Adapters\a,b.gguf:0.25",relative.gguf:-0.5)"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        if (lora) {
+            assert(scaled.lora_adapters.size() == 2);
+            assert(scaled.lora_adapters[0].path == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.lora_adapters[0].scale == 0.25f);
+            assert(scaled.lora_adapters[1].path == "relative.gguf");
+            assert(scaled.lora_adapters[1].scale == -0.5f);
+        } else {
+            assert(scaled.control_vectors.size() == 2);
+            assert(scaled.control_vectors[0].fname == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.control_vectors[0].strength == 0.25f);
+            assert(scaled.control_vectors[1].fname == "relative.gguf");
+            assert(scaled.control_vectors[1].strength == -0.5f);
+        }
+
+        for (const char * invalid : {"a.gguf", "a.gguf:", R"(C:\dir\a.gguf)", R"(C:\dir\a.gguf:bad)", "a.gguf:1e999"}) {
+            argv = {"binary_name", flag, invalid};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
 // skip this part on windows, because setenv is not supported
 #ifdef _WIN32
     printf("test-arg-parser: skip on windows build\n");
