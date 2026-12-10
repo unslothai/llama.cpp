@@ -3,6 +3,13 @@
 #include "ggml-cuda/common.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+
+// largest ubatch that still takes the prologue variant: it wins up to 8-16 tokens and ties at 16
+// (RDNA3.5/4, T4, A100), and loses from 32 tokens on
+#ifndef GDN_PROLOGUE_MAX_TOKENS
+#define GDN_PROLOGUE_MAX_TOKENS 16
+#endif
 
 constexpr int gdn_cols_per_warp = 4;
 
@@ -423,8 +430,33 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
     };
 }
 
+// The prologue variant recomputes the q/k norms and the gates in every CTA. Where a ubatch has no MMA path
+// (HIP, and NVIDIA archs or shapes the MMA schedule does not cover) that costs more than the separate
+// kernels it replaces once the ubatch has more than a few tokens, so it is limited to small ubatches.
+// GGML_CUDA_GDN_PROLOGUE_MAX_TOKENS overrides the limit (-1 = no limit) and
+// GGML_CUDA_DISABLE_GDN_PROLOGUE_FUSION=1 turns the fusion off.
+static bool ggml_cuda_gdn_prologue_disabled() {
+    static const bool disabled = [] {
+        const char * e = getenv("GGML_CUDA_DISABLE_GDN_PROLOGUE_FUSION");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return disabled;
+}
+
+static int64_t ggml_cuda_gdn_prologue_max_tokens() {
+    static const int64_t max_tokens = [] {
+        const char * e = getenv("GGML_CUDA_GDN_PROLOGUE_MAX_TOKENS");
+        return e != nullptr ? (int64_t) atoll(e) : (int64_t) GDN_PROLOGUE_MAX_TOKENS;
+    }();
+    return max_tokens;
+}
+
 bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
     const ggml_tensor * v = dst->src[2];
+    const int64_t max_tokens = ggml_cuda_gdn_prologue_max_tokens();
+    if (ggml_cuda_gdn_prologue_disabled() || (max_tokens >= 0 && v->ne[2] > max_tokens)) {
+        return false;
+    }
     if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
     }
