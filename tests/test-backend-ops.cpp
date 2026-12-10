@@ -5026,6 +5026,7 @@ struct test_short_conv : public test_case {
     const bool    res;
     const int64_t K; // the conv width
     const bool    in_place;
+    const bool    shared_xt; // the taps as 4D windows of one channel-major copy of the inputs, as convolve() builds them
 
     std::vector<ggml_tensor *> verify;
 
@@ -5038,12 +5039,12 @@ struct test_short_conv : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR8(C, Ts, S, H, n_slots, res, K, in_place);
+        return VARS_TO_STR9(C, Ts, S, H, n_slots, res, K, in_place, shared_xt);
     }
 
     test_short_conv(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t H = 0, int64_t n_slots = 0, bool res = false, int64_t K = 4,
-            bool in_place = false)
-        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place) {}
+            bool in_place = false, bool shared_xt = false)
+        : C(C), Ts(Ts), S(S), H(H), n_slots(n_slots), res(res), K(K), in_place(in_place), shared_xt(shared_xt) {}
 
     // the inputs only: the rollback windows are an overlapping view
     void initialize_tensors(ggml_context * ctx) override {
@@ -5103,7 +5104,15 @@ struct test_short_conv : public test_case {
         verify.push_back(st);
 
         ggml_tensor * out = ggml_reshape_2d(ctx, ggml_ssm_conv(ctx, x, w), C, T);
-        if (dyn) {
+        if (dyn && shared_xt) {
+            ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, K, H, T);
+            ggml_tensor * xt = ggml_cont(ctx, ggml_transpose(ctx, x));
+            for (int64_t lag = 0; lag < K; ++lag) {
+                ggml_tensor * tap    = ggml_view_4d(ctx, d3, 1, H, Ts, S, d3->nb[1], d3->nb[2], Ts*d3->nb[2], lag*d3->nb[0]);
+                ggml_tensor * window = ggml_view_4d(ctx, xt, C/H, H, Ts, S, (C/H)*xt->nb[0], xt->nb[1], xt->nb[2], (K1 - lag)*xt->nb[1]);
+                out = ggml_add(ctx, out, ggml_reshape_2d(ctx, ggml_mul(ctx, window, tap), C, T));
+            }
+        } else if (dyn) {
             ggml_tensor * d3 = ggml_reshape_3d(ctx, dyn, K, H, T);
             for (int64_t lag = 0; lag < K; ++lag) {
                 ggml_tensor * tap    = ggml_view_3d(ctx, d3, 1, H, T, d3->nb[1], d3->nb[2], lag*d3->nb[0]);
@@ -5194,6 +5203,8 @@ struct test_depth_mix : public test_case {
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
+                     // 3: cur and the message rows [n, 4, T] RMS-normalized apart, msg and its norm views of a row, 4: the same with
+                     // the norm of cur shared by two controllers
     const bool in_place;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5220,6 +5231,9 @@ struct test_loop_ctrl : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        if (views >= 3) {
+            return build_graph_shared(ctx);
+        }
         ggml_tensor * x = views ? ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, n, T), 1.0f) : nullptr;
         auto column = [&](int j) {
             return ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, x, 1, n, T, x->nb[1], x->nb[2], j*x->nb[0])), n, T);
@@ -5246,6 +5260,41 @@ struct test_loop_ctrl : public test_case {
         ggml_tensor * fc  = ggml_mul(ctx, forget, cur);
         ggml_tensor * gm  = ggml_mul(ctx, gain, msg);
         ggml_tensor * out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm) : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // as control() and build_layer() of the banded graph build it: concat(norm(cur), norm(msg)) on axis 0, with norm(msg) a row view
+    // of one rms_norm over all the message rows
+    ggml_tensor * build_graph_shared(ggml_context * ctx) {
+        ggml_tensor * rows  = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, T), 1.0f);
+        ggml_tensor * rnorm = ggml_rms_norm(ctx, rows, 1e-6f);
+        if (views == 3 && gf) {
+            // the message norms first, as build_layer() orders them: the norm of cur comes right before its controller
+            ggml_build_forward_expand(gf, rnorm);
+        }
+        ggml_tensor * cur   = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        ggml_tensor * cnorm = ggml_rms_norm(ctx, cur, 1e-6f);
+        ggml_set_name(cur, "cur");
+        ggml_set_name(rows, "rows");
+
+        auto control = [&](int ctrl) {
+            ggml_tensor * msg  = ggml_view_2d(ctx, rows,  n, T, rows->nb[2],  ctrl*rows->nb[1]);
+            ggml_tensor * mnrm = ggml_view_2d(ctx, rnorm, n, T, rnorm->nb[2], ctrl*rnorm->nb[1]);
+            ggml_tensor * wd   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
+            ggml_tensor * wg   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+            ggml_tensor * wf   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
+
+            ggml_tensor * gate   = ggml_mul_mat(ctx, wd, ggml_concat(ctx, cnorm, mnrm, 0));
+            ggml_tensor * gain   = ggml_tanh(ctx, ggml_mul_mat(ctx, wg, gate));
+            ggml_tensor * forget = ggml_tanh(ctx, ggml_mul_mat(ctx, wf, gate));
+            return ggml_add(ctx, ggml_sub(ctx, cur, ggml_mul(ctx, forget, cur)), ggml_mul(ctx, gain, msg));
+        };
+
+        ggml_tensor * out = control(2);
+        if (views == 4) {
+            out = ggml_add(ctx, out, control(1));
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -13362,6 +13411,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
+    // the taps as windows of one channel-major copy of the inputs, as the banded graph builds them
+    for (int64_t n_slots : { 0, 4 }) {
+        for (bool res : { false, true }) {
+            for (int64_t Ts : { 1, 3, 33 }) {
+                for (int64_t S : { 1, 2 }) {
+                    test_cases.emplace_back(new test_short_conv(1024, Ts, S, 8, n_slots, res, 4, false, true));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, 3, false, true));
+    test_cases.emplace_back(new test_short_conv(1024, 3, 2, 8, 0, true, 4, true, true));
     // past read in place from the state cell
     for (int64_t H : { 0, 8 }) {
         for (int64_t Ts : { 1, 3, 33 }) {
@@ -13405,6 +13466,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // dst is cur itself, with cur read directly and msg read directly or from its column
     for (int views : { 0, 1 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
+    }
+    // the shared norms of the banded graph
+    for (int views : { 3, 4 }) {
+        for (int64_t T : { 1, 4, 8 }) {
+            test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, views));
+        }
+        test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, views));
     }
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
