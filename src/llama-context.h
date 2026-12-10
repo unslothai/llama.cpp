@@ -473,6 +473,7 @@ private:
     bool lm_auto    = false;
     int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX
     bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
+    bool lm_samplers = true;  // LLAMA_MOE_LAYER_MAJOR_SAMPLERS: layer-major prompts with a backend sampler attached
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches

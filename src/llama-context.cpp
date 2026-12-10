@@ -402,6 +402,8 @@ llama_context::llama_context(
             lm_ub_max = std::max(1, std::min<int>(lm_ub_max, (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch)));
         }
         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
+        // LLAMA_MOE_LAYER_MAJOR_SAMPLERS=0: no layer-major prompts while a backend sampler is attached (the old behaviour)
+        lm_samplers = getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS")) != 0;
     }
 
     {
@@ -2843,7 +2845,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
     // looped layers: later passes read other experts from the same copy
     if (!moe_cache || cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || !cparams.causal_attn ||
-            !sampling.samplers.empty() || layer_inp_dev != nullptr ||
+            (!sampling.samplers.empty() && !lm_samplers) || layer_inp_dev != nullptr ||
             model.arch == LLM_ARCH_INKLING2_LOOP ||
             std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) ||
             n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
@@ -2940,6 +2942,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (!group.empty() && n_outputs_group + n_out > std::max<int64_t>(1, cparams.n_ubatch/4)) {
             break;
         }
+        // a backend sampler reads the outputs of its own graph: a ubatch with outputs runs alone after the group
+        if (!group.empty() && n_out > 0 && !sampling.samplers.empty()) {
+            break;
+        }
         n_outputs = n_out;
 
         if (!mctx->apply()) {
@@ -2959,7 +2965,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         auto * res = lm_res[k].get();
         res->reset();
         const int64_t tb0 = ggml_time_us();
-        ggml_cgraph * gf = model.build_graph(graph_params(res, ub, mctx, gtype));
+        // with a sampler attached no member has outputs, so no member samples
+        llm_graph_params gp = graph_params(res, ub, mctx, gtype);
+        gp.samplers.clear();
+        ggml_cgraph * gf = model.build_graph(gp);
         t_build_us += ggml_time_us() - tb0;
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to build the graph of ubatch %zu\n", __func__, k);
