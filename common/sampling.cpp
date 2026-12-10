@@ -8,6 +8,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -109,6 +110,154 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// top-k scan: when the first sampler that changes anything is top_k(k), the full vocabulary path writes one
+// llama_token_data per token (n_vocab x 12 bytes) and partial-sorts it, only to keep k entries. Reading the k best logits
+// straight from the logits row gives the same array, as long as that array is unambiguous: the k + 1 best values must be
+// strictly decreasing (no tie that partial_sort could order differently) and no logit may be NaN. Otherwise the caller
+// takes the full path. LLAMA_SAMPLER_TOPK_SCAN=0 disables it.
+static bool common_sampler_topk_scan_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SAMPLER_TOPK_SCAN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static std::atomic<uint64_t> g_topk_scan_n_fast{0};
+static std::atomic<uint64_t> g_topk_scan_n_full{0};
+
+// fills out with the k best candidates of logits in descending order, as top_k leaves them after the full path;
+// tokens with a -INFINITY logit bias (user biases, model suppress tokens) are skipped, the full path never keeps them either
+static bool common_sampler_topk_scan(const float * logits, int32_t n_vocab, int32_t k, const std::vector<llama_logit_bias> & bias,
+                                     const llama_vocab * vocab, std::vector<llama_token_data> & out) {
+    constexpr int32_t K1_MAX = 129;
+    const int32_t k1 = k + 1;
+    if (k < 1 || k1 > K1_MAX || n_vocab < 2*k1) {
+        return false;
+    }
+
+    int32_t n_sup = 0;
+    const llama_token * sup = llama_vocab_get_suppress_tokens(vocab, &n_sup);
+    auto masked = [&](llama_token id) {
+        for (const auto & b : bias) {
+            if (b.token == id) {
+                return true;
+            }
+        }
+        for (int32_t i = 0; i < n_sup; ++i) {
+            if (sup[i] == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    float       v[K1_MAX];
+    llama_token t[K1_MAX];
+    int32_t     n   = 0;
+    float       thr = -INFINITY; // admission threshold: the smallest kept value once k1 values are kept
+
+    auto insert = [&](llama_token id, float x) {
+        int32_t j = n < k1 ? n++ : k1 - 1;
+        while (j > 0 && v[j - 1] < x) {
+            v[j] = v[j - 1];
+            t[j] = t[j - 1];
+            --j;
+        }
+        v[j] = x;
+        t[j] = id;
+        if (n == k1) {
+            thr = v[k1 - 1];
+        }
+    };
+
+    // blocks of 32: !(x <= th) holds for x > th and for NaN, one vectorizable compare per logit; only a block that
+    // holds a candidate (or a NaN) is looked at one logit at a time
+    constexpr int32_t B = 32;
+    int32_t i = 0;
+    for (; i + B <= n_vocab; i += B) {
+        const float * x  = logits + i;
+        const float   th = thr;
+        int hit = 0;
+        for (int32_t j = 0; j < B; ++j) {
+            hit |= !(x[j] <= th);
+        }
+        if (hit) {
+            for (int32_t j = 0; j < B; ++j) {
+                if (x[j] != x[j]) {
+                    return false;
+                }
+                if (x[j] > thr && !masked(i + j)) {
+                    insert(i + j, x[j]);
+                }
+            }
+        }
+    }
+    for (; i < n_vocab; ++i) {
+        if (logits[i] != logits[i]) {
+            return false;
+        }
+        if (logits[i] > thr && !masked(i)) {
+            insert(i, logits[i]);
+        }
+    }
+
+    if (n < k1) {
+        return false;
+    }
+    for (int32_t j = 1; j < k1; ++j) {
+        if (!(v[j - 1] > v[j])) {
+            return false;
+        }
+    }
+
+    out.resize(k);
+    for (int32_t j = 0; j < k; ++j) {
+        out[j] = llama_token_data{t[j], v[j], 0.0f};
+    }
+    return true;
+}
+
+struct common_sampler;
+static bool grammar_should_apply(struct common_sampler * gsmpl);
+
+// k when the chain may start from the top-k scan: no mirostat, every sampler before top_k a no-op for these params,
+// and only -INFINITY logit biases (those tokens are skipped by the scan); 0 otherwise
+static int32_t common_sampler_topk_scan_k(const common_params_sampling & p) {
+    if (!common_sampler_topk_scan_enabled() || p.mirostat != 0 || p.top_k < 1 || p.top_k > 128) {
+        return 0;
+    }
+    for (const auto & b : p.logit_bias) {
+        if (b.bias != -INFINITY) {
+            return 0;
+        }
+    }
+    for (const auto t : p.samplers) {
+        switch (t) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                return p.top_k;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f)) {
+                    break;
+                }
+                return 0;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0) {
+                    break;
+                }
+                return 0;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (p.top_n_sigma <= 0.0f) {
+                    break;
+                }
+                return 0;
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
+
 struct common_sampler {
     common_params_sampling params;
 
@@ -156,6 +305,17 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            // the scan stands in for the samplers before the chain only while they leave the logits as they are: no grammar
+            // to apply (that also keeps the grammar resampling path on the full vocabulary) and no forced reasoning-budget token
+            const int32_t topk = common_sampler_topk_scan_k(params);
+            if (topk > 0 && !grammar_should_apply(this) && !common_reasoning_budget_is_forcing(rbudget)) {
+                if (common_sampler_topk_scan(logits, n_vocab, topk, params.logit_bias, vocab, cur)) {
+                    g_topk_scan_n_fast.fetch_add(1, std::memory_order_relaxed);
+                    cur_p = { cur.data(), cur.size(), -1, true };
+                    return;
+                }
+                g_topk_scan_n_full.fetch_add(1, std::memory_order_relaxed);
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -462,6 +622,11 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
+
+    if (getenv("LLAMA_SAMPLER_TOPK_SCAN_STATS")) {
+        LOG_INF("%s: top-k scan: %llu rows from the scan, %llu fell back to the full vocabulary\n", __func__,
+                (unsigned long long) g_topk_scan_n_fast.load(), (unsigned long long) g_topk_scan_n_full.load());
+    }
 
     delete gsmpl;
 }
