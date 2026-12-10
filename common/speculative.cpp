@@ -1635,12 +1635,68 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // adaptive draft length (--spec-draft-adaptive): each verify row costs about adapt_cost of a one-token target
+    // decode (MoE targets read more experts per extra row), so a long draft only pays off while the target accepts
+    // most of it. Per sequence, a decayed estimate of the per-position acceptance p picks the length n in
+    // [2, n_max] that maximizes (1 + p + ... + p^n) / (1 + adapt_cost * n). The length is re-chosen at most every
+    // adapt_dwell rounds and only on a 3% modelled gain, so the verify shape (and its CUDA graph) stays stable.
+    // LLAMA_DFLASH2_ADAPT=0 turns it off even when the flag is set.
+    bool    adapt       = false;
+    float   adapt_cost  = 0.12f;
+    int32_t adapt_dwell = 8;
+    std::vector<float>   adapt_acc;   // decayed accepted draft tokens
+    std::vector<float>   adapt_try;   // decayed draft positions the target looked at
+    std::vector<int32_t> adapt_n;     // current draft length
+    std::vector<int32_t> adapt_last;  // tokens drafted in the last round (0: none)
+    std::vector<int32_t> adapt_age;   // rounds since the length last changed
+
+    void adapt_reset(llama_seq_id seq_id) {
+        // optimistic prior (p = 0.9, weight of ~10 positions): every request starts at n_max
+        adapt_acc [seq_id] = 9.0f;
+        adapt_try [seq_id] = 10.0f;
+        adapt_n   [seq_id] = params.n_max;
+        adapt_last[seq_id] = 0;
+        adapt_age [seq_id] = 0;
+    }
+
+    static float adapt_score(float p, int32_t n, float cost) {
+        float e = 1.0f, pk = 1.0f;
+        for (int32_t k = 1; k <= n; ++k) {
+            pk *= p;
+            e  += pk;
+        }
+        return e / (1.0f + cost * n);
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+
+        adapt = this->params.adaptive && this->params.n_max > 2;
+        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT")) {
+            adapt = adapt && atoi(env) != 0;
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT_COST")) {
+            adapt_cost = std::max(0.0f, (float) atof(env));
+        }
+        if (const char * env = getenv("LLAMA_DFLASH2_ADAPT_DWELL")) {
+            adapt_dwell = std::max(1, atoi(env));
+        }
+        adapt_acc.assign(n_seq, 0.0f);
+        adapt_try.assign(n_seq, 0.0f);
+        adapt_n.assign(n_seq, 0);
+        adapt_last.assign(n_seq, 0);
+        adapt_age.assign(n_seq, 0);
+        for (llama_seq_id s = 0; s < (llama_seq_id) n_seq; ++s) {
+            adapt_reset(s);
+        }
+        if (this->params.adaptive) {
+            LOG_INF("%s: adaptive draft length %s (n in [2, %d], cost %.3f, dwell %d)\n",
+                    __func__, adapt ? "on" : "off (LLAMA_DFLASH2_ADAPT=0 or n_max <= 2)", this->params.n_max, adapt_cost, adapt_dwell);
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1655,6 +1711,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            adapt_reset(seq_id);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1680,7 +1737,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = adapt ? adapt_n[seq_id] : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1785,6 +1842,45 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
+            adapt_last[seq_id] = (int32_t) result.size();
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!adapt || is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const int32_t n_last = adapt_last[seq_id];
+        adapt_last[seq_id] = 0;
+        if (n_last <= 0) {
+            return;
+        }
+        // positions 1..n_accepted were accepted, the next one (if drafted) was rejected
+        const int32_t n_acc = std::min<int32_t>(n_accepted, n_last);
+        const float decay = 0.95f;
+        adapt_acc[seq_id] = adapt_acc[seq_id] * decay + (float) n_acc;
+        adapt_try[seq_id] = adapt_try[seq_id] * decay + (float) (n_acc + (n_acc < n_last ? 1 : 0));
+
+        if (++adapt_age[seq_id] < adapt_dwell) {
+            return;
+        }
+
+        const float   p     = std::min(0.999f, adapt_acc[seq_id] / std::max(1e-3f, adapt_try[seq_id]));
+        const int32_t n_lo  = std::min(params.n_max, std::max<int32_t>(2, params.n_min));
+        const int32_t n_cur = adapt_n[seq_id];
+        int32_t best   = n_cur;
+        float   s_best = adapt_score(p, n_cur, adapt_cost);
+        for (int32_t n = n_lo; n <= params.n_max; ++n) {
+            const float s = adapt_score(p, n, adapt_cost);
+            if (s > s_best) {
+                best   = n;
+                s_best = s;
+            }
+        }
+        if (best != n_cur && s_best > 1.03f * adapt_score(p, n_cur, adapt_cost)) {
+            LOG_DBG("%s: seq %d draft length %d -> %d (p %.3f)\n", __func__, seq_id, n_cur, best, p);
+            adapt_n  [seq_id] = best;
+            adapt_age[seq_id] = 0;
         }
     }
 };
