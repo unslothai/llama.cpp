@@ -27,9 +27,9 @@ struct ggml_cuda_input_batch_state {
             ggml_cuda_set_device(device);
         }
         for (int i = 0; i < 2; ++i) {
-            if (ev[i])   { cudaEventSynchronize(ev[i]); cudaEventDestroy(ev[i]); }
-            if (host[i]) { cudaFreeHost(host[i]); }
-            if (dev[i])  { cudaFree(dev[i]); }
+            if (ev[i])   { (void) cudaEventSynchronize(ev[i]); (void) cudaEventDestroy(ev[i]); }
+            if (host[i]) { (void) cudaFreeHost(host[i]); }
+            if (dev[i])  { (void) cudaFree(dev[i]); }
         }
     }
 };
