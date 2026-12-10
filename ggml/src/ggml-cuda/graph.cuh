@@ -76,6 +76,8 @@ struct ggml_cuda_graph {
         bool                         match    = false; // instances hold the capture of node_props
         int64_t                      n_stable = 0;     // evaluations since the last change of the properties
         std::vector<uint64_t>        recent;          // hashes of properties recently run eagerly, to catch graphs that alternate
+        std::vector<std::pair<uint64_t, int>> seen;   // fingerprint -> times it became current, least recent first
+        int                          cur_seen = 0;    // that count for the current properties
 
         ~stable_state() {
             for (stable_variant & v : variants) {

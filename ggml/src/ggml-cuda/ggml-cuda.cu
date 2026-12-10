@@ -3174,20 +3174,37 @@ static size_t ggml_cuda_graph_stable_max_variants() {
 }
 
 static uint64_t ggml_cuda_graph_stable_hash(const std::vector<ggml_cuda_graph::node_properties> & props) {
-    // FNV-1a over 64-bit words: only decides whether to capture, a replay always compares the properties byte for byte
-    const size_t bytes = props.size()*sizeof(ggml_cuda_graph::node_properties);
-    const uint8_t * p = (const uint8_t *) props.data();
-    uint64_t h = 0xcbf29ce484222325ull ^ bytes;
-    size_t i = 0;
-    for (; i + 8 <= bytes; i += 8) {
-        uint64_t w;
-        memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0x100000001b3ull;
-    }
-    for (; i < bytes; ++i) {
-        h = (h ^ p[i]) * 0x100000001b3ull;
+    // fingerprint of the fields that change between evaluations (addresses and shapes); it only decides whether to keep or
+    // capture, a replay always compares the properties byte for byte
+    uint64_t h = 0xcbf29ce484222325ull ^ props.size();
+    auto mix = [&h](uint64_t w) { h = (h ^ w) * 0x100000001b3ull; h ^= h >> 29; };
+    for (const ggml_cuda_graph::node_properties & np : props) {
+        mix((uint64_t) (uintptr_t) np.node.data);
+        mix((uint64_t) np.node.ne[0] ^ ((uint64_t) np.node.ne[1] << 21) ^ ((uint64_t) np.node.ne[2] << 42) ^ ((uint64_t) np.node.ne[3] << 52));
+        mix((uint64_t) (uintptr_t) np.node_src_data_ptrs[0] ^ ((uint64_t) (uintptr_t) np.node_src_data_ptrs[1] << 1));
     }
     return h;
+}
+
+// number of times the properties with this fingerprint became current, counting this one (bounded history, least recent dropped)
+static int ggml_cuda_graph_stable_seen(ggml_cuda_graph::stable_state & st, uint64_t h, bool add) {
+    for (size_t k = 0; k < st.seen.size(); ++k) {
+        if (st.seen[k].first == h) {
+            std::pair<uint64_t, int> e = st.seen[k];
+            e.second += add ? 1 : 0;
+            st.seen.erase(st.seen.begin() + k);
+            st.seen.push_back(e);
+            return e.second;
+        }
+    }
+    if (!add) {
+        return 0;
+    }
+    st.seen.emplace_back(h, 1);
+    if (st.seen.size() > 32) {
+        st.seen.erase(st.seen.begin());
+    }
+    return 1;
 }
 
 // free device memory needed to keep an executable (GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB, default the larger of 1024 MiB and 4% of the device)
@@ -3208,7 +3225,10 @@ static bool ggml_cuda_graph_stable_memory_ok() {
 // called before node_props is overwritten by a change: keep the properties the current capture belongs to
 static void ggml_cuda_graph_stable_stash(ggml_cuda_graph * graph) {
     ggml_cuda_graph::stable_state & st = graph->stable;
-    st.stashed = ggml_cuda_graph_stable_enabled() && st.match && !graph->instances.empty() && ggml_cuda_graph_stable_max_variants() > 0;
+    // a capture is kept only for properties that were current at least twice: properties seen once (the first request at a KV
+    // size) leave the executable in place as the update target of the next capture, as before
+    st.stashed = ggml_cuda_graph_stable_enabled() && st.match && !graph->instances.empty() && ggml_cuda_graph_stable_max_variants() > 0 &&
+                 st.cur_seen >= 2;
     if (st.stashed) {
         st.stash = graph->node_props;
     }
@@ -3233,6 +3253,9 @@ static int ggml_cuda_graph_stable_select(ggml_cuda_graph * graph, bool propertie
     const bool was_stable = st.n_stable >= 2;
     st.n_stable = 0;
     st.match    = false;
+
+    const uint64_t h = ggml_cuda_graph_stable_hash(graph->node_props);
+    st.cur_seen = ggml_cuda_graph_stable_seen(st, h, true);
 
     if (st.stashed && !ggml_cuda_graph_stable_memory_ok()) {
         // a kept executable holds device memory: close to the limit (a --fit placement) none is kept, as before
@@ -3290,7 +3313,6 @@ static int ggml_cuda_graph_stable_select(ggml_cuda_graph * graph, bool propertie
     if (res == 0 && ggml_cuda_graph_stable_max_variants() > 0) {
         // a graph that changes on every evaluation but returns to recent properties (a draft graph that reads its input from one of
         // two buffers in turn) is captured on the return, so it becomes a kept capture; one that never returns warms up as before
-        const uint64_t h = ggml_cuda_graph_stable_hash(graph->node_props);
         auto it = std::find(st.recent.begin(), st.recent.end(), h);
         if (it != st.recent.end()) {
             st.recent.erase(it);
