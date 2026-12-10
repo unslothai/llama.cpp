@@ -138,6 +138,17 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
+// a stop inside an accepted draft block leaves the draft tokens after it in the slot's cache; a hybrid or recurrent model
+// cannot drop them when the next request continues the conversation, so it evaluates the whole history again
+// LLAMA_SPEC_STOP_TRIM=0 keeps them
+static bool server_spec_stop_trim() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SPEC_STOP_TRIM");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
@@ -4984,7 +4995,10 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                // with the stop trim, the drafters are told what the cache keeps once the emitted tokens are known
+                if (!server_spec_stop_trim()) {
+                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+                }
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5018,7 +5032,13 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            // with the stop trim, the rollback waits until the emitted tokens are known: a recurrent state rolls back
+            // at most once per verify batch
+            const bool stop_trim = server_spec_stop_trim();
+
+            if (!stop_trim) {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -5035,12 +5055,21 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    if (stop_trim) {
+                        spec_stop_trim(slot, n_draft, ids.size() - 1, ids.size() - 1 - i, llama_vocab_is_eog(vocab, ids[i]));
+                    }
+
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
 
                     return;
                 }
+            }
+
+            if (stop_trim) {
+                common_speculative_accept(spec.get(), slot.id, ids.size() - 1);
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
             }
 
             slot.print_timings_tg();
@@ -5058,6 +5087,53 @@ private:
         }
 
         return std::min(res, llama_model_n_ctx_train(model_tgt));
+    }
+
+    // ids[n_kept - n_drop] of the verify batch stopped the generation: like without a drafter, the cache ends before
+    // that token, so a follow-up request continues from the cache instead of evaluating the history again
+    void spec_stop_trim(server_slot & slot, size_t n_draft, size_t n_kept, size_t n_drop, bool stop_eog) {
+        bool restored = false;
+
+        if (n_drop > 0) {
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+            if (!use_ckpt_tgt) {
+                // within the rollback reach of this verify batch, as for a rejected draft
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_drop);
+                n_kept -= n_drop;
+            } else if (n_drop == 1 && stop_eog) {
+                // only the end-of-generation token is cached after the text, and a chat template sends it back
+                n_drop = 0;
+            } else if (!slot.spec_ckpt.empty()) {
+                // back to the state before the verify batch: the cache ends before the token sampled last
+                const auto & ckpt = slot.spec_ckpt;
+
+                GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+
+                if (slot.ctx_dft) {
+                    GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                }
+
+                slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                restored = true;
+            } else {
+                n_drop = 0;
+            }
+
+            if (n_drop > 0) {
+                SLT_INF(slot, "stop inside an accepted draft: %zu cached draft token(s) after it dropped%s, n_tokens = %d\n",
+                        n_drop, restored ? " with the speculative checkpoint" : "", slot.prompt.n_tokens());
+            }
+        }
+
+        common_speculative_accept(spec.get(), slot.id, n_kept);
+
+        if (!restored) {
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+        }
     }
 
     server_response_reader get_response_reader() {
