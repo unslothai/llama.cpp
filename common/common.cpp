@@ -20,12 +20,14 @@
 #include <cmath>
 #include <chrono>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -52,6 +54,14 @@
 #else
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
 #endif
 
 #if !defined(_WIN32)
@@ -2424,6 +2434,230 @@ bool common_prompt_batch_decode(
     }
 
     return true;
+}
+
+// checkpoints and cached prompts get a fresh state buffer of tens of MiB: with 4 KiB pages its first touch costs more than the copy
+static bool common_state_use_huge_pages(size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_STATE_HUGEPAGE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && size >= (size_t(4) << 20);
+#else
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+static constexpr size_t COMMON_STATE_HUGE_ALIGN = size_t(2) << 20;
+
+// a fault in a MADV_HUGEPAGE range reclaims and compacts memory inline when THP defrag is "always", "madvise" or
+// "defer+madvise"; on a host whose RAM is mostly page cache that stalls each new buffer for up to seconds
+static bool common_state_thp_defrag_inline() {
+    static const bool inline_defrag = [] {
+        std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
+        std::string line;
+        if (!f || !std::getline(f, line)) {
+            return true;
+        }
+        const size_t l = line.find('[');
+        const size_t r = line.find(']', l);
+        if (l == std::string::npos || r == std::string::npos) {
+            return true;
+        }
+        const std::string mode = line.substr(l + 1, r - l - 1);
+        return mode != "defer" && mode != "never";
+    }();
+    return inline_defrag;
+}
+
+// bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
+// SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
+static size_t common_state_free_huge_bytes() {
+    std::ifstream f("/proc/buddyinfo");
+    std::string line;
+    if (!f || f.peek() == std::ifstream::traits_type::eof()) {
+        return SIZE_MAX;
+    }
+    size_t total = 0;
+    while (std::getline(f, line)) {
+        // "Node 0, zone   Normal   <count of order 0> <order 1> ..."
+        const size_t z = line.find("zone");
+        if (z == std::string::npos) {
+            continue;
+        }
+        std::istringstream is(line.substr(z + 4));
+        std::string zone;
+        is >> zone;
+        size_t count = 0;
+        for (int order = 0; is >> count; ++order) {
+            if (order >= 9) {
+                total += count << (order + 12);
+            }
+        }
+    }
+    return total;
+}
+
+static int64_t common_state_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// after a slow huge page fault, fresh buffers keep 4 KiB pages for a while
+static std::atomic<int64_t> common_state_thp_backoff_until_us{0};
+
+// advise huge pages only if they come without an inline compaction stall: either the kernel defers defrag, or enough
+// memory is free in 2 MiB blocks (with headroom, the kernel also keeps its watermarks free) and no recent fault was slow
+static bool common_state_advise_huge(size_t size) {
+    if (!common_state_thp_defrag_inline()) {
+        return true;
+    }
+    if (common_state_now_us() < common_state_thp_backoff_until_us.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const size_t free_huge = common_state_free_huge_bytes();
+    return free_huge == SIZE_MAX || free_huge >= 2*size + (size_t(1) << 30);
+}
+
+// fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
+// a slower fault means the kernel is reclaiming or compacting inline, so the rest of the buffer and the next fresh
+// buffers for 30 s keep 4 KiB pages: the stall is bounded by one fault
+static void common_state_fault_huge(void * ptr, size_t size) {
+    const size_t step = COMMON_STATE_HUGE_ALIGN;
+    for (size_t off = 0; off < size; off += step) {
+        const int64_t t0 = common_state_now_us();
+        static_cast<volatile char *>(ptr)[off] = 0;
+        if (common_state_now_us() - t0 > 1000) {
+            if (off + step < size) {
+                madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
+            }
+            common_state_thp_backoff_until_us.store(common_state_now_us() + 30*1000*1000, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
+// freed large state buffers are kept for reuse: a server makes new checkpoints of the same size for every prompt, and a
+// buffer that is already faulted in costs neither page faults nor compaction again
+struct common_state_pool {
+    std::mutex mutex;
+    std::unordered_map<void *, size_t> capacity; // every live or pooled buffer -> its allocated size
+    std::vector<std::pair<void *, size_t>> free_list; // oldest first
+    size_t free_bytes = 0;
+    size_t limit;
+
+    // default: 1 GiB, at most 1/32 of physical memory (512 MiB on a 16 GiB machine); LLAMA_STATE_POOL_MIB overrides, 0 disables
+    common_state_pool() {
+        const char * env = getenv("LLAMA_STATE_POOL_MIB");
+        if (env) {
+            limit = (size_t) std::max(0, atoi(env)) << 20;
+            return;
+        }
+        limit = size_t(1024) << 20;
+        const long pages     = sysconf(_SC_PHYS_PAGES);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (pages > 0 && page_size > 0) {
+            limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+        }
+    }
+};
+
+// MemAvailable from /proc/meminfo in bytes, SIZE_MAX if it cannot be read
+static size_t common_state_mem_available() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return (size_t) std::strtoull(line.c_str() + 13, nullptr, 10) << 10;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static common_state_pool & common_state_get_pool() {
+    // never destroyed: state buffers may be freed by other static destructors
+    static common_state_pool * pool = new common_state_pool();
+    return *pool;
+}
+#endif
+
+void * common_state_alloc(size_t size) {
+    if (!common_state_use_huge_pages(size)) {
+        return ::operator new(size);
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        // smallest pooled buffer that fits and wastes at most half of itself
+        size_t best = pool.free_list.size();
+        for (size_t i = 0; i < pool.free_list.size(); ++i) {
+            const size_t cap = pool.free_list[i].second;
+            if (cap >= size && cap / 2 <= size && (best == pool.free_list.size() || cap < pool.free_list[best].second)) {
+                best = i;
+            }
+        }
+        if (best != pool.free_list.size()) {
+            void * ptr = pool.free_list[best].first;
+            pool.free_bytes -= pool.free_list[best].second;
+            pool.free_list.erase(pool.free_list.begin() + best);
+            return ptr;
+        }
+    }
+
+    const size_t cap = GGML_PAD(size, COMMON_STATE_HUGE_ALIGN);
+    void * ptr = nullptr;
+    if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
+        throw std::bad_alloc();
+    }
+    if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0 && common_state_thp_defrag_inline()) {
+        common_state_fault_huge(ptr, cap);
+    }
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.capacity[ptr] = cap;
+    return ptr;
+#else
+    return nullptr;
+#endif
+}
+
+void common_state_free(void * ptr, size_t size) {
+    if (!common_state_use_huge_pages(size)) {
+        ::operator delete(ptr);
+        return;
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    // keep nothing back when the system is short of memory
+    const bool keep = pool.limit > 0 && common_state_mem_available() >= (size_t(2) << 30);
+    std::vector<void *> release;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        auto it = pool.capacity.find(ptr);
+        GGML_ASSERT(it != pool.capacity.end());
+        if (!keep) {
+            pool.capacity.erase(it);
+            release.push_back(ptr);
+        } else {
+            pool.free_list.emplace_back(ptr, it->second);
+            pool.free_bytes += it->second;
+        }
+        while (pool.free_bytes > pool.limit) {
+            auto & oldest = pool.free_list.front();
+            pool.free_bytes -= oldest.second;
+            pool.capacity.erase(oldest.first);
+            release.push_back(oldest.first);
+            pool.free_list.erase(pool.free_list.begin());
+        }
+    }
+    for (void * p : release) {
+        free(p);
+    }
+#else
+    free(ptr);
+#endif
 }
 
 size_t common_prompt_checkpoint::size() const {
