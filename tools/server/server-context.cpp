@@ -410,6 +410,43 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // the slot's device argmax for greedy requests (common_gpu_argmax_init): once attached it stays in the context, parked
+    // while a request needs the logits on the host, so the graphs keep their topology and no request pays a scheduler re-plan
+    llama_sampler_ptr gpu_argmax;
+    bool gpu_argmax_on     = false; // attached to ctx_tgt
+    bool gpu_argmax_failed = false; // the backend refused it once (no CUDA/ROCm/MUSA output device): not retried
+
+    // attach (or unpark) the device argmax; false: the logits are read on the host
+    bool gpu_argmax_attach() {
+        if (gpu_argmax_on) {
+            if (llama_set_sampler_parked(ctx_tgt, id, false)) {
+                return true;
+            }
+            gpu_argmax_on = false; // the context no longer has it
+        }
+        if (gpu_argmax_failed) {
+            return false;
+        }
+        if (!gpu_argmax) {
+            gpu_argmax.reset(common_gpu_argmax_init());
+        }
+        gpu_argmax_on = gpu_argmax && llama_set_sampler(ctx_tgt, id, gpu_argmax.get()) && common_gpu_argmax_ok(gpu_argmax.get());
+        if (!gpu_argmax_on) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+            gpu_argmax_failed = true;
+        }
+        return gpu_argmax_on;
+    }
+
+    // park the device argmax if attached, else detach whatever backend sampler the slot has
+    void sampler_park_or_detach() {
+        if (gpu_argmax_on) {
+            llama_set_sampler_parked(ctx_tgt, id, true);
+        } else {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -469,7 +506,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        sampler_park_or_detach();
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2052,8 +2089,9 @@ private:
             }
         }
 
-        // initialize samplers (the context must not keep a backend sampler of the sampler freed here)
-        llama_set_sampler(ctx_tgt, slot.id, nullptr);
+        // initialize samplers (the context must not keep a backend sampler of the sampler freed here; the slot's own
+        // device argmax stays)
+        slot.sampler_park_or_detach();
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2075,15 +2113,17 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.gpu_argmax_on = false;
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else if (llama_sampler * gpu_argmax = need_pre_sample_logits || task.type == SERVER_TASK_TYPE_TTS ? nullptr : common_sampler_get_gpu_argmax(slot.smpl.get())) {
+            } else if (!need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+                    common_sampler_gpu_argmax_eligible(slot.smpl.get()) && slot.gpu_argmax_attach()) {
                 // a greedy chain: take the argmax on the device, and copy one token per output instead of its logits row
-                if (!llama_set_sampler(ctx_tgt, slot.id, gpu_argmax) || !common_sampler_gpu_argmax_ok(slot.smpl.get())) {
-                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
-                }
-            } else {
+                common_sampler_set_gpu_argmax(slot.smpl.get(), true);
+            } else if (task.type == SERVER_TASK_TYPE_TTS) {
+                slot.gpu_argmax_on = false;
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
+            // any other chain reads the logits on the host, with the device argmax parked
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());

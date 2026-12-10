@@ -1718,6 +1718,8 @@ static bool llama_sampler_keep_reserve() {
 }
 
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+    sampling.parked.erase(seq_id);
+
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
@@ -1777,6 +1779,22 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     // fewer nodes than reserved: the graphs are rebuilt (they key on the samplers), the reserve still fits
     if (!llama_sampler_keep_reserve()) {
         sched_need_reserve = true;
+    }
+
+    return true;
+}
+
+bool llama_context::set_sampler_parked(llama_seq_id seq_id, bool parked) {
+    if (sampling.samplers.count(seq_id) == 0) {
+        sampling.parked.erase(seq_id);
+        return false;
+    }
+
+    // the graphs do not change: nothing is rebuilt or reserved
+    if (parked) {
+        sampling.parked[seq_id] = true;
+    } else {
+        sampling.parked.erase(seq_id);
     }
 
     return true;
@@ -2154,7 +2172,59 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+// while a ubatch's outputs are extracted, the sampled rows of parked sequences are hidden from the copy, so no sampled token
+// is returned for them; restored on scope exit, as the graph result can be reused for the next ubatch
+struct llama_parked_rows_guard {
+    llm_graph_result * res = nullptr;
+    std::vector<ggml_tensor *> saved[4];
+
+    llama_parked_rows_guard(const llm_graph_result * res_c, const llama_ubatch & ubatch, const std::map<llama_seq_id, bool> & parked) {
+        if (parked.empty() || res_c == nullptr) {
+            return;
+        }
+        // the extraction reads the result through a const pointer; the result itself is owned by the context
+        auto * r = const_cast<llm_graph_result *>(res_c);
+        std::vector<ggml_tensor *> * rows[4] = { &r->t_sampled, &r->t_sampled_logits, &r->t_sampled_probs, &r->t_candidates };
+        uint32_t row = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (!ubatch.output[i]) {
+                continue;
+            }
+            if (parked.count(ubatch.seq_id[i][0]) > 0) {
+                if (res == nullptr) {
+                    res = r;
+                    for (int k = 0; k < 4; ++k) {
+                        saved[k] = *rows[k];
+                    }
+                }
+                for (auto * v : rows) {
+                    if (row < v->size()) {
+                        (*v)[row] = nullptr;
+                    }
+                }
+            }
+            ++row;
+        }
+    }
+
+    ~llama_parked_rows_guard() {
+        if (res != nullptr) {
+            res->t_sampled        = std::move(saved[0]);
+            res->t_sampled_logits = std::move(saved[1]);
+            res->t_sampled_probs  = std::move(saved[2]);
+            res->t_candidates     = std::move(saved[3]);
+        }
+    }
+};
+
+static const std::map<llama_seq_id, bool> & llama_no_parked() {
+    static const std::map<llama_seq_id, bool> none;
+    return none;
+}
+
+// a parked sampler counts as no sampler: its sequence reads the raw logits
+static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers,
+        const std::map<llama_seq_id, bool> & parked = llama_no_parked()) {
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
@@ -2163,7 +2233,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
         // Check if the output token has at least one sequence without a backend sampler.
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
             llama_seq_id seq_id = ubatch.seq_id[i][j];
-            if (samplers.find(seq_id) == samplers.end()) {
+            if (samplers.find(seq_id) == samplers.end() || parked.count(seq_id) > 0) {
                 return true;
             }
         }
@@ -2230,7 +2300,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 seq_output_count[seq_id]++;
                 auto sampler = sampling.samplers.find(seq_id);
-                if (sampler != sampling.samplers.end() &&
+                if (sampler != sampling.samplers.end() && sampling.parked.count(seq_id) == 0 &&
                         seq_output_count[seq_id] > (int32_t) cparams.n_outputs_max_per_seq) {
                     LLAMA_LOG_ERROR("%s: backend sampling supports at most %u outputs per sequence "
                             "(seq_id %d had %d)\n", __func__, cparams.n_outputs_max_per_seq,
@@ -2460,7 +2530,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers, sampling.parked)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -2559,6 +2629,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
+
+        // a parked sequence reads the raw logits: its sampled rows are not copied
+        const llama_parked_rows_guard parked_rows(res, ubatch, sampling.parked);
 
         if (extract_all_idxs) {
             GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
@@ -4845,6 +4918,10 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+bool llama_set_sampler_parked(llama_context * ctx, llama_seq_id seq_id, bool parked) {
+    return ctx->set_sampler_parked(seq_id, parked);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

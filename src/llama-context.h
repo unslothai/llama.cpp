@@ -288,6 +288,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -374,6 +375,9 @@ private:
         // the backend graph nodes of each sequence's sampler at the last scheduler reserve: a later sampler of
         // that sequence with no more nodes fits the reserve, and attaching it does not need a new one
         std::map<llama_seq_id, uint32_t> reserved_nodes;
+
+        // sequences whose sampler stays in the graph while their outputs are read on the host (llama_set_sampler_parked)
+        std::map<llama_seq_id, bool> parked;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};

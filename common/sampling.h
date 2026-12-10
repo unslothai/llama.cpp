@@ -58,12 +58,18 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 // the number of tokens common_sampler_sample took as the argmax of the logits row instead of running the chain (greedy chains)
 uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl);
 
-// greedy chains without biases or penalties: a backend sampler chain that takes the argmax on the device and returns only the token
-// (nullptr otherwise, or with GGML_DISABLE_AUTO_GPU_SAMPLE=1); attach it with llama_set_sampler when the logits row is not needed
-struct llama_sampler * common_sampler_get_gpu_argmax(const struct common_sampler * gsmpl);
+// a backend sampler chain that takes the argmax on the device and returns only the token (the caller owns it); attach it
+// with llama_set_sampler, and park it with llama_set_sampler_parked while the sequence needs its logits on the host
+struct llama_sampler * common_gpu_argmax_init();
 
 // whether the backend took that chain when it was attached (false: detach it, the logits are needed on the host)
-bool common_sampler_gpu_argmax_ok(const struct common_sampler * gsmpl);
+bool common_gpu_argmax_ok(const struct llama_sampler * chain);
+
+// greedy chains without biases or penalties can take their token from the device argmax (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
+bool common_sampler_gpu_argmax_eligible(const struct common_sampler * gsmpl);
+
+// the device argmax of the sampler's sequence is attached and unparked: common_sampler_sample reads its token
+void common_sampler_set_gpu_argmax(struct common_sampler * gsmpl, bool on);
 
 // the number of tokens common_sampler_sample took from the device argmax
 uint64_t common_sampler_n_gpu_argmax(const struct common_sampler * gsmpl);
