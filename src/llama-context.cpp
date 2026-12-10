@@ -618,6 +618,11 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (n_small_plan_saves > 0) {
+        LLAMA_LOG_INFO("%s: kept graph plans (LLAMA_SCHED_SIZE_CACHE): %" PRIu64 " saved, %" PRIu64 " restored, %" PRIu64 " no longer valid\n",
+            __func__, n_small_plan_saves, n_small_plan_restores, n_small_plan_stale);
+    }
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2239,7 +2244,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
+    if (n_tokens_all > cparams.n_batch) {
+        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
+                __func__, n_tokens_all, cparams.n_batch);
+        return -1;
+    }
 
     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
@@ -2253,7 +2262,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -2971,7 +2984,16 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
     static const bool enabled = getenv("LLAMA_GRAPH_SMALL_CACHE") == nullptr || atoi(getenv("LLAMA_GRAPH_SMALL_CACHE")) != 0;
 
+    static const bool plans = getenv("LLAMA_SCHED_SIZE_CACHE") == nullptr || atoi(getenv("LLAMA_SCHED_SIZE_CACHE")) != 0;
+
     const uint32_t n = ubatch.n_tokens;
+
+    // the scheduler still holds the split and allocation of the kept graph that ran last: keep them for when it is swapped in again
+    if (plans && gf_small_cur && gf_small_cur->built && !gf_small_cur->plan && gf_small_cur->res.get() == gf_res_prev_active &&
+        gf_small_cur->sched == sched.get() && gf_small_cur->epoch == gf_small_epoch) {
+        gf_small_cur->plan.reset(ggml_backend_sched_plan_save(sched.get()));
+        n_small_plan_saves += gf_small_cur->plan != nullptr;
+    }
 
     gf_small_cur = nullptr;
 
@@ -3002,6 +3024,18 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+        // the tensors are as the saved allocation left them: no other graph writes them
+        if (c.plan) {
+            if (ggml_backend_sched_plan_restore(sched.get(), c.plan.get())) {
+                n_small_plan_restores++;
+                gf_res_prev_active = c.res.get();
+                e = &c;
+                continue;
+            }
+            c.plan.reset();
+            n_small_plan_stale++;
+        }
 
         for (const auto & st : c.state) {
             memcpy(st.t->src, st.src, sizeof(st.src));
@@ -3061,6 +3095,7 @@ void llama_context::gf_small_save(llm_graph_result * res) {
 
     auto & e = *gf_small_cur;
 
+    e.plan.reset();
     e.state.clear();
     for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
         gf_small_tensor st;
@@ -3315,9 +3350,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
@@ -3365,7 +3399,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e) {
+            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
             }
             e   += n;
@@ -3376,11 +3410,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
+        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
 
         first = last + 1;
+    }
+
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
