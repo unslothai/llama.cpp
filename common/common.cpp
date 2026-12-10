@@ -1472,6 +1472,8 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
     cparams_dft.n_rs_seq = 0;
     if (const uint32_t n_ubatch_dft = common_fit_block_draft_n_ubatch(params); n_ubatch_dft > 0 && n_ubatch_dft < cparams_dft.n_ubatch) {
+        COM_INF("fit: the block drafter is measured at its draft n_ubatch = %u, not the target's %u (LLAMA_FIT_DRAFT_UBATCH=0 to measure at the target's)\n",
+            n_ubatch_dft, cparams_dft.n_ubatch);
         cparams_dft.n_ubatch = n_ubatch_dft;
     }
 
