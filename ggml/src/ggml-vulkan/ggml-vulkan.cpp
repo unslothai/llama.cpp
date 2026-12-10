@@ -1398,7 +1398,11 @@ static vk_fa_tuning_params get_fa_tuning_params_coopmat1(const vk_device& device
     // uma, nvidia: K/V tiles staged in separate LDS buffers; discrete AMD GQA: K/V loaded directly from global memory.
     static const bool disable_flip = getenv("GGML_VK_DISABLE_FA_FLIP") != nullptr;
     static const char * force_flip = getenv("GGML_VK_FORCE_FA_FLIP");
-    const bool flip_arch = force_flip != nullptr || device->vendor_id == VK_VENDOR_ID_NVIDIA ||
+    // NVIDIA: the flip shader fails FLASH_ATTN_EXT tests on the KHR_coopmat path (wrong values, some -FLT_MAX outputs),
+    // so it is opt-in there with GGML_VK_FA_FLIP=1; GGML_VK_DISABLE_FA_FLIP still turns it off everywhere
+    static const char * nvidia_flip_env = getenv("GGML_VK_FA_FLIP");
+    static const bool nvidia_flip = nvidia_flip_env != nullptr && strcmp(nvidia_flip_env, "0") != 0;
+    const bool flip_arch = force_flip != nullptr || (device->vendor_id == VK_VENDOR_ID_NVIDIA && nvidia_flip) ||
         (device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4) &&
          // AMD proprietary driver crashes compiling the flip shader
          device->driver_id != vk::DriverId::eAmdProprietary);
