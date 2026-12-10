@@ -43,7 +43,7 @@ struct ggml_cuda_hc_mix_args {
     size_t        smem;
 };
 
-// GGML_CUDA_HC_MIX: default on for NVIDIA Ampere / Ada with at least 96 SMs, =1 forces it on, =0 off
+// GGML_CUDA_HC_MIX: default on for NVIDIA Ampere / Ada with at least 80 SMs, =1 forces it on, =0 off
 bool ggml_cuda_hc_mix_enabled(int device);
 
 bool ggml_cuda_hc_mix_plan(int device, int64_t n_embd, int64_t hc, int64_t n_lo, int n_inj, int T, ggml_cuda_hc_mix_args & a);

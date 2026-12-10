@@ -433,8 +433,9 @@ bool ggml_cuda_hc_mix_enabled(const int device) {
     if (env == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE) {
         return false;
     }
-    // slower on Hopper / Blackwell (PDL already overlaps the separate kernels) and below 96 SMs
-    return env > 0 || (cc < GGML_CUDA_CC_HOPPER && nsm >= 96);
+    // slower on Hopper / Blackwell (PDL already overlaps the separate kernels); measured faster from 82 SMs up
+    // (RTX 3090: +1.2% with Q8_0 hc weights, +2.3% with the K-quant reader), so the floor is 80 SMs
+    return env > 0 || (cc < GGML_CUDA_CC_HOPPER && nsm >= 80);
 }
 
 bool ggml_cuda_hc_mix_plan(const int device, const int64_t n_embd, const int64_t hc, const int64_t n_lo, const int n_inj, const int T,
