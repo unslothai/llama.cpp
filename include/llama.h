@@ -1156,6 +1156,17 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Device top-k of small decodes: a decode whose outputs fit in one ubatch (at most 16 rows) keeps its logits rows on
+    // the device and copies only the k largest logits of each row, their token ids and whether the row is finite.
+    // A row is copied in full on the first llama_get_logits_ith / llama_get_logits that reads it.
+    // k = 0 turns it off. Returns false (and leaves it off) when the output device cannot run top-k on the logits.
+    // LLAMA_LOGITS_TOPK=0 in the environment keeps it off.
+    LLAMA_API bool llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+
+    // the k largest logits of output i (unordered) and their token ids, when the last decode kept its rows on the device
+    // and row i is finite; returns k, or 0 when they are not available (read the row with llama_get_logits_ith)
+    LLAMA_API int32_t llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** vals);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

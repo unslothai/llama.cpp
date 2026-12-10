@@ -1507,6 +1507,10 @@ private:
 
         slots.clear();
 
+        // keep the logits rows of small decodes (generation, draft verification) on the device and read only their top-k:
+        // the samplers take the top-k when it settles their candidates, any other reader copies the row on demand
+        llama_set_logits_topk(ctx_tgt, 136);
+
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");

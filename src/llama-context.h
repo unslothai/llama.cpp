@@ -84,6 +84,10 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // device top-k of small decodes, see llama_set_logits_topk()
+    bool    set_logits_topk(int32_t k);
+    int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -352,6 +356,23 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // llama_set_logits_topk: the rows of the last decode are still in logits_dev_t; a row is copied on first access
+    struct {
+        bool                     on      = false;
+        ggml_tensor            * t       = nullptr;
+        int32_t                  k       = 0;
+        std::vector<uint8_t>     have;    // per output row: copied to logits
+        std::vector<llama_token> ids;     // [n_outputs][k]
+        std::vector<float>       vals;    // [n_outputs][k]
+        std::vector<float>       rowsum;  // [n_outputs]
+        uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
+        uint64_t                 n_rows_full  = 0;
+        uint64_t                 n_rows_topk  = 0;
+    } logits_dev;
+
+    void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_drop() { logits_dev.on = false; logits_dev.t = nullptr; }
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

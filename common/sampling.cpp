@@ -131,7 +131,115 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
+    // llama_set_logits_topk: the k for a chain that may start from the device top-k candidates instead of the full row:
+    // no mirostat, top_k in [1, 128], every sampler before top_k a no-op for these params, only -INFINITY logit biases
+    static int32_t dev_topk_k(const common_params_sampling & p) {
+        if (p.mirostat != 0 || p.top_k < 1 || p.top_k > 128) {
+            return 0;
+        }
+        for (const auto & b : p.logit_bias) {
+            if (b.bias != -INFINITY) {
+                return 0;
+            }
+        }
+        for (const auto t : p.samplers) {
+            switch (t) {
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    return p.top_k;
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    if (p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f)) {
+                        break;
+                    }
+                    return 0;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    if (p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0) {
+                        break;
+                    }
+                    return 0;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    if (p.top_n_sigma <= 0.0f) {
+                        break;
+                    }
+                    return 0;
+                default:
+                    return 0;
+            }
+        }
+        return 0;
+    }
+
+    // llama_set_logits_topk: when the decode kept the row on the device, fill cur with the k best candidates from the
+    // device top-k, the same array top_k leaves after the full row, as long as that array is unambiguous: k + 1 unmasked
+    // candidates strictly decreasing (the device top-k is the K largest of the row, so nothing outside it can be larger,
+    // and a finite row sum rules out NaNs). No grammar and no forced reasoning-budget token either.
+    bool set_logits_dev_topk(struct llama_context * ctx, int idx) {
+        // any grammar keeps the full row (its resampling path needs it)
+        const int32_t k = dev_topk_k(params);
+        if (k == 0 || grmr != nullptr) {
+            return false;
+        }
+
+        const llama_token * ids  = nullptr;
+        const float       * vals = nullptr;
+        const int32_t n = llama_get_logits_topk_ith(ctx, idx, &ids, &vals);
+        if (n < k + 1) {
+            return false;
+        }
+
+        if (rbudget) {
+            // a forcing budget sets every candidate but the forced token to -inf: probe it with two tokens
+            llama_token_data probe[2] = { { 0, 0.0f, 0.0f }, { 1, 0.0f, 0.0f } };
+            llama_token_data_array probe_p = { probe, 2, -1, false };
+            llama_sampler_apply(rbudget, &probe_p);
+            if (probe[0].logit != 0.0f || probe[1].logit != 0.0f) {
+                return false;
+            }
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+        int32_t n_sup = 0;
+        const llama_token * sup = llama_vocab_get_suppress_tokens(vocab, &n_sup);
+        auto masked = [&](llama_token id) {
+            for (const auto & b : params.logit_bias) {
+                if (b.token == id) {
+                    return true;
+                }
+            }
+            for (int32_t i = 0; i < n_sup; ++i) {
+                if (sup[i] == id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        cur.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            if (!masked(ids[i])) {
+                cur.push_back(llama_token_data{ids[i], vals[i], 0.0f});
+            }
+        }
+        if ((int32_t) cur.size() < k + 1) {
+            return false;
+        }
+        std::partial_sort(cur.begin(), cur.begin() + k + 1, cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit;
+        });
+        for (int32_t i = 1; i <= k; ++i) {
+            if (!(cur[i - 1].logit > cur[i].logit)) {
+                return false;
+            }
+        }
+        cur.resize(k);
+        cur_p = { cur.data(), cur.size(), -1, true };
+        return true;
+    }
+
     void set_logits(struct llama_context * ctx, int idx) {
+        if (set_logits_dev_topk(ctx, idx)) {
+            return;
+        }
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);

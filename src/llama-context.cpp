@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -214,6 +215,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
+    cparams.logits_topk              = 0;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1076,6 +1078,8 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
+    logits_dev_fetch(0, n_outputs);
+
     return logits.data;
 }
 
@@ -1117,6 +1121,7 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        logits_dev_fetch(j, 1);
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -1629,6 +1634,90 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
     cparams.embeddings_nextn_dev = value;
 
     return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
+}
+
+bool llama_context::set_logits_topk(int32_t k) {
+    static const bool disabled = [] {
+        const char * e = getenv("LLAMA_LOGITS_TOPK");
+        return e != nullptr && atoi(e) == 0;
+    }();
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+
+    bool ok = !disabled && k > 0 && k < n_vocab;
+
+    // only worth it when the logits live on a GPU that computes top-k itself (else the scheduler copies the rows anyway)
+    ggml_backend_dev_t dev = model.dev_output();
+    if (ok) {
+        ok = dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+    }
+    if (ok) {
+        ggml_init_params ip = { ggml_tensor_overhead()*8, nullptr, true };
+        ggml_context * ctx0 = ggml_init(ip);
+        ggml_tensor * lg  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, LLAMA_LOGITS_TOPK_MAX_ROWS);
+        ggml_tensor * ids = ggml_top_k(ctx0, lg, k);
+        ggml_tensor * val = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, lg, 1, n_vocab, LLAMA_LOGITS_TOPK_MAX_ROWS), ids);
+        ggml_tensor * sum = ggml_sum_rows(ctx0, lg);
+        ok = ggml_backend_dev_supports_op(dev, ids) && ggml_backend_dev_supports_op(dev, val) && ggml_backend_dev_supports_op(dev, sum);
+        ggml_free(ctx0);
+    }
+
+    const uint32_t k_new = ok ? (uint32_t) k : 0;
+    if (cparams.logits_topk != k_new) {
+        sched_need_reserve = true;
+    }
+    cparams.logits_topk = k_new;
+    logits_dev_drop();
+
+    LLAMA_LOG_INFO("%s: k = %d -> %u\n", __func__, k, k_new);
+
+    return ok || k == 0;
+}
+
+int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals) {
+    output_reorder();
+
+    if (!logits_dev.on) {
+        return 0;
+    }
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (!std::isfinite(logits_dev.rowsum[j])) {
+            return 0;
+        }
+        logits_dev.n_rows_topk++;
+        *ids  = logits_dev.ids.data()  + j*logits_dev.k;
+        *vals = logits_dev.vals.data() + j*logits_dev.k;
+        return logits_dev.k;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return 0;
+    }
+}
+
+void llama_context::logits_dev_fetch(int64_t row0, int64_t n_rows) {
+    if (!logits_dev.on || logits.data == nullptr) {
+        return;
+    }
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    const int64_t row1    = std::min<int64_t>(row0 + n_rows, (int64_t) logits_dev.have.size());
+
+    for (int64_t r = row0; r < row1; ++r) {
+        if (logits_dev.have[r]) {
+            continue;
+        }
+        int64_t r1 = r + 1;
+        while (r1 < row1 && !logits_dev.have[r1]) {
+            r1++;
+        }
+        synchronize();
+        ggml_backend_tensor_get(logits_dev.t, logits.data + r*n_vocab, r*n_vocab*sizeof(float), (r1 - r)*n_vocab*sizeof(float));
+        std::fill(logits_dev.have.begin() + r, logits_dev.have.begin() + r1, 1);
+        logits_dev.n_rows_full += r1 - r;
+        r = r1 - 1;
+    }
 }
 
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
@@ -2456,7 +2545,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+
+                // llama_set_logits_topk: a decode that fits in one ubatch keeps its rows on the device (they stay valid until
+                // the next graph runs) and copies only the top-k of each row; a row is copied on first access
+                const bool keep_dev = res->t_logits_topk_ids != nullptr && n_outputs_prev == 0 &&
+                    (uint32_t) n_outputs == n_outputs_all && ubatch.n_tokens == n_tokens_all &&
+                    res->t_logits_topk_ids->ne[1] == n_outputs && t_logits->ne[1] == n_outputs;
+                if (keep_dev) {
+                    const int64_t k = res->t_logits_topk_ids->ne[0];
+                    logits_dev.on = true;
+                    logits_dev.n_rows_kept += n_outputs;
+                    static const bool stats = getenv("LLAMA_LOGITS_TOPK_STATS") != nullptr;
+                    static uint64_t n_dec = 0;
+                    if (stats && ++n_dec % 256 == 0) {
+                        LLAMA_LOG_INFO("%s: logits top-k: %llu rows kept on the device, %llu served from the top-k, %llu copied in full\n", __func__,
+                            (unsigned long long) logits_dev.n_rows_kept, (unsigned long long) logits_dev.n_rows_topk, (unsigned long long) logits_dev.n_rows_full);
+                    }
+                    logits_dev.t  = t_logits;
+                    logits_dev.k  = (int32_t) k;
+                    logits_dev.have.assign(n_outputs, 0);
+                    logits_dev.ids.resize(n_outputs*k);
+                    logits_dev.vals.resize(n_outputs*k);
+                    logits_dev.rowsum.resize(n_outputs);
+                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_topk_ids),  res->t_logits_topk_ids,  logits_dev.ids.data(),    0, n_outputs*k*sizeof(int32_t));
+                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_topk_vals), res->t_logits_topk_vals, logits_dev.vals.data(),   0, n_outputs*k*sizeof(float));
+                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_rowsum),    res->t_logits_rowsum,    logits_dev.rowsum.data(), 0, n_outputs*sizeof(float));
+                } else {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                }
             }
         }
 
@@ -2751,6 +2867,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
     offset += logits.size * sizeof(float);
+    logits_dev_drop(); // a new decode replaces the rows kept on the device
 
     embd = has_embd ? buffer_view<float>{(float *) (base + offset), embd.size} : buffer_view<float>{nullptr, 0};
     offset += embd.size * sizeof(float);
@@ -2850,6 +2967,12 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    // reordered rows: copy every kept row now, the swaps below work on the host buffers
+    if (logits_dev.on && !output_swaps.empty()) {
+        logits_dev_fetch(0, (int64_t) logits_dev.have.size());
+        logits_dev_drop();
+    }
+
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -4745,6 +4868,16 @@ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
     }
 
     return res;
+}
+
+bool llama_set_logits_topk(llama_context * ctx, int32_t k) {
+    return ctx->set_logits_topk(k);
+}
+
+int32_t llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_token ** ids, const float ** vals) {
+    ctx->synchronize();
+
+    return ctx->get_logits_topk_ith(i, ids, vals);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

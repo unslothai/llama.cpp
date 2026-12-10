@@ -1627,6 +1627,10 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
 
+    t_logits_topk_ids  = nullptr;
+    t_logits_topk_vals = nullptr;
+    t_logits_rowsum    = nullptr;
+
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -4707,6 +4711,28 @@ void llm_graph_context::build_logits() const {
     // the models declare t_logits without expanding it, so the LM head is computed only when it is expanded here
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
+    }
+
+    // device top-k of small decodes (llama_set_logits_topk): the k largest logits per row, their ids and the row sum
+    ggml_tensor * lg = res->t_logits;
+    const int64_t k  = cparams.logits_topk;
+    if (lg != nullptr && k > 0 && lg->type == GGML_TYPE_F32 && ggml_is_contiguous(lg) && ggml_n_dims(lg) <= 2 &&
+            lg->ne[1] >= 1 && lg->ne[1] <= LLAMA_LOGITS_TOPK_MAX_ROWS && lg->ne[0] > k) {
+        ggml_tensor * ids  = ggml_top_k(ctx0, lg, (int) k);
+        ggml_tensor * vals = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, lg, 1, lg->ne[0], lg->ne[1]), ids);
+        ggml_tensor * sum  = ggml_sum_rows(ctx0, lg);
+        ggml_set_name(ids,  "logits_topk_ids");
+        ggml_set_name(vals, "logits_topk_vals");
+        ggml_set_name(sum,  "logits_rowsum");
+        ggml_set_output(ids);
+        ggml_set_output(vals);
+        ggml_set_output(sum);
+        ggml_build_forward_expand(gf, ids);
+        ggml_build_forward_expand(gf, vals);
+        ggml_build_forward_expand(gf, sum);
+        res->t_logits_topk_ids  = ids;
+        res->t_logits_topk_vals = vals;
+        res->t_logits_rowsum    = sum;
     }
 }
 
