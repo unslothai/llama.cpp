@@ -4462,10 +4462,12 @@ private:
                     // that rewrites the end of the previous prompt (e.g. a template dropping the reasoning of past turns)
                     // keeps the split, so the checkpoint 4 tokens before the end stays available to its next request.
                     // also kept off for a prompt decoded from the start, when the rest holds an mtmd chunk, or when this
-                    // batch gets no checkpoint
+                    // batch gets no checkpoint. "decoded from the start" is judged by the cached tokens at the start of the
+                    // request (stats.n_prompt_cached), not by slot.prompt.n_tokens(): the latter is also > 0 in the later
+                    // batches of a cold prompt that was cut at its last user message, whose tail must keep the split
                     bool fuse_rest = false;
                     if (do_checkpoint && ckpt_tail_fuse > 0 && !has_mtmd && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
-                            slot.prompt.n_tokens() > 0 && !slot.ckpt_restored) {
+                            slot.stats.n_prompt_cached > 0 && !slot.ckpt_restored) {
                         const int32_t n_rest = slot.task->n_tokens() - slot.prompt.n_tokens();
                         fuse_rest = n_rest > 4 && n_rest <= std::min(ckpt_tail_fuse, n_ubatch) && n_rest <= n_batch - batch.size();
                         for (int32_t i = slot.prompt.n_tokens(); fuse_rest && i < slot.task->n_tokens(); ++i) {
