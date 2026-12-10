@@ -492,6 +492,21 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         build_dspark_markov_head(*this, model, inp_tokens);
     } else if (rnn_state) {
         build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true);
+
+        // a block without output rows takes its draft tokens from h_nextn (common_speculative_impl_draft_dspark):
+        // if the head left no draws there (no row of the block draws), return each row's argmax as [token, 0...]
+        if (n_outputs == 0 && res->t_h_nextn == nullptr && res->t_logits != nullptr) {
+            static const bool logged = [] {
+                LLAMA_LOG_INFO("graph_dspark: DSpark greedy block without output rows: draft tokens from the in-graph argmax\n");
+                return true;
+            }();
+            GGML_UNUSED(logged);
+            ggml_tensor * tok = ggml_cast(ctx0, ggml_argmax(ctx0, res->t_logits), GGML_TYPE_F32); // [n_tokens]
+            tok = ggml_pad(ctx0, ggml_reshape_2d(ctx0, tok, 1, n_tokens), n_embd - 1, 0, 0, 0);
+            cb(tok, "dspark_argmax_tokens", -1);
+            res->t_h_nextn = tok;
+            ggml_build_forward_expand(gf, tok);
+        }
     }
 }
 
