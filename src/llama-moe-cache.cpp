@@ -2677,21 +2677,23 @@ struct llama_moe_cache::impl {
 
     // fill the empty cache once at load, so the first prompt finds as many experts in device memory as a layer split would keep
     // (without it the first prompt uploads nearly every expert): every cached layer gets an equal share of the slots, its lowest
-    // expert ids (no routing is known yet, a later prompt seeds the experts it uses); LLAMA_MOE_CACHE_WARM=0 disables
+    // expert ids (no routing is known yet, a later prompt seeds the experts it uses)
+    // off unless LLAMA_MOE_CACHE_WARM is set to a non-zero value: --fit sets it when it picks the cache over a layer split that
+    // a prompt-only launch would keep (the case where the empty cache costs the first prompt against the split); after a full
+    // fill later 8K prompts on an RTX 4090 ran 2% slower (MTP), so it is not worth it where the split was never the choice
     // only for a group whose slots hold at least LLAMA_MOE_CACHE_WARM_MIN (default 0.75) of its experts: an unrouted fill hits about
     // that share, below it the first prompt still uploads most experts (RTX 5060 Ti, 58-65%: no gain, and 1-2% slower later prompts)
     void warm() {
-        static const bool enabled = [] {
-            const char * env = getenv("LLAMA_MOE_CACHE_WARM");
-            return env == nullptr || atoi(env) != 0;
-        }();
-        static const double min_share = [] {
-            const char * env = getenv("LLAMA_MOE_CACHE_WARM_MIN");
-            return env != nullptr ? atof(env) : 0.75;
-        }();
-        if (!enabled || no_alloc) {
+        if (no_alloc) {
             return;
         }
+        // read at each call: --fit decides after its memory measurements, which create (no_alloc) contexts first
+        const char * env_warm = getenv("LLAMA_MOE_CACHE_WARM");
+        if (env_warm == nullptr || atoi(env_warm) == 0) {
+            return;
+        }
+        const char * env_min = getenv("LLAMA_MOE_CACHE_WARM_MIN");
+        const double min_share = env_min != nullptr ? atof(env_min) : 0.75;
         const int64_t t0 = ggml_time_us();
         const size_t bytes0 = stats_seed.bytes;
         int32_t n_layers = 0;

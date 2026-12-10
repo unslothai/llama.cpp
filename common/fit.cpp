@@ -1104,6 +1104,12 @@ static void common_params_fit_impl(
             LOG_INF("%s: moe cache auto: the layer split would keep %.0f%% of the expert weights in device memory, the draft model "
                 "prefers the MoE cache below %.0f%% (LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT=0 keeps the split)\n",
                 __func__, 100.0*frac_resident, 100.0*max_resident);
+            // an empty cache would cost the first prompt against the split: fill it at load (see llama_moe_cache warm),
+            // unless the user set LLAMA_MOE_CACHE_WARM
+            if (getenv("LLAMA_MOE_CACHE_WARM") == nullptr) {
+                common_set_env("LLAMA_MOE_CACHE_WARM", "1");
+                LOG_INF("%s: moe cache auto: the cache is filled at load (LLAMA_MOE_CACHE_WARM=0 disables)\n", __func__);
+            }
         }
         const int64_t target = target_moe;
 
