@@ -3159,7 +3159,16 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 static bool ggml_cuda_graph_stable_enabled() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_STABLE");
-        return env == nullptr || atoi(env) != 0;
+        if (env != nullptr) {
+            return atoi(env) != 0;
+        }
+#if defined(GGML_USE_HIP)
+        // off by default on ROCm: R9700 (gfx1201) prompt processing was 2% slower with it and decode did not gain;
+        // GGML_CUDA_GRAPH_STABLE=1 turns it on
+        return false;
+#else
+        return true;
+#endif
     }();
     return enabled;
 }
