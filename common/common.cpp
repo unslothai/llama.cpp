@@ -1360,6 +1360,48 @@ static void common_fit_apply_moe_cache_ubatch(common_params & params, const llam
     }
 }
 
+// the draft ubatch a block drafter (DFlash / DSpark) will run with, as common_speculative_size_block_ubatch sizes it once the
+// draft model is loaded: the fit measures the draft context at that ubatch, not at the target's, whose compute buffer is several
+// times larger (Qwen4-35B-A3B DFlash at -ub 1024: about 1 GiB measured against 63 MiB used); 0 if the draft keeps the target's.
+// LLAMA_FIT_DRAFT_UBATCH=0 measures the draft at the target's ubatch again
+static uint32_t common_fit_block_draft_n_ubatch(const common_params & params) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_FIT_DRAFT_UBATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const bool has_block_draft = std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+    });
+    if (!enabled || !has_block_draft || !params.speculative.has_dft() || params.speculative.draft.n_ubatch > 0) {
+        return 0;
+    }
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return 0;
+    }
+    const int64_t id = gguf_find_key(gguf_ctx.get(), "dflash.block_size");
+    if (id < 0) {
+        return 0;
+    }
+    int64_t block = 0;
+    switch (gguf_get_kv_type(gguf_ctx.get(), id)) {
+        case GGUF_TYPE_UINT32: block = gguf_get_val_u32(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_INT32:  block = gguf_get_val_i32(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_UINT64: block = (int64_t) gguf_get_val_u64(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_INT64:  block = gguf_get_val_i64(gguf_ctx.get(), id); break;
+        default: return 0;
+    }
+    if (block <= 0) {
+        return 0;
+    }
+    return (uint32_t) std::max<int64_t>(64, (int64_t) std::max(1, params.n_parallel)*(block + 1));
+}
+
 // a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
 // grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
 static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
@@ -1391,7 +1433,7 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         margins,
         std::min(params.n_batch, 4096),
         extra,
-        params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+        params.speculative.draft.n_ubatch <= 0 && common_fit_block_draft_n_ubatch(params) == 0, // otherwise the draft keeps its own ubatch
         host_free,
         log_level);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
@@ -1429,6 +1471,9 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
     cparams_dft.n_rs_seq = 0;
+    if (const uint32_t n_ubatch_dft = common_fit_block_draft_n_ubatch(params); n_ubatch_dft > 0 && n_ubatch_dft < cparams_dft.n_ubatch) {
+        cparams_dft.n_ubatch = n_ubatch_dft;
+    }
 
     const common_fit_extra_model extra = {
         /*.paths_model  =*/ params_dft.model.get_paths(),
