@@ -680,6 +680,42 @@ static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(!graph_reuses_allocation(true));
 }
 
+static void test_backend_graph_optimize_no_view_reuse(ggml_backend_t /*backend*/, ggml_cgraph * /*graph*/, ggml_backend_graph_optimize_params * params) {
+    params->disable_view_parent_reuse(params->user_data);
+}
+
+// x3 = scale(reshape(x1)): x3 is computed in place over the view parent x1 unless the backend turned that off
+static bool graph_reuses_view_parent(bool disable) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = ggml_reshape_2d(ctx, x[1], 2, 2);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    if (disable) {
+        backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_no_view_reuse;
+    }
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    check_all_allocated(graph);
+
+    return x[1]->data == x[3]->data;
+}
+
+static void test_graph_optimize_no_view_parent_reuse() {
+    GGML_ASSERT(graph_reuses_view_parent(false));
+    GGML_ASSERT(!graph_reuses_view_parent(true));
+}
+
 // scratch tensors requested by test_backend_graph_optimize_scratch
 static ggml_tensor * test_scratch[2];
 
@@ -1213,6 +1249,7 @@ int main() {
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_graph_optimize_no_view_parent_reuse", test_graph_optimize_no_view_parent_reuse);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
