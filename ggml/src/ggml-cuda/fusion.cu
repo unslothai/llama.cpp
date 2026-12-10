@@ -3,6 +3,7 @@
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
+#include "fwht.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
@@ -2528,6 +2529,108 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// router MUL_MAT (F32 weight, one token) directly followed by the topk-moe pattern: one launch computes the logits and
+// the top-k (topk-moe.cu, router_topk_moe_cuda). Same arithmetic as the MMVF launch + topk_moe_cuda launch it replaces.
+// GGML_CUDA_ROUTER_TOPK_FUSION=0 keeps the two launches.
+static int ggml_cuda_try_fuse_router_topk_moe(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = [] {
+        const char * env = getenv("GGML_CUDA_ROUTER_TOPK_FUSION");
+        return env != nullptr && atoi(env) == 0;
+    }();
+
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (disabled || mm->op != GGML_OP_MUL_MAT || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * gate = cgraph->nodes[i + 1];
+    if ((gate->op != GGML_OP_SOFT_MAX && gate->op != GGML_OP_UNARY) || gate->src[0] != mm) {
+        return 0;
+    }
+
+    // the MUL_MAT must take the plain MMVF path today (bit-identical logits), with no scale / rotation / extra srcs
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const int           cc   = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int           ws   = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+    if (mm->src[2] != nullptr || mm->src[3] != nullptr || ggml_get_src_scale(mm, 0) != nullptr ||
+            !ggml_cuda_router_topk_moe_supported(mm, cuda_ctx->device) ||
+            ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) ||
+            !ggml_cuda_should_use_mmvf(src0, src1->type, cc, ws, src1->ne[1], /*mul_mat_id =*/ false)) {
+        return 0;
+    }
+
+    ggml_cuda_topk_moe_args args;
+    if (!ggml_cuda_topk_moe_fusion(cgraph, i + 1, args) || args.delayed_softmax) {
+        return 0;
+    }
+
+    // same node list as the topk-moe fusion in ggml_cuda_try_fuse, with the MUL_MAT in front
+    std::vector<ggml_op> ops;
+    ops.reserve(32);
+    ops.push_back(GGML_OP_MUL_MAT);
+
+    const ggml_tensor * bias  = nullptr;
+    const ggml_tensor * denom = nullptr;
+    const ggml_tensor * scale = nullptr;
+    int out_nodes[2];
+
+    if (args.sigmoid) {
+        ops.insert(ops.end(), { GGML_OP_UNARY });
+    } else if (args.sqrt_softplus) {
+        ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+    } else {
+        ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+    }
+    ops.push_back(GGML_OP_RESHAPE);
+    if (args.prob_bias) {
+        ops.push_back(GGML_OP_ADD);
+        if (i + (int) ops.size() - 1 >= cgraph->n_nodes) {
+            return 0;
+        }
+        bias = cgraph->nodes[i + ops.size() - 1]->src[1];
+    }
+    if (args.n_groups > 0) {
+        for (const auto & p : topk_moe_group_pattern) {
+            ops.push_back(p.op);
+        }
+    }
+    ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+    out_nodes[0] = i + ops.size() - 2;
+
+    if (args.norm) {
+        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, args.norm_bias ? GGML_OP_SCALE : GGML_OP_CLAMP,
+                                GGML_OP_DIV, GGML_OP_RESHAPE });
+    }
+    if (args.scale) {
+        ops.insert(ops.end(), { GGML_OP_SCALE });
+    }
+    out_nodes[1] = i + ops.size() - 1;
+
+    if (i + (int) ops.size() > cgraph->n_nodes) {
+        return 0;
+    }
+    if (args.norm) {
+        denom = cgraph->nodes[i + ops.size() - (args.scale ? 4 : 3)];
+    }
+    if (args.scale) {
+        scale = cgraph->nodes[i + ops.size() - 1];
+    }
+
+    ggml_tensor * ids     = cgraph->nodes[out_nodes[0]];
+    ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
+
+    // the logits (MUL_MAT dst) are an intermediate: written by every block, read by the last block before it writes ids
+    // and weights, so ids / weights may reuse their memory; they must not overlap the activations or the bias
+    if (!ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) ||
+            !ggml_cuda_should_use_topk_moe(gate, weights, mm, ids) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2)) {
+        return 0;
+    }
+
+    ggml_cuda_op_router_topk_moe(*cuda_ctx, mm, weights, ids, denom, scale, bias, args);
+    return ops.size() - 1;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2613,6 +2716,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 #endif
             ggml_cuda_op_ssm_scan_fused_cache(*cuda_ctx, node, fused_state_cpy);
             return nodes_to_skip;
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_router_topk_moe(cuda_ctx, cgraph, i)) {
+            return n;
         }
     }
 
