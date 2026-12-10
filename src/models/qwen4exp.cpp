@@ -925,7 +925,10 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     // when no token of the ubatch sees more complete blocks than the top-k keeps, the selection is every visible block
     // whatever the scores: the QSA layers then skip the indexer query, scores and top-k and share one mask set on the host
-    inp->allfit_on     = qsa_allfit_env() && !cparams.training;
+    // off when the model is split by tensor or row across devices: there the host mask changed the greedy text on
+    // 2 GPUs and cost decode speed; -sm layer and a single device keep it
+    const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
+    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows;
     inp->allfit_budget = hparams.indexer_top_k / kpool;
     if (inp->all_fit()) {
         // flash attention requires an f16 mask, as in build_qsa_sel
