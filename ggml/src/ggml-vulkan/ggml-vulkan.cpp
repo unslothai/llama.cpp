@@ -16996,6 +16996,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     VK_LOG_DEBUG("ggml_vk_graph_optimize(" << graph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    // a node computed in place over a view parent costs the Vulkan fusions as on Metal (gemma decode about 1% slower),
+    // so keep the allocator from doing that in the Vulkan compute buffer (GGML_ALLOC_VIEW_REUSE=1 turns it back on)
+    if (params && params->disable_view_parent_reuse) {
+        params->disable_view_parent_reuse(params->user_data);
+    }
+
     if (ctx->device->disable_graph_optimize) {
         return;
     }

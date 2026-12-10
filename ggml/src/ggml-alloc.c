@@ -589,14 +589,14 @@ void ggml_gallocr_set_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id, bo
     galloc->view_parent_reuse[buffer_id] = enable;
 }
 
-// GGML_ALLOC_VIEW_REUSE=1: reuse view parents in place on every buffer, even where the backend opted out
+// GGML_ALLOC_VIEW_REUSE=1: reuse view parents in place on every buffer, even where the backend opted out; =0: on no buffer
 static bool ggml_gallocr_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id) {
-    static int force = -1;
-    if (force < 0) {
+    static int force = -2;
+    if (force == -2) {
         const char * env = getenv("GGML_ALLOC_VIEW_REUSE");
-        force = env != NULL && atoi(env) != 0;
+        force = env == NULL || *env == '\0' ? -1 : atoi(env) != 0;
     }
-    return force || galloc->view_parent_reuse[buffer_id];
+    return force >= 0 ? force != 0 : galloc->view_parent_reuse[buffer_id];
 }
 
 typedef struct ggml_gallocr * ggml_gallocr_t;
