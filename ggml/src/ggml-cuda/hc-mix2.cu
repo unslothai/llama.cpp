@@ -330,10 +330,11 @@ bool ggml_cuda_hc_mix2_supported(const int device, const int64_t n_embd, const i
     // single GPU only: with more than one device the output depends on the split, GGML_CUDA_HC_MIX_MULTI_GPU=1 allows it
     static const bool multi_ok = ggml_cuda_info().device_count == 1 ||
         (getenv("GGML_CUDA_HC_MIX_MULTI_GPU") != nullptr && atoi(getenv("GGML_CUDA_HC_MIX_MULTI_GPU")) != 0);
-    // default on where it was measured (compute capability 12.x), GGML_CUDA_HC_MIX_ARCHS=all also allows sm_90 and sm_100
+    // default on where it was measured (compute capability 12.0: RTX 50xx, RTX PRO Blackwell),
+    // GGML_CUDA_HC_MIX_ARCHS=all also allows sm_90, sm_100 and sm_121 (DGX Spark)
     static const bool all_archs = getenv("GGML_CUDA_HC_MIX_ARCHS") != nullptr && strcmp(getenv("GGML_CUDA_HC_MIX_ARCHS"), "all") == 0;
     const int cc = ggml_cuda_info().devices[device].cc;
-    const bool arch_ok = all_archs || (cc >= GGML_CUDA_CC_BLACKWELL && cc < GGML_CUDA_CC_RUBIN);
+    const bool arch_ok = all_archs || cc == GGML_CUDA_CC_BLACKWELL;
     return !disabled && multi_ok && arch_ok && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER &&
         n_embd == HC_MIX2_N_EMBD && hc == HC_MIX2_HC && n_lo == HC_MIX2_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX2_MAX_TOKENS;
 #endif // !defined(HC_MIX2_AVAILABLE)

@@ -11,7 +11,7 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // RMS_NORM -> MUL(norm) -> MUL_MAT(down|inject) -> SCALE -> SILU(down rows) -> MUL_MAT(up) -> DSV4_HC_PRE(gated).
 // Not bit-identical to the unfused graph: the activations of both projections stay in f32 instead of q8_1.
 // GGML_CUDA_DISABLE_HC_MIX_FUSION=1 turns it off. Single GPU only unless GGML_CUDA_HC_MIX_MULTI_GPU=1.
-// Default on for compute capability 12.x only; GGML_CUDA_HC_MIX_ARCHS=all also enables it on sm_90 and sm_100.
+// Default on for compute capability 12.0 only; GGML_CUDA_HC_MIX_ARCHS=all also enables it on sm_90, sm_100 and sm_121.
 
 // weight ranges that each block of the up kernel prefetches into L2 once it is done, while DRAM is otherwise idle
 static constexpr int HC_MIX2_PREFETCH_MAX = 4;
