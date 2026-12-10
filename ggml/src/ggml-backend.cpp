@@ -2296,6 +2296,98 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+// optional backend proc "ggml_backend_set_tensors_async": copies n small host buffers into tensors of the backend at once;
+// true when it did and the host data is no longer read (no synchronize is needed before overwriting it)
+typedef bool (*ggml_backend_set_tensors_async_t)(ggml_backend_t backend, int n, struct ggml_tensor ** tensors, const void ** data, const size_t * sizes);
+
+// copies the non-weight inputs of a split; returns true when an async copy may still read host memory
+static bool ggml_backend_sched_copy_split_inputs(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split) {
+    const int split_backend_id = split->backend_id;
+    ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+    // the small host inputs that would take the async path one by one go to the backend in one call, when it can
+    // (GGML_SCHED_INPUT_BATCH=0 disables it)
+    static const bool batch_enabled = [] {
+        const char * e = getenv("GGML_SCHED_INPUT_BATCH");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    constexpr int max_batch = 64;
+    struct ggml_tensor * batch_src[max_batch];
+    struct ggml_tensor * batch_dst[max_batch];
+    const void *         batch_data[max_batch];
+    size_t               batch_size[max_batch];
+    int                  n_batch = 0;
+
+    // only when the scheduler drives a single GPU (multi-GPU launches copy their inputs with events, see below)
+    int n_gpu = 0;
+    if (batch_enabled && sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL) {
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[b]);
+            n_gpu += dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        }
+    }
+
+    // the proc is looked up once per backend (one-entry cache per thread)
+    ggml_backend_set_tensors_async_t set_tensors_async = nullptr;
+    if (n_gpu == 1) {
+        static thread_local ggml_backend_t                   cached_backend = nullptr;
+        static thread_local ggml_backend_set_tensors_async_t cached_fn      = nullptr;
+        if (cached_backend != split_backend) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            cached_fn      = reg ? (ggml_backend_set_tensors_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_tensors_async") : nullptr;
+            cached_backend = split_backend;
+        }
+        set_tensors_async = cached_fn;
+    }
+
+    if (set_tensors_async != nullptr) {
+        const bool prefetch_split = split == &sched->splits[sched->prefetch_split];
+        for (int input_id = 0; input_id < split->n_inputs && n_batch < max_batch; input_id++) {
+            struct ggml_tensor * input = split->inputs[input_id];
+            if (ggml_backend_sched_is_host_weight(input) || !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                continue;
+            }
+            bool prefetched = false;
+            for (int i = 0; prefetch_split && i < sched->n_prefetched; i++) {
+                prefetched |= sched->prefetched[i] == input;
+            }
+            ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+            ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
+            if (prefetched || ggml_backend_dev_type(ggml_backend_get_device(input_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU ||
+                    !ggml_backend_buffer_is_host(input_buf) || ggml_nbytes(input) == 0) {
+                continue;
+            }
+            batch_src[n_batch]  = input;
+            batch_dst[n_batch]  = tensor_copy(input, split_backend_id, sched->cur_copy);
+            batch_data[n_batch] = input->data;
+            batch_size[n_batch] = ggml_nbytes(input);
+            n_batch++;
+        }
+        if (n_batch >= 2 && !set_tensors_async(split_backend, n_batch, batch_dst, batch_data, batch_size)) {
+            n_batch = 0;
+        }
+        if (n_batch < 2) {
+            n_batch = 0;
+        }
+    }
+
+    bool host_read_pending = false;
+    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+        struct ggml_tensor * input = split->inputs[input_id];
+        if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+            bool done = false;
+            for (int i = 0; i < n_batch && !done; i++) {
+                done = batch_src[i] == input;
+            }
+            if (!done) {
+                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+            }
+        }
+    }
+    return host_read_pending;
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
@@ -2319,13 +2411,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
-        bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
-            }
-        }
+        const bool host_read_pending = ggml_backend_sched_copy_split_inputs(sched, split);
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
