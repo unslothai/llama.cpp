@@ -12,15 +12,7 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
         return;
     }
 
-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
-
-    for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
-    }
+    const float sum = moe_weighted_reduction_col(experts, expert_scale, weights, n_embd, n_expert_used, token, col);
     dst[token * n_embd + col] = sum;
 }
 
@@ -61,5 +53,159 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                   expert_scale ? (const float *) expert_scale->data : nullptr,
                                   (const float *) weights->data,
                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+int ggml_cuda_moe_tail_block_size(const int device, const int64_t ncols) {
+    // the block size choice of launch_mul_mat_vec_f_cuda
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    // a single-warp MMVF block packs several rows, the tail only mirrors the multi-warp reduction
+    if ((block_size_best != 128 && block_size_best != 256) || block_size_best <= warp_size) {
+        return 0;
+    }
+    return (int) block_size_best;
+}
+
+// grid (n_tokens, ceil(n_embd/block_size)), block_size threads
+template <int block_size, bool single_token>
+static __global__ void moe_tail_f32(const float * experts_ptr,
+                                    const float * expert_scale_ptr,
+                                    const float * weights_ptr,
+                                    const float * gate_w_ptr,
+                                    const float * x_ptr,
+                                    const float * shexp_ptr,
+                                    float *       dst_ptr,
+                                    const int64_t n_embd,
+                                    const int     n_expert_used) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(block_size > warp_size && block_size % warp_size == 0 && block_size / warp_size <= warp_size,
+                  "the gate dot product needs a multi-warp block");
+
+    const float * GGML_CUDA_RESTRICT experts      = experts_ptr;
+    const float * GGML_CUDA_RESTRICT expert_scale = expert_scale_ptr;
+    const float * GGML_CUDA_RESTRICT weights      = weights_ptr;
+    const float * GGML_CUDA_RESTRICT shexp        = shexp_ptr;
+    float       * GGML_CUDA_RESTRICT dst          = dst_ptr;
+
+    const int64_t token = blockIdx.x;
+    const int     tid   = threadIdx.x;
+
+    __shared__ float buf_iw[warp_size];
+    __shared__ float gate_sum;
+
+    ggml_cuda_pdl_sync();
+
+    // the gate: mul_mat_vec_f<float, float, ncols_dst, block_size> for one row, column `token` (same order and reductions)
+    if (tid < warp_size) {
+        buf_iw[tid] = 0.0f;
+    }
+    __syncthreads();
+
+    const float2 * x2 = (const float2 *) gate_w_ptr;
+    const float2 * y2 = (const float2 *) (x_ptr + token*n_embd);
+    const int ncols2 = (int) (n_embd/2);
+
+    float sumf = 0.0f;
+    for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const float2 tmpx = x2[col2];
+        const float2 tmpy = y2[col2];
+        ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+        ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+    }
+
+    ggml_cuda_pdl_lc();
+
+    sumf = warp_reduce_sum<warp_size, true>(sumf);
+    if (tid % warp_size == 0) {
+        buf_iw[tid/warp_size] = sumf;
+    }
+    __syncthreads();
+    if (tid < warp_size) {
+        sumf = buf_iw[tid];
+        // MMVF only asks for an all-lanes result with more than one src1 column; every lane then holds lane 0's value
+        sumf = warp_reduce_sum<warp_size, single_token>(sumf);
+        if (tid == 0) {
+            gate_sum = sumf;
+        }
+    }
+    __syncthreads();
+
+    const int64_t col = (int64_t) blockIdx.y * block_size + tid;
+    if (col >= n_embd) {
+        return;
+    }
+
+    // gate_mul_add_f32: sigmoid, then a product and a sum rounded like the separate MUL and ADD
+    const float gv  = gate_sum;
+    const float s   = 1.0f / (1.0f + expf(-gv));
+    const float sum = moe_weighted_reduction_col(experts, expert_scale, weights, n_embd, n_expert_used, token, col);
+    dst[token*n_embd + col] = __fadd_rn(sum, __fmul_rn(shexp[token*n_embd + col], s));
+}
+
+template <int block_size>
+static void launch_moe_tail(const float * experts, const float * expert_scale, const float * weights, const float * gate_w,
+                            const float * x, const float * shexp, float * dst, const int64_t n_embd, const int64_t n_tokens,
+                            const int n_expert_used, cudaStream_t stream) {
+    const dim3 blocks(n_tokens, (n_embd + block_size - 1) / block_size, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, block_size, 0, stream);
+    if (n_tokens == 1) {
+        ggml_cuda_kernel_launch(moe_tail_f32<block_size, true>, launch_params,
+                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used);
+    } else {
+        ggml_cuda_kernel_launch(moe_tail_f32<block_size, false>, launch_params,
+                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used);
+    }
+}
+
+void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx,
+                           const ggml_tensor *         experts,
+                           const ggml_tensor *         expert_scale,
+                           const ggml_tensor *         weights,
+                           const ggml_tensor *         gate_w,
+                           const ggml_tensor *         x,
+                           const ggml_tensor *         shexp,
+                           ggml_tensor *               dst) {
+    const int64_t n_embd        = experts->ne[0];
+    const int64_t n_expert_used = experts->ne[1];
+    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+    GGML_ASSERT(n_embd % 2 == 0);
+    GGML_ASSERT(gate_w->ne[0] == n_embd && x->ne[0] == n_embd && shexp->ne[0] == n_embd && dst->ne[0] == n_embd);
+    GGML_ASSERT(ggml_nrows(x) == n_tokens && ggml_nrows(shexp) == n_tokens && ggml_nrows(dst) == n_tokens);
+
+    const int    block_size = ggml_cuda_moe_tail_block_size(ctx.device, n_embd);
+    cudaStream_t stream     = ctx.stream();
+
+    const float * e  = (const float *) experts->data;
+    const float * es = expert_scale ? (const float *) expert_scale->data : nullptr;
+    const float * w  = (const float *) weights->data;
+    const float * g  = (const float *) gate_w->data;
+    const float * xx = (const float *) x->data;
+    const float * sh = (const float *) shexp->data;
+    float *       d  = (float *) dst->data;
+    switch (block_size) {
+        case 128:
+            launch_moe_tail<128>(e, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            break;
+        case 256:
+            launch_moe_tail<256>(e, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
     CUDA_CHECK(cudaGetLastError());
 }

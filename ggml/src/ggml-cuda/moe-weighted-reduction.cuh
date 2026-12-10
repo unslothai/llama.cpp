@@ -1,7 +1,46 @@
 #include "common.cuh"
 
+// one output element of the expert reduction: sum over the experts in order of (expert * scale) * router weight
+// (shared by moe_weighted_reduction_f32 and the fused MoE tail, so both round alike)
+static __device__ __forceinline__ float moe_weighted_reduction_col(const float * GGML_CUDA_RESTRICT experts,
+                                                                   const float * GGML_CUDA_RESTRICT expert_scale,
+                                                                   const float * GGML_CUDA_RESTRICT weights,
+                                                                   const int64_t n_embd, const int n_expert_used,
+                                                                   const int64_t token, const int64_t col) {
+    const uint64_t first_row   = (uint64_t) token * n_expert_used;
+    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const uint64_t row   = first_row + expert;
+        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        sum += (experts[row * n_embd + col] * scale) * weights[row];
+    }
+    return sum;
+}
+
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,
                                          const ggml_tensor *         expert_scale,
                                          const ggml_tensor *         weights,
                                          ggml_tensor *               dst);
+
+// Fused MoE tail (GGML_CUDA_MOE_TAIL_FUSION, default on): the expert reduction above, plus a sigmoid-gated shared expert,
+//   dst = reduce(experts) + shexp * sigmoid(dot(gate_w, x))
+// in one launch. Every block recomputes the 1-row gate dot product of its token in the order of the 1-row
+// mul_mat_vec_f kernel, so the output has the bits of MOE_REDUCE + MMVF + gate_mul_add.
+
+// the MMVF block size for a row of ncols F32 values on device (see launch_mul_mat_vec_f_cuda),
+// 0 if the fused tail has no kernel with that block size
+int ggml_cuda_moe_tail_block_size(int device, int64_t ncols);
+
+// experts [n_embd, n_expert_used, n_tokens], expert_scale (may be null) and weights [1, n_expert_used, n_tokens],
+// gate_w [n_embd, 1], x and shexp and dst [n_embd, n_tokens], all F32 and contiguous
+void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx,
+                           const ggml_tensor *         experts,
+                           const ggml_tensor *         expert_scale,
+                           const ggml_tensor *         weights,
+                           const ggml_tensor *         gate_w,
+                           const ggml_tensor *         x,
+                           const ggml_tensor *         shexp,
+                           ggml_tensor *               dst);

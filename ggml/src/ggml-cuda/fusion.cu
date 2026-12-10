@@ -10,6 +10,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "fwht.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
@@ -1024,6 +1025,166 @@ static bool ggml_cuda_match_moe_weighted_reduction(
 }
 
 
+// MoE tail: the expert reduction, then a shared expert gated by sigmoid of a 1-row F32 mat-vec (Qwen3-Next, Qwen3.5/3.6 MoE,
+// qwen4exp, ...), in the node order the shared-expert stream plan leaves behind:
+//   MUL[, MUL], VIEW x k, ADD x (k-1) (reduce), MUL_MAT(gate_w, x), UNARY(SIGMOID), MUL(shexp, sig), ADD(reduce, MUL)
+struct ggml_cuda_moe_tail_match {
+    ggml_cuda_moe_weighted_reduction_match red;
+    const ggml_tensor * gate_w     = nullptr;
+    const ggml_tensor * x          = nullptr;
+    const ggml_tensor * shexp      = nullptr;
+    ggml_tensor *       dst        = nullptr;
+    int                 node_count = 0;
+};
+
+static bool ggml_cuda_moe_tail_enabled() {
+    // GGML_CUDA_MOE_TAIL_FUSION=0 restores the separate reduction, gate mat-vec and gate_mul_add launches
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_MOE_TAIL_FUSION");
+        if (e != nullptr && atoi(e) == 0) {
+            return false;
+        }
+        // single GPU only unless GGML_CUDA_MOE_TAIL_MULTI_GPU=1: no split buffers or cross-device reads to reason about
+        const char * m = getenv("GGML_CUDA_MOE_TAIL_MULTI_GPU");
+        return ggml_cuda_info().device_count == 1 || (m != nullptr && atoi(m) != 0);
+    }();
+    return enabled;
+}
+
+// planning: graph_optimize time, before allocation (no data pointers, no memory checks)
+static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i,
+                                     ggml_cuda_moe_tail_match & m, const bool planning) {
+    if (cgraph->nodes[i]->op != GGML_OP_MUL || !ggml_cuda_moe_tail_enabled()) {
+        return false;
+    }
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i, m.red)) {
+        return false;
+    }
+    const int j = i + m.red.node_count;
+    const int node_count = m.red.node_count + 4;
+    if (j + 3 >= cgraph->n_nodes || node_count >= 32) {
+        return false;
+    }
+    const ggml_tensor * red = m.red.dst;
+    const ggml_tensor * mm  = cgraph->nodes[j];
+    const ggml_tensor * sig = cgraph->nodes[j + 1];
+    const ggml_tensor * mul = cgraph->nodes[j + 2];
+    ggml_tensor *       add = cgraph->nodes[j + 3];
+    if (mm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            sig->src[0] != mm || mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    const ggml_tensor * shexp = mul->src[0] == sig ? mul->src[1] : mul->src[1] == sig ? mul->src[0] : nullptr;
+    const bool add_ok = (add->src[0] == red && add->src[1] == mul) || (add->src[0] == mul && add->src[1] == red);
+    if (shexp == nullptr || shexp == sig || !add_ok) {
+        return false;
+    }
+
+    const ggml_tensor * gate_w = mm->src[0];
+    const ggml_tensor * x      = mm->src[1];
+    const int64_t n_embd   = red->ne[0];
+    const int64_t n_tokens = red->ne[1];
+    const ggml_tensor * f32s[] = { mm, sig, mul, add, gate_w, x, shexp };
+    for (const ggml_tensor * t : f32s) {
+        if (t->type != GGML_TYPE_F32) {
+            return false;
+        }
+    }
+    // shapes: x, shexp, dst [n_embd, n_tokens] contiguous, gate_w one row of n_embd
+    if (n_embd % 2 != 0 || n_tokens < 1 || n_tokens > MMVF_MAX_BATCH_SIZE ||
+            gate_w->ne[0] != n_embd || gate_w->ne[1] != 1 || gate_w->ne[2] != 1 || gate_w->ne[3] != 1 || !ggml_is_contiguous(gate_w) ||
+            x->ne[0] != n_embd || x->ne[1] != n_tokens || x->ne[2] != 1 || x->ne[3] != 1 || !ggml_is_contiguous(x) ||
+            mm->ne[0] != 1 || mm->ne[1] != n_tokens || mm->ne[2] != 1 || mm->ne[3] != 1 ||
+            !ggml_are_same_shape(shexp, red) || !ggml_is_contiguous(shexp) || !ggml_are_same_shape(mul, red) ||
+            !ggml_are_same_shape(add, red) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+    // the unfused gate must be the 1-row MMVF kernel (ggml_cuda_mul_mat), whose summation order the fused kernel repeats
+    const int device = ctx->device;
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    const int warp   = ggml_cuda_info().devices[device].warp_size;
+    if (ggml_get_src_scale(mm, 0) != nullptr || ggml_cuda_op_mul_mat_use_fwht(mm) ||
+            ggml_cuda_should_use_mmq_few(gate_w, x, nullptr, mm, cc) ||
+            !ggml_cuda_should_use_mmvf(gate_w, x->type, cc, warp, n_tokens, /*mul_mat_id =*/ false) ||
+            ggml_cuda_moe_tail_block_size(device, n_embd) == 0) {
+        return false;
+    }
+    const int outputs[] = { j + 3 };
+    ggml_op ops[32];
+    for (int k = 0; k < node_count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, node_count, ops, outputs, 1)) {
+        return false;
+    }
+    if (!planning) {
+        // the opt-in GGML_CUDA_GRAPH_OPT regions may put the fused nodes on different streams
+        if (!ctx->stream_context().concurrent_events.empty()) {
+            return false;
+        }
+        if (gate_w->buffer == nullptr || x->buffer == nullptr || shexp->buffer == nullptr || add->buffer == nullptr) {
+            return false;
+        }
+        // as ggml_cuda_mul_mat: a padded view of a compute buffer goes to cuBLAS, MMVF reads src1 in aligned pairs
+        if (ggml_backend_buffer_get_usage(gate_w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE && gate_w->view_src &&
+                ggml_nbytes(gate_w) != ggml_backend_buffer_get_alloc_size(gate_w->buffer, gate_w)) {
+            return false;
+        }
+        if ((uintptr_t) x->data % (2*sizeof(float)) != 0 || (uintptr_t) gate_w->data % (2*sizeof(float)) != 0) {
+            return false;
+        }
+        // every block reads all of x and gate_w: the output may alias no input of the fused range
+        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, outputs, 1)) {
+            return false;
+        }
+    }
+
+    m.gate_w     = gate_w;
+    m.x          = x;
+    m.shexp      = shexp;
+    m.dst        = add;
+    m.node_count = node_count;
+    return true;
+}
+
+int ggml_cuda_moe_tail_nodes(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_moe_tail_match m;
+    return ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ false) ? m.node_count : 0;
+}
+
+// whether the fusion that starts at node i also takes join_node (then the streams must join before it)
+bool ggml_cuda_fusion_spans_join(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i,
+                                 const ggml_tensor * join_node) {
+    const int n = ggml_cuda_moe_tail_nodes(cuda_ctx, cgraph, i);
+    for (int k = i + 1; k < i + n; ++k) {
+        if (cgraph->nodes[k] == join_node) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_cuda_moe_tail_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_moe_tail_match m;
+        if (!ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ true)) {
+            continue;
+        }
+        // keep every input of the fused range allocated until its output is computed, so the output aliases none of them
+        const int last = i + m.node_count - 1;
+        for (int k = i; k < last; ++k) {
+            ggml_tensor * n = cgraph->nodes[k];
+            params->add_alloc_dep(params->user_data, n, cgraph->nodes[last]);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (n->src[s] != nullptr) {
+                    params->add_alloc_dep(params->user_data, n->src[s], cgraph->nodes[last]);
+                }
+            }
+        }
+        i = last;
+    }
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                int                                       node_idx,
                                std::initializer_list<enum ggml_op>       ops,
@@ -1959,6 +2120,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // MoE tail: expert reduction + sigmoid-gated shared expert in one kernel (before the plain reduction below)
+    if (node->op == GGML_OP_MUL) {
+        ggml_cuda_moe_tail_match m;
+        if (ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ false)) {
+            ggml_cuda_op_moe_tail(*cuda_ctx, m.red.experts, m.red.expert_scale, m.red.weights, m.gate_w, m.x, m.shexp, m.dst);
+            return m.node_count - 1;
+        }
+    }
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);

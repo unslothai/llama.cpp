@@ -3415,7 +3415,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (is_concurrent_event_active) {
                     GGML_ASSERT(concurrent_event);
 
-                    if (node == concurrent_event->join_node) {
+                    // a fusion that spans the join (the fused MoE tail reads the shared expert) joins at its first node
+                    const bool join = node == concurrent_event->join_node ||
+                        (!ggml_cuda_fusion_disabled() && ggml_cuda_fusion_spans_join(cuda_ctx, cgraph, i, concurrent_event->join_node));
+                    if (join) {
                         cuda_ctx->curr_stream_no = 0;
                         for (int i = 1; i <= concurrent_event->n_streams; ++i) {
                             // Wait on join events of forked streams in the main stream
@@ -3745,6 +3748,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     stream_context.reset();
 
     ggml_cuda_shexp_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
+
+    if (!ggml_cuda_fusion_disabled()) {
+        // the fused MoE tail matches the node order the plan leaves behind
+        ggml_cuda_moe_tail_add_alloc_deps(cuda_ctx, cgraph, params);
+    }
 
     if (!enable_graph_optimization) {
         return;
