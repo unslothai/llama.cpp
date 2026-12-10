@@ -431,12 +431,17 @@ static __global__ void flash_attn_mask_compact_chunks(
 }
 #endif // !defined(GGML_USE_MUSA)
 
+// NVIDIA only: HIP and MUSA keep the single-block compaction, the chunked one was not run there
 bool ggml_cuda_fattn_compact_chunks_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_FA_COMPACT_CHUNKS");
         return e == nullptr || atoi(e) != 0;
     }();
     return enabled;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
 void ggml_cuda_flash_attn_ext_compact_mask(

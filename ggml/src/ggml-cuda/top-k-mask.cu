@@ -111,10 +111,14 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
     // a long row is split over blocks that each fill and scatter into their own range of columns, in 16-byte units
-    // (GGML_CUDA_TOP_K_MASK_SPLIT=0: one block per row)
+    // (GGML_CUDA_TOP_K_MASK_SPLIT=0: one block per row; HIP and MUSA keep one block per row, the split was not run there)
     static const bool split = [] {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        return false;
+#else
         const char * e = getenv("GGML_CUDA_TOP_K_MASK_SPLIT");
         return e == nullptr || atoi(e) != 0;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
     }();
     const int64_t n_split = vec && split ? std::max<int64_t>(1, std::min<int64_t>(n_kv/4096, 64)) : 1;
     const dim3 grid_dims(ggml_nrows(dst), n_split, 1);
