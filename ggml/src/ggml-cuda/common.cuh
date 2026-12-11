@@ -1466,6 +1466,9 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// defined in internal-ops.cuh
+struct ggml_cuda_internal_async;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1506,6 +1509,7 @@ struct ggml_backend_cuda_context {
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
+    std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
     ~ggml_backend_cuda_context();
 
