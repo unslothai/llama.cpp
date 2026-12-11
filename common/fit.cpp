@@ -60,6 +60,17 @@ static double common_fit_moe_cache_max_resident(const common_fit_extra_model * e
     return share > 0.0 ? std::max(share, MOE_CACHE_AUTO_MAX_RESIDENT) : MOE_CACHE_AUTO_MAX_RESIDENT;
 }
 
+// Vulkan: the MoE cache decodes slower than the plain fit split (RX 9060 XT 16 GB, Qwen4-35B-A3B UD-Q4_K_XL spilled:
+// MTP 3 decode 10.7 tok/s with the cache vs 27.5 with the split), so --moe-cache-mib auto uses no cache there;
+// LLAMA_MOE_CACHE_AUTO_VULKAN=1 keeps the cache. An explicit --moe-cache-mib N is not affected.
+static bool common_fit_moe_cache_auto_vulkan_allowed() {
+    static const bool allowed = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_AUTO_VULKAN");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return allowed;
+}
+
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
     common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
@@ -474,6 +485,12 @@ static void common_params_fit_impl(
 
     if (moe_cache_auto && (hp_nex == 0 || nd != 1)) {
         LOG_WRN("%s: --moe-cache-mib auto needs a MoE model on a single GPU, not using a MoE cache\n", __func__);
+        moe_cache_auto = false;
+    }
+    if (moe_cache_auto && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "Vulkan") == 0 &&
+            !common_fit_moe_cache_auto_vulkan_allowed()) {
+        LOG_WRN("%s: --moe-cache-mib auto: the MoE cache is slower than the fit split on Vulkan, not using a MoE cache "
+            "(LLAMA_MOE_CACHE_AUTO_VULKAN=1 keeps it)\n", __func__);
         moe_cache_auto = false;
     }
     // a lone --cpu-moe is the placement auto would choose; any other override would silently give no cache
