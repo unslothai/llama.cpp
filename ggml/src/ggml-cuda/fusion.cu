@@ -2029,6 +2029,123 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
+// Gemma 4 FFN tail: two branch post-norms, their join, the final norm with the residual and the layer scalar
+//   RMS_NORM(xa) -> MUL(wa), RMS_NORM(xb) -> MUL(wb) -> ADD, RMS_NORM -> MUL(wc) -> ADD(res) [-> MUL(scalar)]
+// Off with GGML_CUDA_FUSE_NORM_JOIN=0.
+static bool ggml_cuda_norm_join_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FUSE_NORM_JOIN");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static int ggml_cuda_try_fuse_norm_join(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL,
+    };
+    // a fork/join of concurrent streams could fall inside the group
+    if (!ggml_cuda_norm_join_enabled() || i + 8 > cgraph->n_nodes || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    for (int k = 0; k < 8; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+
+    ggml_tensor * const * nd = cgraph->nodes + i;
+
+    // the operand of b that is not a
+    const auto other = [](const ggml_tensor * b, const ggml_tensor * a) -> const ggml_tensor * {
+        return b->src[0] == a ? b->src[1] : b->src[1] == a ? b->src[0] : nullptr;
+    };
+    // a norm weight: one F32 row as wide as the norm, multiplied in as the second operand
+    const auto is_weight_of = [](const ggml_tensor * mul, const ggml_tensor * norm) {
+        const ggml_tensor * w = mul->src[1];
+        return mul->src[0] == norm && w->type == GGML_TYPE_F32 && w->ne[0] == norm->ne[0] && ggml_nelements(w) == w->ne[0] &&
+               ggml_is_contiguous(w);
+    };
+
+    if (!is_weight_of(nd[1], nd[0]) || !is_weight_of(nd[3], nd[2]) || !is_weight_of(nd[6], nd[5]) ||
+        other(nd[4], nd[3]) != nd[1] || nd[5]->src[0] != nd[4]) {
+        return 0;
+    }
+    const ggml_tensor * res = other(nd[7], nd[6]);
+    if (res == nullptr) {
+        return 0;
+    }
+
+    // optional scalar output scale
+    const ggml_tensor * scale = nullptr;
+    int n = 8;
+    if (i + 8 < cgraph->n_nodes && nd[8]->op == GGML_OP_MUL && nd[8]->src[0] == nd[7] && nd[8]->src[1]->type == GGML_TYPE_F32 &&
+            ggml_nelements(nd[8]->src[1]) == 1 && ggml_are_same_shape(nd[8], nd[7])) {
+        scale = nd[8]->src[1];
+        n = 9;
+    }
+
+    const ggml_tensor * xa  = nd[0]->src[0];
+    const ggml_tensor * xb  = nd[2]->src[0];
+    ggml_tensor *       dst = nd[n - 1];
+
+    // F32 rows with contiguous columns, all of the same shape; dst fully contiguous
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(t, dst) ||
+            t->nb[2] != t->ne[1]*t->nb[1] || t->nb[3] != t->ne[2]*t->nb[2] || t->nb[1] % 16 != 0 || (uintptr_t) t->data % 16 != 0) {
+            return 0;
+        }
+    }
+    for (int k = 0; k < n; ++k) {
+        if (nd[k]->type != GGML_TYPE_F32 || !ggml_are_same_shape(nd[k], dst)) {
+            return 0;
+        }
+    }
+    if (!ggml_is_contiguous(dst) || (uintptr_t) dst->data % 16 != 0 || !ggml_cuda_rms_norm_join_supported(dst->ne[0]) ||
+        ggml_nrows(dst) > INT32_MAX) {
+        return 0;
+    }
+    for (const ggml_tensor * w : std::initializer_list<const ggml_tensor *>{ nd[1]->src[1], nd[3]->src[1], nd[6]->src[1] }) {
+        if ((uintptr_t) w->data % 16 != 0) {
+            return 0;
+        }
+    }
+
+    // the kernel reads every operand from memory, so none may be a node of the group
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res, nd[1]->src[1], nd[3]->src[1], nd[6]->src[1], scale }) {
+        for (int k = 0; t && k < n; ++k) {
+            if (t == nd[k]) {
+                return 0;
+            }
+        }
+    }
+
+    const int out = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, &out, 1)) {
+        return 0;
+    }
+
+    // a block reads its whole row before it writes, so dst may be a row input itself; any other overlap is refused
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ xa, xb, res }) {
+        const bool same_rows = t->data == dst->data && ggml_is_contiguous(t);
+        if (!same_rows && ggml_cuda_tensors_overlap(t, dst)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ nd[1]->src[1], nd[3]->src[1], nd[6]->src[1], scale }) {
+        if (t && ggml_cuda_tensors_overlap(t, dst)) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_op_rms_norm_join(*cuda_ctx,
+        xa, nd[1]->src[1], ggml_get_op_params_f32(nd[0], 0),
+        xb, nd[3]->src[1], ggml_get_op_params_f32(nd[2], 0),
+        nd[6]->src[1], ggml_get_op_params_f32(nd[5], 0),
+        res, scale, dst);
+    return n - 1;
+}
+
 // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
 static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
@@ -2822,6 +2939,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         ggml_cuda_op_rope_fused(*cuda_ctx, rope, set_rows);
         return 2;
+    }
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_norm_join(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     // Snake activation: y = x + sin(a*x)^2 * inv_b

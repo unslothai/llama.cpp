@@ -983,6 +983,181 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
     });
 }
 
+// Two branch post-norms, their join, the final norm and residual, and an optional scalar output scale in one kernel:
+//   q = rms_norm(xb)*wb + rms_norm(xa)*wa;  dst = (rms_norm(q)*wc + res) [* s]
+// Each step uses the arithmetic and reduction order of rms_norm_f32's vector path at the same block size as the separate
+// RMS_NORM+MUL, RMS_NORM+MUL+ADD, RMS_NORM+MUL+ADD and MUL kernels it replaces. The compiler may still contract a multiply
+// and an add differently in the two kernels (it differs between sm_86 and sm_120 for the same source), so the result can
+// differ from them in the last bit.
+// A block reads its whole row before any thread writes, so dst may be one of the row inputs itself.
+template <int block_size, int vpt, bool has_scale>
+static __global__ void __launch_bounds__(block_size) rms_norm_join_f32(const float * xa, const float * xb, const float * res, float * dst,
+                                         const float * wa, const float * wb, const float * wc, const float * scale_out,
+                                         const int ncols, const int64_t sa, const int64_t sb, const int64_t sr,
+                                         const float eps_a, const float eps_b, const float eps_c) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    const float4 * xa4 = (const float4 *) (xa  + row*sa);
+    const float4 * xb4 = (const float4 *) (xb  + row*sb);
+    const float4 * r4  = (const float4 *) (res + row*sr);
+    float4       * d4  = (float4       *) (dst + (int64_t) row*ncols);
+    const float4 * wa4 = (const float4 *) wa;
+    const float4 * wb4 = (const float4 *) wb;
+    const float4 * wc4 = (const float4 *) wc;
+
+    const int ncols4 = ncols / 4;
+
+    float4 as[vpt];
+    float4 bs[vpt];
+    float4 rs[vpt];
+    float  tmp_a = 0.0f;
+    float  tmp_b = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            as[k] = xa4[i];
+            bs[k] = xb4[i];
+            rs[k] = r4[i];
+            tmp_a += as[k].x*as[k].x + as[k].y*as[k].y + as[k].z*as[k].z + as[k].w*as[k].w;
+            tmp_b += bs[k].x*bs[k].x + bs[k].y*bs[k].y + bs[k].z*bs[k].z + bs[k].w*bs[k].w;
+        }
+    }
+    // separate shared slots per reduction, so none waits for the previous one to finish reading
+    tmp_a = block_reduce<block_reduce_method::SUM, block_size>(tmp_a, s_sum);
+    tmp_b = block_reduce<block_reduce_method::SUM, block_size>(tmp_b, s_sum + 32);
+    const float scale_a = rsqrtf(tmp_a / ncols + eps_a);
+    const float scale_b = rsqrtf(tmp_b / ncols + eps_b);
+
+    float tmp_c = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 p = make_float4(scale_a*as[k].x, scale_a*as[k].y, scale_a*as[k].z, scale_a*as[k].w);
+            // the separate kernel stores this product before the join adds it: round it on its own, as there
+            const float4 ma = wa4[i];
+            p.x = __fmul_rn(p.x, ma.x);
+            p.y = __fmul_rn(p.y, ma.y);
+            p.z = __fmul_rn(p.z, ma.z);
+            p.w = __fmul_rn(p.w, ma.w);
+
+            float4 q = make_float4(scale_b*bs[k].x, scale_b*bs[k].y, scale_b*bs[k].z, scale_b*bs[k].w);
+            const float4 mb = wb4[i];
+            q.x *= mb.x;
+            q.y *= mb.y;
+            q.z *= mb.z;
+            q.w *= mb.w;
+            q.x += p.x;
+            q.y += p.y;
+            q.z += p.z;
+            q.w += p.w;
+
+            bs[k] = q;
+            tmp_c += q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+        }
+    }
+    tmp_c = block_reduce<block_reduce_method::SUM, block_size>(tmp_c, s_sum + 64);
+    const float scale_c = rsqrtf(tmp_c / ncols + eps_c);
+
+    [[maybe_unused]] float s = 1.0f;
+    if constexpr (has_scale) {
+        s = *scale_out;
+    }
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*block_size;
+        if (i < ncols4) {
+            float4 r = make_float4(scale_c*bs[k].x, scale_c*bs[k].y, scale_c*bs[k].z, scale_c*bs[k].w);
+            const float4 mc = wc4[i];
+            r.x *= mc.x;
+            r.y *= mc.y;
+            r.z *= mc.z;
+            r.w *= mc.w;
+            r.x += rs[k].x;
+            r.y += rs[k].y;
+            r.z += rs[k].z;
+            r.w += rs[k].w;
+            if constexpr (has_scale) {
+                r.x *= s;
+                r.y *= s;
+                r.z *= s;
+                r.w *= s;
+            }
+            d4[i] = r;
+        }
+    }
+}
+
+bool ggml_cuda_rms_norm_join_supported(const int64_t ncols) {
+    // the vector path of rms_norm_f32 with one float4 per thread; four per thread hold three rows each and run out of
+    // registers at 1024 threads on sm_89, so wider rows stay unfused
+    return ncols > 0 && ncols % 4 == 0 && ncols / 4 <= 1024;
+}
+
+void ggml_cuda_op_rms_norm_join(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * xa, const ggml_tensor * wa, const float eps_a,
+        const ggml_tensor * xb, const ggml_tensor * wb, const float eps_b,
+        const ggml_tensor * wc, const float eps_c,
+        const ggml_tensor * res, const ggml_tensor * scale, ggml_tensor * dst) {
+    const int     ncols = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    GGML_ASSERT(ggml_cuda_rms_norm_join_supported(ncols));
+    GGML_ASSERT(nrows <= INT32_MAX);
+
+    const float * xa_d  = (const float *) xa->data;
+    const float * xb_d  = (const float *) xb->data;
+    const float * r_d   = (const float *) res->data;
+    float       * dst_d = (float       *) dst->data;
+    const float * wa_d  = (const float *) wa->data;
+    const float * wb_d  = (const float *) wb->data;
+    const float * wc_d  = (const float *) wc->data;
+    const float * s_d   = scale ? (const float *) scale->data : nullptr;
+
+    const int64_t sa = xa->nb[1] / sizeof(float);
+    const int64_t sb = xb->nb[1] / sizeof(float);
+    const int64_t sr = res->nb[1] / sizeof(float);
+
+    cudaStream_t stream = ctx.stream();
+    const dim3   blocks_num(nrows, 1, 1);
+
+#define RMS_NORM_JOIN_LAUNCH(BLOCK_SIZE, VPT) \
+    do { \
+        const dim3 block_dims(BLOCK_SIZE, 1, 1); \
+        const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, BLOCK_SIZE > WARP_SIZE ? 3 * 32 * sizeof(float) : 0, stream }; \
+        if (s_d) { \
+            ggml_cuda_kernel_launch(rms_norm_join_f32<BLOCK_SIZE, VPT, true>, launch_params, \
+                xa_d, xb_d, r_d, dst_d, wa_d, wb_d, wc_d, s_d, ncols, sa, sb, sr, eps_a, eps_b, eps_c); \
+        } else { \
+            ggml_cuda_kernel_launch(rms_norm_join_f32<BLOCK_SIZE, VPT, false>, launch_params, \
+                xa_d, xb_d, r_d, dst_d, wa_d, wb_d, wc_d, s_d, ncols, sa, sb, sr, eps_a, eps_b, eps_c); \
+        } \
+    } while (0)
+
+    // same block size and values per thread as rms_norm_f32_dispatch's vector path, which fixes the reduction order
+    const int n4 = ncols / 4;
+    if (n4 <= 32) {
+        RMS_NORM_JOIN_LAUNCH(32, 1);
+    } else if (n4 <= 128) {
+        RMS_NORM_JOIN_LAUNCH(128, 1);
+    } else if (n4 <= 256) {
+        RMS_NORM_JOIN_LAUNCH(256, 1);
+    } else if (n4 <= 512) {
+        RMS_NORM_JOIN_LAUNCH(512, 1);
+    } else {
+        RMS_NORM_JOIN_LAUNCH(1024, 1);
+    }
+#undef RMS_NORM_JOIN_LAUNCH
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass
