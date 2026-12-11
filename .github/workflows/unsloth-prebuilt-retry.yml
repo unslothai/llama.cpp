@@ -6,7 +6,7 @@
 # holds no secrets. Its one privilege, `actions: write`, is used only to POST a rerun of
 # a run in this same repository, and the workflow it watches is schedule and dispatch
 # only, so the triggering run is never fork-controlled. The guard below restricts it
-# further to a single retry of attempt 1.
+# further to attempt 1, or attempt 2 of a run that failed on infrastructure.
 
 name: Unsloth prebuilt retry
 
@@ -46,9 +46,9 @@ permissions:
 
 jobs:
   retry:
-    name: Rerun an externally broken run once
-    # run_attempt caps this at one retry: the rerun fires this workflow again
-    # as attempt 2, which no longer matches. A hand-cancelled workflow_dispatch
+    name: Rerun an externally broken run
+    # run_attempt caps retries: one for a cancel, two for an infrastructure failure
+    # (Finalize keeps the artifacts through attempt 2). A hand-cancelled workflow_dispatch
     # is someone stopping their own build, so leave it stopped -- but only when
     # it was cancelled. A dispatched run that FAILED on infrastructure is no
     # different from a scheduled one, and excluding the whole event left run
@@ -56,7 +56,8 @@ jobs:
     if: >-
       (github.event.workflow_run.conclusion == 'cancelled'
         || github.event.workflow_run.conclusion == 'failure')
-      && github.event.workflow_run.run_attempt == 1
+      && (github.event.workflow_run.run_attempt == 1
+          || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 2))
       && !(github.event.workflow_run.conclusion == 'cancelled'
            && github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-24.04
@@ -145,9 +146,10 @@ jobs:
           # sees them all green immediately and publishes. Before this, run 34538187859 had
           # all 42 builds pass and published nothing, because macOS/arm64 sat in the runner
           # queue for 6h25m and the waiter had already exited. JOBS_API_OUTAGE is the same
-          # waiter giving up after 10 failed jobs-API polls in a row: an outage, not a build.
+          # waiter giving up after 30 failed jobs-API polls in a row.
           INFRA_LOG='PUBLISH_DEFERRED_WAITER_DEADLINE|JOBS_API_OUTAGE|Restoring cache failed|429 Too Many Requests|Connection reset by peer|TLS handshake timeout|Could not resolve host|The operation was canceled by the server'
 
+          OUTAGE=""
           if [ "$CONCLUSION" = failure ]; then
             if [ -z "$FAILED" ]; then
               echo "not retrying ${RUN_ID}: it concluded failure with no failed job, so there is nothing to rerun" \
@@ -167,12 +169,19 @@ jobs:
               LOG="$(gh_retry api "repos/${GITHUB_REPOSITORY}/actions/jobs/${JOB_ID}/logs" 2>/dev/null || true)"
               if MATCH="$(grep -oE "$INFRA_LOG" <<<"$LOG" | head -1)" && [ -n "$MATCH" ]; then
                 echo "transient infrastructure (\`${MATCH}\`): ${JOB_NAME}" | tee -a "$GITHUB_STEP_SUMMARY"
+                [ "$MATCH" != JOBS_API_OUTAGE ] || OUTAGE=1
                 continue
               fi
               echo "not retrying ${RUN_ID}: \`${JOB_NAME}\` failed for a reason we cannot identify as infrastructure, so read it rather than repeat it" \
                 | tee -a "$GITHUB_STEP_SUMMARY"
               exit 0
             done <<<"$FAILED"
+          fi
+
+          # An outage outlasts a 30-minute waiter (12-04: over an hour of 502s), so wait 900 s before rerunning.
+          if [ -n "$OUTAGE" ]; then
+            echo "JOBS_API_OUTAGE: waiting 15 min before the rerun" | tee -a "$GITHUB_STEP_SUMMARY"
+            sleep 900
           fi
 
           if gh_retry api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs"; then
