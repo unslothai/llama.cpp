@@ -12,6 +12,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
+#include "set-rows.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -344,6 +345,22 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
     }
 
     return true;
+}
+
+// The KV cache writes of llama-kv-cache clamp the rows of a float cache in place to a symmetric finite range: a CLAMP of
+// src between src and the VIEW -> SET_ROWS. Returns the range end the fused write applies, 0 when the CLAMP is not one.
+static float ggml_cuda_set_rows_clamp_lim(const ggml_tensor * clamp, const ggml_tensor * src, const ggml_tensor * set_rows) {
+    if (clamp->op != GGML_OP_CLAMP || clamp->src[0] != src || clamp->type != GGML_TYPE_F32 || src->type != GGML_TYPE_F32 ||
+        clamp->data != src->data || !ggml_are_same_stride(clamp, src)) {
+        return 0.0f;
+    }
+    if (set_rows->op != GGML_OP_SET_ROWS ||
+        (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16)) {
+        return 0.0f;
+    }
+    const float lo = ggml_get_op_params_f32(clamp, 0);
+    const float hi = ggml_get_op_params_f32(clamp, 1);
+    return hi > 0.0f && lo == -hi ? hi : 0.0f;
 }
 
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
@@ -1079,6 +1096,70 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
         }
+    }
+
+    std::initializer_list<enum ggml_op> rms_norm_mul_rope_clamp_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+    std::initializer_list<enum ggml_op> rope_clamp_set_rows_ops              = { GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+    std::initializer_list<enum ggml_op> clamp_set_rows_ops                   = { GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
+
+    if (is_equal(rms_norm_mul_rope_clamp_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 5 })) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * clamp    = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * view     = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 5];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}, {5, 0, 4}}) &&
+            ggml_cuda_set_rows_clamp_lim(clamp, rope, set_rows) > 0.0f &&
+            ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+            int out_nodes[] = { node_idx + 5 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    if (is_equal(rope_clamp_set_rows_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        const ggml_tensor * rope     = cgraph->nodes[node_idx];
+        const ggml_tensor * clamp    = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * view     = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 3];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}}) &&
+            ggml_cuda_set_rows_clamp_lim(clamp, rope, set_rows) > 0.0f &&
+            ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
+            int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    // the in-place CLAMP is a view of a source outside the pattern, which ggml_can_fuse_subgraph refuses: check by hand
+    if (is_equal(clamp_set_rows_ops, ops)) {
+        if (node_idx + 2 >= cgraph->n_nodes) {
+            return false;
+        }
+        const ggml_tensor * clamp    = cgraph->nodes[node_idx];
+        const ggml_tensor * view     = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
+
+        if (view->op != GGML_OP_VIEW || view->src[0] != clamp || set_rows->src[0] != view ||
+            ggml_cuda_set_rows_clamp_lim(clamp, clamp->src[0], set_rows) <= 0.0f || !ggml_is_contiguous_rows(view)) {
+            return false;
+        }
+        for (int k = 0; k < 3; ++k) {
+            const ggml_tensor * n = cgraph->nodes[node_idx + k];
+            if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (k < 2 && (n->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+                return false;
+            }
+        }
+        if (ggml_node_get_use_count(cgraph, node_idx) != 1 || ggml_node_get_use_count(cgraph, node_idx + 1) != 1) {
+            return false;
+        }
+        // the fused write leaves the source itself unclamped: the clamp is for the cache rows, a later reader of the
+        // source (e.g. attention over the current K/V) sees the values as computed
+        return true;
     }
 
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
@@ -2815,6 +2896,19 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // RoPE + clamp + view + set-rows: the clamped KV write of a float cache
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+        ggml_tensor * set_rows = cgraph->nodes[i + 3];
+        ggml_cuda_op_rope_fused(*cuda_ctx, cgraph->nodes[i], set_rows, ggml_get_op_params_f32(cgraph->nodes[i + 1], 1));
+        return 3;
+    }
+
+    // clamp + view + set-rows
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+        ggml_cuda_op_set_rows_clamp(*cuda_ctx, cgraph->nodes[i + 2], ggml_get_op_params_f32(node, 1));
+        return 2;
+    }
+
     //RoPE + view + set-rows
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
         ggml_tensor * rope     = cgraph->nodes[i];
@@ -3124,6 +3218,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 5],
+                                             ggml_get_op_params_f32(cgraph->nodes[i + 3], 1));
+        return 5;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
