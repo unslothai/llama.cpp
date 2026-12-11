@@ -1,5 +1,6 @@
 #include "fusion.cuh"
 #include "graph.cuh"
+#include "gemma4-fuse.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
@@ -2663,6 +2664,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
             return n;
         }
+    }
+
+    // Gemma 4 one-token attention tail (gemma4-fuse.cu), ahead of the generic norm fusions
+    if (int n = ggml_cuda_try_fuse_gemma4(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (node->op == GGML_OP_RMS_NORM) {
