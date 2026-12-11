@@ -4371,6 +4371,57 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM x3 + MUL + ADD: two branch post-norms, their join, the final norm with a residual, optional scalar scale
+// (the Gemma 4 FFN tail, fused on CUDA)
+struct test_rms_norm_join : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool has_scale;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_JOIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, has_scale);
+    }
+
+    test_rms_norm_join(std::array<int64_t, 4> ne = {64, 5, 4, 3}, bool has_scale = true)
+        : ne(ne), has_scale(has_scale) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * xa  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * xb  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * res = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * wa  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * wb  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * wc  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(xa, "xa");
+        ggml_set_name(xb, "xb");
+        ggml_set_name(res, "res");
+
+        ggml_tensor * a = ggml_mul(ctx, ggml_rms_norm(ctx, xa, 1e-6f), wa);
+        ggml_tensor * b = ggml_mul(ctx, ggml_rms_norm(ctx, xb, 1e-5f), wb);
+        ggml_tensor * out = ggml_add(ctx, a, b);
+        out = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-6f), wc);
+        out = ggml_add(ctx, out, res);
+        if (has_scale) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+            out = ggml_mul(ctx, out, s);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -14124,6 +14175,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
+    for (int64_t n : { 64, 132, 512, 1024, 2816, 4096, 8192, 16384, 30 }) {
+        for (bool has_scale : { true, false }) {
+            test_cases.emplace_back(new test_rms_norm_join({ n, 1, 1, 1 }, has_scale));
+            test_cases.emplace_back(new test_rms_norm_join({ n, 3, 2, 1 }, has_scale));
+        }
+    }
     for (uint32_t n : { 768, 1024, 1280 }) {
         for (bool bias : { false, true }) {
             test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { n, 257, 1, 1 }, 1e-5f, false, true, bias));

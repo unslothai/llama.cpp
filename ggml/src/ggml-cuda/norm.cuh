@@ -25,3 +25,12 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // [MUL by w ->] L2_NORM -> SCALE [-> MUL by f], w broadcasts over the rows, f is one value per channel/sample
 void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
+
+// RMS_NORM(xa)*wa, RMS_NORM(xb)*wb, their sum, RMS_NORM of it *wc + res [* scale] in one launch (fusion.cu matches the graph)
+bool ggml_cuda_rms_norm_join_supported(int64_t ncols);
+
+void ggml_cuda_op_rms_norm_join(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * xa, const ggml_tensor * wa, float eps_a,
+        const ggml_tensor * xb, const ggml_tensor * wb, float eps_b,
+        const ggml_tensor * wc, float eps_c,
+        const ggml_tensor * res, const ggml_tensor * scale, ggml_tensor * dst);
