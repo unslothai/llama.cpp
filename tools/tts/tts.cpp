@@ -51,6 +51,7 @@ int main(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_TTS, print_usage)) {
         return 1;
     }
+    params.fit_ubatch = false; // the projector loads after the text context, outside the fit
 
     mtmd_helper_log_set(common_log_default_callback, nullptr);
 

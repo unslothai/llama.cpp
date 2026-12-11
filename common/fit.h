@@ -38,6 +38,36 @@ common_params_fit_status common_fit_params(
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
+// to call after common_fit_params, returns the new n_ubatch
+// grows cparams->n_ubatch in powers of 2 up to n_ubatch_max without changing the weights or the context
+// it stops when a device would go below its margin, system memory below 1 GiB, or the context memory would grow
+uint32_t common_fit_n_ubatch(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+               llama_context_params * cparams,
+                       const size_t * margins,       // margins of memory to leave per device in bytes
+                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
+       const common_fit_extra_model * extra,         // model to fit alongside the main one, nullptr if there is none
+                               bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
+                            int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
+                     ggml_log_level   log_level);
+
+// MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1), to call after common_fit_n_ubatch, returns the new n_ubatch
+// a MoE cache that does not hold every expert uploads the experts it misses once per prompt ubatch, so the prompt ubatch grows
+// (to 2048 or more, up to n_ubatch_max, raising n_batch with it) and the cache gives up the growth (twice above 2048, as headroom
+// for the backend pools): cparams->moe_cache_size shrinks by it, so the device keeps its margin. Only with one device, a cache in
+// use (experts in host memory), no context growth (sliding-window cache), at most frac of the cache taken and system memory above
+// 1 GiB; n_ubatch is left as is otherwise
+uint32_t common_fit_n_ubatch_moe_cache(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+               llama_context_params * cparams,
+                       const size_t * margins,       // margins of memory to leave per device in bytes
+                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
+                             double   frac,          // largest share of the cache the growth may take
+                            int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
+                     ggml_log_level   log_level);
+
 // print estimated memory to stdout
 void common_fit_print(
      const std::vector<std::string> & paths_model,
@@ -86,6 +116,15 @@ struct common_params;
 
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);
+
+// after a successful --fit with the layer split on 2+ GPUs: load on the GPU with the most free memory alone (-sm none) if it
+// holds the whole model, context, compute and extra model within its margin (LLAMA_FIT_ONE_GPU=0 disables)
+void common_fit_one_gpu(
+                      common_params & params,
+                 llama_model_params & mparams,
+               llama_context_params & cparams,
+       const common_fit_extra_model * extra,
+                     ggml_log_level   log_level);
 
 struct common_device_memory_data {
     int64_t total;
