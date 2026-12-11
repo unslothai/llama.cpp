@@ -492,6 +492,10 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    // pinned host memory for set_h_nextn_rows(), n_seq_max rows, see h_nextn_dev_alloc()
+    ggml_backend_buffer_ptr buf_h_nextn_stage;
+    size_t                  h_nextn_stage_used = 0;
+    bool                    h_nextn_async      = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
