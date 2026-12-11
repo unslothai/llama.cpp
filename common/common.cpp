@@ -1429,13 +1429,19 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
     if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
         margins += mparams.main_gpu;
     }
-    common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
-        margins,
-        std::min(params.n_batch, 4096),
-        extra,
-        params.speculative.draft.n_ubatch <= 0 && common_fit_block_draft_n_ubatch(params) == 0, // otherwise the draft keeps its own ubatch
-        host_free,
-        log_level);
+    if (common_fit_block_draft_n_ubatch(params) > 0) {
+        // a block drafter runs at its own draft ubatch, so the draft context does not follow the target's (LLAMA_FIT_DRAFT_UBATCH=0 restores)
+        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams, margins, std::min(params.n_batch, 4096), extra,
+            /* draft follows the target's ubatch */ false, host_free, log_level);
+    } else {
+        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
+            margins,
+            std::min(params.n_batch, 4096),
+            extra,
+            params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+            host_free,
+            log_level);
+    }
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
         params.n_ubatch_grown = true;
