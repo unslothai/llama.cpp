@@ -217,10 +217,25 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
+    // NVIDIA: the dense pass must read twice the gathered rows before the per-query gather wins for one query.
+    // For a speculative verify batch (2-4 queries, D 256) the gather wins from the 4096-cell floor on: the dense
+    // small-batch tile reads the whole cache, the gather only the picks. Qwen4-35B-A3B (GQA 8, 2051 picks) with
+    // 3 MTP drafts decodes 2-9% faster on an RTX 5090 and 1-3% faster on an RTX 3090 at 6K-16K cells.
+    // GGML_CUDA_FA_SPARSE_BATCH=0 keeps the 2x rule for these batches.
+    static const bool sparse_batch = [] {
+        const char * env = getenv("GGML_CUDA_FA_SPARSE_BATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    // measured with an f16 cache only: a quantized K/V keeps the 2x rule
+    const bool    kv_f16       = (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_BF16) &&
+                                 (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_BF16);
+    const bool    verify_batch = sparse_batch && kv_f16 && ncols1 == 1 && Q->ne[0] == 256 && Q->ne[1] >= 2 && Q->ne[1] <= 4;
+    const int64_t n_dense_min  = verify_batch ? 0 : 2*n_gather;
+
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? n_dense_min : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
 }
 
