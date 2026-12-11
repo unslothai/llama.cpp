@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -56,6 +57,50 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     if (tensor->type != GGML_TYPE_F32) {
         ggml_quantize_chunk(tensor->type, data, tensor->data, 0, 1, n*n, nullptr);
     }
+}
+
+// Masked KV cells still go through the attention math: a cell freed by seq_rm stays inside the padded KV window of
+// later ubatches, and in a unified cache the cells of every other sequence do too. The mask removes them only while
+// they hold finite values (NaN + -INF = NaN, 0*NaN = NaN), so one non-finite K/V row written by a broken request would
+// poison every later request that reads the window, until the cell is overwritten. Quantized caches already store such
+// rows as finite values; clamp the rows written into a float cache to its finite range (NaN maps to a range end).
+//
+// The clamp is an in-place CLAMP between the K/V row and its SET_ROWS. CUDA, ROCm and MUSA fold it into the cache write
+// (SET_ROWS, or the fused ROPE -> SET_ROWS), so it costs no kernel there; on the other backends it would be a separate op
+// that also breaks their ROPE -> SET_ROWS fusion, so by default the graph is left as it was.
+// LLAMA_KV_FINITE=1 clamps on every backend, LLAMA_KV_FINITE=0 on none.
+static bool llama_kv_cache_folds_clamp(const ggml_tensor * cache) {
+    if (cache->buffer == nullptr || ggml_backend_buffer_is_host(cache->buffer)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cache->buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(reg);
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 || strcmp(name, "MUSA") == 0;
+}
+
+static ggml_tensor * llama_kv_cache_finite(ggml_context * ctx, ggml_tensor * cur, const ggml_tensor * cache) {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_KV_FINITE");
+        return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
+    }();
+    if (mode == 0 || (mode < 0 && !llama_kv_cache_folds_clamp(cache))) {
+        return cur;
+    }
+    float lim;
+    switch (cache->type) {
+        case GGML_TYPE_F16:  lim = 65504.0f;        break;
+        case GGML_TYPE_BF16: lim = 3.38953139e38f;  break;
+        case GGML_TYPE_F32:  lim = std::numeric_limits<float>::max(); break;
+        default: return cur;
+    }
+    if (cur->type != GGML_TYPE_F32) {
+        return cur;
+    }
+    return ggml_clamp(ctx, cur, -lim, lim);
 }
 
 //
@@ -1501,6 +1546,8 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     ggml_tensor * k = layers[ikv].k;
 
+    k_cur = llama_kv_cache_finite(ctx, k_cur, k);
+
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
     const int64_t n_tokens    = k_cur->ne[2];
@@ -1535,6 +1582,8 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+
+    v_cur = llama_kv_cache_finite(ctx, v_cur, v);
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
