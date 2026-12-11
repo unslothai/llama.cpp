@@ -429,6 +429,18 @@ extern "C" {
     // Set a callback that selects how the input weights in host buffers are prefetched
     GGML_API void                 ggml_backend_sched_set_prefetch_callback(ggml_backend_sched_t sched, ggml_backend_sched_prefetch_callback callback, void * user_data);
 
+    // A host weight whose copy already exists on the node's backend does not start a new split (default false)
+    GGML_API void                 ggml_backend_sched_set_reuse_weight_copies(ggml_backend_sched_t sched, bool enable);
+
+    // After each reset use the node table at the size of a graph_size graph (0 = full size); use_full_hash (right after a reset) restores it
+    GGML_API void                 ggml_backend_sched_set_hash_size_small(ggml_backend_sched_t sched, size_t graph_size);
+    GGML_API void                 ggml_backend_sched_use_full_hash(ggml_backend_sched_t sched);
+
+    // While enabled, alloc_graph refuses (allocates nothing) a graph that would grow a device compute buffer by more than max_grow or
+    // past the prefetch headroom; get_alloc_over returns the growth of the last refused graph (0 if none)
+    GGML_API void                 ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow);
+    GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
+
     //
     // Meta backend
     //
