@@ -1238,6 +1238,25 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// The low-bit K-quants and i-quants: a block holds more weights per byte, so a short K (MoE down and gate / up rows) fits in one or
+// two warps for them too. GGML_CUDA_MMVQ_WPR_LOW=0 keeps them on the table launch.
+static constexpr bool mmvq_wpr_low_type(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Rows that 1 or 2 warps cover in one pass: drop the idle warps of the table launch, which only add +0.0 partials, so output is bitwise unchanged.
 // GGML_CUDA_MMVQ_WPR: unset = on for Turing, Ampere, Ada and sm_120, 0 = off, 2 = on for all NVIDIA GPUs on the GENERIC / TURING table.
 static constexpr bool mmvq_wpr_type(const ggml_type type) {
@@ -1252,7 +1271,7 @@ static constexpr bool mmvq_wpr_type(const ggml_type type) {
         case GGML_TYPE_IQ4_XS:
             return true;
         default:
-            return false;
+            return mmvq_wpr_low_type(type);
     }
 }
 
@@ -1269,6 +1288,14 @@ static bool mul_mat_vec_q_wpr_launch(
         const char * e = getenv("GGML_CUDA_MMVQ_WPR");
         return e != nullptr ? atoi(e) : 1;
     }();
+
+    static const bool low_disabled = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_WPR_LOW");
+        return e != nullptr && atoi(e) == 0;
+    }();
+    if (mmvq_wpr_low_type(type) && low_disabled) {
+        return false;
+    }
 
     if (env == 0 || warp_size != 32 || fusion.shared_up != nullptr || !GGML_CUDA_CC_IS_NVIDIA(cc) ||
             (table_id != MMVQ_PARAMETERS_GENERIC && table_id != MMVQ_PARAMETERS_TURING)) {
