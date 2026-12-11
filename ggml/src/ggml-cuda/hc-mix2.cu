@@ -26,12 +26,12 @@ static constexpr int HC_MIX2_N_EMBD     = 2048;
 static constexpr int HC_MIX2_N_LO       = 256;
 static constexpr int HC_MIX2_UP_E       = 8;
 static constexpr int HC_MIX2_DOWN_ROWS  = 8;
-#if defined(HC_MIX2_HIP)
-static constexpr int HC_MIX2_LO_COPIES  = 1;
-#else
 static constexpr int HC_MIX2_LO_COPIES  = 16;
-#endif // defined(HC_MIX2_HIP)
 static constexpr int HC_MIX2_MAX_TOKENS = 8;
+#if defined(HC_MIX2_HIP)
+// past this the unfused chain is faster on HIP
+static constexpr int HC_MIX2_HIP_MAX_TOKENS = 8;
+#endif // defined(HC_MIX2_HIP)
 
 #if defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
 // exact int8 -> f32 without I2F: byte b+128 in the mantissa of 2^23, minus 2^23+128
@@ -53,9 +53,32 @@ static __device__ __forceinline__ float hc_mix2_dot4(const int q, const float4 v
     return w0*v.x + w1*v.y + w2*v.z + w3*v.w;
 }
 
+#if defined(HC_MIX2_HIP)
+// one step of hc_mix2_reduce_scatter with a compile-time offset: clang does not fully unroll the nested loop
+// of the generic version and then indexes v at run time, through compare and select chains
+template <int off>
+static __device__ __forceinline__ void hc_mix2_reduce_scatter_step(float (&v)[WARP_SIZE], const int lane) {
+    const bool upper = lane & off;
+#pragma unroll
+    for (int i = 0; i < off; ++i) {
+        const float send = upper ? v[i] : v[i + off];
+        const float keep = upper ? v[i + off] : v[i];
+        v[i] = keep + __shfl_xor(send, off, WARP_SIZE);
+    }
+}
+#endif // defined(HC_MIX2_HIP)
+
 // sums v over the lanes of the warp, lane l returns the sum of v[l]
 static __device__ __forceinline__ float hc_mix2_reduce_scatter(float (&v)[WARP_SIZE]) {
     const int lane = threadIdx.x % WARP_SIZE;
+#if defined(HC_MIX2_HIP)
+    static_assert(WARP_SIZE == 32, "wave32");
+    hc_mix2_reduce_scatter_step<16>(v, lane);
+    hc_mix2_reduce_scatter_step< 8>(v, lane);
+    hc_mix2_reduce_scatter_step< 4>(v, lane);
+    hc_mix2_reduce_scatter_step< 2>(v, lane);
+    hc_mix2_reduce_scatter_step< 1>(v, lane);
+#else
 #pragma unroll
     for (int off = WARP_SIZE/2; off >= 1; off >>= 1) {
         const bool upper = lane & off;
@@ -63,13 +86,10 @@ static __device__ __forceinline__ float hc_mix2_reduce_scatter(float (&v)[WARP_S
         for (int i = 0; i < off; ++i) {
             const float send = upper ? v[i] : v[i + off];
             const float keep = upper ? v[i + off] : v[i];
-#if defined(HC_MIX2_HIP)
-            v[i] = keep + __shfl_xor(send, off, WARP_SIZE);
-#else
             v[i] = keep + __shfl_xor_sync(0xffffffff, send, off, WARP_SIZE);
-#endif // defined(HC_MIX2_HIP)
         }
     }
+#endif // defined(HC_MIX2_HIP)
     return v[0];
 }
 #endif // defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
@@ -587,7 +607,7 @@ bool ggml_cuda_hc_mix2_supported(const int device, const int64_t n_embd, const i
     const int cc = ggml_cuda_info().devices[device].cc;
     const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
     return enabled && multi_ok && arch_ok &&
-        n_embd == HC_MIX2_N_EMBD && hc == HC_MIX2_HC && n_lo == HC_MIX2_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX2_MAX_TOKENS;
+        n_embd == HC_MIX2_N_EMBD && hc == HC_MIX2_HC && n_lo == HC_MIX2_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX2_HIP_MAX_TOKENS;
 #elif !defined(HC_MIX2_AVAILABLE)
     GGML_UNUSED_VARS(device, n_embd, hc, n_lo, n_tokens);
     return false;
@@ -669,27 +689,9 @@ static void hc_mix2_launch(ggml_backend_cuda_context & ctx, const float * x, con
 #endif // defined(HC_MIX2_AVAILABLE)
 
 #if defined(HC_MIX2_HIP)
-// rows of w_down per block of the down kernel, R*nt <= WARP_SIZE; GGML_HIP_HC_MIX2_ROWS=2|4|8 for tuning
-static int hc_mix2_hip_rows(const int nt) {
-    static const int rows = [] {
-        const char * e = getenv("GGML_HIP_HC_MIX2_ROWS");
-        const int r = e ? atoi(e) : 0;
-        return r == 2 || r == 4 || r == 8 ? r : 4;
-    }();
-    return rows*nt <= WARP_SIZE ? rows : 4;
-}
-
-template <int nt, int R>
-static void hc_mix2_launch_down_hip(const cudaStream_t stream, const float * x, const float * w_norm, const char * w_down,
-        float * rstd, float * lo_inject, float * lo_act, const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows,
-        const int n_lo, const int64_t nb_down, const int64_t sl1, const float eps, const float scale, const float bias) {
-    const ggml_cuda_kernel_launch_params params(dim3((n_rows + R - 1)/R, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params, x, w_norm, w_down, rstd, lo_inject, lo_act,
-            sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
-}
-
+// same signature as the NVIDIA launcher, so ggml_cuda_op_hc_mix2 is shared
 template <int nt>
-static void hc_mix2_launch_hip(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
+static void hc_mix2_launch(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
         const ggml_type type_up,
         float * rstd, float * lo_inject, float * lo_act, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
@@ -697,11 +699,11 @@ static void hc_mix2_launch_hip(ggml_backend_cuda_context & ctx, const float * x,
         const hc_mix2_prefetch & pf) {
     const cudaStream_t stream = ctx.stream();
 
-    switch (hc_mix2_hip_rows(nt)) {
-        case 2: hc_mix2_launch_down_hip<nt, 2>(stream, x, w_norm, w_down, rstd, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias); break;
-        case 8: hc_mix2_launch_down_hip<nt, nt <= 4 ? 8 : 4>(stream, x, w_norm, w_down, rstd, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias); break;
-        default: hc_mix2_launch_down_hip<nt, 4>(stream, x, w_norm, w_down, rstd, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias); break;
-    }
+    // two rows of w_down per block: as fast as 4 or 8 rows at 1 and 2 tokens, faster from 3 tokens on (more blocks in flight)
+    constexpr int R = 2;
+    const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R - 1)/R, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
+            sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
 
     const ggml_cuda_kernel_launch_params params(dim3(HC_MIX2_N_EMBD/HC_MIX2_UP_E, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
     auto kup = hc_mix2_up_f32<nt, GGML_TYPE_Q8_0>;
@@ -747,13 +749,8 @@ void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * r
     ggml_cuda_pool_alloc<float> rstd(ctx.pool(), HC_MIX2_HC*nt);
     ggml_cuda_pool_alloc<float> lo(ctx.pool(), HC_MIX2_LO_COPIES*n_lo*nt);
 
-#if defined(HC_MIX2_HIP)
-#define HC_MIX2_LAUNCH hc_mix2_launch_hip
-#else
-#define HC_MIX2_LAUNCH hc_mix2_launch
-#endif // defined(HC_MIX2_HIP)
 #define HC_MIX2_CASE(n) \
-    case n: HC_MIX2_LAUNCH<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
+    case n: hc_mix2_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
             w_up->type, rstd.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
             sl1, sd1, eps, sc, bias, pre_scale, pf); break;
 
@@ -769,7 +766,6 @@ void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * r
         default: GGML_ABORT("unsupported hc mix batch");
     }
 #undef HC_MIX2_CASE
-#undef HC_MIX2_LAUNCH
 
     static std::once_flag once;
     std::call_once(once, [] {
