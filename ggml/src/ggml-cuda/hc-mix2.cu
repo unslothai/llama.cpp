@@ -12,6 +12,14 @@
 #include <cooperative_groups.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+// HIP (RDNA3, RDNA3.5, RDNA4, wave32): no thread block clusters, so the down kernel takes all streams of a row group in one block.
+// The up kernel is the same as on NVIDIA. Weights are dequantized to f32 and multiplied and summed in f32.
+#if defined(GGML_USE_HIP)
+#define HC_MIX2_HIP
+#include "unary.cuh"
+#include "vecdotq.cuh"
+#endif // defined(GGML_USE_HIP)
+
 static constexpr int HC_MIX2_HC         = 4;
 static constexpr int HC_MIX2_NWARPS     = 8;
 static constexpr int HC_MIX2_N_EMBD     = 2048;
@@ -20,21 +28,58 @@ static constexpr int HC_MIX2_UP_E       = 8;
 static constexpr int HC_MIX2_DOWN_ROWS  = 8;
 static constexpr int HC_MIX2_LO_COPIES  = 16;
 static constexpr int HC_MIX2_MAX_TOKENS = 8;
+#if defined(HC_MIX2_HIP)
+// up to 5 tokens the two kernels beat the unfused chain on every RDNA GPU measured (RX 9060 XT, Radeon 8060S);
+// at 6 to 8 tokens the RX 9060 XT and the 8060S on Windows are 17-20% slower with them
+static constexpr int HC_MIX2_HIP_MAX_TOKENS = 5;
+#endif // defined(HC_MIX2_HIP)
 
-#if defined(HC_MIX2_AVAILABLE)
+#if defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
 // exact int8 -> f32 without I2F: byte b+128 in the mantissa of 2^23, minus 2^23+128
 static __device__ __forceinline__ float hc_mix2_dot4(const int q, const float4 v) {
+#if defined(HC_MIX2_HIP)
+    // byte b+128 to f32 (v_cvt_f32_ubyteN), minus 128: exact
+    const unsigned int u = (unsigned int) q ^ 0x80808080u;
+    const float w0 = (float) ( u        & 0xFF) - 128.0f;
+    const float w1 = (float) ((u >>  8) & 0xFF) - 128.0f;
+    const float w2 = (float) ((u >> 16) & 0xFF) - 128.0f;
+    const float w3 = (float) ( u >> 24        ) - 128.0f;
+#else
     const int   u  = q ^ 0x80808080;
     const float w0 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7650)) - 8388736.0f;
     const float w1 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7651)) - 8388736.0f;
     const float w2 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7652)) - 8388736.0f;
     const float w3 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7653)) - 8388736.0f;
+#endif // defined(HC_MIX2_HIP)
     return w0*v.x + w1*v.y + w2*v.z + w3*v.w;
 }
+
+#if defined(HC_MIX2_HIP)
+// one step of hc_mix2_reduce_scatter with a compile-time offset: clang does not fully unroll the nested loop
+// of the generic version and then indexes v at run time, through compare and select chains
+template <int off>
+static __device__ __forceinline__ void hc_mix2_reduce_scatter_step(float (&v)[WARP_SIZE], const int lane) {
+    const bool upper = lane & off;
+#pragma unroll
+    for (int i = 0; i < off; ++i) {
+        const float send = upper ? v[i] : v[i + off];
+        const float keep = upper ? v[i + off] : v[i];
+        v[i] = keep + __shfl_xor(send, off, WARP_SIZE);
+    }
+}
+#endif // defined(HC_MIX2_HIP)
 
 // sums v over the lanes of the warp, lane l returns the sum of v[l]
 static __device__ __forceinline__ float hc_mix2_reduce_scatter(float (&v)[WARP_SIZE]) {
     const int lane = threadIdx.x % WARP_SIZE;
+#if defined(HC_MIX2_HIP)
+    static_assert(WARP_SIZE == 32, "wave32");
+    hc_mix2_reduce_scatter_step<16>(v, lane);
+    hc_mix2_reduce_scatter_step< 8>(v, lane);
+    hc_mix2_reduce_scatter_step< 4>(v, lane);
+    hc_mix2_reduce_scatter_step< 2>(v, lane);
+    hc_mix2_reduce_scatter_step< 1>(v, lane);
+#else
 #pragma unroll
     for (int off = WARP_SIZE/2; off >= 1; off >>= 1) {
         const bool upper = lane & off;
@@ -45,8 +90,12 @@ static __device__ __forceinline__ float hc_mix2_reduce_scatter(float (&v)[WARP_S
             v[i] = keep + __shfl_xor_sync(0xffffffff, send, off, WARP_SIZE);
         }
     }
+#endif // defined(HC_MIX2_HIP)
     return v[0];
 }
+#endif // defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
+
+#if defined(HC_MIX2_AVAILABLE)
 
 // A cluster of HC_MIX2_HC blocks per HC_MIX2_DOWN_ROWS rows of w_down, block s takes the K range of stream s and each warp a slice of it.
 // The dot products use x*w_norm, the norm of the stream scales them after the reduction.
@@ -180,12 +229,141 @@ static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, 1) hc_mix2_do
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
+#endif // defined(HC_MIX2_AVAILABLE)
 
+#if defined(HC_MIX2_HIP)
+// One block per R rows of w_down for all HC_MIX2_HC streams: warps 2s and 2s+1 take the K range of stream s, so the
+// streams combine in shared memory instead of across a cluster. As on NVIDIA the dot products use x*w_norm and the
+// norm of the stream scales them after the reduction. R*nt <= WARP_SIZE keeps the dot products in one reduce-scatter.
+template <int nt, int R>
+static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, 1) hc_mix2_down_hip_f32(
+        const float * x, const float * w_norm, const char * w_down, float * rstd_out, float * lo_inject, float * lo_act,
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down,
+        const int64_t sl1, const float eps, const float scale, const float bias) {
+#if defined(RDNA3) || defined(RDNA4)
+    constexpr int n_embd = HC_MIX2_N_EMBD;
+    constexpr int wps    = HC_MIX2_NWARPS/HC_MIX2_HC;
+    constexpr int kw     = n_embd/wps;
+    constexpr int niter  = kw/(4*WARP_SIZE);
+    static_assert(HC_MIX2_NWARPS % HC_MIX2_HC == 0 && kw % (4*WARP_SIZE) == 0, "whole warps per stream");
+    static_assert(R*nt <= WARP_SIZE, "one reduced value per lane");
+
+    __shared__ float red[HC_MIX2_NWARPS][WARP_SIZE];
+    __shared__ float red_sq[HC_MIX2_NWARPS][nt];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int s    = warp / wps;
+    const int r0   = blockIdx.x*R;
+    const int e0   = (warp % wps)*kw + 4*lane;
+
+    const block_q8_0 * wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(r0 + r, n_rows - 1);
+        wr[r] = (const block_q8_0 *) (w_down + row*nb_down) + (s*n_embd + (warp % wps)*kw)/QK8_0 + lane/8;
+    }
+
+    float v[WARP_SIZE];
+#pragma unroll
+    for (int i = 0; i < WARP_SIZE; ++i) {
+        v[i] = 0.0f;
+    }
+    float sq[nt];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        sq[t] = 0.0f;
+    }
+    // two K steps at a time: fully unrolled, the hoisted loads of all steps spill at many tokens
+#pragma unroll 2
+    for (int k = 0; k < niter; ++k) {
+        int   q[R];
+        float d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            q[r] = get_int_b2(wr[r][4*k].qs, lane % 8);
+            d[r] = __half2float(wr[r][4*k].d);
+        }
+        const float4 wn = *(const float4 *) (w_norm + s*sw1 + e0 + k*4*WARP_SIZE);
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            float4 a = *(const float4 *) (x + s*sx1 + t*sx2 + e0 + k*4*WARP_SIZE);
+            sq[t] += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+            a.x *= wn.x;
+            a.y *= wn.y;
+            a.z *= wn.z;
+            a.w *= wn.w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                v[r*nt + t] += d[r]*hc_mix2_dot4(q[r], a);
+            }
+        }
+    }
+    red[warp][lane] = hc_mix2_reduce_scatter(v);
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+        sq[t] = warp_reduce_sum(sq[t]);
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            red_sq[warp][t] = sq[t];
+        }
+    }
+    __syncthreads();
+
+    const int j = threadIdx.x;
+    if (j < R*nt) {
+        const int r   = j / nt;
+        const int t   = j % nt;
+        const int row = r0 + r;
+        if (row < n_rows) {
+            float val = 0.0f;
+#pragma unroll
+            for (int ss = 0; ss < HC_MIX2_HC; ++ss) {
+                float sum = 0.0f;
+                float sqs = 0.0f;
+#pragma unroll
+                for (int w = 0; w < wps; ++w) {
+                    sum += red[ss*wps + w][j];
+                    sqs += red_sq[ss*wps + w][t];
+                }
+                val += sum*rsqrtf(sqs/n_embd + eps);
+            }
+            val = val*scale + bias;
+            lo_inject[row + t*sl1] = val;
+            if (row < n_lo) {
+                const float act = ggml_cuda_op_silu_single(val);
+#pragma unroll
+                for (int c = 0; c < HC_MIX2_LO_COPIES; ++c) {
+                    lo_act[c*nt*n_lo + row + t*n_lo] = act;
+                }
+            }
+        }
+    }
+    if (blockIdx.x == 0 && j < HC_MIX2_HC*nt) {
+        const int ss = j / nt;
+        const int t  = j % nt;
+        float sqs = 0.0f;
+#pragma unroll
+        for (int w = 0; w < wps; ++w) {
+            sqs += red_sq[ss*wps + w][t];
+        }
+        rstd_out[ss*nt + t] = rsqrtf(sqs/n_embd + eps);
+    }
+#else
+    GGML_UNUSED_VARS(x, w_norm, w_down, rstd_out, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
+    NO_DEVICE_CODE;
+#endif // defined(RDNA3) || defined(RDNA4)
+}
+#endif // defined(HC_MIX2_HIP)
+
+#if defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
 // One block per HC_MIX2_UP_E positions: the gate rows of those positions in every stream, then the gated mean over the streams.
 // Warp w takes rows w, w + HC_MIX2_NWARPS, ... so the values of lo_act that a lane reads serve all of its rows.
 // The normed stream is x*w_norm*rstd, with rstd from the down kernel.
 static __device__ __forceinline__ void hc_mix2_prefetch_l2(const hc_mix2_prefetch & pf) {
-#if __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     int64_t total = 0;
 #pragma unroll
     for (int r = 0; r < HC_MIX2_PREFETCH_MAX; ++r) {
@@ -206,7 +384,7 @@ static __device__ __forceinline__ void hc_mix2_prefetch_l2(const hc_mix2_prefetc
     }
 #else
     GGML_UNUSED(pf);
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
 // the 4 weights p .. p+3 of a 256-wide up row (p a multiple of 4, one 16 or 32 wide sub-block):
@@ -284,6 +462,10 @@ static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, 1) hc_mix2_up
         const float * x, const float * w_norm, const float * rstd, const float * lo_act, const char * w_up, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int64_t nb_up, const int64_t sd1, const float scale,
         const hc_mix2_prefetch pf) {
+#if defined(GGML_USE_HIP) && !defined(RDNA3) && !defined(RDNA4)
+    GGML_UNUSED_VARS(x, w_norm, rstd, lo_act, w_up, dst, sx1, sx2, sw1, nb_up, sd1, scale, pf);
+    NO_DEVICE_CODE;
+#else
     constexpr int n_embd = HC_MIX2_N_EMBD;
     constexpr int n_lo   = HC_MIX2_N_LO;
     constexpr int E      = HC_MIX2_UP_E;
@@ -406,12 +588,28 @@ static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, 1) hc_mix2_up
     if (threadIdx.x == 0) {
         hc_mix2_prefetch_l2(pf);
     }
+#endif // defined(GGML_USE_HIP) && !defined(RDNA3) && !defined(RDNA4)
 }
 
-#endif // defined(HC_MIX2_AVAILABLE)
+#endif // defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
 
 bool ggml_cuda_hc_mix2_supported(const int device, const int64_t n_embd, const int64_t hc, const int64_t n_lo, const int64_t n_tokens) {
-#if !defined(HC_MIX2_AVAILABLE)
+#if defined(HC_MIX2_HIP)
+    // GGML_HIP_HC_MIX2=0 (or GGML_CUDA_DISABLE_HC_MIX_FUSION=1) turns it off
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_HIP_HC_MIX2");
+        const char * d = getenv("GGML_CUDA_DISABLE_HC_MIX_FUSION");
+        return (e == nullptr || *e == '\0' || atoi(e) != 0) && (d == nullptr || atoi(d) == 0);
+    }();
+    // single GPU only, as on NVIDIA
+    static const bool multi_ok = ggml_cuda_info().device_count == 1 ||
+        (getenv("GGML_CUDA_HC_MIX_MULTI_GPU") != nullptr && atoi(getenv("GGML_CUDA_HC_MIX_MULTI_GPU")) != 0);
+    // RDNA3, RDNA3.5 and RDNA4 (wave32): gfx11xx without gfx117x, gfx1150-gfx1153, gfx12xx
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const bool arch_ok = GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+    return enabled && multi_ok && arch_ok &&
+        n_embd == HC_MIX2_N_EMBD && hc == HC_MIX2_HC && n_lo == HC_MIX2_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX2_HIP_MAX_TOKENS;
+#elif !defined(HC_MIX2_AVAILABLE)
     GGML_UNUSED_VARS(device, n_embd, hc, n_lo, n_tokens);
     return false;
 #else
@@ -426,7 +624,7 @@ bool ggml_cuda_hc_mix2_supported(const int device, const int64_t n_embd, const i
     const bool arch_ok = all_archs || cc == GGML_CUDA_CC_BLACKWELL;
     return !disabled && multi_ok && arch_ok && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER &&
         n_embd == HC_MIX2_N_EMBD && hc == HC_MIX2_HC && n_lo == HC_MIX2_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX2_MAX_TOKENS;
-#endif // !defined(HC_MIX2_AVAILABLE)
+#endif // defined(HC_MIX2_HIP)
 }
 
 bool ggml_cuda_hc_mix2_up_type_ok(const ggml_type type) {
@@ -491,9 +689,41 @@ static void hc_mix2_launch(ggml_backend_cuda_context & ctx, const float * x, con
 }
 #endif // defined(HC_MIX2_AVAILABLE)
 
+#if defined(HC_MIX2_HIP)
+// same signature as the NVIDIA launcher, so ggml_cuda_op_hc_mix2 is shared
+template <int nt>
+static void hc_mix2_launch(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
+        const ggml_type type_up,
+        float * rstd, float * lo_inject, float * lo_act, float * dst,
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
+        const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale,
+        const hc_mix2_prefetch & pf) {
+    const cudaStream_t stream = ctx.stream();
+
+    // two rows of w_down per block: as fast as 4 or 8 rows at 1 and 2 tokens, faster from 3 tokens on (more blocks in flight)
+    constexpr int R = 2;
+    const ggml_cuda_kernel_launch_params params_down(dim3((n_rows + R - 1)/R, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
+            sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
+
+    const ggml_cuda_kernel_launch_params params(dim3(HC_MIX2_N_EMBD/HC_MIX2_UP_E, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+    auto kup = hc_mix2_up_f32<nt, GGML_TYPE_Q8_0>;
+    switch (type_up) {
+        case GGML_TYPE_Q8_0:   break;
+        case GGML_TYPE_Q6_K:   kup = hc_mix2_up_f32<nt, GGML_TYPE_Q6_K>;   break;
+        case GGML_TYPE_Q5_K:   kup = hc_mix2_up_f32<nt, GGML_TYPE_Q5_K>;   break;
+        case GGML_TYPE_Q4_K:   kup = hc_mix2_up_f32<nt, GGML_TYPE_Q4_K>;   break;
+        case GGML_TYPE_IQ4_XS: kup = hc_mix2_up_f32<nt, GGML_TYPE_IQ4_XS>; break;
+        default: GGML_ABORT("unsupported hc mix up type");
+    }
+    ggml_cuda_kernel_launch(kup, params, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
+            sx1, sx2, sw1, nb_up, sd1, pre_scale, pf);
+}
+#endif // defined(HC_MIX2_HIP)
+
 void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
         const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix2_prefetch & pf) {
-#if !defined(HC_MIX2_AVAILABLE)
+#if !defined(HC_MIX2_AVAILABLE) && !defined(HC_MIX2_HIP)
     GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre, pf);
     GGML_ABORT("hc mix fusion needs clusters");
 #else
@@ -540,7 +770,11 @@ void ggml_cuda_op_hc_mix2(ggml_backend_cuda_context & ctx, const ggml_tensor * r
 
     static std::once_flag once;
     std::call_once(once, [] {
+#if defined(HC_MIX2_HIP)
+        GGML_LOG_INFO("hc mix: hyper-connection mixer in two kernels, HIP (GGML_HIP_HC_MIX2=0 off)\n");
+#else
         GGML_LOG_INFO("hc mix: hyper-connection mixer in two cluster kernels (GGML_CUDA_DISABLE_HC_MIX_FUSION=1 off)\n");
+#endif // defined(HC_MIX2_HIP)
     });
-#endif // !defined(HC_MIX2_AVAILABLE)
+#endif // !defined(HC_MIX2_AVAILABLE) && !defined(HC_MIX2_HIP)
 }
