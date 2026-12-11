@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <vector>
@@ -15,13 +16,18 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_exps;
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
-    bool          weight_before_ffn;
+    bool          weight_before_ffn; // the router weights scale the expert input
+    bool          biases;            // the gate or up projection of the experts has a bias
 };
 
 struct llama_moe_cache_lookup {
     int32_t       il      = -1;
     ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
     ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+
+    // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
+    // the first pass reads the cache while the experts are copied, the second pass follows the copies
+    ggml_tensor * slots_miss = nullptr;
 };
 
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
@@ -32,7 +38,14 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
+struct llama_moe_cache_stats {
+    uint64_t hits   = 0;
+    uint64_t misses = 0;
+    uint64_t bytes  = 0; // uploaded on misses
+};
+
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
+// for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
 class llama_moe_cache {
 public:
     static constexpr int64_t n_small_max = 32;
@@ -89,7 +102,7 @@ public:
     bool has_seed_counts() const;
 
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
-    // returns false if direct I/O is not enabled
+    // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
@@ -99,6 +112,10 @@ public:
     bool direct_io() const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // cumulative lookups of ubatches up to n_small_max tokens (host and device), the large batch copies are not included
+    // read_device = false: the device counters of the last read, no device call (e.g. from a signal handler mid graph)
+    llama_moe_cache_stats get_stats(bool read_device = true) const;
 
 private:
     struct impl;

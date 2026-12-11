@@ -639,6 +639,9 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // the MoE cache reads its counters from the devices
+    moe_cache.reset();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1920,7 +1923,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+namespace {
+struct compute_guard {
+    std::atomic<bool> & flag;
+    explicit compute_guard(std::atomic<bool> & f) : flag(f) { flag = true; }
+    ~compute_guard() { flag = false; }
+};
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    const compute_guard guard(in_compute);
+
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2183,6 +2196,8 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const compute_guard guard(in_compute);
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3306,9 +3321,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return false;
     }
 
@@ -3362,7 +3376,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     // batched (e.g. CUDA >= 12.8): every cached run is copied from the MoE cache in one call with the uploads
     // otherwise only long cached runs are copied from the cache (many small copies cost more than they save), before the uploads
     // with direct I/O the uploads are read from the model files, not copied from the mapping
+    // split: when the host experts cannot go in the batch (pageable memory, e.g. mmap without the CUDA 12.8 batch API, as on HIP),
+    // the cached runs are still copied from device memory in one batched call and only the misses are uploaded
+    // LLAMA_MOE_CACHE_PROMPT_REUSE=0 disables the split (only cached runs of at least 4 MiB are copied then)
+    static const bool split_enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_PROMPT_REUSE");
+        return env == nullptr || atoi(env) != 0;
+    }();
     const bool batch = lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+        ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
+    const bool split = split_enabled && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr &&
         ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
 
     auto plan = [&](bool batched) {
@@ -3423,6 +3446,22 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             done = true;
         }
     }
+    if (!done && split) {
+        // st.regions: the cached runs (device to device), st.uploads: the misses
+        plan(true);
+        if (st.regions.empty() || ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
+            if (!st.regions.empty()) {
+                lctx->moe_cache->count_batch(src, st.regions);
+            }
+            for (const auto & [offset, size] : st.uploads) {
+                if (!lctx->moe_cache->upload_experts(src, dst, offset, size)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                }
+                lctx->moe_cache->count_upload(src, size/expert_size, size);
+            }
+            done = true;
+        }
+    }
     if (!done) {
         plan(false);
         for (const auto & [offset, size] : st.uploads) {
@@ -3430,6 +3469,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
             }
         }
+    }
+
+    // the uploads read with direct I/O are only queued above: issue them before a seed copies the staged experts out of dst
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
 
     // st.used: the experts staged in dst, the only ones a seed may copy into the cache
@@ -3447,10 +3491,6 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (lctx->moe_cache_record && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) && lctx->moe_cache->get_experts(src) != nullptr &&
             std::none_of(lctx->moe_cache_ids.begin(), lctx->moe_cache_ids.end(), [&](const auto & r) { return r.second == ids; })) {
         lctx->moe_cache_ids.emplace_back(src, ids);
-    }
-
-    if (lctx->moe_cache) {
-        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
@@ -4420,6 +4460,13 @@ llama_perf_context_data llama_context::perf_get_data() const {
     data.n_reallocs_same = n_reallocs_same;
     data.n_reallocs_diff = n_reallocs_diff;
 
+    if (moe_cache) {
+        const auto st = moe_cache->get_stats(!in_compute);
+        data.n_moe_cache_hits   = st.hits   - moe_stats_base.hits;
+        data.n_moe_cache_misses = st.misses - moe_stats_base.misses;
+        data.moe_cache_bytes    = st.bytes  - moe_stats_base.bytes;
+    }
+
     return data;
 }
 
@@ -4430,6 +4477,10 @@ void llama_context::perf_reset() {
     n_reused    = 0;
 
     // note: the reallocation counters are not reset - they track the lifetime totals for this context
+
+    if (moe_cache) {
+        moe_stats_base = moe_cache->get_stats(!in_compute);
+    }
 }
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
@@ -5431,6 +5482,12 @@ void llama_perf_context_print(const llama_context * ctx) {
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+
+    const uint64_t n_moe = data.n_moe_cache_hits + data.n_moe_cache_misses;
+    if (n_moe > 0) {
+        LLAMA_LOG_INFO("%s:   MoE cache hits = %10.2f %% (%" PRIu64 " / %" PRIu64 " experts, %.2f MiB uploaded)\n",
+                __func__, 100.0*data.n_moe_cache_hits/n_moe, data.n_moe_cache_hits, n_moe, data.moe_cache_bytes/1024.0/1024.0);
+    }
 }
 
 void llama_perf_context_reset(llama_context * ctx) {
