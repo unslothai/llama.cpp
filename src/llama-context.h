@@ -454,6 +454,7 @@ private:
     bool moe_cache_seed_prev    = false;
     bool moe_cache_record       = false;
     bool moe_cache_seed_enabled = true;
+    bool moe_cache_seed_cur     = false; // counts read in this prompt, else the last prompt's
 
     // moe_cache_seed when the current graph was allocated: the scheduler plans the expert copies with it
     bool moe_cache_seed_graph = false;
