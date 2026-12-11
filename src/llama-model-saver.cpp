@@ -188,6 +188,9 @@ void llama_model_saver::add_kv_from_model() {
     if (hparams.n_vocab_unpadded > 0) {
         add_kv(LLM_KV_VOCAB_SIZE_UNPADDED,           hparams.n_vocab_unpadded);
     }
+    if (hparams.n_vocab_out_impl > 0) {
+        add_kv(LLM_KV_VOCAB_SIZE_OUT,                hparams.n_vocab_out_impl);
+    }
     add_kv(LLM_KV_CONTEXT_LENGTH,                    hparams.n_ctx_train);
     add_kv(LLM_KV_EMBEDDING_LENGTH,                  hparams.n_embd);
     if (hparams.n_embd_out_impl > 0) {
@@ -497,10 +500,11 @@ void llama_model_saver::add_kv_from_model() {
 
     add_kv(LLM_KV_SHORTCONV_L_CACHE,                 hparams.n_shortconv_l_cache);
 
-    add_kv(LLM_KV_XIELU_ALPHA_N,                     hparams.xielu_alpha_n);
-    add_kv(LLM_KV_XIELU_ALPHA_P,                     hparams.xielu_alpha_p);
-    add_kv(LLM_KV_XIELU_BETA,                        hparams.xielu_beta);
-    add_kv(LLM_KV_XIELU_EPS,                         hparams.xielu_eps);
+    const bool xielu_per_layer = model->arch == LLM_ARCH_APERTUS;
+    add_kv(LLM_KV_XIELU_ALPHA_N,                     hparams.xielu_alpha_n, xielu_per_layer);
+    add_kv(LLM_KV_XIELU_ALPHA_P,                     hparams.xielu_alpha_p, xielu_per_layer);
+    add_kv(LLM_KV_XIELU_BETA,                        hparams.xielu_beta,    xielu_per_layer);
+    add_kv(LLM_KV_XIELU_EPS,                         hparams.xielu_eps,     xielu_per_layer);
 
     add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,               hparams.attn_res_block_size);
     add_kv(LLM_KV_ACTIVATION_SITU_BETA,              hparams.situ_beta);
@@ -588,7 +592,8 @@ void llama_model_saver::add_tensors_from_model() {
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
             const struct ggml_tensor * tensor = reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i];
-            if (tensor == nullptr || !seen.insert(tensor).second) {
+            // a later layer that shares a host weight holds a view of it (llama_model_shared_host_views)
+            if (tensor == nullptr || !seen.insert(tensor).second || (tensor->view_src && seen.count(tensor->view_src))) {
                 continue;
             }
             add_tensor(tensor);
