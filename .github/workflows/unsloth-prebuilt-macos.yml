@@ -75,7 +75,12 @@ jobs:
       # build never enables is inert, so both are set unconditionally.
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
+        # A restore that stalls never errors, so continue-on-error alone does not
+        # help: on 12-11 the macos x64 leg sat in this step for 3.5 h (twice in one
+        # day). The timeout turns a stall into a failed step, and continue-on-error
+        # then lets the build go on uncached.
         continue-on-error: true
+        timeout-minutes: 15
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
           key: macos-${{ matrix.build }}-${{ matrix.deploy_target }}-${{ inputs.tag }}
