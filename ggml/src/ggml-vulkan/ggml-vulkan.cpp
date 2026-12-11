@@ -17946,6 +17946,18 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
                     return false;
                 }
+                // The shaders index mask rows with a stride of KV elements (the K length, or the kv_rows count when
+                // gathering), so a mask wider than K or with padded rows would be read at the wrong offsets.
+                // llama.cpp builds the KQ mask exactly n_kv wide; other shapes go to a backend that honours nb31.
+                // GGML_VK_DISABLE_FA_MASK_CHECK=1 restores the old behaviour.
+                {
+                    static const bool mask_check_disabled = getenv("GGML_VK_DISABLE_FA_MASK_CHECK") != nullptr;
+                    const ggml_tensor * mask = op->src[3];
+                    if (mask && !op->src[5] && !mask_check_disabled &&
+                        (mask->ne[0] != op->src[1]->ne[1] || mask->nb[1] != mask->ne[0] * ggml_type_size(mask->type))) {
+                        return false;
+                    }
+                }
                 auto fa_kv_ok = [](ggml_type t) {
                     switch (t) {
                     case GGML_TYPE_F32:
