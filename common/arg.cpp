@@ -1334,6 +1334,19 @@ bool common_arg_utils::is_autoy(const std::string & value) {
     return value == "auto" || value == "-1";
 }
 
+// Split at the last colon to preserve Windows drive prefixes.
+static std::pair<std::string, float> parse_fname_scale(const std::string & item, const char * format_error) {
+    const auto sep = item.rfind(':');
+    if (sep == std::string::npos) {
+        throw std::invalid_argument(format_error);
+    }
+    try {
+        return { item.substr(0, sep), std::stof(item.substr(sep + 1)) };
+    } catch (const std::exception &) {
+        throw std::invalid_argument(format_error);
+    }
+}
+
 // Simple CSV parser that handles quoted fields and escaped quotes
 // example:
 //    input:  value1,"value, with, commas","value with ""escaped"" quotes",value4
@@ -2975,11 +2988,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("lora-scaled format: FNAME:SCALE");
-                }
-                params.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
+                const auto [fname, scale] = parse_fname_scale(item, "lora-scaled format: FNAME:SCALE");
+                params.lora_adapters.push_back({ fname, scale, "", "", nullptr });
             }
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
@@ -2999,11 +3009,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values (format: FNAME:SCALE,...)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
-                }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                const auto [fname, scale] = parse_fname_scale(item, "control-vector-scaled format: FNAME:SCALE");
+                params.control_vectors.push_back({ scale, fname });
             }
         }
     ));
