@@ -1837,6 +1837,16 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                // a pinned host copy of an expert weight (see the mmap exception in load_all_data's
+                // buffer selection) no longer needs its mapped pages
+                if (use_mmap && !lazy.has(cur) && !check_tensors && !lmlocks &&
+                        ggml_backend_buffer_is_host(cur->buffer)) {
+                    auto * buft = ggml_backend_buffer_get_type(cur->buffer);
+                    auto * dev  = ggml_backend_buft_get_device(buft);
+                    if (dev && buft == ggml_backend_dev_host_buffer_type(dev)) {
+                        mapping->unmap_fragment(weight->offs, weight->offs + n_size);
+                    }
+                }
             }
         } else {
             const auto & file = files.at(weight->idx);
