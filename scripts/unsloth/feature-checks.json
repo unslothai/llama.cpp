@@ -388,6 +388,24 @@
       "checks": [
         { "kind": "backend-op", "op": "FLASH_ATTN_EXT", "params": "hsk=128,hsv=128,nh=4,nr23=\\[6,[12]\\],kv=2048,nb=1,.*type_K=q8_0,type_V=q8_0" }
       ]
+    },
+    "metal-q4k-small-scale": {
+      "owner": "unslothai#592",
+      "checks": [
+        { "kind": "backend-op", "op": "GET_ROWS", "params": "type=q4_K,.*small_scale=1" }
+      ]
+    },
+    "vulkan-iq4nl-mmv": {
+      "owner": "unslothai#599",
+      "checks": [
+        { "kind": "backend-op", "op": "MUL_MAT", "params": "type_a=iq4_nl,type_b=f32,m=921[68],n=[158],k=2560" }
+      ]
+    },
+    "vulkan-moe-fusion": {
+      "owner": "unslothai#603",
+      "checks": [
+        { "kind": "backend-op", "op": "MOE_DOWN_SUM" }
+      ]
     }
   },
   "unchecked": {
@@ -404,7 +422,7 @@
     "unslothai#158": "ROCm_Host compute buffer type on HIP integrated GPUs; needs a ROCm host",
     "unslothai#241": "CUDA graph cache keyed by shape with no count cap (tensor split keeps replaying its 2 * n_layers + 1 graphs per device), macOS row prefetch and the F16 glm5-next indexer cache under a quantized -ctk (the NextN draft graph is upstream since ggml-org#29928); the first needs a CUDA host (multi-GPU for the cap), the second has no observable output difference, the last needs a real GLM-5-Next model",
     "unslothai#243": "glm5-next compute buffer size; a memory-layout change with no observable output difference, and the size only shows on a CUDA host with a GLM-5-Next model",
-    "unslothai#251": "--moe-cache-mib auto sizes the ggml-org#29887 MoE expert cache from the fit; it only acts when a MoE model spills on a single GPU, the flag is off by default, and no runner in the pipeline has a GPU",
+    "unslothai#251": "--moe-cache-mib auto sizes the ggml-org#29887 MoE expert cache from the fit; with a draft model on CUDA it prefers the cache over a layer split below 95% resident (LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT) and then fills the cache once at load (LLAMA_MOE_CACHE_WARM=0 disables); it only acts when a MoE model spills on a single GPU, the flag is off by default, and no runner in the pipeline has a GPU",
     "unslothai#266": "MADV_POPULATE_READ on the non-lazy ranges when MAP_POPULATE is skipped; a page-fault and load-time change with no observable output difference, so there is no feature surface to probe",
     "unslothai#311": "harmony-xml parser ends a Beam analysis message on <|constrain|> header variants; covered by test-chat, and there is no feature surface of its own to probe",
     "unslothai#405": "Inkling 2 DSpark draft, both layouts (ggml-org#32218 head e4b1cb531 plus the 0a9105de4 fused path for the published padded-vocab drafters) (DFLASH arch with the Inkling 2 backbone and recurrent Markov head); test-llama-archs has no DFlash case because a draft needs a target context, and an end-to-end check needs the Inkling-2-Small DSpark draft GGUF and a GPU host the pipeline does not have",
@@ -467,6 +485,14 @@
     "unslothai#582": "top-k candidates read straight from the logits row when the chain starts with top_k (k <= 128) and every earlier sampler is a no-op (LLAMA_SAMPLER_TOPK_SCAN=0 turns it off); the candidate array is identical to the full path, and ties, NaN, grammar and forcing reasoning budgets take the full path, so there is no feature surface of its own to probe",
     "unslothai#580": "the DFlash family drafters fill the draft KV gap an M-RoPE image chunk leaves with zero feature rows (LLAMA_DFLASH_NO_GAP_FILL=1 turns it off); it needs a DFlash drafter, an M-RoPE vision model and its projector, which no pipeline runner has, and text-only requests return at once",
     "unslothai#585": "qwen4exp QSA all-fit bypass: while every visible block fits the indexer top-k, the selection mask is built on the host instead of by the block scorer (LLAMA_QSA_ALLFIT_BYPASS=0 turns it off); graph level with no new op, CPU logits byte-identical on vs off, and it needs a real Qwen4 model (test-llama-archs builds none)",
-    "unslothai#569": "ggml-alloc in-place reuse of view parents can be turned off per backend; Metal and Vulkan turn it off from graph_optimize (GGML_ALLOC_VIEW_REUSE=1 forces the reuse everywhere, =0 turns it off everywhere), CPU, CUDA and HIP are unchanged; covered by the test-alloc case the PR adds, and the Metal and Vulkan effect needs a device no pipeline runner has"
+    "unslothai#569": "ggml-alloc in-place reuse of view parents can be turned off per backend; Metal and Vulkan turn it off from graph_optimize (GGML_ALLOC_VIEW_REUSE=1 forces the reuse everywhere, =0 turns it off everywhere), CPU, CUDA and HIP are unchanged; covered by the test-alloc case the PR adds, and the Metal and Vulkan effect needs a device no pipeline runner has",
+    "unslothai#588": "small decodes (at most 16 output rows in one ubatch) keep the logits rows on the device and copy only a device top-k (k = 136 from the server) plus a row sum; common_sampler takes those candidates only when they settle the k best unambiguously, else it reads the full row (LLAMA_LOGITS_TOPK=0 turns it off, on by default only for CUDA logits); no new op, it is a graph and context path that needs a GPU output device, which no pipeline runner has",
+    "unslothai#589": "the scheduler hands the small host inputs of a split to the CUDA backend in one call, packed into a pinned staging buffer and scattered by one kernel (GGML_SCHED_INPUT_BATCH=0 / GGML_CUDA_INPUT_BATCH=0 turn it off; on by default in CUDA builds only, single GPU only); graph inputs are byte-identical and it needs a CUDA device, which no pipeline runner has",
+    "unslothai#591": "greedy DSpark drafts with a Markov context head are read from h_nextn instead of a per-row draft sampler (LLAMA_DSPARK_GREEDY_ARGMAX=0 restores the sampler); same draft tokens, and it needs a DSpark drafter GGUF, which test-llama-archs does not build",
+    "unslothai#593": "during CUDA graph capture, KV-length strided device copies (top-k index copy, same-type strided cpy) go through a copy kernel so cudaGraphExecUpdate succeeds (GGML_CUDA_CPY_GRAPH_KERNEL=0 restores cudaMemcpy2DAsync); outside capture and on HIP / MUSA nothing changes, and graph capture needs a CUDA device, which no pipeline runner has",
+    "unslothai#596": "Vulkan uploads of pageable host tensors go through a bounded host-visible ring with one synchronize when it is full (on by default, 512 MiB, only for integrated AMD devices on Linux; GGML_VK_UPLOAD_RING_MIB=0 turns it off); same bytes reach the device, and it needs a Vulkan device, which no pipeline runner has",
+    "unslothai#597": "Vulkan flash attention flip is opt-in on NVIDIA (GGML_VK_FA_FLIP=1 restores it), AMD RDNA3 / RDNA4 unchanged; a shader selection change only, observable with FLASH_ATTN_EXT on an NVIDIA Vulkan device, which no pipeline runner has",
+    "unslothai#600": "Vulkan supports_op refuses FLASH_ATTN_EXT when the mask width differs from K's rows or the mask rows are padded, so the graph falls back to a backend that honours the mask strides; it only changes Vulkan op support, which needs a Vulkan device, which no pipeline runner has",
+    "unslothai#601": "DSpark draft graphs look up every token of the block and take the anchor rows as a strided view instead of copying the anchor tokens first (LLAMA_DSPARK_ANCHOR_CONT=1 restores the copy); the rows are exact copies, and it needs a DSpark drafter GGUF, which test-llama-archs does not build"
   }
 }
