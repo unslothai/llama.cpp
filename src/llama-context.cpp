@@ -1554,6 +1554,15 @@ void llama_context::layer_inp_dev_alloc() {
     }
 }
 
+// LLAMA_MTP_ASYNC_HROWS=0 keeps the h_nextn row uploads and the reader's wait on the host, see h_nextn_dev_alloc()
+static bool llama_h_nextn_async_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MTP_ASYNC_HROWS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
@@ -1565,6 +1574,9 @@ bool llama_context::h_nextn_dev_alloc() {
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
         ev_h_nextn_read_recorded    = false;
+        buf_h_nextn_stage.reset();
+        h_nextn_stage_used = 0;
+        h_nextn_async      = false;
     };
 
     // __func__ inside the lambda would be "operator()"
@@ -1611,6 +1623,21 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("the device has no events");
     }
 
+    // on the CUDA backends the rows set by the host are staged in pinned memory and queued on h_nextn_backend,
+    // and the reader waits for them on its stream, so a speculative round needs no host wait to hand them over.
+    // other backends keep the host waits: a device-side wait for a whole target batch can trip the Metal
+    // command buffer timeout, and the async copy ordering of the rest is not verified
+    {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(h_nextn_dev_dev);
+        const char * reg_name = reg ? ggml_backend_reg_name(reg) : "";
+        const bool cuda_like = strcmp(reg_name, "CUDA") == 0 || strcmp(reg_name, "ROCm") == 0 || strcmp(reg_name, "MUSA") == 0;
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(h_nextn_dev_dev);
+        if (llama_h_nextn_async_enabled() && cuda_like && host_buft != nullptr) {
+            buf_h_nextn_stage.reset(ggml_backend_buft_alloc_buffer(host_buft, cparams.n_seq_max*h_nextn_dev->nb[1]));
+        }
+        h_nextn_async = buf_h_nextn_stage != nullptr;
+    }
+
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
             ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
 
@@ -1638,6 +1665,14 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
+    if (h_nextn_async && ev_h_nextn_written_recorded) {
+        // the decode writes and set_h_nextn_rows() uploads are all queued on h_nextn_backend, so a read queued
+        // behind them and one wait for that stream replace the event wait plus the blocking copy
+        ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+        ggml_backend_synchronize(h_nextn_backend);
+        h_nextn_stage_used = 0;
+        return true;
+    }
     if (ev_h_nextn_written_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
     } else {
@@ -1651,11 +1686,33 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
     }
+    const size_t offset = row0*h_nextn_dev->nb[1];
+    const size_t nbytes = n_rows*h_nextn_dev->nb[1];
+    const size_t n_stage = buf_h_nextn_stage ? ggml_backend_buffer_get_size(buf_h_nextn_stage.get()) : 0;
+    if (h_nextn_async && nbytes <= n_stage) {
+        if (h_nextn_stage_used + nbytes > n_stage) {
+            // earlier uploads may still be reading the staging memory
+            ggml_backend_synchronize(h_nextn_backend);
+            h_nextn_stage_used = 0;
+        }
+        // a reader may still read these rows: the upload waits for it on the device
+        if (ev_h_nextn_read_recorded) {
+            ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+        }
+        char * stage = (char *) ggml_backend_buffer_get_base(buf_h_nextn_stage.get()) + h_nextn_stage_used;
+        memcpy(stage, data, nbytes);
+        ggml_backend_tensor_set_async(h_nextn_backend, h_nextn_dev, stage, offset, nbytes);
+        h_nextn_stage_used += nbytes;
+        // the reader waits for this event before its decode, so it covers the upload too
+        ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
+        ev_h_nextn_written_recorded = true;
+        return true;
+    }
     // a reader may still read these rows
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
-    ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    ggml_backend_tensor_set(h_nextn_dev, data, offset, nbytes);
     return true;
 }
 
@@ -2368,7 +2425,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
+        if (state_src->ev_h_nextn_written_recorded && state_src->h_nextn_async && state_backend) {
+            // our graph reads the rows on state_backend, so wait for the writer there instead of on the host
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+        } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();

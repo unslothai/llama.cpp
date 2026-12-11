@@ -1997,6 +1997,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // a verify batch of at most this many rows is read from the device in one go, see process()
+    static constexpr int32_t MTP_VERIFY_ROWS_READ_ALL = 16;
+
+    // LLAMA_MTP_ASYNC_HROWS=0 restores the per-row device reads, as in llama_context::h_nextn_dev_alloc()
+    static bool mtp_async_hrows_enabled() {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_MTP_ASYNC_HROWS");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        return enabled;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2251,6 +2263,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             verify_h_rows[seq_id] = h_rows;
 
+            if (dev_rows && h_rows <= MTP_VERIFY_ROWS_READ_ALL && mtp_async_hrows_enabled()) {
+                // a verify-sized batch: read all its rows at once, so accept() copies on the host instead of
+                // doing a second blocking device read whenever a draft token is rejected
+                verify_row0[seq_id] = -1;
+                verify_h[seq_id].resize((size_t) h_rows * n_embd);
+                llama_get_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows, verify_h[seq_id].data());
+                std::memcpy(pending_h[seq_id].data(),
+                        verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+                continue;
+            }
+
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
@@ -2449,7 +2472,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        if (dev_rows) {
+        if (dev_rows && verify_row0[seq_id] >= 0) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
