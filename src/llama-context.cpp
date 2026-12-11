@@ -2336,6 +2336,22 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// llama_set_logits_topk: the k of the device top-k for this ubatch, 0 when its graph should not compute it:
+//  - only small decodes (token generation, draft verification) keep their rows on the device, so a prompt ubatch
+//    (more than LLAMA_LOGITS_TOPK_MAX_ROWS tokens) never computes it, even for its last output row;
+//  - a ubatch whose every output row is sampled in the graph (an active backend sampler, e.g. the greedy device argmax)
+//    never reads the raw rows, so the top-k would only cost a vocab-wide sort per row.
+// The reserve keeps it for any small ubatch, so the compute buffers cover the graphs that do compute it.
+uint32_t llama_context::logits_topk_for(const llama_ubatch & ubatch) const {
+    if (cparams.logits_topk == 0 || ubatch.n_tokens > LLAMA_LOGITS_TOPK_MAX_ROWS) {
+        return 0;
+    }
+    if (logits_topk_reserving || ubatch.output == nullptr) {
+        return cparams.logits_topk;
+    }
+    return needs_raw_logits(ubatch, sampling.samplers, sampling.parked) ? cparams.logits_topk : 0;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3285,7 +3301,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
+    logits_topk_reserving = true;
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    logits_topk_reserving = false;
 
     res->reset();
 
@@ -3331,9 +3349,13 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    // llama_set_logits_topk: the device top-k goes only into the graphs whose rows a host sampler may read
+    llama_cparams cparams_g = cparams;
+    cparams_g.logits_topk = logits_topk_for(ubatch);
+
     return {
         /*.model       =*/ &model,
-        /*.cparams     =*/ cparams,
+        /*.cparams     =*/ cparams_g,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
         /*.sched       =*/ sched.get(),

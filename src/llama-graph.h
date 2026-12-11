@@ -965,6 +965,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // the device top-k of the logits is in the graph or not (llama_set_logits_topk, per ubatch)
+        if (cparams.logits_topk != other.cparams.logits_topk) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }

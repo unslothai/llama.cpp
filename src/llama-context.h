@@ -373,6 +373,10 @@ private:
     } logits_dev;
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
+
+    // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
+    uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
+    bool     logits_topk_reserving = false;
     void logits_dev_drop() { logits_dev.on = false; logits_dev.t = nullptr; }
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
