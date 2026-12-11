@@ -99,9 +99,14 @@ static void llama_moe_cache_release_mapped(const void * data, size_t size) {
         return;
     }
 #    if defined(_WIN32)
-    // unlocking pages that are not locked removes them from the working set
-    VirtualUnlock((void *) beg, end - beg);
+    // unlocking pages that are not locked removes them from the working set;
+    // under --mlock the first call only unlocks them, so a second one is needed to drop them
+    if (VirtualUnlock((void *) beg, end - beg)) {
+        VirtualUnlock((void *) beg, end - beg);
+    }
 #    else
+    // MADV_DONTNEED fails on locked pages (--mlock), unlock them first
+    munlock((void *) beg, end - beg);
     // a shared file mapping keeps its contents: a later access reads the file again
     madvise((void *) beg, end - beg, MADV_DONTNEED);
 #    endif
