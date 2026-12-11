@@ -1484,6 +1484,17 @@ extern "C" {
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
 
+    // [EXPERIMENTAL]
+    // park (or unpark) the sampler attached to seq_id: it stays in the graph, so the scheduler keeps its reserve and the
+    // graphs their topology, but the raw logits of the sequence's outputs are copied to the host as if no sampler were
+    // attached, and its sampled outputs are not returned; attaching or detaching a sampler unparks the sequence
+    // returns false if seq_id has no sampler
+    LLAMA_API bool llama_set_sampler_parked(struct llama_context * ctx, llama_seq_id seq_id, bool parked);
+
+    // [EXPERIMENTAL]
+    // run now the scheduler reserve that attaching samplers asked for, instead of at the next decode (no-op if none is pending)
+    LLAMA_API void llama_sampler_reserve(struct llama_context * ctx);
+
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
