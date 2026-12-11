@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+
+    "MOE_CACHE_LOOKUP",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+
+    "moe_cache_lookup(ids, map, state, banks)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3536,6 +3540,53 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
         const bool per_expert = ggml_is_vector(s) && s->ne[0] == as->ne[2];
         GGML_ASSERT(per_tensor || per_expert);
         result->src[4] = s;
+    }
+
+    return result;
+}
+
+// ggml_moe_cache_lookup
+
+struct ggml_tensor * ggml_moe_cache_lookup(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * map,
+        struct ggml_tensor  * state,
+        struct ggml_tensor ** banks,
+        const void         ** host,
+        int                   n_banks,
+        int                   il) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && map->type == GGML_TYPE_I32 && state->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(ids) && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(map) && ggml_is_contiguous(state));
+    GGML_ASSERT(il >= 0 && il < map->ne[1]);
+    GGML_ASSERT(n_banks > 0 && n_banks <= 4 && 3 + n_banks <= GGML_MAX_SRC);
+
+    const int64_t n_slots = (ggml_nelements(state) - 8)/3;
+    GGML_ASSERT(n_slots > 0 && ggml_nelements(state) == 8 + 3*n_slots);
+    // every distinct expert of the ids needs a slot, otherwise the eviction of the lookup cannot finish
+    GGML_ASSERT(MIN(ggml_nelements(ids), map->ne[0]) <= n_slots && "more distinct experts than slots");
+    for (int i = 0; i < n_banks; ++i) {
+        GGML_ASSERT(banks[i]->ne[2] == n_slots + 1 && banks[i]->ne[3] == 1);
+        GGML_ASSERT(ggml_is_contiguous(banks[i]));
+    }
+
+    // slots [n_expert_used, n_tokens], then one row with the number of copied experts, then their experts and their slots
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ids->ne[0], 3*ids->ne[1] + 1);
+
+    int32_t params[2 + 2*4] = { il, n_banks };
+    for (int i = 0; i < n_banks; ++i) {
+        memcpy(&params[2 + 2*i], &host[i], sizeof(void *));
+    }
+    static_assert(sizeof(params) <= GGML_MAX_OP_PARAMS, "op params too large");
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op     = GGML_OP_MOE_CACHE_LOOKUP;
+    result->src[0] = ids;
+    result->src[1] = map;
+    result->src[2] = state;
+    for (int i = 0; i < n_banks; ++i) {
+        result->src[3 + i] = banks[i];
     }
 
     return result;
@@ -6739,8 +6790,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         struct ggml_tensor  * weights,
         float                 scale,
         bool                  gated) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
+    GGML_ASSERT(weights->type == x->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -6759,7 +6810,7 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     }
     GGML_ASSERT(weights->ne[3] == 1);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, x->type, n_embd, n_tokens);
 
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, gated ? 1 : 0);
@@ -6794,9 +6845,9 @@ struct ggml_tensor * ggml_dsv4_hc_post(
         struct ggml_tensor  * residual,
         struct ggml_tensor  * post,
         struct ggml_tensor  * comb) {
-    GGML_ASSERT(x->type == GGML_TYPE_F32);
-    GGML_ASSERT(residual->type == GGML_TYPE_F32);
-    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(residual->type == GGML_TYPE_F32 || residual->type == GGML_TYPE_BF16);
+    GGML_ASSERT(x->type == residual->type);
+    GGML_ASSERT(post->type == residual->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
@@ -6816,14 +6867,14 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     GGML_ASSERT(post->ne[3] == 1);
 
     if (comb) {
-        GGML_ASSERT(comb->type == GGML_TYPE_F32);
+        GGML_ASSERT(comb->type == residual->type);
         GGML_ASSERT(comb->ne[0] == hc);
         GGML_ASSERT(comb->ne[1] == hc);
         GGML_ASSERT(comb->ne[2] == n_tokens);
         GGML_ASSERT(comb->ne[3] == 1);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, residual->type, n_embd, hc, n_tokens);
 
     result->op     = GGML_OP_DSV4_HC_POST;
     result->src[0] = x;

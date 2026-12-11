@@ -691,6 +691,7 @@ public:
     void busy_spin_acquire();
     void busy_spin_release();
     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
+    void free_buffer(uint64_t remote_ptr);
 
     bool start(const std::string & endpoint);
     void work();
@@ -905,7 +906,7 @@ static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoi
 static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, ctx->remote_ptr);
-    ctx->dispatcher->call<RPC_CMD_FREE_BUFFER>({ ctx->remote_ptr });
+    ctx->dispatcher->free_buffer(ctx->remote_ptr);
     delete ctx;
 }
 
@@ -1289,6 +1290,26 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
+// whether t or any tensor it is computed from is a MoE cache lookup; serialize_graph sends all of them
+static bool rpc_reaches_moe_cache_lookup(const ggml_tensor * t, std::unordered_set<const ggml_tensor *> & seen) {
+    std::vector<const ggml_tensor *> stack = { t };
+    while (!stack.empty()) {
+        const ggml_tensor * cur = stack.back();
+        stack.pop_back();
+        if (cur == nullptr || !seen.insert(cur).second) {
+            continue;
+        }
+        if (cur->op == GGML_OP_MOE_CACHE_LOOKUP) {
+            return true;
+        }
+        stack.push_back(cur->view_src);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            stack.push_back(cur->src[j]);
+        }
+    }
+    return false;
+}
+
 // adds the tensor after its sources and view_src, so that the server can build the graph in one pass
 static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
     if (tensor == nullptr) {
@@ -1350,6 +1371,13 @@ void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) 
         LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(writer.size()).c_str());
         send_async(RPC_CMD_GRAPH_COMPUTE, writer.data(), writer.size());
     }
+}
+
+void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
+    // the server discards all of its cached graphs when a buffer is freed, forget them here too
+    std::lock_guard<std::mutex> lock(graph_mutex);
+    graph_uids.clear();
+    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
 }
 
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -1963,6 +1991,12 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
         result->nb[i] = tensor->nb[i];
     }
     result->buffer = buffer;
+
+    // its op params hold process-local pointers, which a client must never supply
+    if (tensor->op == GGML_OP_MOE_CACHE_LOOKUP) {
+        LOG_ERROR("[%s] op %s is not supported over RPC\n", __func__, ggml_op_name(GGML_OP_MOE_CACHE_LOOKUP));
+        return nullptr;
+    }
     result->op = (ggml_op) tensor->op;
     for (uint32_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(int32_t); i++) {
         result->op_params[i] = tensor->op_params[i];
@@ -2951,6 +2985,25 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
         return false;
     }
     ggml_cgraph * graph = ggml_new_graph_custom(ctx_ptr.get(), 1, false);
+    // downstream of a lookup, send only the op and the layout of its sources (the answer is keyed on just these)
+    ggml_tensor shallow;
+    ggml_tensor shallow_src[GGML_MAX_SRC];
+    std::unordered_set<const ggml_tensor *> seen;
+    if (rpc_reaches_moe_cache_lookup(op, seen)) {
+        shallow = *op;
+        shallow.view_src = nullptr;
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (op->src[j] == nullptr) {
+                continue;
+            }
+            shallow_src[j] = *op->src[j];
+            shallow_src[j].op = GGML_OP_NONE;
+            shallow_src[j].view_src = nullptr;
+            memset(shallow_src[j].src, 0, sizeof(shallow_src[j].src));
+            shallow.src[j] = &shallow_src[j];
+        }
+        op = &shallow;
+    }
     // TODO: consider adding a dedicated single-op command to avoid the const_cast here
     ggml_graph_add_node(graph, const_cast<ggml_tensor *>(op));
     ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
@@ -2962,7 +3015,30 @@ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const st
 
 // called once per graph before scheduling; fetch everything we will need from the server
 static void ggml_backend_rpc_device_graph_preprocess(ggml_backend_dev_t dev, const struct ggml_cgraph * graph) {
+    // the server refuses a MoE cache lookup (its op params are local pointers), so such a graph asks op by op
+    std::unordered_set<const ggml_tensor *> seen;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (rpc_reaches_moe_cache_lookup(graph->nodes[i], seen)) {
+            return;
+        }
+    }
     ggml_backend_rpc_device_supports_op_prefetch(dev, graph);
+}
+
+// a MoE cache lookup holds process-local pointers in its op params: neither it nor its consumers (the slots are a
+// view of it, read by MUL_MAT_ID) run on the server
+static bool ggml_backend_rpc_device_supports_op_local(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_MOE_CACHE_LOOKUP) {
+        return false;
+    }
+    for (int j = 0; j < GGML_MAX_SRC; j++) {
+        for (const ggml_tensor * s = op->src[j]; s != nullptr; s = s->view_src) {
+            if (s->op == GGML_OP_MOE_CACHE_LOOKUP) {
+                return false;
+            }
+        }
+    }
+    return ggml_backend_rpc_device_supports_op(dev, op);
 }
 
 static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
@@ -3011,7 +3087,7 @@ static const struct ggml_backend_device_i ggml_backend_rpc_device_i = {
     /* .get_buffer_type      = */ ggml_backend_rpc_device_get_buffer_type,
     /* .get_host_buffer_type = */ NULL,
     /* .buffer_from_host_ptr = */ NULL,
-    /* .supports_op          = */ ggml_backend_rpc_device_supports_op,
+    /* .supports_op          = */ ggml_backend_rpc_device_supports_op_local,
     /* .supports_buft        = */ ggml_backend_rpc_device_supports_buft,
     /* .offload_op           = */ NULL,
     /* .event_new            = */ ggml_backend_rpc_device_event_new,

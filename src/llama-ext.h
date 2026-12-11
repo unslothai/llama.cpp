@@ -176,3 +176,14 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+LLAMA_API bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev);
+
+// copies the CPU_Mapped tensors into one new anonymous host buffer and points them at it; the caller owns the buffer, nullptr if none was moved
+// used by the MoE cache when the device lookup cannot map memory-mapped experts (hipHostRegister on a read-only file mapping)
+LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_tensor ** tensors, size_t n_tensors);
+
+// MemAvailable capped by the cgroup v1/v2 limits of this process and its ancestors, non-shmem page cache counted as reclaimable; 0 if unknown, at least 1 if known (1 when exhausted)
+LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
+
+LLAMA_API uint64_t llama_moe_cache_available_memory(void);
