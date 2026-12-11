@@ -29,8 +29,9 @@ static constexpr int HC_MIX2_DOWN_ROWS  = 8;
 static constexpr int HC_MIX2_LO_COPIES  = 16;
 static constexpr int HC_MIX2_MAX_TOKENS = 8;
 #if defined(HC_MIX2_HIP)
-// past this the unfused chain is faster on HIP
-static constexpr int HC_MIX2_HIP_MAX_TOKENS = 8;
+// up to 5 tokens the two kernels beat the unfused chain on every RDNA GPU measured (RX 9060 XT, Radeon 8060S);
+// at 6 to 8 tokens the RX 9060 XT and the 8060S on Windows are 17-20% slower with them
+static constexpr int HC_MIX2_HIP_MAX_TOKENS = 5;
 #endif // defined(HC_MIX2_HIP)
 
 #if defined(HC_MIX2_AVAILABLE) || defined(HC_MIX2_HIP)
