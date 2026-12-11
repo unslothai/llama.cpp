@@ -18,6 +18,7 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "argmax.cuh"
 
 #include <cstring>
 #include <initializer_list>
@@ -3078,6 +3079,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
+    }
+
+    // the sampled rows of a ubatch: one launch for all their argmaxes
+    if (node->op == GGML_OP_ARGMAX) {
+        return ggml_cuda_try_fuse_argmax_rows(cuda_ctx, cgraph, i);
     }
 
     return 0;
