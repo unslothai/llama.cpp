@@ -328,6 +328,13 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // whether CPU-assigned weights may be stored in the host buffer type of a GPU device
+    // (to disable host buffers for all devices, use no_host)
+    enum llama_cpu_host_buffer {
+        LLAMA_CPU_HOST_BUFFER_AUTO = 0, // use host buffers, except for Vulkan iGPUs (their host buffer shares the GTT pool with the device)
+        LLAMA_CPU_HOST_BUFFER_ON   = 1, // use host buffers for all devices, including Vulkan iGPUs
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -365,6 +372,8 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        enum llama_cpu_host_buffer cpu_host_buffer; // ignored if no_host is set
     };
 
     struct llama_sampler_seq_config {
