@@ -3368,6 +3368,10 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         graph->node_props.resize(cgraph->n_nodes);
     }
 
+    // with kept captures a graph whose properties match is replayed after other graphs ran with the same key, so the properties
+    // must hold everything the captured kernels depend on: also the src types
+    const bool stable = ggml_cuda_graph_stable_enabled();
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
@@ -3377,6 +3381,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
+                if (stable) {
+                    prop.node_src_type[j] = cgraph->nodes[i]->src[j]->type;
+                }
             }
         }
 
