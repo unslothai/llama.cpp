@@ -15525,6 +15525,28 @@ static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t si
     return offset;
 }
 
+// A pageable upload into a host-visible, host-coherent device buffer (ReBAR) is written by the CPU straight into the
+// mapping instead of through the ring or sync_staging plus a GPU copy: with the experts in host memory this was +28..31%
+// prefill on an R9700. The memcpy is not ordered against GPU work, so it waits first when this context has recorded or
+// submitted work that has not completed (the scheduler has normally synchronized before these copies, so that is rare).
+// GGML_VK_DIRECT_HOST_WRITE=0 disables it, =1 enables it on any device. Without it it is on for discrete AMD devices
+// on Linux, where it was measured.
+static bool ggml_vk_direct_host_write_enabled(const vk_device & device) {
+    static const int env = [] {
+        const char * e = getenv("GGML_VK_DIRECT_HOST_WRITE");
+        return e ? atoi(e) : -1;
+    }();
+    if (env >= 0) {
+        return env != 0;
+    }
+#ifdef _WIN32
+    GGML_UNUSED(device);
+    return false;
+#else
+    return device->vendor_id == VK_VENDOR_ID_AMD && !device->uma;
+#endif
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -15537,6 +15559,32 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
+    vk_buffer buf = buf_ctx->dev_buffer;
+
+    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+
+    const vk::MemoryPropertyFlags host_coherent = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    if ((buf->memory_property_flags & host_coherent) == host_coherent && ggml_vk_direct_host_write_enabled(ctx->device)) {
+        vk_buffer pinned_buf = nullptr;
+        size_t pinned_offset = 0;
+        ggml_vk_host_get(ctx->device, data, pinned_buf, pinned_offset);
+        if (pinned_buf == nullptr) {
+            const bool transfer_idle = !ctx->device->async_use_transfer_queue ||
+                                       ctx->transfer_semaphore_last_submitted == ctx->transfer_semaphore.value;
+            const bool backend_idle = ctx->compute_ctx.expired() && ctx->transfer_ctx.expired() &&
+                                      !ctx->submit_pending && !ctx->almost_ready_fence_pending && transfer_idle;
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_INFO("ggml_vulkan: pageable uploads are written directly into host-visible VRAM (GGML_VK_DIRECT_HOST_WRITE=0 disables)\n");
+            }
+            if (!backend_idle) {
+                ggml_vk_synchronize(ctx);
+            }
+            ggml_vk_buffer_write_2d(buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+            return;
+        }
+    }
+
     vk_context cpy_ctx;
 
     if (ctx->device->async_use_transfer_queue) {
@@ -15544,10 +15592,6 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     } else {
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
     }
-
-    vk_buffer buf = buf_ctx->dev_buffer;
-
-    auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
