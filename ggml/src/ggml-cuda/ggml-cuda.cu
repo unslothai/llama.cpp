@@ -265,6 +265,84 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+// Debug only: GGML_CUDA_DEBUG_BALLAST_MIB=N (or N0,N1,... per physical device) allocates and writes N MiB of device memory
+// per device when the backend initializes and keeps it until the process exits, so cudaMemGetInfo, the memory fit and
+// everything else in this process see a card with N MiB less free memory. Unlike a separate process holding memory, this
+// also works on Windows WDDM, where each process sees its own virtualized budget. Off (no effect) unless the variable is set.
+// GGML_CUDA_DEBUG_BALLAST_TOUCH_MS=T (optional) re-writes 4 KiB of every ballast chunk every T ms from a helper thread.
+static void ggml_cuda_debug_ballast(int device_count) {
+    const char * env = getenv("GGML_CUDA_DEBUG_BALLAST_MIB");
+    if (env == nullptr || env[0] == '\0') {
+        return;
+    }
+    struct chunk { int device; void * ptr; };
+    static std::vector<chunk> chunks; // never freed: the ballast lives until the process exits
+    const size_t chunk_mib = 512;
+    std::vector<long long> want;
+    for (const char * p = env; *p != '\0';) {
+        char * end = nullptr;
+        const long long v = strtoll(p, &end, 10);
+        if (end == p) {
+            break;
+        }
+        want.push_back(v);
+        p = *end == ',' ? end + 1 : end;
+    }
+    for (int id = 0; id < device_count && !want.empty(); ++id) {
+        const long long mib = want[std::min((size_t) id, want.size() - 1)];
+        if (mib <= 0) {
+            continue;
+        }
+        CUDA_CHECK(cudaSetDevice(id));
+        size_t held = 0;
+        while (held < (size_t) mib) {
+            const size_t step = std::min(chunk_mib, (size_t) mib - held);
+            void * ptr = nullptr;
+            if (cudaMalloc(&ptr, step << 20) != cudaSuccess) {
+                (void) cudaGetLastError();
+                break;
+            }
+            if (cudaMemset(ptr, 0x5a, step << 20) != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
+            chunks.push_back({id, ptr});
+            held += step;
+        }
+        (void) cudaDeviceSynchronize();
+        size_t free_b = 0, total_b = 0;
+        (void) cudaMemGetInfo(&free_b, &total_b);
+        GGML_LOG_WARN("%s: GGML_CUDA_DEBUG_BALLAST_MIB: device %d holds %zu of %lld MiB, cudaMemGetInfo now %zu MiB free of %zu MiB\n",
+                      __func__, id, held, mib, free_b >> 20, total_b >> 20);
+    }
+    const char * touch_env = getenv("GGML_CUDA_DEBUG_BALLAST_TOUCH_MS");
+    const int touch_ms = touch_env ? atoi(touch_env) : 0;
+    if (touch_ms > 0 && !chunks.empty()) {
+        std::thread([touch_ms]() {
+            std::vector<cudaStream_t> streams(GGML_CUDA_MAX_DEVICES, nullptr);
+            for (unsigned int i = 1;; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(touch_ms));
+                for (const chunk & c : chunks) {
+                    if (cudaSetDevice(c.device) != cudaSuccess) {
+                        continue;
+                    }
+                    if (streams[c.device] == nullptr && cudaStreamCreateWithFlags(&streams[c.device], cudaStreamNonBlocking) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+                    (void) cudaMemsetAsync(c.ptr, (int) (i & 0xff), 4096, streams[c.device]);
+                }
+                for (cudaStream_t s : streams) {
+                    if (s != nullptr) {
+                        (void) cudaStreamSynchronize(s);
+                    }
+                }
+                (void) cudaGetLastError();
+            }
+        }).detach();
+        GGML_LOG_WARN("%s: GGML_CUDA_DEBUG_BALLAST_TOUCH_MS: re-writing the ballast every %d ms\n", __func__, touch_ms);
+    }
+}
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -522,6 +600,8 @@ static ggml_cuda_device_info ggml_cuda_init() {
             }
         }
     }
+
+    ggml_cuda_debug_ballast(info.physical_device_count);
 
     return info;
 }
