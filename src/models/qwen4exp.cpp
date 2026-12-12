@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -372,7 +373,17 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
+    // LLAMA_QWEN4_HC_NORM_DEVICE=0 leaves the norm unnamed (the scheduler then places it with its input)
+    static const bool hc_norm_device = [] {
+        const char * e = getenv("LLAMA_QWEN4_HC_NORM_DEVICE");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    if (hc_norm_device) {
+        cb(xn, "norm", il);
+    }
+    xn = ggml_mul(ctx0, xn, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
