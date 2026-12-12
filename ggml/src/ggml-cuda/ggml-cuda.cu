@@ -3287,6 +3287,14 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+static bool ggml_cuda_graph_chunk_join() {
+    static const bool join = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_JOIN");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return join;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -3418,7 +3426,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                // the side ops of the MoE cache (copies, book keeping) join at the cut: the book op of a lookup within the graph stays
+                // open until the next lookup, so without the join a graph with such lookups is captured whole and the GPU waits for
+                // the whole capture (GGML_CUDA_GRAPH_CHUNK_JOIN=0: no cut while a side op is open)
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active &&
+                        (!ggml_cuda_internal_async_open(*cuda_ctx) || ggml_cuda_graph_chunk_join())) {
+                    ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
