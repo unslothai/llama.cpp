@@ -64,6 +64,8 @@
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
+#include "ggml-cuda/moe-cache.cuh"
+#include "ggml-cuda/copy-regions.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
@@ -2936,6 +2938,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            ggml_cuda_op_moe_cache_lookup(ctx, dst);
+            break;
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
@@ -3562,6 +3567,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->computes = true;
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -3989,6 +3995,106 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
 #endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
 }
 
+// maps host memory into the device address space so kernels read it directly (zero-copy), returns the device pointer or nullptr
+// mappings are reference counted: if *registered is set, call ggml_backend_cuda_host_unmap(buffer) when done
+// pageable memory is never read through HMM/ATS, it is an order of magnitude slower
+// the device pointer is taken per device: HIP maps registered memory into the address space of the current device
+struct ggml_cuda_host_mapping {
+    size_t size;
+    void * dev_ptr[GGML_CUDA_MAX_DEVICES];
+    int    refs;
+};
+
+static std::mutex & ggml_cuda_host_mappings_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<void *, ggml_cuda_host_mapping> & ggml_cuda_host_mappings() {
+    static std::unordered_map<void *, ggml_cuda_host_mapping> m;
+    return m;
+}
+
+static void * ggml_cuda_host_map(int device, void * buffer, size_t size, bool * registered) {
+    *registered = false;
+    void * dev_ptr = nullptr;
+
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_mappings_mutex());
+    auto & mappings = ggml_cuda_host_mappings();
+
+    ggml_cuda_set_device(device);
+
+    // registered here before: one more reference, with the device pointer of this device
+    auto it = mappings.find(buffer);
+    if (it != mappings.end()) {
+        if (size > it->second.size) {
+            return nullptr;
+        }
+        if (it->second.dev_ptr[device] == nullptr) {
+            if (cudaHostGetDevicePointer(&dev_ptr, buffer, 0) != cudaSuccess || dev_ptr == nullptr) {
+                (void)cudaGetLastError();
+                return nullptr;
+            }
+            it->second.dev_ptr[device] = dev_ptr;
+        }
+        it->second.refs++;
+        *registered = true;
+        return it->second.dev_ptr[device];
+    }
+
+    // pinned by someone else, for example a CUDA host buffer (registering it again fails): not owned here
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, buffer) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+        if (cudaHostGetDevicePointer(&dev_ptr, buffer, 0) == cudaSuccess && dev_ptr != nullptr) {
+            return dev_ptr;
+        }
+    }
+    (void)cudaGetLastError();
+
+    // read-only registration also accepts read-only mappings (mmap), but not every device supports it
+    const unsigned int flags = cudaHostRegisterPortable | cudaHostRegisterMapped;
+    bool read_only_ok = false;
+#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+    read_only_ok = cudaHostRegister(buffer, size, flags | cudaHostRegisterReadOnly) == cudaSuccess;
+    if (!read_only_ok) {
+        (void)cudaGetLastError();
+    }
+#endif
+    cudaError_t err = read_only_ok ? cudaSuccess : cudaHostRegister(buffer, size, flags);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: failed to map %.2f MiB of host memory: %s\n", __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return nullptr;
+    }
+    if (cudaHostGetDevicePointer(&dev_ptr, buffer, 0) != cudaSuccess || dev_ptr == nullptr) {
+        (void)cudaGetLastError();
+        cudaHostUnregister(buffer);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    ggml_cuda_host_mapping & m = mappings[buffer];
+    m = {};
+    m.size = size;
+    m.dev_ptr[device] = dev_ptr;
+    m.refs = 1;
+    *registered = true;
+    return dev_ptr;
+}
+
+// releases a reference taken by ggml_backend_cuda_host_map, the memory is unregistered with the last one
+static void ggml_backend_cuda_host_unmap(void * buffer) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_host_mappings_mutex());
+    auto & mappings = ggml_cuda_host_mappings();
+    auto it = mappings.find(buffer);
+    if (it == mappings.end() || --it->second.refs > 0) {
+        return;
+    }
+    mappings.erase(it);
+    if (cudaHostUnregister(buffer) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+}
+
 void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     if (!ggml_cuda_register_host_enabled()) {
         return;
@@ -4011,6 +4117,12 @@ struct ggml_backend_cuda_device_context {
     std::string pci_bus_id;
     int op_offload_min_batch_size;
 };
+
+// maps host memory into the address space of the device dev (see ggml_cuda_host_map)
+static void * ggml_backend_cuda_host_map(ggml_backend_dev_t dev, void * buffer, size_t size, bool * registered) {
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+    return ggml_cuda_host_map(ctx->device, buffer, size, registered);
+}
 
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
@@ -4689,6 +4801,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV4_HC_PRE:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            return ggml_cuda_moe_cache_lookup_supported(op);
         case GGML_OP_DSV4_HC_POST:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
                 op->src[0]->type == op->type && op->src[1]->type == op->type && op->src[2]->type == op->type &&
@@ -4889,8 +5003,234 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+// host memory that device can read in stream order: registered by ggml_backend_cuda_host_map, or pinned by someone else (which
+// ggml_cuda_host_map maps without registering it), for that device or for all of them (portable)
+// *same_addr: the device reads the memory at its host address; else (e.g. registered memory on WSL2, where
+// cudaDevAttrCanUseHostPointerForRegisteredMem is 0) only cudaMemcpyAsync translates the host address, cudaMemcpyBatchAsync faults
+static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size, bool * same_addr) {
+    *same_addr = false;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_host_mappings_mutex());
+        for (const auto & [base, m] : ggml_cuda_host_mappings()) {
+            if ((const char *) ptr >= (const char *) base && (const char *) ptr + size <= (const char *) base + m.size) {
+                *same_addr = m.dev_ptr[device] == base;
+                return true;
+            }
+        }
+    }
+    // both ends of the range in page-locked memory
+    bool same = true;
+    for (const char * p : { (const char *) ptr, (const char *) ptr + (size > 0 ? size - 1 : 0) }) {
+        cudaPointerAttributes attr;
+        unsigned int flags = 0;
+        if (cudaPointerGetAttributes(&attr, p) != cudaSuccess || attr.type != cudaMemoryTypeHost ||
+            (attr.device != device && (cudaHostGetFlags(&flags, const_cast<char *>(p)) != cudaSuccess || !(flags & cudaHostAllocPortable)))) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        same = same && attr.device == device && attr.devicePointer == (const void *) p;
+    }
+    *same_addr = same;
+    return true;
+}
+#endif
+
+// device copies of a copy-only instance (the scheduler copy queue): the kernel, except copy engines on compute capability 10.x where they measured faster (GGML_CUDA_COPY_QUEUE_KERNEL=0/1 overrides)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+static bool ggml_cuda_copy_queue_kernel(int device) {
+    static const std::vector<bool> kernel = [] {
+        const char * env = getenv("GGML_CUDA_COPY_QUEUE_KERNEL");
+        std::vector<bool> res(ggml_cuda_info().device_count, true);
+        for (int id = 0; id < (int) res.size(); id++) {
+            const int cc = ggml_cuda_info().devices[id].cc;
+            res[id] = env != nullptr ? atoi(env) != 0 : !(cc >= 1000 && cc < 1100);
+            GGML_LOG_INFO("ggml_cuda_copy_queue_kernel: device %d: compute capability %d.%d, device copies of a copy queue with the %s\n", id, cc/100, (cc%100)/10,
+                res[id] ? "kernel" : "copy engines");
+        }
+        return res;
+    }();
+    return device >= 0 && device < (int) kernel.size() ? kernel[device] : true;
+}
+#endif
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#define GGML_CUDA_COPY_BATCH_API
+#endif
+
+#if defined(GGML_CUDA_COPY_BATCH_API) && CUDART_VERSION < 13000
+// cudaMemcpyBatchAsync is new in the 12.8 runtime. A direct call makes this library fail to load next to an
+// older libcudart.so.12 (the 12.6 runtime of a cu126 PyTorch, for one), so ggml registers no CUDA device and
+// runs on the CPU. Look it up in the loaded runtime instead; without it the uploads go region by region.
+typedef cudaError_t (CUDARTAPI * ggml_cuda_memcpy_batch_async_t)(void **, void **, size_t *, size_t, cudaMemcpyAttributes *, size_t *, size_t, size_t *, cudaStream_t);
+
+static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
+    static const auto fn = [] {
+        void * sym = nullptr;
+#if defined(_WIN32)
+        HMODULE lib = GetModuleHandleW(L"cudart64_12.dll");
+        sym = lib ? reinterpret_cast<void *>(GetProcAddress(lib, "cudaMemcpyBatchAsync")) : nullptr;
+#else
+        void * lib = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
+        if (lib) {
+            sym = dlsym(lib, "cudaMemcpyBatchAsync");
+            dlclose(lib);
+        }
+#endif // defined(_WIN32)
+        return reinterpret_cast<ggml_cuda_memcpy_batch_async_t>(sym);
+    }();
+    return fn;
+}
+#endif
+
+// many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
+// Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
+// GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
+static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const ggml_backend_copy_region * regions, size_t n_regions) {
+#if defined(GGML_USE_MUSA)
+    GGML_UNUSED(backend);
+    GGML_UNUSED(regions);
+    GGML_UNUSED(n_regions);
+    return false;
+#else
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_COPY_BATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+#ifdef GGML_CUDA_COPY_BATCH_API
+    // a 12.8+ runtime also runs on older 12.x drivers (minor version compatibility), where cudaMemcpyBatchAsync fails
+    static const bool batch_api = [] {
+        int driver = 0;
+#if CUDART_VERSION < 13000
+        if (ggml_cuda_memcpy_batch_async_fn() == nullptr) {
+            return false;
+        }
+#endif
+        return cudaDriverGetVersion(&driver) == cudaSuccess && driver >= 12080;
+    }();
+#else
+    static const bool batch_api = false;
+#endif
+    if (!enabled || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    if (n_regions == 0) {
+        return true;
+    }
+
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    static const bool d2d_kernel = [] {
+        const char * env = getenv("GGML_CUDA_COPY_REGIONS_KERNEL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    std::vector<void *>       dsts;
+    std::vector<const void *> srcs;
+    std::vector<size_t>       sizes;
+    std::vector<void *>       d2d_dsts;
+    std::vector<const void *> d2d_srcs;
+    std::vector<size_t>       d2d_sizes;
+    std::vector<void *>       d2d_dsts_engine; // device copies without the kernel or the batch API
+    std::vector<const void *> d2d_srcs_engine;
+    std::vector<size_t>       d2d_sizes_engine;
+    std::vector<void *>       h2d_dsts;
+    std::vector<const void *> h2d_srcs;
+    std::vector<size_t>       h2d_sizes;
+    dsts.reserve(n_regions);
+    srcs.reserve(n_regions);
+    sizes.reserve(n_regions);
+    for (size_t i = 0; i < n_regions; i++) {
+        const ggml_backend_copy_region & r = regions[i];
+        ggml_backend_buffer_t buf_dst = r.dst->view_src ? r.dst->view_src->buffer : r.dst->buffer;
+        ggml_backend_buffer_t buf_src = r.src->view_src ? r.src->view_src->buffer : r.src->buffer;
+        if (buf_dst == nullptr || !ggml_backend_buffer_is_cuda(buf_dst) ||
+            ((ggml_backend_cuda_buffer_context *) buf_dst->context)->device != cuda_ctx->device) {
+            return false;
+        }
+        // device memory of the same device, or pinned host memory (pageable memory cannot be read in stream order)
+        const bool src_dev  = buf_src != nullptr && ggml_backend_buffer_is_cuda(buf_src) &&
+            ((ggml_backend_cuda_buffer_context *) buf_src->context)->device == cuda_ctx->device;
+        bool src_same_addr = true;
+#ifdef GGML_CUDA_COPY_BATCH_API
+        const bool src_host = buf_src != nullptr && !src_dev &&
+            (ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src)) ||
+             (ggml_backend_buffer_is_host(buf_src) && ggml_cuda_host_is_mapped(cuda_ctx->device, (const char *) r.src->data + r.src_offset, r.size, &src_same_addr)));
+#else
+        const bool src_host = buf_src != nullptr && !src_dev && ggml_backend_buft_is_cuda_host(ggml_backend_buffer_get_type(buf_src));
+#endif
+        if (!src_dev && !src_host) {
+            return false;
+        }
+        GGML_ASSERT(r.dst_offset + r.size <= ggml_nbytes(r.dst) && r.src_offset + r.size <= ggml_nbytes(r.src));
+        if (r.size == 0) {
+            continue;
+        }
+        void       * d = (char *) r.dst->data + r.dst_offset;
+        const void * s = (const char *) r.src->data + r.src_offset;
+        // a copy-only instance uses the kernel only where the copy engines are slow for device copies (see above)
+#ifdef GGML_CUDA_COPY_BATCH_API
+        const bool queue_kernel = ggml_cuda_copy_queue_kernel(cuda_ctx->device);
+#else
+        const bool queue_kernel = true;
+#endif
+        if (src_dev && d2d_kernel && (cuda_ctx->computes || queue_kernel)) {
+            d2d_dsts.push_back(d);
+            d2d_srcs.push_back(s);
+            d2d_sizes.push_back(r.size);
+        } else if (src_dev && !batch_api) {
+            d2d_dsts_engine.push_back(d);
+            d2d_srcs_engine.push_back(s);
+            d2d_sizes_engine.push_back(r.size);
+        } else if (!src_same_addr || !batch_api) {
+            // registered host memory the device reads at another address: the batch would read the host address
+            h2d_dsts.push_back(d);
+            h2d_srcs.push_back(s);
+            h2d_sizes.push_back(r.size);
+        } else {
+            dsts.push_back(d);
+            srcs.push_back(s);
+            sizes.push_back(r.size);
+        }
+    }
+
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (!d2d_dsts.empty()) {
+        ggml_cuda_copy_regions_d2d(cuda_ctx->stream(), ggml_cuda_info().devices[cuda_ctx->device].nsm,
+            d2d_dsts.data(), d2d_srcs.data(), d2d_sizes.data(), (int) d2d_dsts.size());
+    }
+#ifdef GGML_CUDA_COPY_BATCH_API
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    attr.flags          = cudaMemcpyFlagPreferOverlapWithCompute;
+    size_t attr_idx = 0;
+
+    if (!dsts.empty()) {
+#if CUDART_VERSION >= 13000
+        CUDA_CHECK(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), dsts.size(), &attr, &attr_idx, 1, cuda_ctx->stream()));
+#else
+        size_t fail_idx = 0;
+        CUDA_CHECK(ggml_cuda_memcpy_batch_async_fn()(dsts.data(), const_cast<void **>(srcs.data()), sizes.data(), dsts.size(), &attr, &attr_idx, 1, &fail_idx, cuda_ctx->stream()));
+#endif
+    }
+#else
+    GGML_ASSERT(dsts.empty());
+#endif
+    for (size_t i = 0; i < d2d_dsts_engine.size(); i++) {
+        CUDA_CHECK(cudaMemcpyAsync(d2d_dsts_engine[i], d2d_srcs_engine[i], d2d_sizes_engine[i], cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+    }
+    for (size_t i = 0; i < h2d_dsts.size(); i++) {
+        CUDA_CHECK(cudaMemcpyAsync(h2d_dsts[i], h2d_srcs[i], h2d_sizes[i], cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
+    return true;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
+        return (void *)ggml_backend_cuda_copy_regions_async;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
@@ -4907,6 +5247,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
 #endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
+    }
+    if (strcmp(name, "ggml_backend_host_map") == 0) {
+        return (void *)ggml_backend_cuda_host_map;
+    }
+    if (strcmp(name, "ggml_backend_host_unmap") == 0) {
+        return (void *)ggml_backend_cuda_host_unmap;
     }
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
