@@ -13919,6 +13919,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
 
+    // CUDA lane-packed NVFP4 mat-vec (one column): 16 lanes per row at K = 512..992, 32 lanes from K = 1024
+    for (int64_t k : {256, 512, 768, 1024, 2048}) {
+        for (int64_t m : {8, 24, 33, 1000}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 64, 1, k));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, true,  40, 1, k));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 2, false, 64, 1, k, 0, false, true));
+    }
+
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
     // kernel_mul_mm dst offset of the last batch is past INT32_MAX: rows 0-31 use full tiles, rows 32-39 use edge tiles.
@@ -15768,6 +15778,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool b : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ2_S, GGML_GLU_OP_SWIGLU_CLAMP, 1, 32, 256,
             true, 16, 8, b, false, true, false));
+    }
+
+    // CUDA lane-packed NVFP4 mat-vec: 16 lanes per row at K = 512..992, 32 lanes from K = 1024, rows not a multiple of the
+    // packed block fall back to the table launch
+    for (int64_t k : {512, 768, 1024, 2048}) {
+        for (int64_t rows : {32, 40, 33}) {
+            for (bool use_id : {false, true}) {
+                for (bool with_lane_scale : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1, rows, k,
+                        use_id, 16, 8, false, true, true, with_lane_scale, {1, 1}));
+                }
+            }
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, 1, rows, k,
+                true, 16, 8, false, false, true, false, {1, 1}, true));
+        }
     }
 
     // Gate and up on the SYCL XMX kernels: rows long enough for 2D block loads, a last tile of 8 rows, and
