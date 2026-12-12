@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -588,6 +589,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+// LLAMA_MTP_KV_ONLY=0 builds the whole MTP block for ubatches without outputs, see graph_mtp
+static bool mtp_kv_only_env() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MTP_KV_ONLY");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -637,8 +647,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
         inp_kpool = build_inp_kpool(mctx_hyb);
     }
 
+    // a ubatch without outputs (the prompt mirror and the accepted-token catch-up) is read only through the K/V this block
+    // stores: the next MTP row pairs the target's h with a token, never this block's output. So it stops after the cache
+    // writes (K/V, plus the indexer rows of a QSA block), unless something taps the hidden state (unmasked or device
+    // h_nextn, embeddings, an eval callback). LLAMA_MTP_KV_ONLY=0 builds the whole block.
+    const bool kv_only = mtp_kv_only_env() && n_outputs == 0 && !cparams.training && !cparams.embeddings &&
+        (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) && !cparams.embeddings_nextn_dev &&
+        h_nextn_dev == nullptr && cparams.cb_eval == nullptr;
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
@@ -656,6 +674,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
+    if (kv_only) {
+        build_layer_kv_only(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+        // logged at powers of two (graph builds, not reuses)
+        static int64_t n_kv_only = 0;
+        const int64_t k_kv_only = ++n_kv_only;
+        if ((k_kv_only & (k_kv_only - 1)) == 0) {
+            LLAMA_LOG_INFO("%s: MTP ubatch without outputs (graph %" PRId64 "): the block stops after its K/V writes "
+                    "(LLAMA_MTP_KV_ONLY=0 off)\n", __func__, k_kv_only);
+        }
+        // t_h_nextn, t_embd and t_logits stay null: nothing reads them without outputs
+        return;
+    }
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
@@ -728,6 +758,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+// LLAMA_QSA_ALLFIT_BYPASS=0 always scores the blocks, even when every visible block fits the selection
+static bool qsa_allfit_env() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_QSA_ALLFIT_BYPASS");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -738,6 +777,68 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        // graphs that do not read the mask (the MTP draft's K/V-append pass) leave it unallocated
+        if (allfit_mask && allfit_mask->buffer) {
+            set_input_allfit_mask();
+        }
+    }
+
+    // every visible block fits the top-k, so the top-k keeps them all whatever their scores
+    bool all_fit() const {
+        return allfit_on && mctx->get_n_kpool_seq_max() <= allfit_budget;
+    }
+
+    // the mask build_qsa_sel would make when all visible blocks fit, from the inputs set_input_kpool just filled:
+    // the top-k then holds every visible (finite score) block, so the cells of the blocks the pool mask keeps
+    // plus the tail cells, both only below n_kv (padding and missing cells are the n_kv sentinel)
+    void set_input_allfit_mask() {
+        GGML_ASSERT(ggml_backend_buffer_is_host(allfit_mask->buffer));
+        GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
+
+        const int64_t n_pool   = pool_mask->ne[0];
+        const int64_t n_tokens = pool_mask->ne[1];
+        const int64_t n_tail   = tail_idxs->ne[0];
+        const int64_t n_cells  = allfit_mask->ne[0];
+        GGML_ASSERT(allfit_mask->ne[1] == n_tokens && n_cells == (int64_t) n_kv);
+        GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == n_pool);
+
+        const ggml_fp16_t * pm = (const ggml_fp16_t *) pool_mask->data;
+        const int32_t     * pi = (const int32_t *) pool_idxs->data;
+        const int32_t     * ti = (const int32_t *) tail_idxs->data;
+
+        auto fill = [&](auto * data) {
+            using T = std::remove_pointer_t<decltype(data)>;
+            const T keep = llama_cast<T>(0.0f);
+            const T drop = llama_cast<T>(-INFINITY);
+
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                T * row = data + i*n_cells;
+                std::fill(row, row + n_cells, drop);
+                auto put = [&](int32_t c) {
+                    if (c >= 0 && c < n_cells) {
+                        row[c] = keep;
+                    }
+                };
+                for (int64_t ip = 0; ip < n_pool; ++ip) {
+                    // the indexer adds the pool mask to the score: 0 keeps the block, -inf drops it
+                    if (!(ggml_fp16_to_fp32(pm[i*n_pool + ip]) > -INFINITY)) {
+                        continue;
+                    }
+                    for (int64_t k = 0; k < (int64_t) kpool; ++k) {
+                        put(pi[ip*kpool + k]);
+                    }
+                }
+                for (int64_t k = 0; k < n_tail; ++k) {
+                    put(ti[i*n_tail + k]);
+                }
+            }
+        };
+        if (allfit_mask->type == GGML_TYPE_F16) {
+            fill((ggml_fp16_t *) allfit_mask->data);
+        } else {
+            GGML_ASSERT(allfit_mask->type == GGML_TYPE_F32);
+            fill((float *) allfit_mask->data);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -758,6 +859,8 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
+        // the all-fit graph has no scorer: rebuild when the context crosses the top-k budget, either way
+        res &= (allfit_mask != nullptr) == all_fit();
 
         return res;
     }
@@ -791,9 +894,12 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * allfit_mask   = nullptr; // F16/F32 [n_kv, n_tokens] the selection mask when all visible blocks fit, else null
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool     allfit_on     = false; // the bypass may be used (env, not training)
+    uint32_t allfit_budget = 0;     // blocks the top-k keeps: indexer_top_k / kpool
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -840,6 +946,27 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    // when no token of the ubatch sees more complete blocks than the top-k keeps, the selection is every visible block
+    // whatever the scores: the QSA layers then skip the indexer query, scores and top-k and share one mask set on the host
+    // off when the model is split by tensor or row across devices: there the host mask changed the greedy text on
+    // 2 GPUs and cost decode speed; -sm layer and a single device keep it
+    const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
+    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows;
+    inp->allfit_budget = hparams.indexer_top_k / kpool;
+    if (inp->all_fit()) {
+        // flash attention requires an f16 mask, as in build_qsa_sel
+        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        inp->allfit_mask = ggml_new_tensor_2d(ctx0, type_mask, inp->n_kv, n_tokens);
+        ggml_set_input(inp->allfit_mask);
+        ggml_set_name(inp->allfit_mask, "qsa_allfit_mask");
+
+        // nothing reads the scorer inputs now, but set_input fills them all: a view keeps each one a node source,
+        // the only place the graph allocator looks for an input that grew with the cache (see build_layer_kv_only)
+        for (ggml_tensor * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs }) {
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
+        }
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -898,7 +1025,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
         ggml_tensor **                          sel_rows,
-        int                                     il) {
+        int                                     il,
+        bool                                    writes_only) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -941,6 +1069,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (writes_only) {
+        return nullptr;
+    }
+    // every visible block fits the top-k: the scored path below would keep them all, set_input built that mask
+    if (inp_kpool->allfit_mask) {
+        return inp_kpool->allfit_mask;
+    }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -1207,6 +1342,87 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_output", il);
 
     return cur;
+}
+
+void llama_model_qwen4exp::graph::build_layer_kv_only(
+        llm_graph_input_attn_kv * inp,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *   inp_kpool,
+        ggml_tensor *             cur,
+        ggml_tensor *             inp_pos,
+        int                       il) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+    GGML_ASSERT(!cparams.training);
+
+    // as in build_layer_attn; the indexer query, scores and top-k feed only the attention, so only its cache writes are built
+    const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
+    if (qsa) {
+        ggml_tensor * sel_rows = nullptr;
+        build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il, /*writes_only*/ true);
+
+        // nothing reads these k-pool inputs without the scores, but set_input fills them all: a view keeps each one a node
+        // source, the only place the graph allocator looks for an input that grew with the cache since the last graph
+        for (ggml_tensor * t : { inp_kpool->pool_cells, inp_kpool->pool_idxs, inp_kpool->pool_mask, inp_kpool->tail_idxs }) {
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
+        }
+    }
+
+    // the K and V rows of build_layer_attn (build_qkv there; a fused QKV tensor is only projected whole)
+    ggml_tensor * Kcur = nullptr;
+    ggml_tensor * Vcur = nullptr;
+    if (model.layers[il].wqkv) {
+        auto [Qcur_full, Kqkv, Vqkv] = build_qkv(model.layers[il], cur,
+                n_embd_head * 2, n_head,
+                n_embd_head,     n_head_kv,
+                n_embd_head,     n_head_kv,
+                il, false);
+        GGML_UNUSED(Qcur_full);
+        Kcur = Kqkv;
+        Vcur = Vqkv;
+    } else {
+        Kcur = build_lora_mm(model.layers[il].wk, cur);
+        Vcur = build_lora_mm(model.layers[il].wv, cur);
+    }
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(Kcur, "Kcur_normed", il);
+
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+    Kcur = build_rope(Kcur, inp_pos, il);
+
+    cb(Kcur, "Kcur", il);
+    cb(Vcur, "Vcur", il);
+
+    // stored as build_attn_qsa (QSA) or llm_graph_context::build_attn (dense) store them
+    if (inp->self_k_rot[il]) {
+        Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+
+    // the QSA path stores without the cache scales
+    if (!qsa) {
+        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+            Kcur = ggml_div(ctx0, Kcur, scale);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+            Vcur = ggml_div(ctx0, Vcur, scale);
+        }
+    }
+
+    ggml_build_forward_expand(gf, Vcur);
+    ggml_build_forward_expand(gf, Kcur);
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
