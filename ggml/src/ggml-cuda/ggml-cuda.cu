@@ -3309,6 +3309,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             const ggml_tensor * node = cgraph->nodes[i_node];
             is_concurrent_event_active = true;
 
+            // of the regions kept apart from concurrent_events, only the mixer regions join at an attention node
+            if (stream_ctx.concurrent_events.count(node) == 0 && concurrent_event->join_node->op == GGML_OP_FLASH_ATTN_EXT) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    GGML_LOG_INFO("%s: the attention projections run on a second stream beside the indexer (GGML_CUDA_DISABLE_MIXER_STREAM=1 off)\n", __func__);
+                }
+            }
+
             GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
 
             cudaStream_t main_stream = cuda_ctx->stream();  // this should be stream 0
@@ -3721,6 +3729,266 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     }
 }
 
+// the projection that produces the attention query: q -> [view, norm, rope, ...] -> mul_mat
+static ggml_tensor * ggml_cuda_mixer_q_proj(ggml_tensor * t) {
+    for (int depth = 0; t != nullptr && depth < 16; ++depth) {
+        switch (t->op) {
+            case GGML_OP_MUL_MAT:
+                return t;
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+            case GGML_OP_CONT:
+            case GGML_OP_CPY:
+            case GGML_OP_ROPE:
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_NORM:
+            case GGML_OP_MUL:
+            case GGML_OP_ADD:
+            case GGML_OP_SCALE:
+                t = t->src[0];
+                break;
+            default:
+                return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// Qwen4 attention layers: the QSA indexer and the attention projections both read the block input x, and meet only at the
+// attention. The projections (q, k, v, their norms and rope, the K/V cache stores) go to a second stream, the indexer stays
+// on the main stream with its stream-0 fusions (pooled key gather, top-k mask plan); the attention joins them.
+// Node order in the window becomes [x, projections..., indexer..., attention]: each stream keeps its own node order, so the
+// fusions inside each branch match as before. Only with CUDA graphs, on one device, at most MMVQ_MAX_BATCH_SIZE rows.
+static void ggml_cuda_mixer_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+                                        ggml_backend_graph_optimize_params * params, bool use_cuda_graph) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cuda_ctx, cgraph, params, use_cuda_graph);
+#else
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MIXER_STREAM");
+    // one device only: once a second device has planned a graph, no device plans regions any more
+    static std::atomic<uint64_t> devices{0};
+    const uint64_t seen = devices.fetch_or(uint64_t(1) << cuda_ctx->device, std::memory_order_relaxed) | (uint64_t(1) << cuda_ctx->device);
+    if (disabled || !use_cuda_graph || (seen & (seen - 1)) != 0) {
+        return;
+    }
+    ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    ggml_tensor ** nodes   = cgraph->nodes;
+    const int      n_nodes = cgraph->n_nodes;
+    constexpr int  max_window = 512;
+
+    std::unordered_map<const ggml_tensor *, int> node_idx;
+    bool any_fa = false;
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[nodes[i]] = i;
+        any_fa = any_fa || nodes[i]->op == GGML_OP_FLASH_ATTN_EXT;
+    }
+    if (!any_fa) {
+        return;
+    }
+    // the windows of the regions planned so far, and of the shared expert regions
+    std::vector<std::pair<int, int>> taken;
+    for (const auto & [fork, event] : stream_ctx.shexp_events) {
+        const auto f = node_idx.find(fork);
+        const auto j = node_idx.find(event.join_node);
+        if (f != node_idx.end() && j != node_idx.end()) {
+            taken.emplace_back(f->second, j->second);
+        }
+    }
+
+    const auto key = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+
+    int n_planned = 0;
+    for (int jf = 0; jf < n_nodes; ++jf) {
+        ggml_tensor * fa = nodes[jf];
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT) {
+            continue;
+        }
+        ggml_tensor * q_mm = ggml_cuda_mixer_q_proj(fa->src[0]);
+        if (q_mm == nullptr) {
+            continue;
+        }
+        ggml_tensor * x = q_mm->src[1];
+        const auto ix_it = node_idx.find(x);
+        if (ix_it == node_idx.end()) {
+            continue;
+        }
+        const int ix  = ix_it->second;
+        const int len = jf - ix - 1;
+        if (len < 2 || len > max_window || ggml_cuda_is_view_or_noop(x) || ggml_nrows(x) > MMVQ_MAX_BATCH_SIZE ||
+                stream_ctx.shexp_events.count(x) != 0) {
+            continue;
+        }
+        bool clash = false;
+        for (const auto & [a, b] : taken) {
+            clash = clash || (a <= jf && ix <= b);
+        }
+        if (clash) {
+            continue;
+        }
+
+        // buffers written in the window: two nodes that touch one of them stay on one stream
+        std::unordered_map<const ggml_tensor *, int> written;
+        for (int p = 0; p < len; ++p) {
+            const ggml_tensor * n = nodes[ix + 1 + p];
+            if (!ggml_cuda_is_view_or_noop(n)) {
+                written.emplace(key(n), p);
+            }
+        }
+        if (written.count(key(x)) != 0) {
+            continue;
+        }
+
+        // connected parts of the window: a src in the window, or a written buffer in common
+        std::vector<int> parent(len);
+        for (int p = 0; p < len; ++p) {
+            parent[p] = p;
+        }
+        const auto find = [&](int p) {
+            while (parent[p] != p) {
+                parent[p] = parent[parent[p]];
+                p = parent[p];
+            }
+            return p;
+        };
+        const auto unite = [&](int a, int b) {
+            a = find(a);
+            b = find(b);
+            if (a != b) {
+                parent[std::max(a, b)] = std::min(a, b);
+            }
+        };
+        std::unordered_map<const ggml_tensor *, int> buffer_pos;
+        const auto touch = [&](int p, const ggml_tensor * t) {
+            const ggml_tensor * r = key(t);
+            if (written.count(r) == 0) {
+                return;
+            }
+            const auto [it, inserted] = buffer_pos.emplace(r, p);
+            if (!inserted) {
+                unite(p, it->second);
+            }
+        };
+        for (int p = 0; p < len; ++p) {
+            const ggml_tensor * n = nodes[ix + 1 + p];
+            touch(p, n);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * src = n->src[s];
+                if (src == nullptr) {
+                    continue;
+                }
+                const auto it = node_idx.find(src);
+                if (it != node_idx.end() && it->second > ix && it->second < jf) {
+                    unite(p, it->second - ix - 1);
+                }
+                touch(p, src);
+            }
+        }
+
+        // the projections: the part of q and the parts that store to the K/V buffers the attention reads
+        const auto q_it = node_idx.find(q_mm);
+        if (q_it == node_idx.end() || q_it->second <= ix || q_it->second >= jf) {
+            continue;
+        }
+        std::vector<char> side(len, 0);
+        side[find(q_it->second - ix - 1)] = 1;
+        for (int p = 0; p < len; ++p) {
+            const ggml_tensor * n = nodes[ix + 1 + p];
+            if (!ggml_cuda_is_view_or_noop(n) && (key(n) == key(fa->src[1]) || key(n) == key(fa->src[2]))) {
+                side[find(p)] = 1;
+            }
+        }
+        // the indexer: everything else, holding the indexer key projection of x; the mask must not come from the projections
+        bool has_indexer = false;
+        bool ok          = true;
+        int  n_side      = 0;
+        int  n_main      = 0;
+        for (int p = 0; p < len; ++p) {
+            const ggml_tensor * n = nodes[ix + 1 + p];
+            const bool in_side = side[find(p)] != 0;
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            n_side += in_side;
+            n_main += !in_side;
+            if (!in_side && n->op == GGML_OP_MUL_MAT && n->src[1] == x && strncmp(n->name, "indexer_k_raw", 13) == 0) {
+                has_indexer = true;
+            }
+            if (in_side && fa->src[3] != nullptr && (n == fa->src[3] || key(n) == key(fa->src[3]))) {
+                ok = false;
+            }
+        }
+        // a multi-matrix mat-vec on the main stream batches later products of x with the same weight type: none may be a projection
+        for (int p = 0; p < len && ok; ++p) {
+            const ggml_tensor * a = nodes[ix + 1 + p];
+            if (side[find(p)] || a->op != GGML_OP_MUL_MAT || a->src[1] != x) {
+                continue;
+            }
+            for (int q = 0; q < len && ok; ++q) {
+                const ggml_tensor * b = nodes[ix + 1 + q];
+                ok = !side[find(q)] || b->op != GGML_OP_MUL_MAT || b->src[1] != x || b->src[0]->type != a->src[0]->type;
+            }
+        }
+        if (!ok || !has_indexer || n_side == 0 || n_main == 0) {
+            continue;
+        }
+
+        // reorder: the indexer first (stream 0), then the projections (stream 1), each in its own order:
+        // the short indexer kernels are launched before the large q projection takes the SMs
+        std::vector<ggml_tensor *> window(nodes + ix + 1, nodes + jf);
+        std::vector<char>          in_side(len);
+        for (int p = 0; p < len; ++p) {
+            in_side[p] = side[find(p)];
+        }
+        int o = ix + 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int p = 0; p < len; ++p) {
+                if (in_side[p] == (pass == 1)) {
+                    nodes[o]           = window[p];
+                    node_idx[window[p]] = o;
+                    ++o;
+                }
+            }
+        }
+
+        // neither stream may reuse what the other one reads or writes before the join
+        ggml_tensor * last = nodes[jf - 1];
+        params->add_alloc_dep(params->user_data, x, last);
+        for (int p = 0; p < len; ++p) {
+            params->add_alloc_dep(params->user_data, window[p], last);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (window[p]->src[s] != nullptr) {
+                    params->add_alloc_dep(params->user_data, window[p]->src[s], last);
+                }
+            }
+        }
+
+        ggml_cuda_set_device(cuda_ctx->device);
+        ggml_cuda_concurrent_event event;
+        event.n_streams   = 1;
+        event.fork_event  = stream_ctx.take_event();
+        event.join_events = { stream_ctx.take_event() };
+        event.join_node   = fa;
+        for (int p = 0; p < len; ++p) {
+            if (!ggml_cuda_is_view_or_noop(window[p])) {
+                event.stream_mapping[window[p]] = in_side[p] ? 1 : 0;
+            }
+        }
+        stream_ctx.shexp_events.emplace(x, std::move(event));
+        taken.emplace_back(ix, jf);
+        ++n_planned;
+    }
+
+    if (n_planned > 0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("%s: %d attention regions split from their indexer in a graph of %d nodes\n", __func__, n_planned, n_nodes);
+        }
+    }
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -3748,6 +4016,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     stream_context.reset();
 
     ggml_cuda_shexp_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
+
+    // the opt-in pass below plans its own attention regions
+    if (!enable_graph_optimization) {
+        ggml_cuda_mixer_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
+    }
 
     if (!ggml_cuda_fusion_disabled()) {
         // the fused MoE tail matches the node order the plan leaves behind
