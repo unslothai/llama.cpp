@@ -2359,6 +2359,9 @@ struct llama_moe_cache::impl {
 
             std::vector<int32_t> map(ggml_nelements(g.dev.map), -1);
             for (int32_t il : g.layers) {
+                if (lru.slot_map[il] == nullptr) {
+                    continue; // a looped layer that shares the slots of its owner, the device looks it up as the owner
+                }
                 for (int32_t e = 0; e < lru.n_expert; ++e) {
                     const int32_t s = lru.slot_map[il][e];
                     map[lru.make_key(il, e)] = s < g.n_slots ? s : -1;
@@ -2407,6 +2410,9 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get(g.dev.clock,    counts,              lru.clock.size()*sizeof(int64_t), sizeof(counts));
 
         for (int32_t il : g.layers) {
+            if (lru.slot_map[il] == nullptr) {
+                continue; // a looped layer that shares the slots of its owner
+            }
             for (int32_t e = 0; e < lru.n_expert; ++e) {
                 const int32_t s = map[lru.make_key(il, e)];
                 lru.slot_map[il][e] = s >= 0 ? s : lru.empty;
@@ -3322,7 +3328,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     if (in_graph) {
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], il, ids);
+        // a looped layer that shares the slots of its owner is looked up as the owner, it has no cache entries of its own
+        const int32_t owner = pimpl->layers[il].owner;
+        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], owner, ids);
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return {};
         }
@@ -3342,7 +3350,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
         ggml_build_forward_expand(g.gf, filled);
 
-        ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], il, assign);
+        ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], owner, assign);
         ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
         ggml_build_forward_expand(g.gf, book);
 
