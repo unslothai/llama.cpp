@@ -3386,8 +3386,10 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
-    // K/V row lists are handled by the dense kernels, not by the sparse path
-    if (op->src[5] != nullptr || op->src[1]->type != op->src[2]->type) {
+    // K/V row lists are handled by the dense kernels, not by the sparse path; the indexed bias reads its bins by the
+    // cache column, which the compacted index lists do not keep
+    if (op->src[5] != nullptr || op->src[1]->type != op->src[2]->type ||
+            (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr)) {
         return 0;
     }
 
@@ -3807,19 +3809,31 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     const bool has_sinks = op->src[4] != NULL;
 
     // banded: add rel[dist] to the scores for 0 <= dist < ne_r0, with dist = iq1 + (ne11 - ne01) - ic
-    const ggml_tensor * rel = op->op == GGML_OP_FLASH_ATTN_EXT_BANDED ? op->src[6] : nullptr;
-    const bool has_rel = rel != nullptr;
+    // indexed bias (FLASH_ATTN_EXT with src[7], Inkling 2): add bias[bins[ic], head, query] to the scores, the F32
+    // table [n_bins, n_head, ne01*ne03] bound in the rel slot, the bins [ne11, ne01*ne03] in their own
+    const ggml_tensor * bias_idxs = op->op == GGML_OP_FLASH_ATTN_EXT ? op->src[7] : nullptr;
+    const bool has_ib = bias_idxs != nullptr;
+    GGML_ASSERT(!has_ib || (op->src[6]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[6]) &&
+                            bias_idxs->type == GGML_TYPE_I32 && ggml_is_contiguous(bias_idxs) &&
+                            bias_idxs->ne[0] == ne11 && !has_rows && op->src[3]));
 
-    GGML_ASSERT(!has_rel || rel->type == GGML_TYPE_F32 || rel->type == GGML_TYPE_F16 || rel->type == GGML_TYPE_BF16);
-    GGML_ASSERT(!has_rel || rel->nb[0] == ggml_type_size(rel->type));
+    const ggml_tensor * rel = op->op == GGML_OP_FLASH_ATTN_EXT_BANDED || has_ib ? op->src[6] : nullptr;
+    const bool has_rel = rel != nullptr && !has_ib;
+
+    GGML_ASSERT(!rel || rel->type == GGML_TYPE_F32 || rel->type == GGML_TYPE_F16 || rel->type == GGML_TYPE_BF16);
+    GGML_ASSERT(!rel || rel->nb[0] == ggml_type_size(rel->type));
 
     // 0: F32, 1: F16, 2: BF16
     const int32_t rel_type = !has_rel ? 0 : rel->type == GGML_TYPE_F16 ? 1 : rel->type == GGML_TYPE_BF16 ? 2 : 0;
 
-    const int32_t  ne_r0 = has_rel ? (int32_t) rel->ne[0] : 0;
-    const uint64_t nb_r1 = has_rel ? rel->nb[1] : 0;
-    const uint64_t nb_r2 = has_rel ? rel->nb[2] : 0;
-    const uint64_t nb_r3 = has_rel && rel->ne[3] > 1 ? rel->nb[3] : 0;
+    // indexed bias: ne_r0 = n_bins, the query rows of all streams flattened (row iq of stream iq3 is iq3*ne01 + iq)
+    const int32_t  ne_r0 = rel ? (int32_t) rel->ne[0] : 0;
+    const uint64_t nb_r1 = rel ? rel->nb[1] : 0;
+    const uint64_t nb_r2 = rel ? rel->nb[2] : 0;
+    const uint64_t nb_r3 = has_ib ? (uint64_t) ne01*rel->nb[2] : has_rel && rel->ne[3] > 1 ? rel->nb[3] : 0;
+
+    const uint64_t nb_i1 = has_ib ? bias_idxs->nb[1] : 0;
+    const uint64_t nb_i3 = has_ib ? (uint64_t) ne01*bias_idxs->nb[1] : 0;
 
     const uint64_t nb_s1 = has_sinks && op->src[4]->ne[1] > 1 ? op->src[4]->nb[1] : 0;
     const uint64_t nb_s2 = has_sinks && op->src[4]->ne[2] > 1 ? op->src[4]->nb[2] : 0;
@@ -3841,7 +3855,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     ggml_metal_buffer_id bid_src2 = ggml_metal_get_buffer_id(op->src[2]);
     ggml_metal_buffer_id bid_src3 = has_mask  ? ggml_metal_get_buffer_id(op->src[3]) : bid_src0;
     ggml_metal_buffer_id bid_src4 = has_sinks ? ggml_metal_get_buffer_id(op->src[4]) : bid_src0;
-    ggml_metal_buffer_id bid_rel  = has_rel   ? ggml_metal_get_buffer_id(rel)        : bid_src0;
+    ggml_metal_buffer_id bid_rel  = rel       ? ggml_metal_get_buffer_id(rel)        : bid_src0;
+    ggml_metal_buffer_id bid_ib   = has_ib    ? ggml_metal_get_buffer_id(bias_idxs)  : bid_src0;
 
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
@@ -4192,12 +4207,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.nb_i1         =*/ nb_i1,
+            /*.nb_i3         =*/ nb_i3,
         };
 
         // shared memory layout: queries (16-bit), scores (float), probabilities (16-bit), row scale (float), rescale flag (int)
         const size_t smem = GGML_PAD(nqptg*ne00*sizeof(ggml_fp16_t) + nqptg*ncpsg*(sizeof(float) + sizeof(ggml_fp16_t)) + nqptg*sizeof(float) + sizeof(int32_t), 16);
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap, kv_type, has_kvpad, has_rel, rel_type);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap, kv_type, has_kvpad, has_rel, rel_type, has_ib);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
@@ -4213,6 +4230,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
@@ -4335,9 +4353,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.nb_i1         =*/ nb_i1,
+            /*.nb_i3         =*/ nb_i3,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, kv_type, ns10, ns20, has_rel, rel_type);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, kv_type, ns10, ns20, has_rel, rel_type, has_ib);
 
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4350,6 +4370,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
@@ -4527,9 +4548,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.nb_r3         =*/ nb_r3,
             /*.nb_s1         =*/ nb_s1,
             /*.nb_s2         =*/ nb_s2,
+            /*.nb_i1         =*/ nb_i1,
+            /*.nb_i3         =*/ nb_i3,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20, has_rel, rel_type);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20, has_rel, rel_type, has_ib);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4542,6 +4565,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
+        ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 
