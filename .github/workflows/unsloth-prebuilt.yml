@@ -78,6 +78,11 @@ on:
         default: ''
         required: false
         type: string
+      publish_from_run:
+        description: 'Run id whose build artifacts to publish with this code (no build legs; tag must resolve to that run''s tag)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -649,7 +654,7 @@ jobs:
       contents: read
       actions: read
       checks: read    # run_jobs.sh check-runs fallback
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -666,7 +671,7 @@ jobs:
       contents: read
       actions: read
       checks: read    # run_jobs.sh check-runs fallback
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -685,7 +690,7 @@ jobs:
   build-windows-cuda-arm64:
     name: CUDA Windows ARM64
     needs: resolve
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     # actions: read is for the step that waits on the CPU child's artifact; a
     # called workflow cannot request more than the caller's job grants it.
     permissions:
@@ -709,7 +714,7 @@ jobs:
       contents: read
       actions: read
       checks: read    # run_jobs.sh check-runs fallback
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-rocm.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -725,7 +730,7 @@ jobs:
   build-macos:
     name: macOS
     needs: resolve
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-macos.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -736,7 +741,7 @@ jobs:
   build-cpu:
     name: CPU
     needs: resolve
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-cpu.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -747,7 +752,7 @@ jobs:
   build-vulkan:
     name: Vulkan
     needs: resolve
-    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch') && !inputs.publish_from_run }}
     uses: ./.github/workflows/unsloth-prebuilt-vulkan.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -770,6 +775,10 @@ jobs:
     # exits non-zero unless all of them succeeded, so a failed leg still
     # publishes nothing. The installer needs the full bundle set or it'll fail.
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    # Never cancel: a later run of the tag waits, then finds it published (release_draft.sh).
+    concurrency:
+      group: prebuilt-publish-${{ needs.resolve.outputs.tag }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     # Consumed by the reclaim job below: 'true' only when THIS run's publish
     # step actually ran and succeeded.
@@ -793,6 +802,7 @@ jobs:
       # above gave away. It has to be at least as strict as `needs:` was --
       # publishing a partial release is far worse than publishing late.
       - name: Wait for the build matrix
+        if: ${{ !inputs.publish_from_run }}
         env:
           # Same expression that gates the verify/publish steps below.
           PUBLISH_INTENT: ${{ github.event_name == 'schedule' || inputs.publish }}
@@ -941,6 +951,47 @@ jobs:
         with:
           path: tooling
 
+      # publish_from_run publishes another run's bundles with this run's workflow code; the check below stands in for the waiter.
+      # Resolve makes fresh merge commits, so the commit comes from that run's resolve log.
+      - name: Check the run to publish from
+        id: from
+        if: ${{ inputs.publish_from_run }}
+        env:
+          FROM_RUN: ${{ inputs.publish_from_run }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          PUBLISH_INTENT: ${{ github.event_name == 'schedule' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          . tooling/scripts/unsloth/net_retry.sh
+          [[ "$FROM_RUN" =~ ^[0-9]+$ ]] || { echo "ERROR: publish_from_run '$FROM_RUN' is not a run id" >&2; exit 1; }
+          info="$(gh_retry api "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN" --jq '[.status, .path] | @tsv')"
+          echo "run $FROM_RUN: $info"
+          [ "$info" = "completed"$'\t'".github/workflows/unsloth-prebuilt.yml" ] \
+            || { echo "ERROR: run $FROM_RUN is not a finished run of unsloth-prebuilt.yml" >&2; exit 1; }
+
+          # Latest attempt of every job: a leg that failed and was rerun green counts as green.
+          JOBS="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$FROM_RUN/jobs?per_page=100" \
+            --jq '.jobs[] | [.name, .status, (.conclusion // "none"), (.id | tostring)] | @tsv')"
+          fail=0
+          for p in 'Resolve tag' 'CUDA / ' 'CUDA Windows / ' 'CUDA Windows ARM64 / ' 'ROCm / ' 'macOS / ' 'CPU / ' 'Vulkan / '; do
+            legs="$(printf '%s\n' "$JOBS" | awk -F'\t' -v p="$p" 'NF && index($1, p) == 1 && index($1, " / warm ") == 0')"
+            [ -n "$legs" ] || { echo "ERROR: run $FROM_RUN has no '$p' job" >&2; fail=1; continue; }
+            bad="$(printf '%s\n' "$legs" | awk -F'\t' -v strict="$PUBLISH_INTENT" '
+              $2 == "completed" && $3 == "success" { next }
+              $2 == "completed" && $3 == "skipped" && strict != "true" { next }
+              { printf "  %s (%s)\n", $1, $3 }')"
+            [ -z "$bad" ] || { echo "ERROR: run $FROM_RUN has build jobs that did not succeed:" >&2; printf '%s\n' "$bad" >&2; fail=1; }
+          done
+          [ "$fail" = 0 ] || { echo "ERROR: refusing to publish from run $FROM_RUN" >&2; exit 1; }
+
+          rid="$(printf '%s\n' "$JOBS" | awk -F'\t' '$1 == "Resolve tag" { print $4; exit }')"
+          COMMIT="$(gh_retry api "repos/$GITHUB_REPOSITORY/actions/jobs/$rid/logs" \
+            | grep -oE "Resolved [^ ]+ -> ${TAG} \([0-9a-f]{40}\)" | grep -oE '[0-9a-f]{40}' | sort -u || true)"
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+            || { echo "ERROR: could not read the commit run $FROM_RUN resolved for $TAG from its resolve log (got '${COMMIT}')" >&2; exit 1; }
+          echo "run $FROM_RUN built $TAG from $COMMIT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
       # The first download attempt occasionally hits a transient ECONNRESET
       # on GitHub's ListArtifacts API. Retrying once is cheaper than
       # re-running the whole hour-long build matrix.
@@ -952,6 +1003,9 @@ jobs:
           path: dist
           pattern: app-*
           merge-multiple: true
+          # publish_from_run: that run's artifacts; run-id applies only with a token. Empty: this run's.
+          run-id: ${{ inputs.publish_from_run || github.run_id }}
+          github-token: ${{ inputs.publish_from_run && github.token || '' }}
 
       - name: Download built bundles (retry)
         if: steps.download.outcome == 'failure'
@@ -960,6 +1014,8 @@ jobs:
           path: dist
           pattern: app-*
           merge-multiple: true
+          run-id: ${{ inputs.publish_from_run || github.run_id }}
+          github-token: ${{ inputs.publish_from_run && github.token || '' }}
 
       # Fingerprint gate: every bundle must carry the fingerprint the build children
       # fold into BUILD_TARGET (-> LLAMA_BUILD_TARGET, printed by `--version`). That
@@ -1006,7 +1062,11 @@ jobs:
         run: |
           set -eux
           TAG='${{ needs.resolve.outputs.tag }}'
-          SHA='${{ needs.resolve.outputs.commit }}'
+          SHA='${{ steps.from.outputs.commit || needs.resolve.outputs.commit }}'
+          baked="$(tar -xzOf "dist/llama.cpp-source-${TAG}.tar.gz" "llama.cpp-${TAG}/cmake/build-info.cmake" \
+            | sed -nE 's/^set\(BUILD_COMMIT "([0-9a-f]+)"\)$/\1/p')"
+          [ -n "$baked" ] && [ "${SHA#"$baked"}" != "$SHA" ] \
+            || { echo "ERROR: the source archive's BUILD_COMMIT '${baked}' is not commit ${SHA}" >&2; exit 1; }
           bash tooling/scripts/unsloth/slim_source_archive.sh "dist/llama.cpp-source-${TAG}.tar.gz"
           cp "dist/llama.cpp-source-${TAG}.tar.gz" "dist/llama.cpp-source-commit-${SHA}.tar.gz"
 
@@ -1025,7 +1085,7 @@ jobs:
             --pr-set "$PRS_JSON" \
             --ggml-tree '${{ needs.resolve.outputs.ggml_tree }}' \
             --ggml-version '${{ needs.resolve.outputs.ggml_version }}' \
-            --commit '${{ needs.resolve.outputs.commit }}' \
+            --commit '${{ steps.from.outputs.commit || needs.resolve.outputs.commit }}' \
             --dist dist --out dist \
             --publish-repo "$GITHUB_REPOSITORY"
           ls -la dist
@@ -1119,6 +1179,7 @@ jobs:
           # names the exact libraries); without it llama.cpp loads no CUDA device and runs on the CPU.
           RUNTIME_NOTE='CUDA archives other than windows-arm64 do not include the CUDA runtime. Put libcudart, libcublas and libcublasLt of the same CUDA major as the archive (cudart64_N, cublas64_N, cublasLt64_N on Windows) on the library path, from a CUDA 12.x or 13.x toolkit or the NVIDIA CUDA runtime and cuBLAS pip wheels, or llama.cpp finds no CUDA device and runs on the CPU. Running llama-server --list-devices should list CUDA0. BUILD_INFO.txt in each archive names the libraries it needs.'
           NOTES="$(printf '%s\n\n%s' "$NOTES" "$RUNTIME_NOTE")"
+          NOTES="$(printf '%s\n\n<!-- unsloth-prebuilt-run: %s -->' "$NOTES" "$GITHUB_RUN_ID")"
 
           # Atomic publish: upload as draft (hidden from the anon GitHub API
           # the installer uses), then flip draft=false only once every asset
@@ -1126,9 +1187,12 @@ jobs:
           # exists" by resolve and rebuilt on the next run.
           # gh_retry: 3 retries, 15/30/60 s apart; "release not found" is answered at once.
           . tooling/scripts/unsloth/net_retry.sh
-          if [ "$(gh_retry release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)" = "true" ]; then
-            gh_retry release delete "$TAG" --repo "$REPO" --yes
-          fi
+          case "$(bash tooling/scripts/unsloth/release_draft.sh "$TAG" "$GITHUB_RUN_ID")" in
+            published) echo "::notice::release $TAG is already published by another run; nothing to publish"; exit 0 ;;
+            delete) gh_retry release delete "$TAG" --repo "$REPO" --yes ;;
+            create) ;;
+            *) exit 1 ;;
+          esac
           # Create the draft empty, then upload through the uploader instead of
           # passing dist/* here. `gh release create` uses a fixed 5-worker pool
           # with no per-connection timeout, so a few wedged PUTs block the whole
@@ -1292,13 +1356,7 @@ jobs:
   # names are keyed only on the tag.
   #
   # Residual, accepted: `published` proves THIS run's publish step succeeded, not
-  # that the release object is this run's. A scheduled run and a same-tag
-  # dispatch sit in different concurrency groups, so a dispatch can delete the
-  # scheduled run's draft and create its own; the scheduled run's
-  # `gh release edit --draft=false` then succeeds against the dispatch's release.
-  # The payloads are equivalent -- the resolve guard pins every publish run to
-  # the full default matrix, and the tag encodes base plus pr-set hash -- so the
-  # assets match whichever run wrote them.
+  # that the release object is this run's. A run that finds the tag already published succeeds without uploading (same payloads: resolve pins the full matrix).
   reclaim:
     name: 'Finalize: prune, reclaim, report'
     # Waits for EVERY other job, not just assemble: assemble fails on the first failed leg, and deleting
@@ -1538,9 +1596,10 @@ jobs:
         run: bash scripts/unsloth/prune_ccache.sh --keep 1 --limit-gb 100
 
       # Health report, publish-intent runs only: GitHub emails only whoever last touched the cron.
+      # Not for a cancelled dispatch: someone stopped their own run, and its cancelled jobs would read as a failure.
       - name: Summarise run
         id: s
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) && !(cancelled() && github.event_name == 'workflow_dispatch') }}
         env:
           GH_TOKEN: ${{ github.token }}
           WAIT_RC: ${{ steps.wait.outputs.wait_rc }}
@@ -1589,7 +1648,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Alert
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) }}
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.publish) && !(cancelled() && github.event_name == 'workflow_dispatch') }}
         uses: ./.github/actions/prebuilt-alert
         with:
           status: ${{ steps.s.outputs.status }}

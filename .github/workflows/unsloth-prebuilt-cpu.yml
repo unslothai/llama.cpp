@@ -121,8 +121,10 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
+          key: cpu-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            cpu-linux-${{ matrix.arch }}-ok
+            cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
             cpu-linux-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -237,36 +239,23 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz
           if-no-files-found: error
+          retention-days: 3
           # A rerun of this job (e.g. after a Vulkan failure) re-uploads; artifacts persist across attempts.
           overwrite: true
 
       - name: Evict stale ccache files
-        # !cancelled(), unlike the save below: on a timeout the job gets a
-        # single ~5 minute teardown window (measured ~4m50s after process
-        # kill), shared by every remaining step and not replenished. Evicting
-        # spends that window on housekeeping; the save is what actually needs
-        # it, and a 2 GB cache is not quick to write.
-        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # Save even when the build failed: the objects compiled before the
-        # failure are still worth keeping, and a job that saves nothing leaves
-        # a hole in the cache lineage that widens the next run's tag gap.
-        # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-        #
-        # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-        # the CANCELLATION path, not the failure path, so !cancelled() would
-        # skip the save on the single most expensive case -- a leg that
-        # compiled for hours and then hit the cap.
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
-        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cpu-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # Vulkan on the same runner (same image; arm64 clang still set from the CPU half). Fresh tree
       # and cache at the same paths, so neither bundle changes.
@@ -296,8 +285,10 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
+          key: vulkan-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            vulkan-linux-${{ matrix.arch }}-ok
+            vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
             vulkan-linux-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -434,22 +425,21 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz
           if-no-files-found: error
+          retention-days: 3
           overwrite: true
 
       - name: Evict stale ccache files (Vulkan)
-        # !cancelled(), as for the CPU half: the timeout teardown window is for the save.
-        if: ${{ !cancelled() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache (Vulkan)
-        # always(), as for the CPU half: save partial builds and timeout cancellations too.
         # Skipped when ccache was off; only once the Vulkan half has its own cache dir.
-        if: ${{ always() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && steps.vulkan.outcome == 'success' && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-vulkan-linux-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   build-windows:
     name: windows/${{ matrix.arch }}
@@ -500,8 +490,10 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
+          key: cpu-windows-${{ matrix.arch }}-ok-${{ inputs.tag }}
           restore-keys: |
+            cpu-windows-${{ matrix.arch }}-ok
+            cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
             cpu-windows-${{ matrix.arch }}
           append-timestamp: false
           variant: ccache
@@ -702,33 +694,20 @@ jobs:
           name: app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu
           path: dist/app-${{ inputs.tag }}-windows-${{ matrix.arch }}-cpu.zip
           if-no-files-found: error
+          retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # !cancelled(), unlike the save below: on a timeout the job gets a
-        # single ~5 minute teardown window (measured ~4m50s after process
-        # kill), shared by every remaining step and not replenished. Evicting
-        # spends that window on housekeeping; the save is what actually needs
-        # it, and a 2 GB cache is not quick to write.
-        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # Save even when the build failed: the objects compiled before the
-        # failure are still worth keeping, and a job that saves nothing leaves
-        # a hole in the cache lineage that widens the next run's tag gap.
-        # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-        #
-        # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-        # the CANCELLATION path, not the failure path, so !cancelled() would
-        # skip the save on the single most expensive case -- a leg that
-        # compiled for hours and then hit the cap.
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
-        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache
-          key: ccache-cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cpu-windows-${{ matrix.arch }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}

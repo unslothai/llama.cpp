@@ -363,8 +363,10 @@ jobs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
+        key: rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}
         restore-keys: |
+          rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok
+          rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
           rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}
         append-timestamp: false
         variant: ccache
@@ -553,7 +555,7 @@ jobs:
         "{0} files, {1:N0} MB" -f $n, ($bytes / 1MB)
 
     - name: Save shard ccache
-      if: ${{ always() && (matrix.slice || 0) > 0 }}
+      if: ${{ success() && (matrix.slice || 0) > 0 }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: shards/${{ matrix.slice }}
@@ -798,6 +800,7 @@ jobs:
         name: app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}
         path: dist/app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}.zip
         if-no-files-found: error
+        retention-days: 3
         # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
         overwrite: true
 
@@ -810,30 +813,16 @@ jobs:
       run: ccache --show-stats -v
 
     - name: Evict stale ccache files
-      # !cancelled(), unlike the save below: on a timeout the job gets a
-      # single ~5 minute teardown window (measured ~4m50s after process
-      # kill), shared by every remaining step and not replenished. Evicting
-      # spends that window on housekeeping; the save is what actually needs
-      # it, and a 2 GB cache is not quick to write.
-      if: ${{ (!cancelled()) && (matrix.slice || 0) == 0 }}
+      if: ${{ success() && (matrix.slice || 0) == 0 }}
       continue-on-error: true
       run: ccache --evict-older-than 7d
 
     - name: Save ccache
-      # Save even when the build failed: the objects compiled before the
-      # failure are still worth keeping, and a job that saves nothing leaves
-      # a hole in the cache lineage that widens the next run's tag gap.
-      # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-      #
-      # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-      # the CANCELLATION path, not the failure path, so !cancelled() would
-      # skip the save on the single most expensive case -- a leg that
-      # compiled for hours and then hit the cap.
-      if: ${{ (always()) && (matrix.slice || 0) == 0 }}
+      if: ${{ success() && (matrix.slice || 0) == 0 }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ${{ github.workspace }}\.ccache
-        key: ccache-rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ccache-rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   build-ubuntu:
     name: linux/${{ matrix.gfx_target }}
@@ -996,8 +985,10 @@ jobs:
       continue-on-error: true
       uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
       with:
-        key: rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
+        key: rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}
         restore-keys: |
+          rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok
+          rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}
           rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}
         append-timestamp: false
         variant: ccache
@@ -1361,6 +1352,7 @@ jobs:
         name: app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}
         path: dist/app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}.tar.gz
         if-no-files-found: error
+        retention-days: 3
         # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
         overwrite: true
 
@@ -1370,27 +1362,13 @@ jobs:
       run: ccache --show-stats -v
 
     - name: Evict stale ccache files
-      # !cancelled(), unlike the save below: on a timeout the job gets a
-      # single ~5 minute teardown window (measured ~4m50s after process
-      # kill), shared by every remaining step and not replenished. Evicting
-      # spends that window on housekeeping; the save is what actually needs
-      # it, and a 2 GB cache is not quick to write.
-      if: ${{ !cancelled() }}
+      if: ${{ success() }}
       continue-on-error: true
       run: ccache --evict-older-than 7d
 
     - name: Save ccache
-      # Save even when the build failed: the objects compiled before the
-      # failure are still worth keeping, and a job that saves nothing leaves
-      # a hole in the cache lineage that widens the next run's tag gap.
-      # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-      #
-      # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-      # the CANCELLATION path, not the failure path, so !cancelled() would
-      # skip the save on the single most expensive case -- a leg that
-      # compiled for hours and then hit the cap.
-      if: ${{ always() }}
+      if: ${{ success() }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: ${{ github.workspace }}/.ccache
-        key: ccache-rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ccache-rocm-linux-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}

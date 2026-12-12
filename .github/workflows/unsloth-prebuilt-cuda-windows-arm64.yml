@@ -202,8 +202,10 @@ jobs:
         continue-on-error: true
         uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
         with:
-          key: cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-${{ inputs.tag }}
+          key: cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-ok-${{ inputs.tag }}
           restore-keys: |
+            cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-ok
+            cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-${{ inputs.tag }}
             cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}
           append-timestamp: false
           variant: ccache
@@ -409,19 +411,20 @@ jobs:
           name: app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}
           path: dist/app-${{ inputs.tag }}-windows-arm64-${{ env.PROFILE }}.zip
           if-no-files-found: error
+          retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        if: ${{ !cancelled() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
         # Skipped when Configure ccache turned the cache off: nothing compiled through it, so the
         # save would only re-upload the restored entry under a new key.
-        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
+        if: ${{ success() && env.CCACHE_LAUNCHER != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}\.ccache
-          key: ccache-cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cuda-${{ env.CUDA }}-windows-arm64-${{ env.PROFILE }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}

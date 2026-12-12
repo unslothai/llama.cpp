@@ -185,7 +185,7 @@ jobs:
           echo "$(find "$W/shards/${{ matrix.shard }}" -type f | wc -l) files, $(du -sh "$W/shards/${{ matrix.shard }}" | cut -f1)"
 
       - name: Save shard ccache
-        if: ${{ always() }}
+        if: ${{ success() }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: shards/${{ matrix.shard }}
@@ -391,35 +391,23 @@ jobs:
           name: app-${{ inputs.tag }}-linux-${{ matrix.arch }}-${{ matrix.profile }}
           path: dist/app-${{ inputs.tag }}-linux-${{ matrix.arch }}-${{ matrix.profile }}.tar.gz
           if-no-files-found: error
+          retention-days: 3
           # Artifacts persist across attempts: a rerun of a leg that uploaded and then failed must not 409 on its own bundle.
           overwrite: true
 
       - name: Evict stale ccache files
-        # !cancelled(), unlike the save below: on a timeout the job gets a
-        # single ~5 minute teardown window (measured ~4m50s after process
-        # kill), shared by every remaining step and not replenished. Evicting
-        # spends that window on housekeeping; the save is what actually needs
-        # it, and a multi-GB cache is not quick to write. 7 days: with a daily base bump an
+        # 7 days: with a daily base bump an
         # object idle for a week is dead, and the smaller dir keeps restore and save near a minute.
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         continue-on-error: true
         run: ccache --evict-older-than 7d
 
       - name: Save ccache
-        # Save even when the build failed: the objects compiled before the
-        # failure are still worth keeping, and a job that saves nothing leaves
-        # a hole in the cache lineage that widens the next run's tag gap.
-        # Measured: gap 7 -> 68% hit rate, gap 13 -> 6%.
-        #
-        # always(), not !cancelled(): a timeout-minutes expiry puts the job on
-        # the CANCELLATION path, not the failure path, so !cancelled() would
-        # skip the save on the single most expensive case -- a leg that
-        # compiled for hours and then hit the cap.
         #
         # Run id and attempt on the key: entries are immutable, so a same-tag retry could
-        # otherwise never replace a partial save. The restore prefix ignores the suffix.
-        if: ${{ always() }}
+        # otherwise never save. The restore prefix ignores the suffix.
+        if: ${{ success() }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-cuda-${{ matrix.cuda }}-${{ matrix.arch }}-${{ matrix.profile }}-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ccache-cuda-${{ matrix.cuda }}-${{ matrix.arch }}-${{ matrix.profile }}-ok-${{ inputs.tag }}-${{ github.run_id }}-${{ github.run_attempt }}
