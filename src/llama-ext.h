@@ -176,3 +176,16 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
+//
+
+// whether the env opt-in is set (read once per process)
+LLAMA_API bool llama_mtp_verify_kv_requested();
+
+// process-wide gate under the opt-in; --fit turns it off when the move would cost a target layer
+LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
+
+// opt-in set and allowed
+LLAMA_API bool llama_mtp_verify_kv_enabled();
