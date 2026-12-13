@@ -1372,6 +1372,7 @@ struct ggml_backend_vk_context {
     vk_buffer upload_ring;
     size_t upload_ring_used = 0;
     uint32_t upload_ring_idle = 0; // synchronizes since the ring was last used
+    bool upload_ring_failed = false; // allocation failed once: keep the synchronous staging
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};

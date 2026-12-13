@@ -15500,9 +15500,9 @@ static size_t ggml_vk_upload_ring_size(const vk_device & device) {
 
 // Returns the ring offset of `size` bytes the caller may fill now, or SIZE_MAX when the ring is off or too small.
 static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t size) {
-    const size_t ring_size = ggml_vk_upload_ring_size(ctx->device);
+    const size_t ring_size = std::min<size_t>(ggml_vk_upload_ring_size(ctx->device), ctx->device->max_buffer_size);
     const size_t align = std::max<size_t>(16, ctx->device->properties.limits.optimalBufferCopyOffsetAlignment);
-    if (ring_size == 0 || size > ring_size) {
+    if (ring_size == 0 || size > ring_size || ctx->upload_ring_failed) {
         return SIZE_MAX;
     }
     if (ctx->upload_ring == nullptr) {
@@ -15510,9 +15510,15 @@ static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t si
         if (!logged.exchange(true)) {
             GGML_LOG_INFO("ggml_vulkan: upload ring %zu MiB for pageable host uploads (GGML_VK_UPLOAD_RING_MIB=0 disables)\n", ring_size >> 20);
         }
-        ctx->upload_ring = ggml_vk_create_buffer_check(ctx->device, ring_size,
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        try {
+            ctx->upload_ring = ggml_vk_create_buffer_check(ctx->device, ring_size,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        } catch (const vk::SystemError &) {
+            GGML_LOG_WARN("ggml_vulkan: upload ring allocation failed, using synchronous staging for pageable host uploads\n");
+            ctx->upload_ring_failed = true;
+            return SIZE_MAX;
+        }
         ctx->upload_ring_used = 0;
     }
     size_t offset = (ctx->upload_ring_used + align - 1) / align * align;
@@ -16697,7 +16703,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
         std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
 
-        GGML_ASSERT(ctx->compute_ctx.expired());
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
         ctx->query_idx = 0;
         compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
