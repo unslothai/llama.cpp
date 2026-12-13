@@ -448,6 +448,9 @@ extern "C" {
     // While enabled, alloc_graph refuses (allocates nothing) a graph that would grow a device compute buffer by more than max_grow or
     // past the prefetch headroom; get_alloc_over returns the growth of the last refused graph (0 if none)
     GGML_API void                 ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow);
+    // synchronize, then free the compute buffers and the host weight prefetch staging; the next graph allocates what it needs
+    // (e.g. after a graph that grew them far beyond what the following graphs use)
+    GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
 
     //

@@ -3633,6 +3633,22 @@ void ggml_backend_sched_set_reuse_weight_copies(ggml_backend_sched_t sched, bool
     sched->reuse_weight_copies = enable;
 }
 
+void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_prefetch_drain(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
+        if (pf->arena != NULL) {
+            ggml_backend_buffer_free(pf->arena);
+            pf->arena      = NULL;
+            pf->arena_size = 0;
+        }
+    }
+    ggml_backend_sched_reset(sched);
+    ggml_gallocr_release(sched->galloc);
+}
+
 void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow) {
     GGML_ASSERT(sched);
     sched->alloc_limit_on = enable;

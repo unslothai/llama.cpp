@@ -414,6 +414,8 @@ llama_context::llama_context(
         lm_layer_inp = getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_SYNC=0: no group without the staging slots of the scheduler prefetch (see decode_layer_major)
         lm_sync_ok = getenv("LLAMA_MOE_LAYER_MAJOR_SYNC") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SYNC")) != 0 : lm_server;
+        // LLAMA_MOE_LAYER_MAJOR_RELEASE=0: keep the compute buffers a group grew (and the staging slots) after the group
+        lm_release = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE")) != 0 : lm_server;
     }
 
     {
@@ -3702,6 +3704,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     if (moe_cache_ids.empty()) {
         ggml_backend_sched_synchronize(sched.get());
         ggml_backend_sched_reset(sched.get());
+        // the device memory the group grew goes back (the next graphs allocate what they need), so a group borrows free memory
+        // only while it runs and decode keeps the headroom it had before the prompt
+        if (lm_release && buf_after > lm_buf_normal + (16u << 20)) {
+            ggml_backend_sched_release_buffers(sched.get());
+        }
         lm_arena.reset();
         lm_arena_old.clear();
         lm_arena_used = 0;
