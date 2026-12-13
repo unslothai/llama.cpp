@@ -412,6 +412,8 @@ llama_context::llama_context(
         lm_nextn = getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_LAYER_INP=0: no layer-major prompts while layer inputs go to the device buffer (a DFlash target)
         lm_layer_inp = getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP")) != 0 : lm_server;
+        // LLAMA_MOE_LAYER_MAJOR_SYNC=0: no group without the staging slots of the scheduler prefetch (see decode_layer_major)
+        lm_sync_ok = getenv("LLAMA_MOE_LAYER_MAJOR_SYNC") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SYNC")) != 0 : lm_server;
     }
 
     {
@@ -645,9 +647,10 @@ llama_context::llama_context(
 
         // a layer-major group needs device memory the usual graphs (and so the fit) do not: the staging slots of the whole-tensor
         // expert copies (prefetch depth x the largest host expert tensor), the graph results of the other members (about n_embd_out
-        // floats per token each) and, for an MTP target with n_batch above 2048, the larger h_nextn device rows; without it the
-        // first group runs out of device memory (Qwen4-35B-A3B on 12 GB at --fit-target 512). The MoE cache gives it up, once.
-        // LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB=<n> overrides the estimate, =0 reserves nothing (the old behaviour)
+        // floats per token each) and, for an MTP target with n_batch above 2048, the larger h_nextn device rows. The group guard in
+        // decode_layer_major sizes each group to the memory that is free. Taking memory from the MoE cache for it costs decode
+        // (Qwen4-35B-A3B 12 GB: 604 MiB, -3.6%; gemma-4-26B-A4B: 702 MiB, -15%), so by default nothing is reserved:
+        // LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB=auto reserves the estimate, =<n> reserves n MiB
         if (lm_server && lm_enabled && lm_auto && cparams.moe_cache_size > 0 && cparams.n_ubatch > 0) {
             size_t host_bytes = 0;
             for (const auto & [name, t] : model.tensors_by_name) {
@@ -667,8 +670,13 @@ llama_context::llama_context(
             if (model.hparams.n_layer_nextn > 0 && cparams.n_batch > 2048) {
                 reserve += (size_t) (cparams.n_batch - 2048)*model.hparams.n_embd_out()*sizeof(float);
             }
-            if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB")) {
-                reserve = (size_t) std::max(0, atoi(e)) << 20;
+            {
+                const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB");
+                if (e == nullptr) {
+                    reserve = 0;
+                } else if (strcmp(e, "auto") != 0) {
+                    reserve = (size_t) std::max(0, atoi(e)) << 20;
+                }
             }
             // nothing to share when the cache holds (nearly) every host expert (see lm_cached_frac), and never more than a quarter
             if (host_bytes > 0 && (double) cparams.moe_cache_size < 0.98*(double) host_bytes && reserve > 0) {
@@ -2945,19 +2953,40 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
         const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
-        auto need = [&](int k) -> size_t {
-            const size_t want = lm_buf_normal + depth*lm_largest_host + (size_t) (k - 1)*lm_per_member;
+        // prefetch mode: the copies use the scheduler's staging slots and are uploaded while the previous layer computes;
+        // sync mode: no staging slots, each copy is made when its split starts (as on the usual path) but once for the group,
+        // with the cached experts copied on the device and only the others uploaded
+        auto need = [&](int k, bool pf) -> size_t {
+            const size_t want = lm_buf_normal + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
-        while (ub_max >= 2 && free_min != SIZE_MAX && need(ub_max) > free_min) {
-            ub_max--;
-        }
-        if (ub_max < 2) {
+        auto fit = [&](bool pf) {
+            int k = ub_max;
+            while (k >= 2 && free_min != SIZE_MAX && need(k, pf) > free_min) {
+                k--;
+            }
+            return k;
+        };
+        const int k_pf   = fit(true);
+        const int k_sync = lm_sync_ok ? fit(false) : 0;
+        // one whole copy for two ubatches moves about the bytes of their two routed copies: sync mode needs three or more
+        const int k_min = std::min(3, ub_max);
+        if (k_pf >= k_min || (k_pf >= 2 && k_sync < 3)) {
+            ub_max = k_pf;
+            lm_sync_mode = false;
+        } else if (k_sync >= 3) {
+            ub_max = k_sync;
+            lm_sync_mode = true;
+        } else {
             if (lm_verbose) {
-                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB (LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB)\n", __func__,
-                    free_min/1048576.0, need(2)/1048576.0);
+                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, of 3 without staging %.2f MiB\n", __func__,
+                    free_min/1048576.0, need(2, true)/1048576.0, need(3, false)/1048576.0);
             }
             return 0;
+        }
+        if (lm_verbose) {
+            LLAMA_LOG_INFO("%s: %.2f MiB free: groups of up to %d ubatches, %s\n", __func__, free_min/1048576.0, ub_max,
+                lm_sync_mode ? "copies made when their split starts (no staging slots)" : "copies prefetched into staging slots");
         }
     }
 
@@ -4401,9 +4430,9 @@ ggml_backend_sched_prefetch_mode llama_context::sched_prefetch_mode(const ggml_t
 }
 
 bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_tensor * ids) const {
-    // a merged layer-major graph reads each copy for all of its ubatches
+    // a merged layer-major graph reads each copy for all of its ubatches; in sync mode the copy is made when its split starts
     if (lm_merged_active) {
-        return true;
+        return !lm_sync_mode;
     }
     // by default only the routed experts are copied (see prefetch_experts)
     if (!prefetch_experts) {
@@ -4447,7 +4476,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     // a merged layer-major graph reads the copy for all of its ubatches: copied whole where the scheduler did not prefetch it
-    if (lctx->lm_merged_active && !std::none_of(lctx->backends.begin(), lctx->backends.end(),
+    // (sync mode copies every expert below, the cached ones from the MoE cache on the device)
+    if (lctx->lm_merged_active && !lctx->lm_sync_mode && !std::none_of(lctx->backends.begin(), lctx->backends.end(),
             [backend](const ggml_backend_ptr & b) { return b.get() == backend; })) {
         ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
         lctx->lm_n_whole++;
@@ -4469,7 +4499,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // the scheduler passes its copy queue backend only for prefetched copies (nearly all experts used), which may run before the ids exist: copy all
     // on the regular path the ids are known: copy only the used experts
-    const bool all = std::none_of(lctx->backends.begin(), lctx->backends.end(),
+    const bool all = (lctx->lm_merged_active && lctx->lm_sync_mode) || std::none_of(lctx->backends.begin(), lctx->backends.end(),
             [backend](const ggml_backend_ptr & b) { return b.get() == backend; });
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert || (seed && st.counts.empty()) || all != st.all) {

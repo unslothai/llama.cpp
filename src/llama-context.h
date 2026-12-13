@@ -480,7 +480,9 @@ private:
     size_t lm_largest_host = 0;         // largest host expert tensor (one staging slot of its whole copy)
     size_t lm_per_member   = 0;         // estimated extra device memory of each further member of a group
     size_t lm_buf_normal   = 0;         // compute buffers of the usual graphs (after the first reserve)
-    static constexpr size_t lm_pool_reserve = 128u << 20; // backend pools (e.g. CUDA MMQ) beside the compute buffers
+    static constexpr size_t lm_pool_reserve = 256u << 20; // free memory a group leaves for the backend pools and later graphs
+    bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)
+    bool lm_sync_ok   = true;  // LLAMA_MOE_LAYER_MAJOR_SYNC: sync mode allowed when the staging slots do not fit
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
