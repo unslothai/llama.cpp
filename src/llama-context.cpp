@@ -416,6 +416,10 @@ llama_context::llama_context(
         lm_sync_ok = getenv("LLAMA_MOE_LAYER_MAJOR_SYNC") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SYNC")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_RELEASE=0: keep the compute buffers a group grew (and the staging slots) after the group
         lm_release = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE")) != 0 : lm_server;
+        lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
+        if (getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX") != nullptr) {
+            lm_whole_max = atof(getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"));
+        }
     }
 
     {
@@ -2971,12 +2975,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         };
         const int k_pf   = fit(true);
         const int k_sync = lm_sync_ok ? fit(false) : 0;
-        // one whole copy for two ubatches moves about the bytes of their two routed copies: sync mode needs three or more
+        // sync mode with the routed union never copies more than the ubatches one by one: two members suffice;
+        // whole sync copies (no union) move about the bytes of two routed copies, so they need three or more
+        const int k_sync_min = lm_union_ok ? 2 : 3;
+        // a large MoE cache: the whole copies upload every host expert, the union only the uncached ones it routes
+        const double frac = lm_cached_frac();
+        const bool prefer_sync = lm_union_ok && k_sync >= 2 && frac >= lm_whole_max;
         const int k_min = std::min(3, ub_max);
-        if (k_pf >= k_min || (k_pf >= 2 && k_sync < 3)) {
+        if (!prefer_sync && (k_pf >= k_min || (k_pf >= 2 && k_sync < k_sync_min))) {
             ub_max = k_pf;
             lm_sync_mode = false;
-        } else if (k_sync >= 3) {
+        } else if (k_sync >= k_sync_min) {
             ub_max = k_sync;
             lm_sync_mode = true;
         } else {
@@ -2987,8 +2996,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return 0;
         }
         if (lm_verbose) {
-            LLAMA_LOG_INFO("%s: %.2f MiB free: groups of up to %d ubatches, %s\n", __func__, free_min/1048576.0, ub_max,
-                lm_sync_mode ? "copies made when their split starts (no staging slots)" : "copies prefetched into staging slots");
+            LLAMA_LOG_INFO("%s: %.2f MiB free, %.0f%% of the host experts cached: groups of up to %d ubatches, %s\n", __func__,
+                free_min/1048576.0, 100.0*frac, ub_max,
+                lm_sync_mode ? (lm_union_ok ? "routed union copied when its split starts (no staging slots)" : "copies made when their split starts (no staging slots)")
+                             : "copies prefetched into staging slots");
         }
     }
 
@@ -3536,6 +3547,57 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             std::copy(node->src, node->src + GGML_MAX_SRC, arr.begin());
             srcs.emplace_back(node, arr);
         }
+        lm_union_ids.clear();
+        if (lm_sync_mode && lm_union_ok) {
+            // merged order: piece s of every member runs before piece s+1 of any, so the ids of each member are computed before the
+            // split that copies the expert tensor starts; checked here, a tensor read with ids computed later is copied whole
+            std::unordered_map<const ggml_tensor *, int> index;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                index.emplace(ggml_graph_node(g, i), i);
+            }
+            std::unordered_map<const ggml_tensor *, int> first;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                const ggml_tensor * node = ggml_graph_node(g, i);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] != nullptr) {
+                        const ggml_tensor * hw = host_weight(node->src[j]);
+                        if (hw != nullptr) {
+                            first.emplace(hw, i);
+                        }
+                    }
+                }
+            }
+            std::unordered_set<const ggml_tensor *> bad;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                const ggml_tensor * node = ggml_graph_node(g, i);
+                if (node->op != GGML_OP_MUL_MAT_ID) {
+                    continue;
+                }
+                const ggml_tensor * w = host_weight(node->src[0]);
+                if (w == nullptr || bad.count(w)) {
+                    continue;
+                }
+                const ggml_tensor * ids = node->src[2];
+                // the ids and the tensor they view must exist before the first use of w
+                bool ready = true;
+                for (const ggml_tensor * t = ids; t != nullptr; t = t->view_src) {
+                    auto it = index.find(t);
+                    if (it != index.end() && it->second >= first[w]) {
+                        ready = false;
+                    }
+                }
+                // another host tensor read by the same node (e.g. gate and up read together) is fine; other sources are not looked at
+                auto & v = lm_union_ids[w];
+                if (!ready) {
+                    bad.insert(w);
+                    v.clear();
+                    continue;
+                }
+                if (std::find(v.begin(), v.end(), ids) == v.end()) {
+                    v.push_back(ids);
+                }
+            }
+        }
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         ggml_status st = run(g);
@@ -3632,7 +3694,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
     }
     if (lm_verbose) {
-        LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
+        LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB, %" PRId64 " routed-union copies so far\n", __func__, buf_before/1048576.0, buf_after/1048576.0, lm_n_union);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
             "compute (queued) %.2f ms%s, %d graphs\n",
             __func__, group.size(), n_tokens_max, cut_w.size(), gm ? ggml_graph_n_nodes(gm) : -1, ggml_backend_sched_get_n_splits(sched.get()),
@@ -4506,10 +4568,60 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // the scheduler passes its copy queue backend only for prefetched copies (nearly all experts used), which may run before the ids exist: copy all
     // on the regular path the ids are known: copy only the used experts
-    const bool all = (lctx->lm_merged_active && lctx->lm_sync_mode) || std::none_of(lctx->backends.begin(), lctx->backends.end(),
+    // sync mode of a merged layer-major graph: the union of the experts routed by every member (all ids are computed, see lm_union_ids)
+    const std::vector<const ggml_tensor *> * union_ids = nullptr;
+    if (lctx->lm_merged_active && lctx->lm_sync_mode) {
+        auto it = lctx->lm_union_ids.find(src);
+        if (it != lctx->lm_union_ids.end() && !it->second.empty()) {
+            union_ids = &it->second;
+        }
+    }
+
+    const bool all = (lctx->lm_merged_active && lctx->lm_sync_mode && union_ids == nullptr) || std::none_of(lctx->backends.begin(), lctx->backends.end(),
             [backend](const ggml_backend_ptr & b) { return b.get() == backend; });
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert || (seed && st.counts.empty()) || all != st.all) {
+    if (union_ids != nullptr) {
+        size_t n_total = 0;
+        for (const ggml_tensor * t : *union_ids) {
+            GGML_ASSERT(t->type == GGML_TYPE_I32);
+            n_total += ggml_nbytes(t)/sizeof(int32_t);
+        }
+        st.ids_data.resize(n_total);
+        std::vector<ggml_backend_t> to_sync;
+        size_t off = 0;
+        for (const ggml_tensor * t : *union_ids) {
+            ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(lctx->sched.get(), const_cast<ggml_tensor *>(t));
+            if (backend_ids == nullptr) {
+                backend_ids = backend;
+            }
+            ggml_backend_tensor_get_async(backend_ids, t, st.ids_data.data() + off, 0, ggml_nbytes(t));
+            off += ggml_nbytes(t)/sizeof(int32_t);
+            if (std::find(to_sync.begin(), to_sync.end(), backend_ids) == to_sync.end()) {
+                to_sync.push_back(backend_ids);
+            }
+        }
+        for (ggml_backend_t b : to_sync) {
+            ggml_backend_synchronize(b);
+        }
+        st.used.assign(n_expert, false);
+        st.counts.assign(n_expert, 0);
+        off = 0;
+        for (const ggml_tensor * t : *union_ids) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[off + i1*t->nb[1]/sizeof(int32_t) + i0*t->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                    st.counts[id]++;
+                }
+            }
+            off += ggml_nbytes(t)/sizeof(int32_t);
+        }
+        st.all = false;
+        // the next copy reads its ids again
+        st.ids = nullptr;
+        lctx->lm_n_union++;
+    } else if (ids != st.ids || (int64_t) st.used.size() != n_expert || (seed && st.counts.empty()) || all != st.all) {
         st.all = all;
         if (all) {
             st.used.assign(n_expert, true);

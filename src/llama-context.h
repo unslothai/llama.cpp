@@ -482,8 +482,16 @@ private:
     size_t lm_buf_normal   = 0;         // compute buffers of the usual graphs (after the first reserve)
     static constexpr size_t lm_pool_reserve = 128u << 20; // free memory a group leaves for the backend pools while it runs
     bool lm_release   = true;  // LLAMA_MOE_LAYER_MAJOR_RELEASE: free the grown compute buffers and staging after a group
+    int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
     bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)
     bool lm_sync_ok   = true;  // LLAMA_MOE_LAYER_MAJOR_SYNC: sync mode allowed when the staging slots do not fit
+    // sync mode: the ids of every member reading each host expert tensor of the merged graph, all computed before its first use
+    // (an empty list: some are not, the whole tensor is copied); the copy holds only their union (LLAMA_MOE_LAYER_MAJOR_UNION)
+    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> lm_union_ids;
+    bool   lm_union_ok   = true;
+    // the staging slots (whole copies, prefetched) are used only while the MoE cache holds less than this fraction of the host experts,
+    // else a sync group copies the routed union, the cached experts on the device (LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX)
+    double lm_whole_max  = 0.25;
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
