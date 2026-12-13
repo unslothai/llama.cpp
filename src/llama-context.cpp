@@ -423,6 +423,16 @@ llama_context::llama_context(
         if (getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX") != nullptr) {
             lm_whole_max = atof(getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"));
         }
+        // a batch of one full ubatch and a shorter one (e.g. -b 2048 -ub 1536, where a larger n_batch would move the ubatch
+        // boundaries): the two share one routed-union copy in a sync group, never more bytes than copied one by one;
+        // whole copies are not used for such a pair. Opt-in (LLAMA_MOE_LAYER_MAJOR_PARTIAL=1): on a 12 GB card fitted to 512 MiB
+        // free the pair rarely fits and gained nothing measurable
+        const bool lm_partial = lm_server && getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL")) != 0;
+        if (lm_auto && !lm_enabled && lm_partial && lm_nodraft && lm_sync_ok && lm_union_ok && cparams.moe_cache_size > 0 &&
+                cparams.n_batch > cparams.n_ubatch && cparams.n_batch < 2*cparams.n_ubatch && cparams.n_batch - cparams.n_ubatch >= 256) {
+            lm_enabled   = true;
+            lm_whole_max = 0.0;
+        }
     }
 
     {
