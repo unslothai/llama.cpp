@@ -475,6 +475,7 @@ private:
     bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
     bool lm_samplers = true;  // LLAMA_MOE_LAYER_MAJOR_SAMPLERS: layer-major prompts with a backend sampler attached
     bool lm_nextn    = true;  // LLAMA_MOE_LAYER_MAJOR_NEXTN: layer-major prompts while the h_nextn rows are extracted
+    bool lm_layer_inp = true; // LLAMA_MOE_LAYER_MAJOR_LAYER_INP: layer-major prompts that write layer inputs to the device buffer
     bool lm_server   = true;  // LLAMA_MOE_LAYER_MAJOR_SERVER: default of the switches above, the memory reserve and the guard
     size_t lm_largest_host = 0;         // largest host expert tensor (one staging slot of its whole copy)
     size_t lm_per_member   = 0;         // estimated extra device memory of each further member of a group

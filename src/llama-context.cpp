@@ -410,6 +410,8 @@ llama_context::llama_context(
         lm_samplers = getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_NEXTN=0: no layer-major prompts while the h_nextn rows are extracted (MTP target, the old behaviour)
         lm_nextn = getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN")) != 0 : lm_server;
+        // LLAMA_MOE_LAYER_MAJOR_LAYER_INP=0: no layer-major prompts while layer inputs go to the device buffer (a DFlash target)
+        lm_layer_inp = getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LAYER_INP")) != 0 : lm_server;
     }
 
     {
@@ -2897,9 +2899,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // a sampler reads the outputs of its own graph: an all-outputs batch would need one in every member
     const bool all_out_sampler = !sampling.samplers.empty() && n_outputs_all == n_tokens_all;
     if (!moe_cache || cparams.embeddings || ((cparams.embeddings_nextn || cparams.embeddings_nextn_dev) && !lm_nextn) || !cparams.causal_attn ||
-            (!sampling.samplers.empty() && !lm_samplers) || all_out_sampler || layer_inp_dev != nullptr ||
+            (!sampling.samplers.empty() && !lm_samplers) || all_out_sampler || (layer_inp_dev != nullptr && !lm_layer_inp) ||
             model.arch == LLM_ARCH_INKLING2_LOOP ||
-            std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) ||
+            // layer inputs written to the device buffer by set_rows at batch rows (a DFlash target): members write disjoint rows,
+            // the read-event wait is before the ubatch loop and the written-event record after it, as in decode(); host extraction refuses
+            ((!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || !lm_layer_inp) &&
+                std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) ||
             n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
         if (lm_verbose && moe_cache && n_tokens_all - n_tokens_prev > (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max) {
             const auto & ub = mctx->get_ubatch();
