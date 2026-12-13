@@ -39,11 +39,23 @@ private:
         bool stop     = false;
         bool busy     = false; // set by yield_to_queue(), cleared by the worker once it is done processing tasks
         bool yielding = false; // work() is still running on the start_loop() thread
+        // lazy wake: the worker is only woken when a task is queued while yielding, instead of on every yield
+        // (env LLAMA_SERVER_LAZY_YIELD=0 restores the eager wake)
+        bool    lazy    = true;
+        int64_t n_yield = 0; // yields started
+        int64_t n_wake  = 0; // yields that woke the worker
     };
     worker_t worker;
 
+    // caller must hold mutex_tasks: wake the worker if a yield is active, the worker is not running yet and it can serve `task`
+    void worker_wake_if_yielding(const server_task & task);
+    bool yield_accepts(const server_task & task) const {
+        return !callback_yield_accepts || callback_yield_accepts(task);
+    }
+
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
+    std::function<bool(const server_task &)>  callback_yield_accepts; // tasks the worker can serve while yielding (unset: all)
     std::function<void(void)>                 callback_update_slots;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
@@ -125,6 +137,12 @@ public:
     // note: while yielding, the callback runs on worker thread, not main thread
     void on_new_task(std::function<bool(server_task &&, bool)> callback) {
         callback_new_task = std::move(callback);
+    }
+
+    // Register the filter of the tasks callback_new_task accepts while yielding; with the lazy wake, the worker is only
+    // woken for those (e.g. the NEXT_RESPONSE task the server queues for itself every iteration does not wake it)
+    void on_yield_accepts(std::function<bool(const server_task &)> callback) {
+        callback_yield_accepts = std::move(callback);
     }
 
     // Register the function to be called when all slots data is ready to be processed
