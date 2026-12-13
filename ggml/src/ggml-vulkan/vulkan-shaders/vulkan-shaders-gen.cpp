@@ -1273,6 +1273,7 @@ void process_shaders() {
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 #endif
 
+    string_to_spv("hc_post_norm_f32", "hc_post_norm.comp", {});
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
