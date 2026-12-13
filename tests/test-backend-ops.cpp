@@ -6949,6 +6949,34 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     return false;
 }
 
+// Both gate and beta feed GDN. Compare them independently and cover offset and width misses.
+struct test_gdn_beta : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * beta = nullptr;
+
+    test_gdn_beta(int n, int offset) : n(n), offset(offset) {}
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "GDN_BETA_GATE"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { gate, beta }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 64);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * mm = ggml_mul_mat(ctx, w, x);
+        auto * alpha = ggml_view_3d(ctx, mm, 32, n, 1, mm->nb[1], mm->nb[2], (32-offset)*sizeof(float));
+        auto * mul = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        gate = ggml_reshape_4d(ctx, mul, 1, 32, n, 1);
+        beta = ggml_sigmoid(ctx, ggml_view_4d(ctx, mm, 1, 32, n, 1, sizeof(float), mm->nb[1], mm->nb[2], 0));
+        return ggml_concat(ctx, gate, beta, 1);
+    }
+};
+
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
@@ -15057,6 +15085,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
+
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_gdn_beta(n, 0));
+    }
+    test_cases.emplace_back(new test_gdn_beta(3, 4));
 
     for (int k : {1, 63, 65}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, k));
