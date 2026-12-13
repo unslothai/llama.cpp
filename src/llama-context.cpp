@@ -404,6 +404,8 @@ llama_context::llama_context(
         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
         // LLAMA_MOE_LAYER_MAJOR_SAMPLERS=0: no layer-major prompts while a backend sampler is attached (the old behaviour)
         lm_samplers = getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS")) != 0;
+        // LLAMA_MOE_LAYER_MAJOR_NEXTN=0: no layer-major prompts while the h_nextn rows are extracted (MTP target, the old behaviour)
+        lm_nextn = getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN")) != 0;
     }
 
     {
@@ -2834,6 +2836,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     auto eligible = [&](const llama_ubatch & ub) {
         return ub.n_tokens > llama_moe_cache::n_small_max && (int64_t) ub.n_tokens >= prefetch_min_batch && ub.n_seqs_unq == 1;
     };
+    // as in decode(): the device buffer replaces the host extraction of the h_nextn rows
+    const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     // a refusal from a batch that ends after this one starts belongs to an earlier prompt: stale
     lm_batch_end = (int64_t) mctx->get_ubatch().pos[0] + (n_tokens_all - n_tokens_prev);
     if (lm_refused_min != SIZE_MAX && (int64_t) mctx->get_ubatch().pos[0] < lm_refused_pos) {
@@ -2844,8 +2848,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return 0;
     }
     // looped layers: later passes read other experts from the same copy
-    if (!moe_cache || cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || !cparams.causal_attn ||
-            (!sampling.samplers.empty() && !lm_samplers) || layer_inp_dev != nullptr ||
+    // a sampler reads the outputs of its own graph: an all-outputs batch would need one in every member
+    const bool all_out_sampler = !sampling.samplers.empty() && n_outputs_all == n_tokens_all;
+    if (!moe_cache || cparams.embeddings || ((cparams.embeddings_nextn || cparams.embeddings_nextn_dev) && !lm_nextn) || !cparams.causal_attn ||
+            (!sampling.samplers.empty() && !lm_samplers) || all_out_sampler || layer_inp_dev != nullptr ||
             model.arch == LLM_ARCH_INKLING2_LOOP ||
             std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) ||
             n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
@@ -2975,6 +2981,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             lm_rollback(&ub);
             ret = -3;
             return -1;
+        }
+        // the h_nextn rows go to the device buffer inside the graph (build_h_nextn_dev): no member has to keep them as a
+        // graph output until the merged graph ends (an unmasked 1024-token ubatch holds n_embd_out*1024 floats)
+        if (write_h_nextn && res->t_h_nextn != nullptr && res->t_h_nextn != res->t_logits && res->t_h_nextn != res->t_embd &&
+                res->t_h_nextn != res->t_embd_pooled) {
+            res->t_h_nextn->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
         }
 
         // inputs are set now: later members change the memory state they read
@@ -3312,6 +3324,27 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 GGML_ASSERT(n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits.data + n_outputs_prev*n_vocab, 0, n_outputs*n_vocab*sizeof(float));
+            }
+
+            // the h_nextn rows on the host, as decode() extracts them (masked: the output rows, else every row)
+            auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
+            if (t_h_nextn != nullptr && !write_h_nextn) {
+                const bool    masked = cparams.embeddings_nextn_masked;
+                const int64_t n_rows = masked ? n_outputs      : (int64_t) ubatch.n_tokens;
+                const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
+                if (embd_nextn.data && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+                    ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                    GGML_ASSERT(backend_h != nullptr);
+                    const uint32_t n_embd = model.hparams.n_embd_out();
+                    GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data + offset*n_embd, 0, n_rows*n_embd*sizeof(float));
+                    if (!masked) {
+                        GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                        GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                        const auto & batch_idxs = ubatch.data->batch_idxs;
+                        embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+                    }
+                }
             }
 
             n_outputs_prev += n_outputs;
