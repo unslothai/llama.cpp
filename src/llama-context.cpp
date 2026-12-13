@@ -402,10 +402,14 @@ llama_context::llama_context(
             lm_ub_max = std::max(1, std::min<int>(lm_ub_max, (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch)));
         }
         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
+        // LLAMA_MOE_LAYER_MAJOR_SERVER=0 turns off all of the following (server prompts: samplers, MTP targets, memory reserve and
+        // guard, and the n_batch of common_fit_apply_lm_batch), each also has its own switch
+        // not measured with more than one device: off there unless LLAMA_MOE_LAYER_MAJOR_SERVER=1
+        lm_server = getenv("LLAMA_MOE_LAYER_MAJOR_SERVER") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SERVER")) != 0 : model.devices.size() <= 1;
         // LLAMA_MOE_LAYER_MAJOR_SAMPLERS=0: no layer-major prompts while a backend sampler is attached (the old behaviour)
-        lm_samplers = getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS")) != 0;
+        lm_samplers = getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SAMPLERS")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_NEXTN=0: no layer-major prompts while the h_nextn rows are extracted (MTP target, the old behaviour)
-        lm_nextn = getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN")) != 0;
+        lm_nextn = getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_NEXTN")) != 0 : lm_server;
     }
 
     {
@@ -637,6 +641,45 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        // a layer-major group needs device memory the usual graphs (and so the fit) do not: the staging slots of the whole-tensor
+        // expert copies (prefetch depth x the largest host expert tensor), the graph results of the other members (about n_embd_out
+        // floats per token each) and, for an MTP target with n_batch above 2048, the larger h_nextn device rows; without it the
+        // first group runs out of device memory (Qwen4-35B-A3B on 12 GB at --fit-target 512). The MoE cache gives it up, once.
+        // LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB=<n> overrides the estimate, =0 reserves nothing (the old behaviour)
+        if (lm_server && lm_enabled && lm_auto && cparams.moe_cache_size > 0 && cparams.n_ubatch > 0) {
+            size_t host_bytes = 0;
+            for (const auto & [name, t] : model.tensors_by_name) {
+                if (t == nullptr || t->buffer == nullptr || name.find("_exps") == std::string::npos ||
+                        !ggml_backend_buffer_is_host(t->buffer)) {
+                    continue;
+                }
+                host_bytes     += ggml_nbytes(t);
+                lm_largest_host = std::max(lm_largest_host, ggml_nbytes(t));
+            }
+            const int64_t n_members = std::min<int64_t>(lm_ub_max, (cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch);
+            lm_per_member = (size_t) cparams.n_ubatch*model.hparams.n_embd_out()*sizeof(float)*5/4;
+            const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
+            const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
+            // the backend pools (lm_pool_reserve) come out of the fit margin, which stays free beside this
+            size_t reserve = depth*lm_largest_host + (size_t) std::max<int64_t>(0, n_members - 1)*lm_per_member;
+            if (model.hparams.n_layer_nextn > 0 && cparams.n_batch > 2048) {
+                reserve += (size_t) (cparams.n_batch - 2048)*model.hparams.n_embd_out()*sizeof(float);
+            }
+            if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB")) {
+                reserve = (size_t) std::max(0, atoi(e)) << 20;
+            }
+            // nothing to share when the cache holds (nearly) every host expert (see lm_cached_frac), and never more than a quarter
+            if (host_bytes > 0 && (double) cparams.moe_cache_size < 0.98*(double) host_bytes && reserve > 0) {
+                reserve = std::min<size_t>(reserve, cparams.moe_cache_size/4);
+                reserve = GGML_PAD(reserve, 1 << 20);
+                if (!model.no_alloc()) {
+                    LLAMA_LOG_INFO("%s: MoE cache: %.2f MiB kept free for layer-major prompts of %" PRId64 " ubatches (LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB)\n",
+                        __func__, reserve/1048576.0, n_members);
+                }
+                cparams.moe_cache_size -= reserve;
+            }
+        }
+
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
@@ -656,6 +699,9 @@ llama_context::llama_context(
         }
 
         sched_reserve();
+        for (auto & b : backend_ptrs) {
+            lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -2874,6 +2920,42 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return 0;
     }
 
+    // the members whose extra device memory (staging slots, graph results) fits next to what is free now; a group that would run
+    // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
+    int ub_max = lm_ub_max;
+    static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
+    if (lm_guard && lm_largest_host > 0) {
+        size_t buf_now = 0;
+        for (auto & b : backend_ptrs) {
+            buf_now += ggml_backend_sched_get_buffer_size(sched.get(), b);
+        }
+        size_t free_min = SIZE_MAX;
+        for (auto & bk : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+            if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(dev, &fr, &tot);
+                free_min = std::min(free_min, fr);
+            }
+        }
+        const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
+        const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
+        auto need = [&](int k) -> size_t {
+            const size_t want = lm_buf_normal + depth*lm_largest_host + (size_t) (k - 1)*lm_per_member;
+            return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
+        };
+        while (ub_max >= 2 && free_min != SIZE_MAX && need(ub_max) > free_min) {
+            ub_max--;
+        }
+        if (ub_max < 2) {
+            if (lm_verbose) {
+                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB (LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB)\n", __func__,
+                    free_min/1048576.0, need(2)/1048576.0);
+            }
+            return 0;
+        }
+    }
+
     const int64_t t0_us = ggml_time_us();
     const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
 
@@ -2931,7 +3013,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     int64_t n_tokens_group  = 0;
     int64_t t_build_us = 0, t_set_us = 0;
     more = true;
-    while ((int) group.size() < lm_ub_max) {
+    while ((int) group.size() < ub_max) {
         const auto & ub = mctx->get_ubatch();
         if (!group.empty() && !eligible(ub)) {
             break;
