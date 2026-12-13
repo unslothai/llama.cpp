@@ -417,6 +417,9 @@ llama_context::llama_context(
         // LLAMA_MOE_LAYER_MAJOR_RELEASE=0: keep the compute buffers a group grew (and the staging slots) after the group
         lm_release = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE")) != 0 : lm_server;
         lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
+        if (getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB") != nullptr) {
+            lm_pool_reserve = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB"))) << 20;
+        }
         if (getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX") != nullptr) {
             lm_whole_max = atof(getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"));
         }
@@ -2575,6 +2578,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             moe_cache_seed_end(ubatch, res ? n_outputs : -1);
         }
 
+        if (res && moe_cache && lm_largest_host > 0 && ubatch.n_tokens == cparams.n_ubatch && ubatch.n_seqs_unq == 1) {
+            size_t buf = 0;
+            for (auto & b : backend_ptrs) {
+                buf += ggml_backend_sched_get_buffer_size(sched.get(), b);
+            }
+            lm_buf_seen     = buf;
+            lm_buf_seen_pos = (int64_t) ubatch.pos[ubatch.n_tokens - 1] + 1;
+        }
+
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
@@ -2943,7 +2955,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
     static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
-    if (lm_guard && lm_largest_host > 0) {
+    // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
+    const bool lm_guarded = lm_guard && lm_largest_host > 0;
+    if (lm_guarded) {
         size_t buf_now = 0;
         for (auto & b : backend_ptrs) {
             buf_now += ggml_backend_sched_get_buffer_size(sched.get(), b);
@@ -2962,8 +2976,19 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // prefetch mode: the copies use the scheduler's staging slots and are uploaded while the previous layer computes;
         // sync mode: no staging slots, each copy is made when its split starts (as on the usual path) but once for the group,
         // with the cached experts copied on the device and only the others uploaded
+        // the usual graphs at this position: the buffers a usual ubatch of n_ubatch tokens used, plus (flash attention) the larger
+        // KQ masks up to the end of the group, bounded by the first reserve (sized for the whole context)
+        const int64_t pos0 = (int64_t) mctx->get_ubatch().pos[0];
+        auto base = [&](int k) -> size_t {
+            if (lm_buf_seen == 0 || !cparams.flash_attn) {
+                return lm_buf_normal;
+            }
+            const int64_t pos_end = pos0 + (int64_t) k*cparams.n_ubatch;
+            const size_t  grow    = (size_t) std::max<int64_t>(0, pos_end - lm_buf_seen_pos)*cparams.n_ubatch*sizeof(ggml_fp16_t)*2;
+            return std::min(lm_buf_normal, lm_buf_seen + grow);
+        };
         auto need = [&](int k, bool pf) -> size_t {
-            const size_t want = lm_buf_normal + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
+            const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -3600,7 +3625,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
+        if (lm_guarded) {
+            ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
+        }
         ggml_status st = run(g);
+        ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
         lm_merged_active = false;
         if (st != GGML_STATUS_ALLOC_FAILED) {
@@ -3623,6 +3652,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return GGML_STATUS_ALLOC_FAILED;
         }
         lm_n_split++;
+        if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
+            lm_per_member = std::max(lm_per_member, over/(b - a - 1));
+        }
         lm_refused_min = std::min(lm_refused_min, b - a);
         lm_refused_pos = std::max(lm_refused_pos, lm_batch_end);
         if (lm_verbose) {
@@ -3768,7 +3800,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_reset(sched.get());
         // the device memory the group grew goes back (the next graphs allocate what they need), so a group borrows free memory
         // only while it runs and decode keeps the headroom it had before the prompt
-        if (lm_release && buf_after > lm_buf_normal + (16u << 20)) {
+        if (lm_release && buf_after > buf_before + (16u << 20)) {
             ggml_backend_sched_release_buffers(sched.get());
         }
         lm_arena.reset();

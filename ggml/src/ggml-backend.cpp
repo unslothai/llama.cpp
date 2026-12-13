@@ -1319,6 +1319,7 @@ struct ggml_backend_sched {
     bool   alloc_limit_on;
     size_t alloc_limit;
     size_t alloc_over;
+    size_t alloc_headroom; // free memory the alloc limit leaves; SIZE_MAX: max(pf_headroom, 512 MiB)
 
     // host weight prefetch [GGML_SCHED_PREFETCH]
     int  pf_mode;      // 0 = off, 1 = CUDA-family backends, 2 = any backend with async copies and events
@@ -3115,6 +3116,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
 
     sched->debug_realloc = 0;
+    sched->alloc_headroom = SIZE_MAX;
 #ifdef GGML_SCHED_NO_REALLOC
     sched->debug_realloc = 1;
 #endif
@@ -3359,7 +3361,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
         }
-        const size_t headroom = std::max<size_t>(sched->pf_headroom, (size_t) 512 << 20);
+        const size_t headroom = sched->alloc_headroom != SIZE_MAX ? sched->alloc_headroom : std::max<size_t>(sched->pf_headroom, (size_t) 512 << 20);
         size_t over = 0;
         for (int b = 0; b < sched->n_backends; b++) {
             ggml_backend_dev_t dev = sched->backends[b]->device;
@@ -3653,6 +3655,11 @@ void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable,
     GGML_ASSERT(sched);
     sched->alloc_limit_on = enable;
     sched->alloc_limit    = max_grow;
+}
+
+void ggml_backend_sched_set_alloc_headroom(ggml_backend_sched_t sched, size_t headroom) {
+    GGML_ASSERT(sched);
+    sched->alloc_headroom = headroom;
 }
 
 size_t ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched) {

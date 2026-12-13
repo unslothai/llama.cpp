@@ -480,7 +480,11 @@ private:
     size_t lm_largest_host = 0;         // largest host expert tensor (one staging slot of its whole copy)
     size_t lm_per_member   = 0;         // estimated extra device memory of each further member of a group
     size_t lm_buf_normal   = 0;         // compute buffers of the usual graphs (after the first reserve)
-    static constexpr size_t lm_pool_reserve = 128u << 20; // free memory a group leaves for the backend pools while it runs
+    // compute buffers right after the last usual ubatch of n_ubatch tokens and the position it ended at: the first reserve sizes
+    // the graphs for the whole context, so it overstates what a group at an earlier position needs next to them
+    size_t  lm_buf_seen     = 0;
+    int64_t lm_buf_seen_pos = -1;
+    size_t lm_pool_reserve = 128u << 20; // LLAMA_MOE_LAYER_MAJOR_POOL_MIB // free memory a group leaves for the backend pools while it runs
     bool lm_release   = true;  // LLAMA_MOE_LAYER_MAJOR_RELEASE: free the grown compute buffers and staging after a group
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
     bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)

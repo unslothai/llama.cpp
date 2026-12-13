@@ -440,6 +440,8 @@ extern "C" {
 
     // A host weight whose copy already exists on the node's backend does not start a new split (default false)
     GGML_API void                 ggml_backend_sched_set_reuse_weight_copies(ggml_backend_sched_t sched, bool enable);
+    // free device memory the alloc limit leaves (SIZE_MAX, the default: the larger of the prefetch headroom and 512 MiB)
+    GGML_API void                 ggml_backend_sched_set_alloc_headroom(ggml_backend_sched_t sched, size_t headroom);
 
     // After each reset use the node table at the size of a graph_size graph (0 = full size); use_full_hash (right after a reset) restores it
     GGML_API void                 ggml_backend_sched_set_hash_size_small(ggml_backend_sched_t sched, size_t graph_size);
