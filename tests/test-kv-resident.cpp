@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Equivalence test for the resident KV window (--kv-resident N).
 //
 // usage: test-kv-resident MODEL.gguf [f16|q8_0|q4_0]
