@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Unit test for the UTF-8 sanitising in task_result_state::update_chat_msg().
 //
 // The generated text is a raw byte stream: a byte fallback token, or a prompt cut mid
