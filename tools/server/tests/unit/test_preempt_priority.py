@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Request preemption tests. Use a shared two-slot pool and actual SSE streams."""
 import json
 import time
