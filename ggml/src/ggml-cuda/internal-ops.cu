@@ -1,4 +1,6 @@
 #include "internal-ops.cuh"
+#include "cpu-experts.cuh"
+#include "moe-cache.cuh"
 
 #include <algorithm>
 
@@ -659,6 +661,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_moe_cache_lookup_cpu", ggml_cuda_internal_moe_cache_lookup_cpu_supported, ggml_cuda_internal_moe_cache_lookup_cpu },
+    { "ggml_internal_cpu_experts_send",     ggml_cuda_internal_cpu_experts_send_supported,     ggml_cuda_internal_cpu_experts_send     },
+    { "ggml_internal_cpu_experts_recv",     ggml_cuda_internal_cpu_experts_recv_supported,     ggml_cuda_internal_cpu_experts_recv     },
 #endif
 };
 

@@ -17,6 +17,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    int32_t       glu = -1;          // ggml_glu_op of a plain gated FFN of the experts (gate/up GLU, then down), -1 otherwise
 };
 
 struct llama_moe_cache_lookup {
@@ -27,6 +28,10 @@ struct llama_moe_cache_lookup {
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
+
+    // CPU expert pool: the device lookup that leaves a share of the misses to the pool (slots has -1 for them), and the layer of the pool
+    ggml_tensor * pool_lookup = nullptr;
+    int32_t       pool_layer  = -1;
 };
 
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
