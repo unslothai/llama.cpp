@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Mutual TLS transport: accepted peer, refusals (wrong CA, unlisted client, wrong server pin, plaintext
 # either way, revoked fingerprint), byte-exact transfers. Every client run is bounded: a hang fails.
 set -uo pipefail
