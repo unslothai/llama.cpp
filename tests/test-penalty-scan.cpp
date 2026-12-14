@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Standalone CPU test. Link with llama-common and llama.
 #include "sampling-penalty.h"
 #include <random>
