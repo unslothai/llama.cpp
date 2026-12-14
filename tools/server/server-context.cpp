@@ -1894,6 +1894,69 @@ private:
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // kill switch: restore erroring every slot on a full KV cache
+    static bool kv_full_abort_all() {
+        static const bool v = [] {
+            const char * e = getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        return v;
+    }
+
+    // a ret == 1 decode committed nothing, so dropping the largest slot's undecoded entries lets the rest continue
+    bool terminate_one_slot(int32_t off, const std::string & reason) {
+        server_slot * victim = nullptr;
+        int n_processing = 0;
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                continue;
+            }
+            n_processing++;
+            if (victim == nullptr || slot.prompt.n_tokens() > victim->prompt.n_tokens()) {
+                victim = &slot;
+            }
+        }
+        if (n_processing < 2) {
+            return false;
+        }
+
+        SRV_WRN("terminating slot %d (%d tokens) to free space, %d other slot(s) continue\n",
+                victim->id, victim->prompt.n_tokens(), n_processing - 1);
+
+        send_error(*victim, reason);
+        victim->release();
+        victim->prompt_clear();
+        victim->i_batch = -1;
+        victim->spec_draft.clear();
+        victim->spec_i_batch.clear();
+
+        // removed entries' embd rows can stay: rows are addressed through i_embd
+        std::vector<int32_t> remap(batch.tokens.size(), -1);
+        std::vector<server_batch::token> kept;
+        kept.reserve(batch.tokens.size());
+        for (int32_t i = 0; i < (int32_t) batch.tokens.size(); i++) {
+            if (i >= off && batch.tokens[i].id_slot == victim->id) {
+                continue;
+            }
+            remap[i] = (int32_t) kept.size();
+            kept.push_back(batch.tokens[i]);
+        }
+        batch.tokens = std::move(kept);
+
+        // idle slots can keep a stale index from an earlier, larger batch
+        auto remap_idx = [&](int32_t & i) {
+            i = i >= 0 && i < (int32_t) remap.size() ? remap[i] : -1;
+        };
+        for (auto & slot : slots) {
+            remap_idx(slot.i_batch);
+            for (auto & i : slot.spec_i_batch) {
+                remap_idx(i);
+            }
+        }
+
+        return true;
+    }
+
     // return true if at least one slot has been cleared
     // TODO: improve logic
     //       - smarter decision which slot to clear (LRU or longest prompt?)
@@ -4698,6 +4761,11 @@ private:
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                    if (ret == 1 && !kv_full_abort_all() && terminate_one_slot(off, err)) {
+                        n_batch = llama_n_batch(ctx_tgt);
+                        return false;
+                    }
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
