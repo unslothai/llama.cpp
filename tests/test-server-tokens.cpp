@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] position/token conversion used when rewinding a slot, tested on a hand-built M-RoPE image chunk.
 
 #include "server-common.h"

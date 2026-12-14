@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] exercises the paged KV pool's removal and restore paths with LLAMA_KV_CACHE_DEBUG=1 cross-checking page ownership.
 // Needs a CUDA build with 256-wide heads and a fully offloaded F16 cache, and otherwise skips.
 

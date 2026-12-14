@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] which buffer types the mode accepts a weight in.
 // A host buffer is not accepted: the scheduler offloads its ops only for wide batches, so results depend on the step width.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_STATE_ASYNC] guards on the async state transfer: oversized sizes and ON_DEVICE are refused.
 
 #include "arg.h"

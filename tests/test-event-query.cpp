@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] a CUDA device must expose a non-blocking event query via the registry, or every async park poll blocks.
 // A waited-for event must read as complete.
 

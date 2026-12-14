@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] exact mode refuses seq_cp, so decision tasks sharing a prefix must not be grouped.
 
 #include "server-decision.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] the batch must hold a whole ubatch beside a decode step of every slot, or a prefill gets a shorter remainder.
 
 #include "common.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] an RPC server must refuse a FLASH_ATTN_EXT carrying a page table, since a client can send any graph.
 // Server and clients run in child processes, so a refused graph only costs that client its connection.
 
