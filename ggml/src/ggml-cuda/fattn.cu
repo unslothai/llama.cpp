@@ -1,6 +1,9 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-verify6.cuh"
+#endif
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -1000,6 +1003,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         // Never fall through to a full conversion on a shortened allocation.
         const bool launched = fattn_split_d::try_launch(ctx, dst);
         GGML_ASSERT(launched);
+        return;
+    }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] == 3 && fattn_verify6::try_launch(ctx, dst)) {
         return;
     }
 #endif
