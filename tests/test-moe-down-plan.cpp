@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Graph matcher of the CUDA MoE cache down-bank overlap (GGML_CUDA_MOE_DOWN_OVERLAP=1).
 // Metadata only: no allocation, no backend.
 #include "ggml.h"
