@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Unit test for server_response, the result queue between the decode loop and the HTTP threads.
 //
 // It exercises the public API directly, so the awkward cases are injected rather than waited
