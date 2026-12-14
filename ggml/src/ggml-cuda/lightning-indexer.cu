@@ -16,9 +16,18 @@
 #endif
 
 
+// mask value for key i_kv of one token: dense F16 row or I32 [lo, hi) range
+static __device__ __forceinline__ float lightning_indexer_mask(const char * m_row, const bool m_range, const int i_kv) {
+    if (m_range) {
+        const int32_t * r = (const int32_t *) m_row;
+        return i_kv >= r[0] && i_kv < r[1] ? 0.0f : -INFINITY;
+    }
+    return __half2float(((const half *) m_row)[i_kv]);
+}
+
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const float * W, const char * M, const bool m_range, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -175,9 +184,9 @@ static __global__ void lightning_indexer_kernel_mma(
     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
         const int i_kv = start_kv + i_kv_local;
         if (i_kv < n_kv) {
-            const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+            const char  * m_base   = M + i_batch*nbm1 + (i_stream%nem3)*nbm3;
             float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = score_shared[i_kv_local] + lightning_indexer_mask(m_base, m_range, i_kv);
         }
     }
 }
@@ -188,7 +197,7 @@ static __global__ void lightning_indexer_kernel_mma(
 
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_vec(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const float * W, const char * M, const bool m_range, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -321,9 +330,9 @@ static __global__ void lightning_indexer_kernel_vec(
     if (tid < K_VECS_PER_BLOCK) {
         int i_kv = start_kv_block + tid;
         if (i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+            const char * m_base = M + i_batch*nbm1 + (i_stream%nem3)*nbm3;
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = dst_shared[tid] + lightning_indexer_mask(m_base, m_range, i_kv);
         }
     }
 }
@@ -334,7 +343,7 @@ static __global__ void lightning_indexer_kernel_vec(
 // element is widened once for all heads, so no dot product needs a cross thread reduction
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_tile(
-        const float * Q, const char * K, const float * W, const half * M, float * dst,
+        const float * Q, const char * K, const float * W, const char * M, const bool m_range, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb2, size_t nb3,
         size_t nbq1, size_t nbq2, size_t nbq3,
@@ -474,14 +483,23 @@ static __global__ void lightning_indexer_kernel_tile(
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+    const char * m_base = M + i_batch*nbm1 + (i_stream%nem3)*nbm3;
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+
+    int m_lo = 0;
+    int m_hi = 0;
+    if (m_range) {
+        const int32_t * r = (const int32_t *) m_base;
+        m_lo = r[0];
+        m_hi = r[1];
+    }
 
 #pragma unroll
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            const float m_val = m_range ? (i_kv >= m_lo && i_kv < m_hi ? 0.0f : -INFINITY) : __half2float(((const half *) m_base)[i_kv]);
+            dst_base[i_kv] = score[j] + m_val;
         }
     }
 }
@@ -490,7 +508,7 @@ static __global__ void lightning_indexer_kernel_tile(
     if (K->type == (type_K)) {                                                              \
         lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
             <<<grid, block, 0, ctx.stream()>>>(                                             \
-            q_d, k_d, w_d, m_d, dst_d,                                                      \
+            q_d, k_d, w_d, m_d, m_range, dst_d,                                             \
             n_stream, n_batch, n_kv,                                                        \
             nb1, nb2, nb3,                                                                  \
             nbq1, nbq2, nbq3,                                                               \
@@ -510,7 +528,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
+    const bool m_range = m->type == GGML_TYPE_I32;
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -544,7 +563,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const float *   q_d = (const float *)   q->data;
     const char  *   k_d = (const char  *)   k->data;
     const float *   w_d = (const float *)   w->data;
-    const half  *   m_d = (const half  *)   m->data;
+    const char  *   m_d = (const char  *)   m->data;
     float       * dst_d = (      float *) dst->data;
 
     const int device = ggml_cuda_get_device();
@@ -733,6 +752,10 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     }
 
     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+        return false;
+    }
+
+    if (m->type != GGML_TYPE_F16 && !(m->type == GGML_TYPE_I32 && nem0 == 2)) {
         return false;
     }
 

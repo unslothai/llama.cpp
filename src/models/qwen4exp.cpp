@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -728,6 +730,44 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+// LLAMA_QSA_COMPACT_INDEXER=1 enables the compact I32 [2, n_tokens] pool range mask and bounded-scratch
+// chunking for QSA indexer scoring and re-pooling (default off). Read once per process.
+static bool qsa_compact_indexer_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_QSA_COMPACT_INDEXER");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return enabled;
+}
+
+static int64_t qsa_score_chunk_tokens(int64_t n_pool, int64_t n_tokens, int64_t n_group, int64_t out_bytes) {
+    // Chunking score replaces peak (S_full + O) with max(S_chunk + O, 2*O) due to the concat tree on outputs O.
+    // Therefore chunking strictly reduces peak memory iff S_full > O, with S_chunk <= O matching the 2*O floor.
+    constexpr int64_t k_max_chunks = 24;
+
+    const int64_t align       = std::max<int64_t>(n_group, 8);
+    const int64_t score_bytes = n_pool * n_tokens * (int64_t) sizeof(float);
+    const int64_t budget_bytes = std::max<int64_t>(out_bytes, 16LL * 1024 * 1024);
+    if (n_pool <= 0 || n_tokens <= align || score_bytes <= budget_bytes) {
+        return n_tokens;
+    }
+
+    const int64_t max_elems = budget_bytes / (int64_t) sizeof(float);
+    int64_t chunk = (max_elems / n_pool / align) * align;
+    const int64_t min_chunk = ((n_tokens + k_max_chunks - 1) / k_max_chunks + align - 1) / align * align;
+    chunk = std::max(chunk, std::max(align, min_chunk));
+    return std::min(chunk, n_tokens);
+}
+
+static int64_t qsa_new_pool_chunk(int64_t n_new) {
+    constexpr int64_t k_min_chunk  = 4096;
+    constexpr int64_t k_max_chunks = 16;
+    if (n_new <= k_min_chunk) {
+        return n_new;
+    }
+    return std::max<int64_t>(k_min_chunk, (n_new + k_max_chunks - 1) / k_max_chunks);
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -738,6 +778,24 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        // LLAMA_QSA_COMPACT_INDEXER=1: logged once at the first real ubatch (fit and reserve passes never fill inputs)
+        if (pool_mask->type == GGML_TYPE_I32) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                LLAMA_LOG_INFO("%s: compact QSA indexer in use: I32 pool range mask, chunked scoring and re-pooling "
+                        "(LLAMA_QSA_COMPACT_INDEXER=1)\n", __func__);
+            }
+        }
+        // count the ubatches that score or re-pool in chunks, logged at powers of two
+        if (score_chunk_tok > 0 || !new_flat_chunks.empty()) {
+            static int64_t n_chunked = 0;
+            const int64_t k_chunked = ++n_chunked;
+            if ((k_chunked & (k_chunked - 1)) == 0) {
+                LLAMA_LOG_INFO("%s: compact QSA indexer: chunked ubatch %" PRId64 " (%zu score chunks of %" PRId64 " tokens, "
+                        "%zu re-pool chunks)\n", __func__, k_chunked, pool_mask_chunks.size(), score_chunk_tok, new_flat_chunks.size());
+            }
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -792,6 +850,14 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
 
+    // Shared chunk views (populated only when LLAMA_QSA_COMPACT_INDEXER=1 splits re-pooling or scoring)
+    std::vector<ggml_tensor *> new_flat_chunks;
+    std::vector<ggml_tensor *> new_rep_chunks;
+    std::vector<ggml_tensor *> new_pos_chunks;
+    std::vector<ggml_tensor *> pool_mask_chunks;
+    std::vector<ggml_tensor *> tail_idxs_chunks;
+    int64_t score_chunk_tok = 0;
+
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -809,10 +875,14 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
+    const bool compact_idx = qsa_compact_indexer_enabled();
+
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    inp->pool_mask  = compact_idx
+        ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
+        : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -840,6 +910,47 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    if (compact_idx) {
+        const int64_t n_new_i64 = (int64_t) inp->n_new;
+        const int64_t c_new     = qsa_new_pool_chunk(n_new_i64);
+        if (c_new < n_new_i64) {
+            for (int64_t p0 = 0; p0 < n_new_i64; p0 += c_new) {
+                const int64_t cn = std::min(c_new, n_new_i64 - p0);
+                inp->new_flat_chunks.push_back(ggml_view_1d(ctx0, inp->new_pool_flat,
+                        (int64_t) kpool*cn, (size_t) p0*kpool*ggml_type_size(GGML_TYPE_I32)));
+                inp->new_rep_chunks.push_back(ggml_view_1d(ctx0, inp->new_pool_rep,
+                        cn, (size_t) p0*ggml_type_size(GGML_TYPE_I64)));
+                ggml_tensor * pos_v = ggml_view_2d(ctx0, inp->new_pool_pos,
+                        cn, 4, (size_t) n_new_i64*ggml_type_size(GGML_TYPE_I32),
+                        (size_t) p0*ggml_type_size(GGML_TYPE_I32));
+                inp->new_pos_chunks.push_back(ggml_reshape_1d(ctx0, ggml_cont(ctx0, pos_v), 4*cn));
+            }
+        }
+
+        if (inp->n_group > 0 || cparams.fused_top_k_mask) {
+            const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            int64_t out_bytes = 0;
+            if (inp->n_group > 0) {
+                const int64_t n_grp = (n_tokens + (int64_t) inp->n_group - 1) / (int64_t) inp->n_group;
+                const int64_t n_res = llm_graph_input_kpool::n_sel_rows(inp->n_sel, inp->n_group);
+                out_bytes = n_res * n_grp * ((int64_t) sizeof(int32_t) + (int64_t) inp->n_group * (int64_t) ggml_type_size(type_mask));
+            } else {
+                out_bytes = (int64_t) inp->n_kv * n_tokens * (int64_t) ggml_type_size(type_mask);
+            }
+            const int64_t c_tok = qsa_score_chunk_tokens((int64_t) n_pool, n_tokens, (int64_t) inp->n_group, out_bytes);
+            if (c_tok < n_tokens) {
+                inp->score_chunk_tok = c_tok;
+                for (int64_t t0 = 0; t0 < n_tokens; t0 += c_tok) {
+                    const int64_t nt = std::min(c_tok, n_tokens - t0);
+                    inp->pool_mask_chunks.push_back(ggml_view_2d(ctx0, inp->pool_mask,
+                            inp->pool_mask->ne[0], nt, inp->pool_mask->nb[1], (size_t) t0*inp->pool_mask->nb[1]));
+                    inp->tail_idxs_chunks.push_back(ggml_view_2d(ctx0, inp->tail_idxs,
+                            inp->tail_idxs->ne[0], nt, inp->tail_idxs->nb[1], (size_t) t0*inp->tail_idxs->nb[1]));
+                }
+            }
+        }
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -921,26 +1032,38 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, il, idx_dim);
 
     // pool only the blocks this ubatch completes or regroups
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
-    rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, n_new);
+    auto build_repool_chunk = [&](ggml_tensor * flat_idxs, ggml_tensor * rep_idxs, ggml_tensor * pos_idxs, int64_t cn) {
+        ggml_tensor * rows = kpool_cache.gather_key_gate(flat_idxs);
+        rows = ggml_reshape_3d(ctx0, rows, idx_dim, kpool, cn);
 
-    // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < kpool; ++i) {
-        ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, n_new, rows->nb[2], i*rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        // mean over the members; kpool is small, so summing slices beats a transpose plus sum_rows
+        ggml_tensor * pooled_new = nullptr;
+        for (int64_t i = 0; i < kpool; ++i) {
+            ggml_tensor * slice = ggml_view_2d(ctx0, rows, idx_dim, cn, rows->nb[2], i*rows->nb[1]);
+            pooled_new = pooled_new ? ggml_add(ctx0, pooled_new, slice) : ggml_cont(ctx0, slice);
+        }
+        pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
+        pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
+
+        pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, cn);
+        pooled_new = build_rope(pooled_new, pos_idxs, il);
+        pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, cn);
+        cb(pooled_new, "indexer_pool_k_new", il);
+
+        // scatter the fresh pooled keys into their rep rows
+        ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, rep_idxs));
+    };
+
+    if (!inp_kpool->new_flat_chunks.empty()) {
+        for (size_t ic = 0; ic < inp_kpool->new_flat_chunks.size(); ++ic) {
+            build_repool_chunk(inp_kpool->new_flat_chunks[ic], inp_kpool->new_rep_chunks[ic],
+                    inp_kpool->new_pos_chunks[ic], inp_kpool->new_rep_chunks[ic]->ne[0]);
+        }
+    } else {
+        build_repool_chunk(inp_kpool->new_pool_flat, inp_kpool->new_pool_rep, inp_kpool->new_pool_pos, n_new);
     }
-    pooled_new = ggml_scale(ctx0, pooled_new, 1.0f/(float) kpool);
-    pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
-    pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);
-    pooled_new = build_rope(pooled_new, inp_kpool->new_pool_pos, il);
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
-    cb(pooled_new, "indexer_pool_k_new", il);
-
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
@@ -954,15 +1077,110 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
-
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    if (inp_kpool->score_chunk_tok > 0 && inp_kpool->score_chunk_tok < n_tokens &&
+            (inp_kpool->n_group > 0 || cparams.fused_top_k_mask)) {
+        auto concat_dim1_tree = [&](std::vector<ggml_tensor *> chunks) -> ggml_tensor * {
+            GGML_ASSERT(!chunks.empty());
+            while (chunks.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                next.reserve((chunks.size() + 1) / 2);
+                for (size_t i = 0; i < chunks.size(); i += 2) {
+                    if (i + 1 < chunks.size()) {
+                        ggml_tensor * merged = ggml_concat(ctx0, chunks[i], chunks[i + 1], 1);
+                        ggml_build_forward_expand(gf, merged);
+                        next.push_back(merged);
+                    } else {
+                        next.push_back(chunks[i]);
+                    }
+                }
+                chunks = std::move(next);
+            }
+            return chunks[0];
+        };
+
+        const int64_t c_tok = inp_kpool->score_chunk_tok;
+        if (inp_kpool->n_group > 0) {
+            GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+            const int64_t n_group = inp_kpool->n_group;
+            const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+
+            std::vector<ggml_tensor *> sr_chunks;
+            std::vector<ggml_tensor *> sl_chunks;
+            sr_chunks.reserve(inp_kpool->pool_mask_chunks.size());
+            sl_chunks.reserve(inp_kpool->pool_mask_chunks.size());
+
+            for (size_t ic = 0; ic < inp_kpool->pool_mask_chunks.size(); ++ic) {
+                const int64_t t0 = (int64_t) ic * c_tok;
+                const int64_t nt = std::min(c_tok, n_tokens - t0);
+
+                ggml_tensor * q_c     = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nt, q->nb[1], q->nb[2], (size_t) t0*q->nb[2]);
+                ggml_tensor * w_c     = ggml_view_2d(ctx0, weights, n_idx_h, nt, weights->nb[1], (size_t) t0*weights->nb[1]);
+                ggml_tensor * score_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, inp_kpool->pool_mask_chunks[ic]);
+                ggml_tensor * top_k_c = ggml_top_k(ctx0, score_c, n_top_pool);
+
+                ggml_tensor * sr_c = qsa_top_k_rows(ctx0, top_k_c, score_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs_chunks[ic],
+                        inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32);
+                ggml_tensor * sl_c = qsa_top_k_rows(ctx0, top_k_c, score_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs_chunks[ic],
+                        inp_kpool->n_kv, n_res, n_group, type_mask);
+
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sr_c, il});
+                res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sl_c, il});
+
+                // expand both consumers inside the loop so score_c and top_k_c are freed before the next chunk
+                ggml_build_forward_expand(gf, sr_c);
+                ggml_build_forward_expand(gf, sl_c);
+
+                sr_chunks.push_back(sr_c);
+                sl_chunks.push_back(sl_c);
+            }
+
+            *sel_rows = concat_dim1_tree(std::move(sr_chunks));
+            cb(*sel_rows, "indexer_sel_rows", il);
+
+            ggml_tensor * sel = concat_dim1_tree(std::move(sl_chunks));
+            cb(sel, "indexer_sel", il);
+
+            return sel;
+        }
+
+        GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        std::vector<ggml_tensor *> sel_chunks;
+        sel_chunks.reserve(inp_kpool->pool_mask_chunks.size());
+
+        for (size_t ic = 0; ic < inp_kpool->pool_mask_chunks.size(); ++ic) {
+            const int64_t t0 = (int64_t) ic * c_tok;
+            const int64_t nt = std::min(c_tok, n_tokens - t0);
+
+            ggml_tensor * q_c     = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, nt, q->nb[1], q->nb[2], (size_t) t0*q->nb[2]);
+            ggml_tensor * w_c     = ggml_view_2d(ctx0, weights, n_idx_h, nt, weights->nb[1], (size_t) t0*weights->nb[1]);
+            ggml_tensor * score_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, inp_kpool->pool_mask_chunks[ic]);
+            ggml_tensor * top_k_c = ggml_top_k(ctx0, score_c, n_top_pool);
+            ggml_tensor * sel_c   = ggml_top_k_mask(ctx0, keep, top_k_c, score_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs_chunks[ic]);
+
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel_c, il});
+            ggml_build_forward_expand(gf, sel_c);
+            sel_chunks.push_back(sel_c);
+        }
+
+        ggml_tensor * sel = concat_dim1_tree(std::move(sel_chunks));
+        cb(sel, "indexer_sel", il);
+
+        return sel;
+    }
+
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    cb(score, "indexer_score", il);
+
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    cb(top_k, "indexer_top_k", il);
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
