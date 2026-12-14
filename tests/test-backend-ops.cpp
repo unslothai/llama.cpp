@@ -3010,6 +3010,57 @@ struct test_rope_set_rows : public test_case {
     }
 };
 
+// Gemma 4 one-token attention tail: RMS_NORM MUL ADD (post-norm, residual), RMS_NORM SCALE MUL (router input), two
+// RMS_NORM MUL (FFN input norms) of the sum, in the node order the CUDA backend fuses (GGML_CUDA_FUSE_GEMMA4_TAIL)
+struct test_gemma4_attn_tail : public test_case {
+    const int64_t ncols;
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GEMMA4_ATTN_TAIL";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR1(ncols);
+    }
+
+    test_gemma4_attn_tail(int64_t ncols = 2816) : ncols(ncols) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * w0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
+        ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
+        ggml_tensor * h  = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w0), r);
+        ggml_tensor * d0 = ggml_mul(ctx, ggml_scale(ctx, ggml_rms_norm(ctx, h, 1e-6f), 1.0f/sqrtf((float) ncols)), s);
+        if (gf) {
+            ggml_build_forward_expand(gf, h);
+            ggml_build_forward_expand(gf, d0);
+        }
+        ggml_tensor * d1 = ggml_mul(ctx, ggml_rms_norm(ctx, h, 1e-6f), w1);
+        if (gf) {
+            ggml_build_forward_expand(gf, d1);
+        }
+        ggml_tensor * d2 = ggml_mul(ctx, ggml_rms_norm(ctx, h, 1e-6f), w2);
+        ggml_set_name(d2, "out");
+        verify = { h, d0, d1, d2 };
+        return d2;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_RMS_NORM with optional GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW and GGML_OP_SET_ROWS
 struct test_rms_norm_mul_rope : public test_case {
     const std::array<int64_t, 4> ne;
@@ -13202,6 +13253,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_rope_set_rows(GGML_TYPE_F32, GGML_TYPE_I32, { 128, 32, 8, 1 }, GGML_ROPE_TYPE_IMROPE));
+    // Gemma 4 one-token attention tail (2816 = gemma-4-26B-A4B)
+    for (int64_t n : { 512, 1536, 2816, 4096 }) {
+        test_cases.emplace_back(new test_gemma4_attn_tail(n));
+    }
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION, GGML_ROPE_TYPE_IMROPE }) {
         for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
             for (int ne2 : {1, 8, 512}) {
