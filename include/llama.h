@@ -602,6 +602,7 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1337,6 +1338,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(
@@ -1718,6 +1720,11 @@ extern "C" {
         int32_t n_reused;   // number of times a ggml compute graph had been reused
         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
+
+        // MoE cache lookups (--moe-cache-mib), 0 if the cache is not used
+        uint64_t n_moe_cache_hits;
+        uint64_t n_moe_cache_misses;
+        uint64_t moe_cache_bytes;    // uploaded on misses
     };
 
     struct llama_perf_sampler_data {
