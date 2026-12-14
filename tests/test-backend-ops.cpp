@@ -4543,6 +4543,38 @@ struct test_relu_sqr : public test_case {
     }
 };
 
+// ADD(a, MUL(x, UNARY(g))) with one gate value per row of x: a shared expert gate added to the routed experts
+struct test_gate_mul_add : public test_case {
+    const ggml_unary_op op;
+    const int64_t n;
+    const int64_t m;
+    const bool swap;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATE_MUL_ADD";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(op, n, m, swap);
+    }
+
+    test_gate_mul_add(ggml_unary_op op, int64_t n, int64_t m, bool swap) : op(op), n(n), m(m), swap(swap) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * g = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, m), 1.0f);
+        ggml_tensor * x = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m), 1.0f);
+        ggml_tensor * a = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m), 1.0f);
+        ggml_tensor * u = ggml_unary(ctx, g, op);
+        ggml_tensor * p = ggml_mul(ctx, x, u);
+        ggml_tensor * out = swap ? ggml_add(ctx, p, a) : ggml_add(ctx, a, p);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_UNARY(GELU|SILU|SIGMOID|SOFTPLUS) + GGML_OP_MUL (fused operation).
 struct test_unary_mul : public test_case {
     const ggml_unary_op op;
@@ -12295,6 +12327,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_relu_sqr(type, { 128, 2, 2, 2 }));
         test_cases.emplace_back(new test_relu_sqr(type, { 5, 7, 11, 13 }));
+    }
+
+    for (ggml_unary_op op : { GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SILU }) {
+        for (int64_t m : { 1, 3, 17 }) {
+            for (bool swap : { false, true }) {
+                test_cases.emplace_back(new test_gate_mul_add(op, 2048, m, swap));
+            }
+            test_cases.emplace_back(new test_gate_mul_add(op, 100, m, false));
+        }
     }
 
     // fused unary + mul (gated activations that are not expressed as GGML_OP_GLU)
