@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Emit the ggml C tables for IQ1_XS / IQ1_XXS / IQ1_XXXS.
 
 The three narrow types reuse ggml's own 8-dimensional ternary codebook. Each new grid is a
