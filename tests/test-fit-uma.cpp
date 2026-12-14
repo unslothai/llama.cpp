@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // the unified-memory cap of the fit (common_fit_uma_free): the input-layer weights resident on the host (a per-layer embedding table)
 // come out of the memory an integrated GPU allocates from, which the GPU's reported free memory does not show
 #include "fit.h"
