@@ -1277,6 +1277,8 @@ void process_shaders() {
 
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 
+    string_to_spv("shexp_gate_add_f32", "shexp_gate_add.comp", {});
+
     for (auto &c : compiles) {
         c.wait();
     }
