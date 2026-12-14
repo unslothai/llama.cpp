@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Tree-structured speculative decoding.
 //
 // The draft model proposes a TREE of continuations instead of a single chain, and the target model

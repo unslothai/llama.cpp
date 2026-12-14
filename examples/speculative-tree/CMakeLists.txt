@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 set(TARGET llama-speculative-tree)
 add_executable(${TARGET} speculative-tree.cpp)
 install(TARGETS ${TARGET} RUNTIME)
