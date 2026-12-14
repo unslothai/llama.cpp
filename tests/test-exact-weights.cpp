@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] The context refuses a non-layer weight (output_norm) kept on host by an override, and accepts the same model fully offloaded.
 
 #include "llama.h"

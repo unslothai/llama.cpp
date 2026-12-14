@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] the non-blocking event query is found through the registry; CUDA must report it, else every async park poll blocks.
 
 #include "ggml-backend.h"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] DSpark and DFlash2 decode every drafting sequence's block in one batch and split it into equal blocks, so the sequences
 // share one draft bound: the configured n_max lowered to the tightest per-call bound. Different bounds (here 1 and 2 with n_max 3)
 // once built blocks of different lengths, which the DSpark markov head asserts against.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] KV position and token count differ with M-RoPE media, so test the rewind conversion on a hand-built image chunk.
 
 #include "server-common.h"

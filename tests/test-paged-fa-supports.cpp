@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] A device that claims a paged FLASH_ATTN_EXT must be able to launch it: every shape the
 // paged kernel refuses at launch has to be refused by supports_op first, so the scheduler never hands it one.
 

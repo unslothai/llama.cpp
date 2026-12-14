@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] decision questions with a shared prefix are grouped through seq_cp, which exact mode refuses, so no grouping happens.
 
 #include "server-decision.h"

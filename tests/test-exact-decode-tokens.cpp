@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] llama_set_exact_decode_tokens() checks the explicit column bound before any context exists: a figure past
 // it is refused and leaves the stored one, which is never lowered, so nothing later is refused because of it.
 // With -m MODEL it checks instead that the figure cannot outgrow a live exact context's batch geometry, which that context's

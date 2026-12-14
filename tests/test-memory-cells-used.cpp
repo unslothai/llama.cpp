@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] llama_memory_n_cells_used() reads the KV cells: a prefix copied to other sequences is counted once, and only cells
 // whose every sequence is given are reported reclaimable. The server's preemption planner reads its occupancy from it.
 

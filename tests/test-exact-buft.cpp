@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] A host buffer is refused: its ops move to the GPU only once the batch is wide enough, so results depend on the step width.
 
 #include "ggml-backend.h"

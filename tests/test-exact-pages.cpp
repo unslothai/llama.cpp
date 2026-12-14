@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] tests the paged KV pool removal and restore paths, with LLAMA_KV_CACHE_DEBUG=1 cross-checking page ownership every ubatch.
 
 #include "arg.h"

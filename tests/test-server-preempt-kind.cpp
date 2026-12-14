@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] Which tasks a park may pick. Every victim and rotation selector asks server_task::preempt_resumable():
 // a TTS or realtime transcription slot feeds its own decode loop, so a resume could not replay it as a prompt.
 
