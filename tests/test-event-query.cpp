@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] CUDA must publish a non-blocking event query, or every asynchronous park poll blocks.
 
 #include "ggml-backend.h"

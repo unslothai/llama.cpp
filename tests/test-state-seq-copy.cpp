@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_STATE_ASYNC] guards on the asynchronous per-sequence state transfer; skipped where it is unavailable.
 
 #include "arg.h"
