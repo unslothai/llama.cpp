@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Resident KV window (--kv-resident): a CUDA buffer type for KV tensors that keeps only some pages in VRAM.
 //
 // The buffer is one reserved virtual address range of n_pages pages (the VMM granularity, 2 MiB). Every page has a
