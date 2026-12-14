@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] the batch shape a prefill needs to be split into the ubatches it would
 // get alone: the server adds a prompt in whole ubatches, so the batch has to hold one of those
 // beside a decode step of every slot, or the prompt is left the shorter remainder.

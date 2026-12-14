@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] which buffer types the mode accepts a weight in. A host buffer is not one
 // of them: the scheduler runs an operation on the backend holding its weight, and moves a host
 // weight's operation to the GPU only once the batch is wide enough, so its result would depend on
