@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_EXACT_CONCURRENCY] page bookkeeping of the paged KV pool: a removal that empties nothing,
 // a removal that leaves holes, and the pages those holes keep reserved.
 //

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Cost of the knob: solo tok/s and four-chat aggregate tok/s, knob off and on, back to back."""
 import argparse, json, os, sys, time
 

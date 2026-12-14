@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """What divergence.py has to reject: a fake server, no model, no GPU.
 
 Run it as `python3 scripts/batchinv/test_divergence_assertions.py`.

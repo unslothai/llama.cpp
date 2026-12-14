@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Locate the first graph op whose sequence-0 output changes when the decode batch holds four
 // sequences instead of one. Seq 0's prompt KV is identical in both phases, so the only
 // difference is the width of the final decode ubatch.

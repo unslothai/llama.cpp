@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # four distinct prompts, each about 300 tokens of raw text (no chat template)
 _BODIES = {
 "P0": """The history of numerical computing is a history of compromises between speed and exactness.
