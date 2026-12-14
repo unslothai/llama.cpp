@@ -1631,6 +1631,14 @@ static bool llama_h_nextn_async_enabled() {
     return enabled;
 }
 
+static bool llama_h_nextn_overlap_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MTP_OVERLAP_TARGET");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
 
@@ -1644,6 +1652,8 @@ bool llama_context::h_nextn_dev_alloc() {
         ev_h_nextn_read_recorded    = false;
         buf_h_nextn_stage.reset();
         h_nextn_stage_used = 0;
+        buf_h_nextn_read.reset();
+        h_nextn_read_used  = 0;
         h_nextn_async      = false;
     };
 
@@ -1704,6 +1714,10 @@ bool llama_context::h_nextn_dev_alloc() {
             buf_h_nextn_stage.reset(ggml_backend_buft_alloc_buffer(host_buft, cparams.n_seq_max*h_nextn_dev->nb[1]));
         }
         h_nextn_async = buf_h_nextn_stage != nullptr;
+        if (h_nextn_async && llama_h_nextn_overlap_enabled()) {
+            const size_t n_read_rows = std::max<size_t>(16, (size_t) cparams.n_seq_max * 4);
+            buf_h_nextn_read.reset(ggml_backend_buft_alloc_buffer(host_buft, n_read_rows*h_nextn_dev->nb[1]));
+        }
     }
 
     LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
@@ -1729,6 +1743,32 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
     return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
 }
 
+bool llama_context::has_h_nextn_async_read() const {
+    return h_nextn_dev != nullptr && h_nextn_async && buf_h_nextn_read != nullptr;
+}
+
+const float * llama_context::queue_h_nextn_rows(int64_t row0, int64_t n_rows) {
+    if (h_nextn_dev == nullptr || !h_nextn_async || !buf_h_nextn_read || !ev_h_nextn_written_recorded ||
+            row0 < 0 || n_rows <= 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
+        return nullptr;
+    }
+    const size_t offset = (size_t) row0 * h_nextn_dev->nb[1];
+    const size_t nbytes = (size_t) n_rows * h_nextn_dev->nb[1];
+    const size_t n_read = ggml_backend_buffer_get_size(buf_h_nextn_read.get());
+    if (h_nextn_read_used + nbytes > n_read) {
+        return nullptr;
+    }
+    char * stage = (char *) ggml_backend_buffer_get_base(buf_h_nextn_read.get()) + h_nextn_read_used;
+    ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, stage, offset, nbytes);
+    h_nextn_read_used += nbytes;
+    return (const float *) stage;
+}
+
+void llama_context::reset_h_nextn_stage() {
+    h_nextn_stage_used = 0;
+    h_nextn_read_used  = 0;
+}
+
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
@@ -1736,9 +1776,21 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     if (h_nextn_async && ev_h_nextn_written_recorded) {
         // the decode writes and set_h_nextn_rows() uploads are all queued on h_nextn_backend, so a read queued
         // behind them and one wait for that stream replace the event wait plus the blocking copy
-        ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+        const size_t offset = (size_t) row0 * h_nextn_dev->nb[1];
+        const size_t nbytes = (size_t) n_rows * h_nextn_dev->nb[1];
+        const size_t n_read = buf_h_nextn_read ? ggml_backend_buffer_get_size(buf_h_nextn_read.get()) : 0;
+        if (buf_h_nextn_read && h_nextn_read_used == 0 && nbytes > 0 && nbytes <= n_read) {
+            char * stage = (char *) ggml_backend_buffer_get_base(buf_h_nextn_read.get());
+            ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, stage, offset, nbytes);
+            ggml_backend_synchronize(h_nextn_backend);
+            memcpy(out, stage, nbytes);
+            h_nextn_stage_used = 0;
+            return true;
+        }
+        ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, out, offset, nbytes);
         ggml_backend_synchronize(h_nextn_backend);
         h_nextn_stage_used = 0;
+        h_nextn_read_used  = 0;
         return true;
     }
     if (ev_h_nextn_written_recorded) {
@@ -4960,6 +5012,18 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+bool llama_has_embeddings_nextn_async_read(const llama_context * ctx) {
+    return ctx->has_h_nextn_async_read();
+}
+
+const float * llama_queue_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows) {
+    return ctx->queue_h_nextn_rows(row0, n_rows);
+}
+
+void llama_reset_embeddings_nextn_stage(llama_context * ctx) {
+    ctx->reset_h_nextn_stage();
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
