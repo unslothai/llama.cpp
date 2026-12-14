@@ -12832,6 +12832,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : { 1, 2, 5, 8, 9 }) {
         test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens));
     }
+    // the remaining token counts of the fused kernels (1 to 8) for every up weight type, and 9 (unfused)
+    for (int64_t n_tokens : { 3, 4, 6, 7 }) {
+        test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens));
+    }
+    for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (int64_t n_tokens : { 5, 6, 7, 8, 9 }) {
+            test_cases.emplace_back(new test_hc_mix2(2048, 4, 256, n_tokens, type_up));
+        }
+    }
     // the K-quant / IQ4_XS up weights of the UD quants (down|inject stays Q8_0)
     for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
         for (int64_t n_tokens : { 1, 2, 3, 4 }) {
