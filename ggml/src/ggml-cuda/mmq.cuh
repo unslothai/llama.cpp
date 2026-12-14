@@ -1702,8 +1702,8 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const bool moe_occ = moe_occ_compiled && args.ids_dst &&
         ggml_cuda_mmq_moe_occ_on(cc, config, nbytes_shared, ggml_cuda_info().devices[id].smpbo);
     const int nsm_k = moe_occ ? 2*nsm : nsm;
-    const int tiles_nwaves_k = (ntiles_dst + nsm_k - 1) / nsm_k;
-    const int tiles_efficiency_percent_k = moe_occ ? 100 * ntiles_dst / (nsm_k*tiles_nwaves_k) : tiles_efficiency_percent;
+    const int64_t tiles_nwaves_k = (ntiles_sched + nsm_k - 1) / nsm_k;
+    const int64_t tiles_efficiency_percent_k = moe_occ ? 100 * ntiles_sched / (nsm_k*tiles_nwaves_k) : tiles_efficiency_percent;
 
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
     int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent_k >= 90 ? ntiles_dst :
