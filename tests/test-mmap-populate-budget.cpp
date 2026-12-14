@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // llama_mmap::cgroup_budget(): the populate budget clamped to the memory limits of the process's cgroup, on fixture trees
 
 #include "../src/llama-mmap.h"
