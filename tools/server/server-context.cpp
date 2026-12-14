@@ -4745,7 +4745,7 @@ private:
         // the device counters are read only after a sync, an unsynced batch is caught up at the next one or at idle
         if (has_output) {
             update_moe_metrics();
-        } else {
+        } else if (params_base.endpoint_metrics) {
             moe_metrics_stale = true;
         }
 
