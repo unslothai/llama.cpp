@@ -3173,14 +3173,23 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // looped layers: later passes read other experts from the same copy
     // a sampler reads the outputs of its own graph: an all-outputs batch would need one in every member
     const bool all_out_sampler = !sampling.samplers.empty() && n_outputs_all == n_tokens_all;
-    if (!moe_cache || cparams.embeddings || ((cparams.embeddings_nextn || cparams.embeddings_nextn_dev) && !lm_nextn) || !cparams.causal_attn ||
+    // the server extensions (MTP nextn rows, backend samplers, DFlash layer inputs) only take cases out of the plain refusal
+    bool refuse = false;
+    if (!moe_cache || cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || !cparams.causal_attn ||
+            !sampling.samplers.empty() || layer_inp_dev != nullptr ||
+            model.arch == LLM_ARCH_INKLING2_LOOP ||
+            std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) ||
+            n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
+        refuse = !moe_cache || cparams.embeddings || ((cparams.embeddings_nextn || cparams.embeddings_nextn_dev) && !lm_nextn) || !cparams.causal_attn ||
             (!sampling.samplers.empty() && !lm_samplers) || all_out_sampler || (layer_inp_dev != nullptr && !lm_layer_inp) ||
             model.arch == LLM_ARCH_INKLING2_LOOP ||
             // layer inputs written to the device buffer by set_rows at batch rows (a DFlash target): members write disjoint rows,
             // the read-event wait is before the ubatch loop and the written-event record after it, as in decode(); host extraction refuses
             ((!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || !lm_layer_inp) &&
                 std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; })) ||
-            n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
+            n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch());
+    }
+    if (refuse) {
         if (lm_verbose && moe_cache && n_tokens_all - n_tokens_prev > (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max) {
             const auto & ub = mctx->get_ubatch();
             LLAMA_LOG_INFO("%s: not layer-major: samplers %d embeddings %d nextn %d causal %d ubatch %u (eligible %d, seqs %u)\n", __func__,
@@ -3246,7 +3255,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return lm_learned_pm > 0 && pos_end >= lm_learned_pos ? std::max(lm_per_member, lm_learned_pm) : lm_per_member;
         };
         auto need = [&](int k, bool pf) -> size_t {
-            const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k);
+            // per_member(k) is lm_per_member until a growth was learned
+            const size_t want = lm_learned_pm > 0 ? base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k) : [&] {
+                const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
+                return want;
+            }();
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -3256,8 +3269,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
             return k;
         };
-        int k_pf   = fit(true);
-        int k_sync = lm_sync_ok ? fit(false) : 0;
+        int k_pf_fit = 0, k_sync_fit = 0;
+        auto fit_both = [&]() {
+            const int k_pf   = fit(true);
+            const int k_sync = lm_sync_ok ? fit(false) : 0;
+            k_pf_fit   = k_pf;
+            k_sync_fit = k_sync;
+        };
+        fit_both();
+        int k_pf   = k_pf_fit;
+        int k_sync = k_sync_fit;
         // the largest group the batch allows does not fit: borrow the compute buffers of the idle contexts on these devices
         if (lm_lend && std::max(k_pf, k_sync) < ub_max) {
             const size_t lent = lm_lend_idle();
@@ -3265,8 +3286,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 lm_n_lent++;
                 lm_lent_bytes += lent;
                 free_min = measure_free();
-                k_pf     = fit(true);
-                k_sync   = lm_sync_ok ? fit(false) : 0;
+                fit_both();
+                k_pf     = k_pf_fit;
+                k_sync   = k_sync_fit;
                 if (lm_verbose) {
                     LLAMA_LOG_INFO("%s: %.2f MiB of compute buffers of idle contexts freed (LLAMA_MOE_LAYER_MAJOR_LEND)\n", __func__, lent/1048576.0);
                 }
@@ -3287,8 +3309,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             lm_sync_mode = true;
         } else {
             if (lm_verbose) {
-                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, without staging %.2f MiB\n", __func__,
-                    free_min/1048576.0, need(2, true)/1048576.0, need(2, false)/1048576.0);
+                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, of 3 without staging %.2f MiB\n", __func__,
+                    free_min/1048576.0, need(2, true)/1048576.0, need(3, false)/1048576.0);
+                LLAMA_LOG_INFO("%s: a group of 2 without staging needs %.2f MiB\n", __func__, need(2, false)/1048576.0);
             }
             return 0;
         }
@@ -3357,7 +3380,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     int64_t n_tokens_group  = 0;
     int64_t t_build_us = 0, t_set_us = 0;
     more = true;
-    while ((int) group.size() < ub_max) {
+    // ub_max <= lm_ub_max: the group size chosen above for the free memory
+    while ((int) group.size() < lm_ub_max) {
+        if ((int) group.size() >= ub_max) {
+            break;
+        }
         const auto & ub = mctx->get_ubatch();
         if (!group.empty() && !eligible(ub)) {
             break;
@@ -3397,10 +3424,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         auto * res = lm_res[k].get();
         res->reset();
         const int64_t tb0 = ggml_time_us();
-        // with a sampler attached no member has outputs, so no member samples
-        llm_graph_params gp = graph_params(res, ub, mctx, gtype);
-        gp.samplers.clear();
-        ggml_cgraph * gf = model.build_graph(gp);
+        auto build_member = [&]() -> ggml_cgraph * {
+            if (!sampling.samplers.empty()) {
+                // with a sampler attached no member has outputs, so no member samples
+                llm_graph_params gp = graph_params(res, ub, mctx, gtype);
+                gp.samplers.clear();
+                return model.build_graph(gp);
+            }
+            ggml_cgraph * gf = model.build_graph(graph_params(res, ub, mctx, gtype));
+            return gf;
+        };
+        ggml_cgraph * gf = build_member();
         t_build_us += ggml_time_us() - tb0;
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to build the graph of ubatch %zu\n", __func__, k);
@@ -3925,12 +3959,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         lm_n_split++;
         if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
-            const llama_ubatch & ub_last = *group[b - 1].ub;
-            const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
-            if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
-                lm_learned_pos = pos_end;
+            if (!lm_lend) {
+                // LLAMA_MOE_LAYER_MAJOR_LEND=0: the growth learning of #651
+                lm_per_member = std::max(lm_per_member, over/(b - a - 1));
+            } else {
+                const llama_ubatch & ub_last = *group[b - 1].ub;
+                const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
+                if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
+                    lm_learned_pos = pos_end;
+                }
+                lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
             }
-            lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
         }
         lm_refused_min = std::min(lm_refused_min, b - a);
         lm_refused_pos = std::max(lm_refused_pos, lm_batch_end);
@@ -4003,7 +4042,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
     }
     if (lm_verbose) {
-        LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB, %" PRId64 " routed-union copies, %" PRId64 " lends so far\n", __func__, buf_before/1048576.0, buf_after/1048576.0, lm_n_union, lm_n_lent);
+        LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
+        LLAMA_LOG_INFO("%s: %" PRId64 " routed-union copies so far\n", __func__, lm_n_union);
+        LLAMA_LOG_INFO("%s: %" PRId64 " lends so far\n", __func__, lm_n_lent);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
             "compute (queued) %.2f ms%s, %d graphs\n",
             __func__, group.size(), n_tokens_max, cut_w.size(), gm ? ggml_graph_n_nodes(gm) : -1, ggml_backend_sched_get_n_splits(sched.get()),
@@ -4856,18 +4897,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // a merged layer-major graph reads the copy for all of its ubatches: copied whole where the scheduler did not prefetch it
     // (sync mode copies every expert below, the cached ones from the MoE cache on the device)
-    if (lctx->lm_merged_active && !lctx->lm_sync_mode && !std::none_of(lctx->backends.begin(), lctx->backends.end(),
-            [backend](const ggml_backend_ptr & b) { return b.get() == backend; })) {
-        ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
-        lctx->lm_n_whole++;
-        if (lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && lctx->lm_seed_active) {
-            const std::vector<int32_t> * counts = lctx->moe_cache->get_seed_counts(src);
-            if (counts != nullptr && !counts->empty() && lctx->lm_seeded.insert(src).second) {
-                lctx->moe_cache->seed(backend, src, dst, *counts, std::vector<bool>(src->ne[2], true));
+    if (!lctx->lm_sync_mode) {
+        if (lctx->lm_merged_active && !std::none_of(lctx->backends.begin(), lctx->backends.end(),
+                [backend](const ggml_backend_ptr & b) { return b.get() == backend; })) {
+            ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+            lctx->lm_n_whole++;
+            if (lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && lctx->lm_seed_active) {
+                const std::vector<int32_t> * counts = lctx->moe_cache->get_seed_counts(src);
+                if (counts != nullptr && !counts->empty() && lctx->lm_seeded.insert(src).second) {
+                    lctx->moe_cache->seed(backend, src, dst, *counts, std::vector<bool>(src->ne[2], true));
+                }
+                lctx->lm_staged[src] = { backend, dst };
             }
-            lctx->lm_staged[src] = { backend, dst };
+            return true;
         }
-        return true;
     }
 
     const int64_t n_expert    = src->ne[2];
@@ -4887,8 +4930,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
     }
 
-    const bool all = (lctx->lm_merged_active && lctx->lm_sync_mode && union_ids == nullptr) || std::none_of(lctx->backends.begin(), lctx->backends.end(),
+    // a sync-mode group without a union list copies every expert, like a prefetched copy
+    const bool sync_all = lctx->lm_merged_active && lctx->lm_sync_mode && union_ids == nullptr;
+    const bool all = sync_all || [&] {
+        const bool all = std::none_of(lctx->backends.begin(), lctx->backends.end(),
             [backend](const ggml_backend_ptr & b) { return b.get() == backend; });
+        return all;
+    }();
 
     if (union_ids != nullptr) {
         size_t n_total = 0;
