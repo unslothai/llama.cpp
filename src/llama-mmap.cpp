@@ -779,14 +779,14 @@ struct llama_mmap::impl {
         GGML_ASSERT(last % page_size == 0);
         GGML_ASSERT(last > first);
 
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
-            LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
-        }
-
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
+            // only unmap what is still mapped: a range released earlier may since have been reused by another mapping
+            const size_t lo = std::max(frag.first, first);
+            const size_t hi = std::min(frag.second, last);
+            if (lo < hi && munmap((uint8_t *) addr + lo, hi - lo)) {
+                LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
+            }
             if (frag.first < first && frag.second > last) {
                 new_mapped_fragments.emplace_back(frag.first, first);
                 new_mapped_fragments.emplace_back(last, frag.second);
@@ -862,8 +862,19 @@ struct llama_mmap::impl {
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        // a view can't be partially unmapped, so drop the pages from the working set instead:
+        // VirtualUnlock on pages that aren't locked does that (and fails with ERROR_NOT_LOCKED)
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        const size_t page_size = si.dwPageSize;
+        first = (first + page_size - 1) & ~(page_size - 1);
+        last  = std::min(last, size) & ~(page_size - 1);
+        if (last <= first) {
+            return;
+        }
+        if (!VirtualUnlock((uint8_t *) addr + first, last - first) && GetLastError() != ERROR_NOT_LOCKED) {
+            LLAMA_LOG_DEBUG("%s: VirtualUnlock failed: %s\n", __func__, llama_format_win_err(GetLastError()).c_str());
+        }
     }
 
     ~impl() {
