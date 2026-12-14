@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // [TAG_PREEMPT] the server converts between a KV position and a token count when it rewinds a slot to
 // what the cache holds. With M-RoPE media the two differ, so the conversion is exercised here on a
 // hand-built image chunk, without a model.
