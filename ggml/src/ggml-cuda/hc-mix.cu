@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "hc-mix.cuh"
 #include "cp-async.cuh"
 #include "graph.cuh"
