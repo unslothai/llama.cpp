@@ -1487,6 +1487,8 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    std::vector<ggml_backend_buffer_ptr> adopted_bufs;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2629,6 +2631,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
 std::vector<llama_model::mapping> llama_model::get_mappings() const {
     std::vector<mapping> res;
     for (size_t i = 0; i < pimpl->mappings.size(); i++) {
@@ -2639,6 +2645,10 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -2656,6 +2666,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
+    }
+    for (const auto & buf : pimpl->adopted_bufs) {
+        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
     }
     return ret;
 }
@@ -2893,6 +2906,12 @@ void llama_model::print_info() const {
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
+}
+
+void llama_model::adopt_buffer(ggml_backend_buffer_ptr buf) const {
+    if (buf) {
+        pimpl->adopted_bufs.push_back(std::move(buf));
+    }
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
@@ -3751,6 +3770,14 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    int32_t n_layer_swa = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n_layer_swa += model->hparams.is_swa(il);
+    }
+    return n_layer_swa;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
@@ -3787,7 +3814,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;

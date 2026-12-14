@@ -373,6 +373,9 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
@@ -445,6 +448,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
+
+llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
