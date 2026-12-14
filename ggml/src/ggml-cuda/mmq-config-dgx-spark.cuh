@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // GB10 (sm_121a) ONLY. These tiles were swept on a DGX Spark, which is one SM cluster against
 // unified LPDDR5X, and nothing here was measured on a discrete Blackwell part: an RTX 50-series
 // card or an RTX PRO 6000 has its own SM count, its own GDDR7 bandwidth and its own occupancy
