@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "depth-mix.cuh"
 #include "mmvf.cuh"
 #include "fwht.cuh"
