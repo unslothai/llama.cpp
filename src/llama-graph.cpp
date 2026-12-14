@@ -1926,6 +1926,9 @@ ggml_tensor * llm_graph_context::build_draft_head(
     if (dh == nullptr) {
         return nullptr;
     }
+    if (!dh->runs.empty()) {
+        return build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs);
+    }
 
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, dh->w, cur, w_s, get_input_scale(w));
     if (w->type == GGML_TYPE_NVFP4) {
@@ -1941,6 +1944,37 @@ ggml_tensor * llm_graph_context::build_draft_head(
     full = ggml_set_rows(ctx0, full,
             ggml_reshape_3d(ctx0, res,    1,     n_sub, n_outputs),
             ggml_reshape_3d(ctx0, dh->d2t, n_sub, 1,     1));
+    return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
+}
+
+// each output row is the dot product of one weight row with cur, so the rows of a contiguous range read in place give the
+// same values as the copied rows; the ranges are in d2t order, so the concatenated logits match the copy's row for row
+ggml_tensor * llm_graph_context::build_draft_head_view(
+          ggml_tensor * w,
+          ggml_tensor * cur,
+          ggml_tensor * w_s,
+          ggml_tensor * d2t,
+          const std::vector<std::pair<int64_t, int64_t>> & runs) const {
+    ggml_tensor * res = nullptr;
+    for (const auto & [first, n_rows] : runs) {
+        ggml_tensor * rows = ggml_view_2d(ctx0, w, w->ne[0], n_rows, w->nb[1], (size_t) first * w->nb[1]);
+        ggml_tensor * part = ggml_mul_mat_ext(ctx0, rows, cur, w_s, get_input_scale(w));
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(part, GGML_PREC_BF16);
+        }
+        prec_policy.apply(part, w);
+        res = res == nullptr ? part : ggml_concat(ctx0, res, part, 0);
+    }
+    cb(res, "draft_head_logits", -1);
+
+    const int64_t n_sub     = res->ne[0];
+    const int64_t n_outputs = res->ne[1];
+    const int64_t n_vocab   = w->ne[1];
+    GGML_ASSERT(n_sub == d2t->ne[0]);
+    ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+    full = ggml_set_rows(ctx0, full,
+            ggml_reshape_3d(ctx0, res, 1,     n_sub, n_outputs),
+            ggml_reshape_3d(ctx0, d2t, n_sub, 1,     1));
     return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
 }
 

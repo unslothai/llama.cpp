@@ -836,6 +836,9 @@ struct llama_model {
         ggml_tensor * w   = nullptr;
         ggml_tensor * d2t = nullptr;
         std::vector<uint8_t> in; // [n_vocab] 1 for the tokens of the subset
+        // LLAMA_MTP_DRAFT_HEAD_VIEW: the subset as {first row, rows} ranges of src in d2t order; w is src itself and the draft
+        // graph multiplies views of these rows instead of a copy (empty: the copy in w)
+        std::vector<std::pair<int64_t, int64_t>> runs;
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
@@ -1088,6 +1091,7 @@ struct llama_model {
     const llama_draft_head * get_draft_head(const ggml_tensor * w) const;
     ggml_tensor * draft_head_source() const;
     void init_draft_head(ggml_tensor * src) const;
+    bool init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const;
     int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
 
