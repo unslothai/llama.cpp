@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -3029,6 +3030,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the members whose extra device memory (staging slots, graph results) fits next to what is free now; a group that would run
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
+    bool lm_lent_group = false;
+    static const bool lm_lend_retry = []() {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_LEND_RETRY");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
     static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
     // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
     const bool lm_guarded = lm_guard && lm_largest_host > 0;
@@ -3100,6 +3106,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_lend && std::max(k_pf, k_sync) < ub_max) {
             const size_t lent = lm_lend_idle();
             if (lent > 0) {
+                lm_lent_group = true;
                 lm_n_lent++;
                 lm_lent_bytes += lent;
                 free_min = measure_free();
@@ -3773,6 +3780,22 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (over == 0) {
             retry_ok = true;
             return GGML_STATUS_ALLOC_FAILED;
+        }
+        // an idle peer context (e.g. an MTP draft context that caught up between batches) may still hold its compute buffers
+        // when the pre-group guard did not trigger lm_lend_idle(); reclaim once before splitting or updating lm_learned_pm
+        if (lm_lend_retry && lm_lend && !lm_lent_group) {
+            lm_lent_group = true;
+            const size_t lent = lm_lend_idle();
+            if (lent > 0) {
+                lm_n_lent++;
+                lm_lent_bytes += lent;
+                static std::atomic<bool> logged { false };
+                if (!logged.exchange(true) || lm_verbose) {
+                    LLAMA_LOG_INFO("%s: reclaimed %.2f MiB of idle context buffers on alloc retry for ubatches [%zu, %zu) (LLAMA_MOE_LAYER_MAJOR_LEND_RETRY=1)\n",
+                        __func__, lent/1048576.0, a, b);
+                }
+                return run_range(a, b);
+            }
         }
         lm_n_split++;
         if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
