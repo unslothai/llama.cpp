@@ -294,6 +294,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    llm_graph_result * gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);
+    void               gf_small_save(llm_graph_result * res);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -470,6 +473,29 @@ private:
     bool lm_auto    = false;
     int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX
     bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
+    bool lm_samplers = true;  // LLAMA_MOE_LAYER_MAJOR_SAMPLERS: layer-major prompts with a backend sampler attached
+    bool lm_nextn    = true;  // LLAMA_MOE_LAYER_MAJOR_NEXTN: layer-major prompts while the h_nextn rows are extracted
+    bool lm_layer_inp = true; // LLAMA_MOE_LAYER_MAJOR_LAYER_INP: layer-major prompts that write layer inputs to the device buffer
+    bool lm_server   = true;  // LLAMA_MOE_LAYER_MAJOR_SERVER: default of the switches above, the memory reserve and the guard
+    size_t lm_largest_host = 0;         // largest host expert tensor (one staging slot of its whole copy)
+    size_t lm_per_member   = 0;         // estimated extra device memory of each further member of a group
+    size_t lm_buf_normal   = 0;         // compute buffers of the usual graphs (after the first reserve)
+    // compute buffers right after the last usual ubatch of n_ubatch tokens and the position it ended at: the first reserve sizes
+    // the graphs for the whole context, so it overstates what a group at an earlier position needs next to them
+    size_t  lm_buf_seen     = 0;
+    int64_t lm_buf_seen_pos = -1;
+    size_t lm_pool_reserve = 128u << 20; // LLAMA_MOE_LAYER_MAJOR_POOL_MIB // free memory a group leaves for the backend pools while it runs
+    bool lm_release   = true;  // LLAMA_MOE_LAYER_MAJOR_RELEASE: free the grown compute buffers and staging after a group
+    int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
+    bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)
+    bool lm_sync_ok   = true;  // LLAMA_MOE_LAYER_MAJOR_SYNC: sync mode allowed when the staging slots do not fit
+    // sync mode: the ids of every member reading each host expert tensor of the merged graph, all computed before its first use
+    // (an empty list: some are not, the whole tensor is copied); the copy holds only their union (LLAMA_MOE_LAYER_MAJOR_UNION)
+    std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> lm_union_ids;
+    bool   lm_union_ok   = true;
+    // the staging slots (whole copies, prefetched) are used only while the MoE cache holds less than this fraction of the host experts,
+    // else a sync group copies the routed union, the cached experts on the device (LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX)
+    double lm_whole_max  = 0.25;
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
@@ -535,6 +561,49 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // small ubatch graphs kept per size so alternating sizes are re-allocated, not rebuilt (LLAMA_GRAPH_SMALL_CACHE=0 disables)
+    static constexpr uint32_t GF_SMALL_MAX  = 8;
+    static constexpr uint32_t GF_SMALL_WAYS = 2;
+
+    struct gf_small_tensor {
+        ggml_tensor *         t;
+        ggml_tensor *         src[GGML_MAX_SRC];
+        void *                data;
+        ggml_backend_buffer_t buffer;
+        void *                extra;
+        int32_t               flags;
+        ggml_backend_t        backend;
+    };
+
+    struct gf_small_plan_free {
+        void operator()(ggml_backend_sched_plan_t plan) const { ggml_backend_sched_plan_free(plan); }
+    };
+
+    struct gf_small_entry {
+        llm_graph_result_ptr res;
+        ggml_backend_sched_t sched = nullptr;
+        uint64_t             epoch = 0;
+        uint64_t             used  = 0;
+        bool                 built = false;
+
+        // the tensors as built: allocating rewrites them
+        std::vector<gf_small_tensor> state;
+
+        // the scheduler's split and allocation of the graph, saved when the next graph is selected: swapping the graph in again restores
+        // them instead of splitting and allocating it (LLAMA_SCHED_SIZE_CACHE=0 disables)
+        std::unique_ptr<ggml_backend_sched_plan, gf_small_plan_free> plan;
+    };
+
+    std::array<gf_small_entry, (GF_SMALL_MAX + 1)*2*GF_SMALL_WAYS> gf_small;
+
+    gf_small_entry * gf_small_cur   = nullptr;
+    uint64_t         gf_small_epoch = 1;
+    uint64_t         gf_small_uses  = 0;
+
+    uint64_t n_small_plan_saves    = 0;
+    uint64_t n_small_plan_restores = 0;
+    uint64_t n_small_plan_stale    = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
