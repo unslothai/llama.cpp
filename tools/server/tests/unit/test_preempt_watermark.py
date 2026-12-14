@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Unified-pool parking integration tests, using only stories260K."""
 import os
 import time
