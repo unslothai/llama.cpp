@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "gdn-conv.cuh"
 #include "graph.cuh"
 #include "unary.cuh"
