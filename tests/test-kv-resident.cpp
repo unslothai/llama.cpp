@@ -37,6 +37,19 @@
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations" // the plain batch API keeps this test short
 #endif
 
+#ifdef _WIN32
+// MSVC and clang-cl have no setenv / unsetenv
+static int setenv(const char * name, const char * value, int overwrite) {
+    if (!overwrite && getenv(name) != nullptr) {
+        return 0;
+    }
+    return _putenv_s(name, value);
+}
+static int unsetenv(const char * name) {
+    return _putenv_s(name, "");
+}
+#endif
+
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 
 typedef void (*kvres_stats_fn)(ggml_backend_buffer_t, uint64_t *);
