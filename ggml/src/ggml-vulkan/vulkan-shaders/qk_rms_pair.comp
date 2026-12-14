@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : require
