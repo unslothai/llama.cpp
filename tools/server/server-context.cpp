@@ -3630,7 +3630,7 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            const int32_t n_tokens = spec_view_size(off, n_batch);
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -4773,17 +4773,78 @@ private:
         return true;
     }
 
+    // LLAMA_SERVER_SPEC_SPLIT_THROW=1: abort every slot when a sub-batch splits a speculative block (the previous behaviour)
+    static bool spec_split_throw() {
+        static const bool v = getenv("LLAMA_SERVER_SPEC_SPLIT_THROW") != nullptr && atoi(getenv("LLAMA_SERVER_SPEC_SPLIT_THROW")) != 0;
+        return v;
+    }
+
+    // removes the undecoded draft tokens of the slot from the batch, the slot then samples one token at spec_i_batch[0]
+    void spec_drop_draft(server_slot & slot) {
+        const int32_t first  = slot.spec_i_batch.front();
+        const int32_t n_drop = (int32_t) slot.spec_i_batch.size() - 1;
+
+        batch.tokens.erase(batch.tokens.begin() + first + 1, batch.tokens.begin() + first + 1 + n_drop);
+        for (auto & other : slots) {
+            if (other.i_batch > first) {
+                other.i_batch -= n_drop;
+            }
+            for (auto & i : other.spec_i_batch) {
+                if (i > first) {
+                    i -= n_drop;
+                }
+            }
+        }
+
+        // no accept(): the drafter's verify buffers still hold the previous decode, process() of the kept token refreshes them
+        slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_drop);
+        slot.spec_draft.clear();
+        slot.spec_draft_q.clear();
+        slot.spec_i_batch.clear();
+        slot.spec_is_replay = false;
+        slot.i_batch = first;
+    }
+
+    // size of the sub-batch at off: every speculative block must get its logits from one decode
+    int32_t spec_view_size(int32_t off, int32_t n_batch) {
+        int32_t n_tokens = std::min(n_batch, batch.size() - off);
+        if (n_tokens == batch.size() - off || spec_split_throw()) {
+            return n_tokens;
+        }
+
+        for (auto & slot : slots) {
+            if (!slot.spec_i_batch.empty() && slot.spec_i_batch.front() == off && slot.spec_i_batch.back() >= off + n_tokens) {
+                SLT_WRN(slot, "speculative block of %zu tokens does not fit a sub-batch of %d, dropping the draft\n", slot.spec_i_batch.size(), n_tokens);
+                spec_drop_draft(slot);
+            }
+        }
+
+        n_tokens = std::min(n_batch, batch.size() - off);
+        int32_t end = off + n_tokens;
+        for (const auto & slot : slots) {
+            if (!slot.spec_i_batch.empty() && slot.spec_i_batch.front() < end && slot.spec_i_batch.back() >= end) {
+                end = std::min(end, slot.spec_i_batch.front());
+            }
+        }
+
+        return end - off;
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
         };
 
-        // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
-        // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
+        // a block entirely outside this sub-batch is sampled when its own sub-batch is decoded
+        auto spec_in_view = [&](const server_slot & slot) {
+            return !slot.spec_i_batch.empty() && is_inside_view(slot.spec_i_batch.front());
+        };
+
         iterate(slots, [&](server_slot & slot) {
+            const bool check = spec_split_throw() || spec_in_view(slot);
             for (auto & i : slot.spec_i_batch) {
-                if (!is_inside_view(i)) {
+                if (check && !is_inside_view(i)) {
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
                 }
             }
@@ -4896,7 +4957,7 @@ private:
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    slot.spec_draft.empty() || !spec_in_view(slot)) {
                 return;
             }
 
@@ -4907,6 +4968,9 @@ private:
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            for (auto & i : spec_i_batch) {
+                i -= off;
+            }
 
             // verify and try to accept the draft
             {
