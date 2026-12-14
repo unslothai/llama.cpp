@@ -5501,6 +5501,89 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+// one qwen4exp hyper-connection mix from a merged [hc_down | hc_inject] weight, as build_hc_mix builds it
+struct test_hc_mix_fused : public test_case {
+    const int64_t n_embd;
+    const int64_t hc;
+    const int64_t lr;
+    const int64_t n_tokens;
+    const bool    post;
+    const ggml_type type_up;
+
+    ggml_tensor * xpost = nullptr;
+    ggml_tensor * xn    = nullptr;
+    ggml_tensor * mixed = nullptr;
+    ggml_tensor * injs  = nullptr;
+    ggml_tensor * mm    = nullptr;
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_embd, hc, lr, n_tokens, post, type_up);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX_FUSED";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (post) {
+            return { xpost, xn, mixed, injs, mm };
+        }
+        return { xn, mixed, injs, mm };
+    }
+
+    // K-quant / IQ4_XS up weights: CUDA quantizes the silu output to q8_1, the CPU reference to q8_K, so both the fused and
+    // the unfused CUDA paths land around 5e-4 .. 1.1e-3 against the CPU on random data
+    double max_nmse_err() override { return type_up == GGML_TYPE_Q8_0 ? 5e-4 : 2e-3; }
+
+    test_hc_mix_fused(int64_t n_embd = 2048, int64_t hc = 4, int64_t lr = 256, int64_t n_tokens = 1, bool post = false,
+            ggml_type type_up = GGML_TYPE_Q8_0)
+        : n_embd(n_embd), hc(hc), lr(lr), n_tokens(n_tokens), post(post), type_up(type_up) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc_dim = n_embd*hc;
+        ggml_tensor * x0     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_tensor * w_di   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc_dim, lr + hc);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, type_up, lr, hc_dim);
+        ggml_tensor * w_out  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 64);
+        ggml_set_name(x0, "x0");
+
+        ggml_tensor * x = ggml_scale(ctx, x0, 0.5f);
+        if (post) {
+            ggml_tensor * bo = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens), 2.0f);
+            ggml_tensor * pw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
+            ggml_tensor * w  = ggml_scale(ctx, ggml_sigmoid(ctx, pw), 2.0f);
+            x = ggml_dsv4_hc_post(ctx, bo, x, w, nullptr);
+            xpost = x;
+            ggml_set_name(xpost, "xpost");
+        }
+        xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
+        ggml_set_name(xn, "xn");
+        ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+        ggml_tensor * m = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn2), 1.0f / (float) hc);
+        ggml_tensor * lo     = ggml_silu(ctx, ggml_view_2d(ctx, m, lr, n_tokens, m->nb[1], 0));
+        ggml_tensor * inject = ggml_view_2d(ctx, m, hc, n_tokens, m->nb[1], ggml_row_size(m->type, lr));
+        ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, lo);
+        mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+            ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(mixed, "mixed");
+        mm = ggml_mul_mat(ctx, w_out, mixed);
+        ggml_set_name(mm, "mm");
+        injs = ggml_sigmoid(ctx, inject);
+        ggml_set_name(injs, "injs");
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, ggml_sqr(ctx, mm)), ggml_sum(ctx, injs));
+        if (post) {
+            out = ggml_add(ctx, out, ggml_sum(ctx, ggml_sqr(ctx, xpost)));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
@@ -12465,6 +12548,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
+        }
+    }
+    for (int64_t nt : {1, 2, 3, 4, 5}) {
+        for (bool post : {false, true}) {
+            test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, nt, post));
+        }
+    }
+    for (ggml_type type_up : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (bool post : {false, true}) {
+            test_cases.emplace_back(new test_hc_mix_fused(2048, 4, 256, 1, post, type_up));
         }
     }
 
