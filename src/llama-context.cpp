@@ -3491,9 +3491,10 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     }
 
     // the stored routing is used only while the prompt continues: same single sequence at the next position
+    // its counts outlive the prompt: the next prompt's first seeding ubatch seeds from them
     const bool cont = ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == moe_cache_seq && ubatch.pos[0] == moe_cache_pos_next;
     if (!cont) {
-        moe_cache->clear_seed_counts();
+        moe_cache_seed_cur = false;
     }
 
     // a ubatch below the prefetch threshold, or any ubatch without GGML_SCHED_PREFETCH_EXPERTS, copies only its routed experts, so it seeds
@@ -3501,7 +3502,12 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     const bool prefetch = prefetch_experts && ubatch.n_tokens >= prefetch_min_batch;
 
     // read the routing outputs of the previous large ubatch before this graph replaces them, unless this ubatch records newer ones without seeding
+    // a small ubatch reads them even with outputs (the server's last prompt tokens), so the next prompt seeds from them
+    bool read_ids = cont && !moe_cache_ids.empty() && !large;
     if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch))) {
+        read_ids = true;
+    }
+    if (read_ids) {
         ggml_backend_sched_synchronize(sched.get());
         std::vector<int32_t> ids_data;
         std::vector<int32_t> counts;
@@ -3516,6 +3522,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
             }
             moe_cache->set_seed_counts(w, counts);
         }
+        moe_cache_seed_cur = true;
     }
     moe_cache_ids.clear();
 
@@ -3524,11 +3531,17 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     moe_cache_record    = large && prefetch_experts && prefetch_min_batch != INT64_MAX;
     moe_cache_seed      = false;
     moe_cache_seed_prev = false;
+    // last prompt's counts only for long ubatches: a short one has too little compute to hide the copies
+    const bool counts_ok = moe_cache_seed_cur || (int64_t) ubatch.n_tokens / 4 >= prefetch_min_batch; // no 4*m: m may be INT64_MAX
     if (last_large) {
         if (n_outputs_ub == 0 && prefetch && moe_cache->has_seed_counts()) {
             moe_cache_seed_prev = true;
         } else {
             moe_cache_seed = true;
+        }
+        if (moe_cache_seed_prev && !counts_ok) {
+            moe_cache_seed_prev = false;
+            moe_cache_seed      = true;
         }
     }
 }
@@ -3548,7 +3561,6 @@ void llama_context::moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_ou
         moe_cache_seq      = -1;
         moe_cache_pos_next = -1;
         moe_cache_ids.clear();
-        moe_cache->clear_seed_counts();
         return;
     }
     llama_pos pos_max = ubatch.pos[0];
