@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Merge the event traces of an RPC layer split onto the client's time line, into a Chrome trace and a
 per decode step summary: merge.py client.jsonl peer.jsonl --chrome t.json --summary s.txt"""
 

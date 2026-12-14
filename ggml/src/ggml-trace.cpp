@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "ggml-trace.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"

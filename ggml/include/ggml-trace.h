@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // RPC/llama event tracer, on when GGML_RPC_TRACE (or rpc-server --trace) names a file.
 
 #pragma once

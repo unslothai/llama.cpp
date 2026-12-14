@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Splits one device's idle time into idle while the other computes (a scheduling problem) and idle
 while neither computes (a host problem), per phase: device_idle.py client.jsonl peer.jsonl"""
 

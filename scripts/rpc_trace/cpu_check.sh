@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # CPU smoke test: two rpc-servers, trace off vs on must give identical text; merge.py must accept it.
 # pipefail so a failed `curl | parser` cannot leave two equal empty outputs; no errexit (teardown fails).
 set -u
