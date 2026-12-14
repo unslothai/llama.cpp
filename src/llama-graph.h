@@ -1,5 +1,8 @@
 #pragma once
 
+// at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
+#define LLAMA_LOGITS_TOPK_MAX_ROWS 16
+
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hparams.h"
@@ -962,6 +965,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // the device top-k of the logits is in the graph or not (llama_set_logits_topk, per ubatch)
+        if (cparams.logits_topk != other.cparams.logits_topk) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
@@ -1062,6 +1070,9 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_logits_topk_ids  = nullptr; // I32 [k, n_outputs],    see llama_set_logits_topk()
+    ggml_tensor * t_logits_topk_vals = nullptr; // F32 [1, k, n_outputs]
+    ggml_tensor * t_logits_rowsum    = nullptr; // F32 [1, n_outputs], not finite when the row holds a NaN or an inf
 
     std::vector<ggml_tensor *> t_layer_inp;
 
