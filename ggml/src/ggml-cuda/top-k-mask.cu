@@ -1,5 +1,6 @@
 #include "top-k-mask.cuh"
 #include "convert.cuh"
+#include "qsa-topk-sparse.cuh"
 
 #define CUDA_TOP_K_MASK_BLOCK_SIZE 512
 
@@ -128,6 +129,13 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_qsa_topk_sparse_skip(dst)) {
+        return;
+    }
+    ggml_cuda_top_k_mask_run(ctx, dst);
+}
+
+void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F16:
             top_k_mask_cuda<half>(ctx, dst);

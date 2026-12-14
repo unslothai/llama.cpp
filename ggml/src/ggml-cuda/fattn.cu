@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "qsa-topk-sparse.cuh"
 
 #if !defined(GGML_USE_MUSA)
 
@@ -111,6 +112,9 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
+    if (ggml_cuda_qsa_topk_sparse_compact(mask, indices, counts, n_queries, ncols1, n_kv_max, stream)) {
+        return;
+    }
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
