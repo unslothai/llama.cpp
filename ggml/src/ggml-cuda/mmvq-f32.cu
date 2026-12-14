@@ -198,8 +198,15 @@ bool ggml_cuda_should_use_mmvq_f32(const ggml_tensor * src0, const ggml_tensor *
         const char * v = getenv("GGML_CUDA_DISABLE_MMVQ_F32_ACT");
         return v != nullptr && strcmp(v, "0") != 0;
     }();
-    // only cc 10.x measured faster; consumer Blackwell (cc 12.x) decodes slower with it
-    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 1000 || cc >= 1100) {
+    // GGML_CUDA_MMVQ_F32_ACT=1 also takes it on consumer Blackwell (cc 12.x): off by default there because Qwen4 decodes
+    // slower with it, but Gemma-4 MTP decode on an RTX 5090 is 5-7% faster with it (its batch-1 Q8_0 draft matmuls)
+    static const bool force_cc12 = [] {
+        const char * v = getenv("GGML_CUDA_MMVQ_F32_ACT");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    // only cc 10.x measured faster by default; consumer Blackwell (cc 12.x) decodes slower with it on Qwen4
+    const bool cc_ok = (cc >= 1000 && cc < 1100) || (force_cc12 && cc >= GGML_CUDA_CC_BLACKWELL && cc < 1300);
+    if (disabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || !cc_ok) {
         return false;
     }
     return src0->type == GGML_TYPE_Q8_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
