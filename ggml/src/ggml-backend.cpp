@@ -3499,7 +3499,11 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
         }
-        const size_t headroom = sched->alloc_headroom != SIZE_MAX ? sched->alloc_headroom : std::max<size_t>(sched->pf_headroom, (size_t) 512 << 20);
+        // a layer-major group sets its own limit (alloc_headroom), otherwise the staging headroom as before
+        const size_t headroom = sched->alloc_headroom != SIZE_MAX ? sched->alloc_headroom : [&] {
+            const size_t headroom = std::max<size_t>(sched->pf_headroom, (size_t) 512 << 20);
+            return headroom;
+        }();
         size_t over = 0;
         for (int b = 0; b < sched->n_backends; b++) {
             ggml_backend_dev_t dev = sched->backends[b]->device;
