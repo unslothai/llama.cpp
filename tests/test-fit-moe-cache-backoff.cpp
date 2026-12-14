@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // the --moe-cache-mib auto sizing loop (common_fit_moe_cache_search) against a mocked memory measurement: the cache is allocated in
 // whole slots, so a budget a little above the target can stay above it after several 1 MiB steps; the back-off must then end at a
 // smaller cache that fits instead of no cache, and change nothing when the plain tries already fit
