@@ -405,6 +405,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_step35(params);
         case LLM_ARCH_SPARK2_5:
             return new llama_model_spark2_5(params);
+        case LLM_ARCH_INKLING:
+            return new llama_model_inkling(params);
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
@@ -2629,6 +2631,10 @@ llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
 }
 
+llama_load_mode llama_model::load_mode() const {
+    return params.load_mode;
+}
+
 std::vector<llama_model::mapping> llama_model::get_mappings() const {
     std::vector<mapping> res;
     for (size_t i = 0; i < pimpl->mappings.size(); i++) {
@@ -2639,6 +2645,10 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
 
 bool llama_model::no_alloc() const {
     return params.no_alloc;
+}
+
+bool llama_model::no_host() const {
+    return params.no_host;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
@@ -3464,6 +3474,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
+                    } else if (arch == LLM_ARCH_INKLING) {
+                        // all layers have both an attention KV cache and a recurrent (conv) state
+                        filter_attn = [&](uint32_t) { return true; };
+                        filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
                         filter_attn = [&](uint32_t il) {
                             return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
@@ -3751,6 +3765,14 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
 
+int32_t llama_model_n_layer_swa(const llama_model * model) {
+    int32_t n_layer_swa = 0;
+    for (uint32_t il = 0; il < model->hparams.n_layer(); ++il) {
+        n_layer_swa += model->hparams.is_swa(il);
+    }
+    return n_layer_swa;
+}
+
 llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
@@ -3787,7 +3809,6 @@ int32_t llama_model_n_swa(const llama_model * model) {
     }
     return model->hparams.n_swa;
 }
-
 
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
@@ -3836,6 +3857,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_INKLING:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:

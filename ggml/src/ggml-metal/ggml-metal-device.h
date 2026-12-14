@@ -209,7 +209,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         bool has_sinks,
         bool has_bias,
         bool has_scap,
-        enum ggml_type kv_type);
+        enum ggml_type kv_type,
+        bool has_kvpad,
+        bool has_rel,
+        int32_t rel_type);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_library_t lib,
@@ -222,7 +225,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t nsg,
         enum ggml_type kv_type,
         int32_t ns10,
-        int32_t ns20);
+        int32_t ns20,
+        bool    has_rel,
+        int32_t rel_type);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_rows(
         ggml_metal_library_t lib,
@@ -249,7 +254,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t nwg,
         enum ggml_type kv_type,
         int32_t ns10,
-        int32_t ns20);
+        int32_t ns20,
+        bool    has_rel,
+        int32_t rel_type);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(
         ggml_metal_library_t lib,
