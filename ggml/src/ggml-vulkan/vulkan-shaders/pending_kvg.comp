@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: AGPL-3.0-only
 
 // One row per token, in vectors of four F32 bit patterns.
 layout(local_size_x = 64) in;
