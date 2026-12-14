@@ -650,6 +650,26 @@ static bool llama_moe_cache_dedupe() {
     return env == nullptr || strcmp(env, "0") != 0;
 }
 
+// the layers a context of ctx_type executes: a target context never runs the embedded NextN/MTP layers after the trunk
+// and an MTP context runs only them (same rule as the KV cache layer filter in llama-model.cpp)
+// models that repurpose n_layer_nextn for a router layer the trunk attends, or that have no trunk, keep every layer
+// LLAMA_MOE_CACHE_SKIP_MTP=0 caches every layer again
+static void llama_moe_cache_layer_range(const llama_model & model, enum llama_context_type ctx_type, size_t & il_begin, size_t & il_end) {
+    const auto & hp = model.hparams;
+    const char * env = getenv("LLAMA_MOE_CACHE_SKIP_MTP");
+    const bool skip = env == nullptr || strcmp(env, "0") != 0;
+    const bool has_mtp_layers = skip && hp.n_layer_nextn > 0 && hp.n_layer() > 0 && hp.router_layer < 0 && hp.n_layer() < model.layers.size();
+    il_begin = 0;
+    il_end   = model.layers.size();
+    if (has_mtp_layers) {
+        if (ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+            il_begin = hp.n_layer();
+        } else {
+            il_end   = hp.n_layer();
+        }
+    }
+}
+
 static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
     return t->buffer != nullptr &&
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
@@ -1402,7 +1422,7 @@ struct llama_moe_cache::impl {
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
     std::vector<std::pair<void (*)(void *), void *>> mapped;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -1438,8 +1458,33 @@ struct llama_moe_cache::impl {
 
         const bool dedupe = llama_moe_cache_dedupe();
 
+        // only cache the layers this context executes
+        size_t il_begin = 0;
+        size_t il_end   = model.layers.size();
+        llama_moe_cache_layer_range(model, ctx_type, il_begin, il_end);
+        if (il_begin != 0 || il_end != model.layers.size()) {
+            size_t n_skipped = 0;
+            size_t skipped_bytes = 0;
+            for (size_t il = 0; il < model.layers.size(); ++il) {
+                if (il >= il_begin && il < il_end) {
+                    continue;
+                }
+                const auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+                if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                    continue;
+                }
+                n_skipped++;
+                for (const ggml_tensor * t : experts) {
+                    skipped_bytes += ggml_nbytes(t);
+                }
+            }
+            LLAMA_LOG_INFO("%s: %s context: MoE cache covers layers %zu..%zu, %zu %s layers with %.2f MiB of host experts excluded (LLAMA_MOE_CACHE_SKIP_MTP=0 to disable)\n",
+                __func__, ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "MTP" : "target", il_begin, il_end - 1, n_skipped,
+                ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "trunk" : "NextN/MTP", skipped_bytes/1024.0/1024.0);
+        }
+
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
-        for (size_t il = 0; il < model.layers.size(); ++il) {
+        for (size_t il = il_begin; il < il_end; ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
@@ -3149,8 +3194,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ctx_type)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -3191,7 +3236,11 @@ static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backe
     std::vector<size_t> group_bytes;
     std::vector<std::vector<const ggml_tensor *>> counted; // the expert weights already counted
     size_t host_bytes = 0;
-    for (size_t il = 0; il < model.layers.size(); ++il) {
+    // sized for the target context, the one fit gives the cache to: the embedded NextN/MTP layers are not cached there
+    size_t il_begin = 0;
+    size_t il_end   = model.layers.size();
+    llama_moe_cache_layer_range(model, LLAMA_CONTEXT_TYPE_DEFAULT, il_begin, il_end);
+    for (size_t il = il_begin; il < il_end; ++il) {
         auto experts = llama_moe_cache_layer_experts(model.layers[il]);
         if (experts.empty() || model.dev_layer(il) != dev ||
             !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
