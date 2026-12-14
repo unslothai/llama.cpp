@@ -2467,6 +2467,131 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     return n - 1 + skip;
 }
 
+// the weights on this device of the matmuls between a hc mix and the next hc_post or hc_pre, up to GGML_CUDA_HC_MIX_PREFETCH_KB in all
+static hc_mix2_prefetch ggml_cuda_hc_mix2_find_prefetch(const ggml_cgraph * cgraph, int j0, const int device) {
+    static const int64_t cap = (getenv("GGML_CUDA_HC_MIX_PREFETCH_KB") ? atoll(getenv("GGML_CUDA_HC_MIX_PREFETCH_KB")) : 4096)*1024;
+
+    hc_mix2_prefetch pf = {};
+    int64_t total = 0;
+    int     n     = 0;
+    for (int j = j0; j < cgraph->n_nodes && n < HC_MIX2_PREFETCH_MAX && total < cap; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_DSV4_HC_PRE) {
+            break;
+        }
+        const ggml_tensor * w = node->src[0];
+        if (node->op != GGML_OP_MUL_MAT || w->buffer == nullptr || w->buffer->buft != ggml_backend_cuda_buffer_type(device) ||
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        const uintptr_t a  = ((uintptr_t) w->data + 15) & ~(uintptr_t) 15;
+        const int64_t   sz = std::min<int64_t>((int64_t) ((uintptr_t) w->data + ggml_nbytes(w) - a), cap - total) & ~(int64_t) 15;
+        if (sz <= 0) {
+            continue;
+        }
+        pf.ptr[n]  = (const char *) a;
+        pf.size[n] = sz;
+        total += sz;
+        ++n;
+    }
+    return pf;
+}
+
+// the down|inject weight is Q8_0, the up weight also Q6_K / Q5_K / Q4_K / IQ4_XS (one 256-wide super-block per row)
+static bool ggml_cuda_hc_mix2_weight_ok(const ggml_tensor * mm, const int device, const bool up) {
+    const ggml_tensor * w = mm->src[0];
+    const bool type_ok = up ? ggml_cuda_hc_mix2_up_type_ok(w->type) : w->type == GGML_TYPE_Q8_0;
+    return ggml_get_src_scale(mm, 0) == nullptr && ggml_get_src_scale(mm, 1) == nullptr && mm->src[2] == nullptr && mm->src[3] == nullptr &&
+        type_ok && w->buffer != nullptr && w->buffer->buft == ggml_backend_cuda_buffer_type(device) &&
+        ggml_is_contiguous(w) && ggml_is_matrix(w);
+}
+
+// the hc mix of qwen4exp in two kernels: RMS_NORM, MUL(norm), RESHAPE, RESHAPE, MUL_MAT(down|inject), SCALE, VIEW(down), UNARY(SILU),
+// MUL_MAT(up), RESHAPE, DSV4_HC_PRE(gated); the SCALE stays an output for the inject rows that the HC_POST reads later
+static int ggml_cuda_try_fuse_hc_mix2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_SCALE,
+        GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE,
+    };
+    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+
+    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+
+    ggml_tensor ** nd = cgraph->nodes + i;
+    const ggml_tensor * rms = nd[0];
+    const ggml_tensor * mul = nd[1];
+    const ggml_tensor * xn2 = nd[2];
+    const ggml_tensor * xn3 = nd[3];
+    const ggml_tensor * mmd = nd[4];
+    ggml_tensor *       sc  = nd[5];
+    const ggml_tensor * lo  = nd[6];
+    const ggml_tensor * act = nd[7];
+    const ggml_tensor * mmu = nd[8];
+    const ggml_tensor * g3  = nd[9];
+    ggml_tensor *       pre = nd[10];
+
+    const ggml_tensor * x      = rms->src[0];
+    const ggml_tensor * w_norm = mul->src[1];
+    const ggml_tensor * w_down = mmd->src[0];
+    const ggml_tensor * w_up   = mmu->src[0];
+
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+    const int64_t nt     = x->ne[2];
+
+    // the kernels read x and w_norm as float4
+    if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[3] != 1 || ((uintptr_t) x->data) % 16 != 0 ||
+        x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 || rms->type != GGML_TYPE_F32 ||
+        !ggml_cuda_hc_mix2_supported(cuda_ctx->device, n_embd, hc, w_up->ne[0], nt)) {
+        return 0;
+    }
+    if (mul->src[0] != rms || mul->type != GGML_TYPE_F32 || w_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_norm) ||
+        w_norm->ne[0] != n_embd || (w_norm->ne[1] != 1 && w_norm->ne[1] != hc) || w_norm->ne[2] != 1 || w_norm->ne[3] != 1 ||
+        ((uintptr_t) w_norm->data) % 16 != 0) {
+        return 0;
+    }
+    if (xn2->src[0] != mul || xn3->src[0] != xn2 || !ggml_is_contiguous(mul) || xn2->ne[0] != n_embd*hc || xn2->ne[1] != nt ||
+        xn3->ne[0] != n_embd || xn3->ne[1] != hc || xn3->ne[2] != nt) {
+        return 0;
+    }
+    if (mmd->src[1] != xn2 || !ggml_cuda_hc_mix2_weight_ok(mmd, cuda_ctx->device, false) || w_down->ne[0] != n_embd*hc ||
+        w_down->ne[1] <= w_up->ne[0] || mmd->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (sc->src[0] != mmd || sc->type != GGML_TYPE_F32 || sc->ne[0] != w_down->ne[1] || sc->ne[1] != nt || sc->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (lo->src[0] != sc || lo->view_offs != 0 || lo->ne[0] != w_up->ne[0] || lo->ne[1] != nt || lo->nb[0] != sizeof(float) ||
+        lo->nb[1] != sc->nb[1]) {
+        return 0;
+    }
+    if (ggml_get_unary_op(act) != GGML_UNARY_OP_SILU || act->src[0] != lo || act->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (mmu->src[1] != act || !ggml_cuda_hc_mix2_weight_ok(mmu, cuda_ctx->device, true) || w_up->ne[1] != n_embd*hc || mmu->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (g3->src[0] != mmu || pre->src[0] != xn3 || pre->src[1] != g3 || ggml_get_op_params_i32(pre, 1) == 0 ||
+        pre->type != GGML_TYPE_F32 || pre->ne[0] != n_embd || pre->ne[1] != nt || pre->nb[0] != sizeof(float)) {
+        return 0;
+    }
+
+    const int outputs[] = { i + 5, i + n - 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, 2)) {
+        return 0;
+    }
+
+    ggml_cuda_op_hc_mix2(*cuda_ctx, rms, mul, mmd, sc, mmu, pre, ggml_cuda_hc_mix2_find_prefetch(cgraph, i + n, cuda_ctx->device));
+    return n - 1;
+}
+
 // gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
 // in their place until the gdn. no batch size checks here (see ggml_cuda_gather_ssm_conv_state)
 static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
@@ -2549,6 +2674,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+
+        if (int n = ggml_cuda_try_fuse_hc_mix2(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
