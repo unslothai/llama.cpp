@@ -39,7 +39,7 @@ common_params_fit_status common_fit_params(
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // to call after common_fit_params, returns the new n_ubatch
-// grows cparams->n_ubatch in powers of 2 up to n_ubatch_max without changing the weights or the context
+// grows cparams->n_ubatch in powers of 2 up to n_ubatch_max (at most 2048 and n_ctx) without changing the weights or the context
 // it stops when a device would go below its margin, system memory below 1 GiB, or the context memory would grow
 uint32_t common_fit_n_ubatch(
      const std::vector<std::string> & paths_model,

@@ -1117,6 +1117,13 @@ uint32_t common_fit_n_ubatch(
 
     extra_follows = extra_follows && extra != nullptr;
 
+    // above 2048 the backend pools of a MoE ubatch (not in the measured compute buffers) ran out of memory on a fitted RTX 4090;
+    // the context also caps the ubatch, so a larger one would only print a size that is not used
+    n_ubatch_max = std::min<uint32_t>(n_ubatch_max, 2048);
+    if (cparams->n_ctx > 0) {
+        n_ubatch_max = std::min(n_ubatch_max, cparams->n_ctx);
+    }
+
     // memory of the main model's context (KV cache, recurrent state), summed over devices and host
     auto context_bytes = [](const std::vector<llama_device_memory_data> & dmds) {
         size_t ret = 0;
