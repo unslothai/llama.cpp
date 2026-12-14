@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Elementwise unary ops, shared by unary.comp and generated epilogues (ggml-vulkan-codegen).
 // Ops with parameters (clamp, leaky_relu, xielu) read push constants, so they stay in unary.comp.
 

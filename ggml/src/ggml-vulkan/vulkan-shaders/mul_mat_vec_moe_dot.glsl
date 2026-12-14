@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // Included for each weight binding with its buffer and function names set by mul_mat_vec_moe.comp.
 #include "dequant_funcs.glsl"
 
