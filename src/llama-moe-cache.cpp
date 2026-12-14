@@ -2969,7 +2969,7 @@ struct llama_moe_cache::impl {
         return std::any_of(seed_counts.begin(), seed_counts.end(), [](const std::vector<int32_t> & c) { return !c.empty(); });
     }
 
-    mutable stats device_last; // last device read, served while a graph is being computed
+    llama_moe_cache_stats last_read; // the totals of the last get_stats that read the device, served while a graph is being computed
 
     // the lookups done on the device count in each group's state tensor
     // sync: wait for the device first; not from the destructor, where the backends are already freed
@@ -3010,7 +3010,6 @@ struct llama_moe_cache::impl {
             st.misses += cnt[1];
             st.bytes  += cnt[1]*g.expert_bytes;
         }
-        device_last = st;
         return st;
     }
 
@@ -3304,10 +3303,16 @@ bool llama_moe_cache::has_seed_counts() const {
 }
 
 llama_moe_cache_stats llama_moe_cache::get_stats(bool read_device) const {
+    // without the device read, the host counts may already include a download of the device counts of the last read,
+    // so the totals of the last read are served as a whole: never counted twice and never below an earlier read
+    if (!read_device) {
+        return pimpl->last_read;
+    }
     const auto & s = pimpl->stats_small;
     const auto & l = pimpl->stats_large;
-    const auto   d = read_device ? pimpl->device_stats(true) : pimpl->device_last;
-    return { s.hits + l.hits + d.hits, s.misses + l.misses + d.misses, s.bytes + l.bytes + d.bytes };
+    const auto   d = pimpl->device_stats(true);
+    pimpl->last_read = { s.hits + l.hits + d.hits, s.misses + l.misses + d.misses, s.bytes + l.bytes + d.bytes };
+    return pimpl->last_read;
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
