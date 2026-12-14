@@ -3072,7 +3072,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return lm_learned_pm > 0 && pos_end >= lm_learned_pos ? std::max(lm_per_member, lm_learned_pm) : lm_per_member;
         };
         auto need = [&](int k, bool pf) -> size_t {
-            const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k);
+            // per_member(k) is lm_per_member until a growth was learned
+            const size_t want = lm_learned_pm > 0 ? base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k) : [&] {
+                const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
+                return want;
+            }();
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -3082,8 +3086,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
             return k;
         };
-        int k_pf   = fit(true);
-        int k_sync = lm_sync_ok ? fit(false) : 0;
+        int k_pf_fit = 0, k_sync_fit = 0;
+        auto fit_both = [&]() {
+            const int k_pf   = fit(true);
+            const int k_sync = lm_sync_ok ? fit(false) : 0;
+            k_pf_fit   = k_pf;
+            k_sync_fit = k_sync;
+        };
+        fit_both();
+        int k_pf   = k_pf_fit;
+        int k_sync = k_sync_fit;
         // the largest group the batch allows does not fit: borrow the compute buffers of the idle contexts on these devices
         if (lm_lend && std::max(k_pf, k_sync) < ub_max) {
             const size_t lent = lm_lend_idle();
@@ -3091,8 +3103,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 lm_n_lent++;
                 lm_lent_bytes += lent;
                 free_min = measure_free();
-                k_pf     = fit(true);
-                k_sync   = lm_sync_ok ? fit(false) : 0;
+                fit_both();
+                k_pf     = k_pf_fit;
+                k_sync   = k_sync_fit;
                 if (lm_verbose) {
                     LLAMA_LOG_INFO("%s: %.2f MiB of compute buffers of idle contexts freed (LLAMA_MOE_LAYER_MAJOR_LEND)\n", __func__, lent/1048576.0);
                 }
@@ -3113,8 +3126,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             lm_sync_mode = true;
         } else {
             if (lm_verbose) {
-                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, without staging %.2f MiB\n", __func__,
-                    free_min/1048576.0, need(2, true)/1048576.0, need(2, false)/1048576.0);
+                LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, of 3 without staging %.2f MiB\n", __func__,
+                    free_min/1048576.0, need(2, true)/1048576.0, need(3, false)/1048576.0);
+                LLAMA_LOG_INFO("%s: a group of 2 without staging needs %.2f MiB\n", __func__, need(2, false)/1048576.0);
             }
             return 0;
         }
@@ -3762,12 +3776,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         lm_n_split++;
         if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
-            const llama_ubatch & ub_last = *group[b - 1].ub;
-            const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
-            if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
-                lm_learned_pos = pos_end;
+            if (!lm_lend) {
+                // LLAMA_MOE_LAYER_MAJOR_LEND=0: the growth learning of #651
+                lm_per_member = std::max(lm_per_member, over/(b - a - 1));
+            } else {
+                const llama_ubatch & ub_last = *group[b - 1].ub;
+                const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
+                if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
+                    lm_learned_pos = pos_end;
+                }
+                lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
             }
-            lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
         }
         lm_refused_min = std::min(lm_refused_min, b - a);
         lm_refused_pos = std::max(lm_refused_pos, lm_batch_end);
