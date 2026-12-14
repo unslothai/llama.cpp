@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "clip-rows.cuh"
 
 // one block per row; the sum of squares is accumulated exactly like reduce_row_f32 (reduce_rows.cuh) so that the
