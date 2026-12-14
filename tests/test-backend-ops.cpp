@@ -3498,6 +3498,42 @@ struct test_set : public test_case {
     }
 };
 
+// Vulkan replay stores. Expand the strided value view before the three
+// CPYs, matching the order after graph optimization. Check every output.
+struct test_pending_kvg : public test_case {
+    int64_t tokens;
+    int64_t stride;
+    std::vector<ggml_tensor *> stores;
+
+    test_pending_kvg(int64_t tokens, int64_t stride) : tokens(tokens), stride(stride) {}
+
+    std::string vars() override { return VARS_TO_STR2(tokens, stride); }
+    std::string op_desc(ggml_tensor *) override { return "PENDING_KVG"; }
+    double max_nmse_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return stores; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 16, tokens);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, tokens);
+        auto * v = ggml_view_3d(ctx, x, 128, 32, tokens, 128*sizeof(float), stride*sizeof(float),
+                                (stride - 4096)*sizeof(float));
+        auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 32, tokens);
+        stores.clear();
+        if (gf) {
+            ggml_build_forward_expand(gf, v);
+        }
+        for (ggml_tensor * t : { k, v, g }) {
+            auto * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, t->ne[0], t->ne[1], tokens);
+            stores.push_back(ggml_cpy(ctx, t, dst));
+            if (gf) {
+                ggml_build_forward_expand(gf, stores.back());
+            }
+        }
+        return stores.back();
+    }
+};
+
 // GGML_OP_CPY
 struct test_cpy : public test_case {
     const ggml_type type_src;
@@ -5468,6 +5504,32 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// Compare the retained residual and normalized output independently.
+struct test_vk_hc_post_norm : public test_case {
+    const int n;
+    const int pitch;
+    ggml_tensor * hp = nullptr;
+    ggml_tensor * y = nullptr;
+
+    test_vk_hc_post_norm(int n, int pitch) : n(n), pitch(pitch) {}
+    std::string vars() override { return VARS_TO_STR2(n, pitch); }
+    std::string op_desc(ggml_tensor *) override { return "VK_HC_POST_NORM"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, y }; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pitch, n);
+        auto * p = ggml_view_2d(ctx, lo, 4, n, lo->nb[1], 256 * sizeof(float));
+        hp = ggml_dsv4_hc_post(ctx, x, r, ggml_scale(ctx, ggml_sigmoid(ctx, p), 2.0f), nullptr);
+        y = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
+        return ggml_concat(ctx, y, hp, 0);
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -6948,6 +7010,59 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
 
     return false;
 }
+
+// Check both consumers of the Qwen4 down projection. The final column count
+// and the nonzero view offset exercise the unfused fallback.
+struct test_hc_down_silu : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * scaled = nullptr;
+    ggml_tensor * act = nullptr;
+
+    test_hc_down_silu(int n, int offset) : n(n), offset(offset) {}
+
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "HC_DOWN_SILU"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { scaled, act }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n);
+        scaled = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        act = ggml_silu(ctx, ggml_view_2d(ctx, scaled, 256, n, scaled->nb[1], offset*sizeof(float)));
+        return ggml_concat(ctx, act, scaled, 0);
+    }
+};
+
+// Both gate and beta feed GDN. Compare them independently and cover offset and width misses.
+struct test_gdn_beta : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * beta = nullptr;
+
+    test_gdn_beta(int n, int offset) : n(n), offset(offset) {}
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "GDN_BETA_GATE"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { gate, beta }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 64);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * mm = ggml_mul_mat(ctx, w, x);
+        auto * alpha = ggml_view_3d(ctx, mm, 32, n, 1, mm->nb[1], mm->nb[2], (32-offset)*sizeof(float));
+        auto * mul = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        gate = ggml_reshape_4d(ctx, mul, 1, 32, n, 1);
+        beta = ggml_sigmoid(ctx, ggml_view_4d(ctx, mm, 1, 32, n, 1, sizeof(float), mm->nb[1], mm->nb[2], 0));
+        return ggml_concat(ctx, gate, beta, 1);
+    }
+};
 
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
@@ -12988,6 +13103,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_vk_hc_post_norm(n, 260));
+    }
+    test_cases.emplace_back(new test_vk_hc_post_norm(2, 264));
+
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21));
@@ -13738,6 +13858,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_set(GGML_TYPE_I32, GGML_TYPE_I32, {6, 5, 4, 3}, dim, false));
         test_cases.emplace_back(new test_set(GGML_TYPE_I32, GGML_TYPE_I32, {6, 5, 4, 3}, dim, true));
     }
+
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_pending_kvg(n, 8192));
+    }
+    test_cases.emplace_back(new test_pending_kvg(3, 4096));
 
     // same-type copy
     for (ggml_type type : all_types) {
@@ -15057,6 +15182,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
+
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_hc_down_silu(n, 0));
+    }
+    test_cases.emplace_back(new test_hc_down_silu(3, 4));
+
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_gdn_beta(n, 0));
+    }
+    test_cases.emplace_back(new test_gdn_beta(3, 4));
 
     for (int k : {1, 63, 65}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, k));
