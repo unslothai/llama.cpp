@@ -60,11 +60,11 @@ void kernel_flash_attn_ext_impl(
         device const char * blk,
         device       char * dst,
         device const char * rel,
-        device const char * ib,
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
-        ushort  sgitg) {
+        ushort  sgitg,
+        device const char * ib) {
     using q4_t    = typename value_type_4   <q_t>::type;
     using q8x8_t  = typename value_type_8x8 <q_t>::type;
     using k4x4_t  = typename value_type_4x4 <k_t>::type;
@@ -766,14 +766,17 @@ kernel void kernel_flash_attn_ext(
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
-#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, ib, shmem_f16, tgpig, tiisg, sgitg
+#define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, shmem_f16, tgpig, tiisg, sgitg
+// indexed bias: the impl takes the bins last
+#define FWD_ARGS_IB FWD_ARGS, ib
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
-      //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;
-      //case 2: kernel_flash_attn_ext_impl<FWD_TMPL, 2>(FWD_ARGS); break;
-        case 4: kernel_flash_attn_ext_impl<FWD_TMPL, 4>(FWD_ARGS); break;
-        case 8: kernel_flash_attn_ext_impl<FWD_TMPL, 8>(FWD_ARGS); break;
+      //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS_IB); break;
+      //case 2: kernel_flash_attn_ext_impl<FWD_TMPL, 2>(FWD_ARGS_IB); break;
+        case 4: kernel_flash_attn_ext_impl<FWD_TMPL, 4>(FWD_ARGS_IB); break;
+        case 8: kernel_flash_attn_ext_impl<FWD_TMPL, 8>(FWD_ARGS_IB); break;
     }
 #undef FWD_TMPL
+#undef FWD_ARGS_IB
 #undef FWD_ARGS
 }

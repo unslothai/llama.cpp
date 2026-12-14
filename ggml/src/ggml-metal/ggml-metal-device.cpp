@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 
 #include <cassert>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -1976,9 +1977,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         enum ggml_type kv_type,
         bool has_kvpad,
         bool has_rel,
-        int32_t rel_type,
-        bool has_ib) {
+        int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
+
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
     char base[256];
     char name[256];
@@ -1989,7 +1992,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
     const char * type = ggml_type_name(kv_type);
 
     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_rel=%d_rt=%d_ib=%d", base, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_rel, rel_type, has_ib);
+    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_rel=%d_rt=%d", base, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_rel, rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2026,9 +2030,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         int32_t ns10,
         int32_t ns20,
         bool    has_rel,
-        int32_t rel_type,
-        bool    has_ib) {
+        int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
+
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
     char base[256];
     char name[256];
@@ -2053,7 +2059,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             dk,
             dv);
 
-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d_rel=%d_rt=%d_ib=%d",
+    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_bcm=%d_ns10=%d_ns20=%d_nsg=%d_rel=%d_rt=%d",
             base,
             has_mask,
             has_sinks,
@@ -2065,8 +2071,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             ns20,
             nsg,
             has_rel,
-            rel_type,
-            has_ib);
+            rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2155,9 +2161,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         int32_t ns10,
         int32_t ns20,
         bool    has_rel,
-        int32_t rel_type,
-        bool    has_ib) {
+        int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
+
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
     char base[256];
     char name[256];
@@ -2185,7 +2193,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             dv,
             qne_suffix);
 
-    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d_rel=%d_rt=%d_ib=%d",
+    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_sparse=%d_rows=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d_rel=%d_rt=%d",
             base,
             has_mask,
             has_sinks,
@@ -2198,8 +2206,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             ns20,
             nsg, nwg,
             has_rel,
-            rel_type,
-            has_ib);
+            rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
