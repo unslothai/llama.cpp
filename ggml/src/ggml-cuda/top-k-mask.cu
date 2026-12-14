@@ -278,7 +278,7 @@ static __global__ void top_k_rows_count_kernel(
     int incl = sum;
 #pragma unroll
     for (int off = 1; off < warp_size; off <<= 1) {
-        const int add = __shfl_up_sync(0xffffffff, incl, off, warp_size);
+        const int add = ggml_cuda_shfl_up(incl, off, warp_size);
         incl += lane >= off ? add : 0;
     }
     if (lane == warp_size - 1) {
@@ -289,7 +289,7 @@ static __global__ void top_k_rows_count_kernel(
         int t = lane < n_warps ? part[lane] : 0;
 #pragma unroll
         for (int off = 1; off < warp_size; off <<= 1) {
-            const int add = __shfl_up_sync(0xffffffff, t, off, warp_size);
+            const int add = ggml_cuda_shfl_up(t, off, warp_size);
             t += lane >= off ? add : 0;
         }
         if (lane < n_warps) {
