@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "mmid-gemm.cuh"
 #include "mmid.cuh"
 #include "mma.cuh"
