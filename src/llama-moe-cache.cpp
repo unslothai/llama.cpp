@@ -1839,12 +1839,38 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // a group that both the device lookup and the lookup within the graph can look up uses the lookup within the graph if all the cached
+        // layers are on one device: its ClassLRU keeps the repeatedly used experts that CLOCK evicts (a 6.2 GB cache of 13.5 GB of
+        // Qwen4-35B-A3B experts on PCIe 3: about half the misses), and the cached experts are computed while the missing ones are copied.
+        // Ubatches of 9 to max_batch tokens then look up on the host.
+        // LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 or LLAMA_MOE_CACHE_DEVICE=1 keeps the device lookup
+        bool prefer_in_graph = in_graph && !device_lookup_forced;
+        if (prefer_in_graph) {
+            const char * env = getenv("LLAMA_MOE_CACHE_PREFER_IN_GRAPH");
+            prefer_in_graph = env == nullptr || atoi(env) != 0;
+        }
+        if (prefer_in_graph) {
+            int32_t id = -1;
+            for (const group & g : groups) {
+                if (g.n_slots == 0) {
+                    continue;
+                }
+                if (id >= 0 && g.id != id) {
+                    prefer_in_graph = false;
+                    break;
+                }
+                id = g.id;
+            }
+        }
+        size_t n_preferred = 0;
+
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             // a group that the device lookup (GGML_OP_MOE_CACHE_LOOKUP, see init_device_lookup) looks up is not looked up within the graph:
             // one state of the cache on the device per group, and the device lookup also covers ubatches of up to max_batch tokens
-            if (g.dev_lookup) {
+            // unless the lookup within the graph is preferred (see prefer_in_graph) and supported, then that group drops the device lookup
+            if (g.dev_lookup && !prefer_in_graph) {
                 continue;
             }
             if (!in_graph || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
@@ -1871,6 +1897,10 @@ struct llama_moe_cache::impl {
             device & d = devices[g.id];
             g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
             g.dev.ok  = true;
+            if (g.dev_lookup) {
+                g.dev_lookup = false;
+                n_preferred += g.layers.size();
+            }
             if (no_alloc) {
                 d.buf_size += ggml_backend_alloc_ctx_tensors_from_buft_size(g.dev.ctx.get(), d.buft);
             } else {
@@ -1881,6 +1911,11 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph\n", __func__, g.layers.size(), (int) max_in_graph);
+        }
+
+        if (n_preferred > 0 && !no_alloc) {
+            LLAMA_LOG_INFO("%s: %zu layers use the lookup within the graph instead of the device lookup (LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 to disable)\n",
+                __func__, n_preferred);
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
