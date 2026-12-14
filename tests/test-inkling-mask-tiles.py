@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """CPU check of Inkling FA warp and block votes. Run with Python 3."""
 import math
 import random
