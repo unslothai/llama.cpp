@@ -4643,6 +4643,38 @@ bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_t
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+    auto & st = lctx->copy_experts;
+    if (st.early == dst) {
+        st.early = nullptr;
+        return true;
+    }
+    if (!sched_copy_experts_impl(backend, src, dst, graph, user_data, nullptr)) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_MOE_PROMPT_DOWN_DMA");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (enabled && lctx->moe_cache && !lctx->cparams.cb_eval && lctx->model.arch == LLM_ARCH_QWEN4EXP &&
+            src->ne[0] == 2048 && src->ne[1] == 512 && src->ne[2] == 256 &&
+            (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K)) {
+        ggml_tensor * host;
+        ggml_tensor * copy;
+        ggml_cgraph * next;
+        ggml_backend_t queue = ggml_backend_sched_next_expert_copy(lctx->sched.get(), backend, graph, &host, &copy, &next);
+        if (queue && sched_copy_experts_impl(backend, host, copy, next, user_data, queue)) {
+            st.early = copy;
+            if (++lctx->n_prompt_down == 1) {
+                LLAMA_LOG_INFO("%s: overlapping routed prompt down copies with up projections\n", __func__);
+            }
+        }
+    }
+    return true;
+}
+
+bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+        ggml_cgraph * graph, void * user_data, ggml_backend_t queue) {
+    auto * lctx = static_cast<llama_context *>(user_data);
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
@@ -4775,6 +4807,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    // Keep routing reads and union selection on the original backend. Move
+    // only the transfers and their dependent cache seeds onto the copy queue.
+    if (queue) {
+        backend = queue;
     }
 
     // group consecutive experts and copy them together
