@@ -139,6 +139,20 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
 #endif
 
 
+#ifdef HC_DOWN_SILU
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint row = first_row + n;
+                const float x = temp[j][n] * 0.25 + 0.0;
+                data_d[j * 260 + row] = x;
+                if (row < 256) {
+                    data_fuse1[j * 256 + row] = x / (1.0 + exp(-x));
+                }
+            }
+        }
+    }
+#else
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
@@ -170,6 +184,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
             }
         }
     }
+#endif
 }
 #else
 shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
