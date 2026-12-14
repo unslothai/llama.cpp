@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "situ.cuh"
 
 static __global__ void situ_f32(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ dst,
