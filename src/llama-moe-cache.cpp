@@ -8,6 +8,7 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-cpu-experts.h"
 
 #include <algorithm>
 #include <array>
@@ -1400,6 +1401,25 @@ struct llama_moe_cache::impl {
 
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
+
+    // CPU expert pool (LLAMA_MOE_CPU_POOL=1 with a CPU share): the device lookup of small batches leaves cpu_share of the misses to
+    // persistent CPU workers (ggml-cpu-experts.h), which compute them while the device computes the other experts
+    bool pool_mode = false;
+    int64_t pool_n_prepare = 0;
+    bool pool_warned_layer = false;
+    bool pool_overlap = true; // LLAMA_MOE_CPU_POOL_OVERLAP=0: the lookup copies its misses before the job for the CPU is sent
+    const ggml_cpu_expert_pool_i * pool_api = nullptr;
+    ggml_cpu_expert_pool * pool = nullptr;
+    int32_t pool_channel   = -1;
+    ggml_backend_buffer_t pool_mb_buf = nullptr;
+    char *  pool_mb        = nullptr; // host address of the mailbox
+    char *  pool_mb_dev    = nullptr; // its device address
+    void (*pool_unmap)(void *) = nullptr;
+    int64_t pool_n_embd    = 0;
+    int32_t pool_n_ids_max = 0;
+    int32_t pool_n_tok_max = 0;
+    int32_t pool_dev       = -1;      // the device of the groups the pool serves
+    std::vector<int32_t> pool_layers; // per layer: handle in the pool, -1 if the pool does not compute it, -2 not registered yet
     std::vector<std::pair<void (*)(void *), void *>> mapped;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1513,7 +1533,49 @@ struct llama_moe_cache::impl {
 
         // with misses on the CPU, the n_zero slots after the cached ones stay zero: the device computes these misses as zero
         // one extra slot at the end, CUDA MMQ can read past the last expert
-        n_zero = cpu_share > 0.0f ? std::min<int32_t>(n_expert_used, 64) : 0;
+        {
+            const char * env = getenv("LLAMA_MOE_CPU_POOL");
+            pool_mode = cpu_share > 0.0f && env != nullptr && atoi(env) > 0;
+            const char * ov = getenv("LLAMA_MOE_CPU_POOL_OVERLAP");
+            pool_overlap = ov == nullptr || atoi(ov) != 0;
+            // the pool needs the device lookup of every group (no scaled experts, no trace), on one device, and the CPU backend's
+            // pool; otherwise the CPU share keeps the split path (which needs the zero slots below)
+            const char * why = nullptr;
+            const char * trace_env = getenv("LLAMA_MOE_CACHE_TRACE");
+            if (pool_mode && !device_lookup) {
+                why = "device lookups are off (LLAMA_MOE_CACHE_DEVICE=0)";
+            } else if (pool_mode && trace_env != nullptr && *trace_env != '\0') {
+                why = "LLAMA_MOE_CACHE_TRACE records the host lookups";
+            }
+            int32_t pool_id = -1;
+            for (const group & g : groups) {
+                if (!pool_mode || why != nullptr) {
+                    break;
+                }
+                const bool scaled = g.n_scalar > 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(),
+                        [](const std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT> & rows) { return rows[0] > 0 || rows[1] > 0; });
+                if (scaled) {
+                    why = "the experts have scales";
+                } else if (pool_id >= 0 && g.id != pool_id) {
+                    why = "the experts are cached on more than one device";
+                }
+                pool_id = g.id;
+            }
+            if (pool_mode && why == nullptr) {
+                ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_dev == nullptr || ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu_dev), "ggml_cpu_expert_pool_api") == nullptr) {
+                    why = "the CPU backend has no expert pool";
+                } else if (pool_id >= 0 && !pool_ops_supported(devices[pool_id].backend)) {
+                    why = "the device has no CPU expert ops";
+                }
+            }
+            if (pool_mode && why != nullptr) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL: the CPU expert pool is not used (%s), the CPU share uses the split path\n", __func__, why);
+                pool_mode = false;
+            }
+        }
+        // the pool path needs no zero slots: the device skips the slots of the CPU (id -1)
+        n_zero = cpu_share > 0.0f && !pool_mode ? std::min<int32_t>(n_expert_used, 64) : 0;
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             size_t res = 0;
@@ -1594,7 +1656,8 @@ struct llama_moe_cache::impl {
         // or Hadamard-folded experts, and the trace needs the selected experts on the host
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
-        const bool in_graph = n_zero == 0 && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        // the CPU expert pool needs the device lookup (its CPU plane), so the pool keeps the lookup within the graph off
+        const bool in_graph = n_zero == 0 && !pool_mode && trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -1830,6 +1893,7 @@ struct llama_moe_cache::impl {
 
         if (device_lookup && !no_alloc) {
             init_device_lookup(model);
+            init_pool(model);
         } else if (device_lookup) {
             for (group & g : groups) {
                 g.dev_lookup = g.dev_ok && g.n_slots > 0 && lookup_capable(g);
@@ -2040,6 +2104,7 @@ struct llama_moe_cache::impl {
             download(g);
         }
         log_stats();
+        free_pool();
         for (const auto & [unmap, buf] : mapped) {
             unmap(buf);
         }
@@ -2225,6 +2290,260 @@ struct llama_moe_cache::impl {
 
     static constexpr int64_t n_hdr = 8;
 
+    // whether the device runs the ops of the CPU expert pool (send, receive), asked with a small graph that is never computed
+    static bool pool_ops_supported(ggml_backend_t be) {
+        ggml_init_params ip = { 16*ggml_tensor_overhead(), nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        if (ctx == nullptr) {
+            return false;
+        }
+        ggml_tensor * x  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);
+        ggml_tensor * lk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 5);
+        ggml_tensor * e  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 2, 1);
+        auto set_params = [](ggml_tensor * t) {
+            const int64_t addr = 64; // any non-null address: the op is not computed
+            memcpy(&t->op_params[GGML_INTERNAL_OP_PARAMS + 0], &addr, sizeof(addr));
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 0;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 2;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 4] = 1;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 5] = 8;
+        };
+        ggml_tensor * send_args[2] = { x, lk };
+        ggml_tensor * send = ggml_custom_4d(ctx, GGML_TYPE_I32, 4, 1, 1, 1, send_args, 2, nullptr, 1, const_cast<char *>("ggml_internal_cpu_experts_send"));
+        set_params(send);
+        ggml_tensor * recv_args[3] = { e, send, lk };
+        ggml_tensor * recv = ggml_custom_4d(ctx, GGML_TYPE_F32, 64, 2, 1, 1, recv_args, 3, nullptr, 1, const_cast<char *>("ggml_internal_cpu_experts_recv"));
+        set_params(recv);
+        const bool ok = ggml_backend_supports_op(be, send) && ggml_backend_supports_op(be, recv);
+        ggml_free(ctx);
+        return ok;
+    }
+
+    void init_pool(const llama_model & model) {
+        if (!pool_mode) {
+            return;
+        }
+        auto off = [&](const char * why) {
+            LLAMA_LOG_WARN("%s: the CPU expert pool is not used: %s; the misses are copied to the cache\n", __func__, why);
+        };
+        int32_t id = -1;
+        for (const group & g : groups) {
+            if (g.n_slots == 0 || !g.dev_lookup) {
+                continue;
+            }
+            if (id >= 0 && id != g.id) {
+                off("the device lookups are on more than one device");
+                return;
+            }
+            id = g.id;
+        }
+        if (id < 0) {
+            off("no layer group has device lookups");
+            return;
+        }
+        ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto api_fn = cpu_dev ? (ggml_cpu_expert_pool_api_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cpu_dev), "ggml_cpu_expert_pool_api") : nullptr;
+        pool_api = api_fn ? api_fn(GGML_CPU_EXPERT_POOL_VERSION) : nullptr;
+        if (pool_api == nullptr) {
+            off("the CPU backend has no expert pool");
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(devices[id].backend);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        auto host_map = (host_map_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_map");
+        if (host_buft == nullptr || host_map == nullptr) {
+            off("the device has no host memory that it reads");
+            return;
+        }
+        pool_n_embd    = model.hparams.n_embd;
+        pool_n_ids_max = n_expert_used;
+        {
+            const char * env = getenv("LLAMA_MOE_CPU_POOL_MAX_TOKENS");
+            pool_n_tok_max = (int32_t) std::clamp<int64_t>(env ? atoi(env) : 8, 1, max_batch);
+        }
+        for (const group & g : groups) {
+            if (g.n_slots > 0 && g.dev_lookup) {
+                for (const ggml_tensor * t : g.ref) {
+                    // the input and output rows of the experts are n_embd wide
+                    if (t->ne[0] != pool_n_embd && t->ne[1] != pool_n_embd) {
+                        off("experts whose rows are not n_embd wide");
+                        return;
+                    }
+                }
+            }
+        }
+        const size_t size = ggml_cpu_expert_mb_size(pool_n_embd, pool_n_ids_max, pool_n_tok_max);
+        pool_mb_buf = ggml_backend_buft_alloc_buffer(host_buft, size);
+        if (pool_mb_buf == nullptr) {
+            off("cannot allocate the mailbox");
+            return;
+        }
+        pool_mb = (char *) ggml_backend_buffer_get_base(pool_mb_buf);
+        memset(pool_mb, 0, size);
+        bool registered = false;
+        pool_mb_dev = (char *) host_map(dev, pool_mb, size, &registered);
+        if (registered) {
+            pool_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_unmap");
+        }
+        if (pool_mb_dev == nullptr) {
+            free_pool();
+            off("the device cannot map the mailbox");
+            return;
+        }
+        const char * env_threads = getenv("LLAMA_MOE_CPU_POOL_THREADS");
+        pool = pool_api->acquire(env_threads ? atoi(env_threads) : 0);
+        pool_channel = pool ? pool_api->add_channel(pool, pool_mb, size, pool_n_embd, pool_n_ids_max, pool_n_tok_max) : -1;
+        if (pool_channel < 0) {
+            free_pool();
+            off("no free channel in the pool");
+            return;
+        }
+        pool_dev = id;
+        pool_layers.assign(layers.size(), -2);
+        LLAMA_LOG_INFO("%s: CPU expert pool: %.0f%% of the misses of batches of up to %d tokens are computed on the CPU once the cache is full\n",
+            __func__, 100.0*cpu_share, pool_n_tok_max);
+    }
+
+    void free_pool() {
+        if (pool != nullptr) {
+            ggml_cpu_expert_pool_stats st = {};
+            pool_api->get_stats(pool, &st);
+            if (st.n_jobs > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: CPU expert pool: %lld jobs, %lld experts x tokens, %.1f us per job, %lld after the spin window, %d workers\n",
+                    (long long) st.n_jobs, (long long) st.n_experts, (double) st.t_job_us/st.n_jobs, (long long) st.n_wake, st.n_threads);
+            }
+            if (pool_channel >= 0) {
+                pool_api->remove_channel(pool, pool_channel);
+            }
+            pool_api->release(pool);
+        }
+        pool = nullptr;
+        pool_channel = -1;
+        if (pool_unmap != nullptr) {
+            pool_unmap(pool_mb);
+            pool_unmap = nullptr;
+        }
+        if (pool_mb_buf != nullptr) {
+            ggml_backend_buffer_free(pool_mb_buf);
+            pool_mb_buf = nullptr;
+        }
+    }
+
+    // the pool handle of layer il for this graph, -1 if the pool does not compute its misses
+    int32_t pool_layer(const llm_graph_context & gctx, const llama_moe_cache_layer & layer) {
+        const int32_t il = layer.il;
+        if (pool == nullptr || il < 0 || il >= (int32_t) pool_layers.size() || layers[il].ig < 0 || groups[layers[il].ig].id != pool_dev) {
+            return -1;
+        }
+        if (layer.glu < 0 || layer.biases || layer.weight_before_ffn || !gctx.loras->empty()) {
+            if (!pool_warned_layer) {
+                pool_warned_layer = true;
+                LLAMA_LOG_WARN("%s: the CPU expert pool does not compute layer %d (%s), its misses are copied to the cache\n", __func__, il,
+                    layer.glu < 0 ? "activation" : layer.biases ? "expert biases" : layer.weight_before_ffn ? "weights before the FFN" : "LoRA");
+            }
+            return -1;
+        }
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            // rotated experts are computed differently, repacked ones have another layout
+            if (w != nullptr && ((gctx.hdmd != nullptr && gctx.hdmd->rot.count(w) > 0) || w->extra != nullptr || w->buffer == nullptr ||
+                    !ggml_backend_buffer_is_host(w->buffer))) {
+                return -1;
+            }
+        }
+        if (pool_layers[il] == -2) {
+            const ggml_cpu_expert_layer pl = { layer.gate_exps, layer.up_exps, layer.gate_up_exps, layer.down_exps, layer.glu };
+            pool_layers[il] = pool_api->add_layer(pool, pool_channel, &pl);
+            if (pool_layers[il] < 0) {
+                LLAMA_LOG_WARN("%s: the CPU expert pool cannot compute the experts of layer %d (types %s/%s), their misses are copied\n", __func__, il,
+                    ggml_type_name((layer.gate_up_exps ? layer.gate_up_exps : layer.gate_exps)->type), ggml_type_name(layer.down_exps->type));
+            }
+        }
+        return pool_layers[il];
+    }
+
+    // the device lookup with a CPU share (see ggml_internal_moe_cache_lookup_cpu in ggml-cuda/moe-cache.cu): I32 [n_ids, 4*n_tokens + 1]
+    ggml_tensor * lookup_pool(ggml_context * ctx, int32_t il, ggml_tensor * ids, int64_t n_ubatch) const {
+        if (!use_device(il, n_ubatch)) {
+            return nullptr;
+        }
+        const layer & l = layers[il];
+        const group & g = groups[l.ig];
+        if (ids->ne[1] > n_ubatch || ids->ne[0] > n_expert_used || l.host_dev.size() != g.banks.size() || g.banks.size() > 4) {
+            return nullptr;
+        }
+        ggml_tensor * args[7] = { ids, g.map, g.state };
+        for (size_t b = 0; b < g.banks.size(); ++b) {
+            args[3 + b] = g.banks[b];
+        }
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ids->ne[0], 4*ids->ne[1] + 1, 1, 1, args, 3 + (int) g.banks.size(), nullptr, 1,
+            const_cast<char *>("ggml_internal_moe_cache_lookup_cpu"));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) g.banks.size();
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = (int32_t) std::min<uint32_t>(cpu_share_q, 65536);
+        const void * const * host = l.host_dev.data();
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 3], &host, sizeof(host));
+        // the send of the CPU slots launches the copy of the other misses, so that the two overlap
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = pool_overlap ? 1 : 0;
+        return res;
+    }
+
+    // send the CPU slots of a pool lookup to the pool, compute the device's experts, add the rows of the CPU
+    ggml_tensor * build_pool_experts(const llm_graph_context & gctx, const llama_moe_cache_lookup & lookup, ggml_tensor * cur, ggml_tensor * selected_experts,
+            llama_moe_cache_build_experts_t build, void * user_data) const {
+        ggml_context * ctx = gctx.ctx0;
+        ggml_tensor * lk = lookup.pool_lookup;
+        const int64_t ne0   = lk->ne[0];
+        const int64_t n_ids = ne0*((lk->ne[1] - 1)/4);
+        const int32_t cpu_off = (int32_t) (3*n_ids + ne0);
+        auto set_params = [&](ggml_tensor * t, int32_t layer_handle) {
+            const int64_t addr = (int64_t) (intptr_t) pool_mb_dev;
+            memcpy(&t->op_params[GGML_INTERNAL_OP_PARAMS + 0], &addr, sizeof(addr));
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 2] = layer_handle;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 3] = pool_n_ids_max;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 4] = pool_n_tok_max;
+            t->op_params[GGML_INTERNAL_OP_PARAMS + 5] = cpu_off;
+        };
+        ggml_backend_t be = backend(lookup.il);
+
+        ggml_tensor * x = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx, cur);
+        const layer & l = layers[lookup.il];
+        const group & g = groups[l.ig];
+        ggml_tensor * send_args[6] = { x, lk };
+        int n_send_args = 2;
+        if (pool_overlap) {
+            for (ggml_tensor * bank : g.banks) {
+                send_args[n_send_args++] = bank;
+            }
+        }
+        const int64_t n_slots = lookup.slots->ne[0]*lookup.slots->ne[1];
+        ggml_tensor * send = ggml_custom_4d(ctx, GGML_TYPE_I32, 2 + n_slots, 1, 1, 1, send_args, n_send_args, nullptr, 1,
+            const_cast<char *>("ggml_internal_cpu_experts_send"));
+        set_params(send, lookup.pool_layer);
+        if (pool_overlap) {
+            const void * const * host = l.host_dev.data();
+            memcpy(&send->op_params[GGML_INTERNAL_OP_PARAMS + 6], &host, sizeof(host));
+        }
+        GGML_ASSERT(ggml_backend_supports_op(be, send));
+        ggml_backend_sched_set_tensor_backend(gctx.sched, send, be);
+        gctx.cb(send, "ffn_moe_cpu_send", lookup.il);
+        // first, so that the host computes its experts while the device computes the others
+        ggml_build_forward_expand(gctx.gf, send);
+
+        // the slots as copied by the send: the device's experts come after it (and after the copy of their weights)
+        ggml_tensor * slots = ggml_view_2d(ctx, send, lookup.slots->ne[0], lookup.slots->ne[1], lookup.slots->ne[0]*sizeof(int32_t), 2*sizeof(int32_t));
+        ggml_tensor * experts = build(cur, selected_experts, slots, true, user_data);
+        ggml_build_forward_expand(gctx.gf, experts);
+
+        ggml_tensor * recv_args[3] = { experts, send, lk };
+        ggml_tensor * recv = ggml_custom_4d(ctx, GGML_TYPE_F32, experts->ne[0], experts->ne[1], experts->ne[2], experts->ne[3], recv_args, 3, nullptr, 1,
+            const_cast<char *>("ggml_internal_cpu_experts_recv"));
+        set_params(recv, lookup.pool_layer);
+        GGML_ASSERT(ggml_backend_supports_op(be, recv));
+        ggml_backend_sched_set_tensor_backend(gctx.sched, recv, be);
+        gctx.cb(recv, "ffn_moe_cpu_recv", lookup.il);
+        return recv;
+    }
+
     void upload_lookup(group & g) {
         ggml_backend_t backend = devices[g.id].backend;
         ggml_backend_synchronize(backend);
@@ -2240,6 +2559,9 @@ struct llama_moe_cache::impl {
         }
         const int32_t hdr[2] = { 0, 0 };
         ggml_backend_tensor_set(g.state, hdr, 0, sizeof(hdr));
+        // the device lookup with a CPU share copies every miss until all slots are filled ([6]), [7] carries the share
+        const int32_t filled[2] = { (int32_t) std::count_if(g.lru.key_of.begin(), g.lru.key_of.end(), [&](int32_t k) { return k >= 0; }), 0 };
+        ggml_backend_tensor_set(g.state, filled, 6*sizeof(int32_t), sizeof(filled));
         std::vector<int32_t> buf(3*(size_t) g.n_slots, 0);
         std::copy(g.lru.key_of.begin(), g.lru.key_of.end(), buf.begin());
         ggml_backend_tensor_set(g.state, buf.data(), n_hdr*sizeof(int32_t), buf.size()*sizeof(int32_t));
@@ -2262,6 +2584,18 @@ struct llama_moe_cache::impl {
     }
 
     void prepare(int64_t n_tokens) {
+        if (pool != nullptr && n_tokens <= pool_n_tok_max) {
+            pool_api->kick(pool);
+            // LLAMA_MOE_CPU_POOL_STATS=N: log the pool counters every N small batches
+            static const int64_t stats_every = [] { const char * e = getenv("LLAMA_MOE_CPU_POOL_STATS"); return e != nullptr ? atoll(e) : 0; }();
+            if (stats_every > 0 && ++pool_n_prepare % stats_every == 0) {
+                ggml_cpu_expert_pool_stats st = {};
+                pool_api->get_stats(pool, &st);
+                // a warning, so that servers that hide info logs show the counters that were asked for
+                LLAMA_LOG_WARN("llama_moe_cache: CPU expert pool: %lld jobs, %lld experts x tokens, %.1f us per job, %lld after the spin window, %d workers\n",
+                    (long long) st.n_jobs, (long long) st.n_experts, st.n_jobs > 0 ? (double) st.t_job_us/st.n_jobs : 0.0, (long long) st.n_wake, st.n_threads);
+            }
+        }
         for (group & g : groups) {
             if (g.n_slots == 0 || !g.dev_lookup) {
                 continue;
@@ -3275,7 +3609,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     GGML_ASSERT(!(dev && in_graph));
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !dev && !layer.weight_before_ffn && g.loras->empty();
+    bool cpu_part = !dev && !pimpl->pool_mode && !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -3305,6 +3639,25 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_tensor * ids = selected_experts;
     if (!ggml_is_contiguous(ids)) {
         ids = ggml_cont(ctx0, ids);
+    }
+
+    if (dev && g.n_tokens <= pimpl->pool_n_tok_max) {
+        const int32_t handle = pimpl->pool_layer(g, layer);
+        ggml_tensor * res = handle >= 0 ? pimpl->lookup_pool(ctx0, il, ids, g.n_tokens) : nullptr;
+        if (res != nullptr && ggml_backend_supports_op(pimpl->backend(il), res)) {
+            ggml_backend_sched_set_tensor_backend(g.sched, res, pimpl->backend(il));
+            g.cb(res, "ffn_moe_lookup_cpu", il);
+            pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+            ggml_build_forward_expand(g.gf, res);
+
+            llama_moe_cache_lookup lk;
+            lk.il          = il;
+            lk.slots       = ggml_view_2d(ctx0, res, ids->ne[0], ids->ne[1], res->nb[1], 0);
+            lk.pool_lookup = res;
+            lk.pool_layer  = handle;
+            g.cb(lk.slots, "ffn_moe_slots", il);
+            return lk;
+        }
     }
 
     if (dev) {
@@ -3399,6 +3752,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
         ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
     GGML_ASSERT(lookup.slots != nullptr);
+
+    if (lookup.pool_lookup != nullptr) {
+        return pimpl->build_pool_experts(g, lookup, cur, selected_experts, build, user_data);
+    }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
     if (lookup.slots_miss != nullptr) {
