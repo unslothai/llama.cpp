@@ -46,6 +46,9 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/quantize.cuh"
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "ggml-cuda/dspark-pair.cuh"
+#endif
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -3341,6 +3344,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     };
 
     while (!graph_evaluated_or_captured) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const bool pair_on = dspark_pair_enabled() && !ggml_cuda_fusion_disabled();
+        dspark_pair pair;
+#endif
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
@@ -3450,6 +3457,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 prev_i = i;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (pair_on && pair.run(*cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+#endif
 
                 if (ggml_cuda_is_view_or_noop(node)) {
                     continue;
