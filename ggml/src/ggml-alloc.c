@@ -1145,8 +1145,31 @@ uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
     return galloc->generation;
 }
 
+// a host buffer the allocator keeps across ggml_gallocr_release: the plain CPU type or a device's pinned host type (CUDA_Host).
+// freeing it returns no device memory, and on CUDA a free + re-pin costs tens of ms per call (cudaFreeHost / cudaMallocHost)
+// in the gaps of a layer-major prompt. A unified-memory device type (Metal) is neither, so it is still released.
+// GGML_GALLOCR_RELEASE_HOST=1 releases these too (the previous behaviour)
+static bool ggml_gallocr_keeps_on_release(ggml_backend_buffer_type_t buft) {
+    static int release_host = -1;
+    if (release_host < 0) {
+        const char * s = getenv("GGML_GALLOCR_RELEASE_HOST");
+        release_host = s != NULL && atoi(s) != 0;
+    }
+    if (release_host || buft == NULL) {
+        return false;
+    }
+    if (buft == ggml_backend_cpu_buffer_type()) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev != NULL && ggml_backend_dev_host_buffer_type(dev) == buft;
+}
+
 void ggml_gallocr_release(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; i++) {
+        if (ggml_gallocr_keeps_on_release(galloc->bufts[i])) {
+            continue; // kept: the next reserve reuses it while it is large enough
+        }
         bool freed = false;
         for (int j = 0; j < i; j++) {
             if (galloc->buffers[j] == galloc->buffers[i]) {
@@ -1159,7 +1182,9 @@ void ggml_gallocr_release(ggml_gallocr_t galloc) {
         }
     }
     for (int i = 0; i < galloc->n_buffers; i++) {
-        galloc->buffers[i] = NULL;
+        if (!ggml_gallocr_keeps_on_release(galloc->bufts[i])) {
+            galloc->buffers[i] = NULL;
+        }
     }
     galloc->generation++;
     // the assignments point into the freed buffers: the next ggml_gallocr_alloc_graph must reserve again
