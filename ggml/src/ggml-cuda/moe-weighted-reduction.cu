@@ -39,31 +39,6 @@ static void launch_moe_weighted_reduction(const float * experts,
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
-void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
-                                         const ggml_tensor *         experts,
-                                         const ggml_tensor *         expert_scale,
-                                         const ggml_tensor *         weights,
-                                         ggml_tensor *               dst) {
-    GGML_ASSERT(experts->type == GGML_TYPE_F32);
-    GGML_ASSERT(weights->type == GGML_TYPE_F32);
-    GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
-    GGML_ASSERT(ggml_is_contiguous(experts));
-    GGML_ASSERT(ggml_is_contiguous(weights));
-    GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
-    GGML_ASSERT(ggml_is_contiguous(dst));
-
-    const int64_t n_embd        = experts->ne[0];
-    const int64_t n_expert_used = experts->ne[1];
-    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
-    cudaStream_t  stream        = ctx.stream();
-
-    launch_moe_weighted_reduction((const float *) experts->data,
-                                  expert_scale ? (const float *) expert_scale->data : nullptr,
-                                  (const float *) weights->data,
-                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
-    CUDA_CHECK(cudaGetLastError());
-}
 // GGML_CUDA_MOE_SCALE_REDUCE: same grid and launch as moe_weighted_reduction_f32, the weight scale read per (token, expert)
 static __global__ void moe_weighted_reduction_id_scale_f32(const float *   experts,
                                                            const char *    scale,
@@ -139,4 +114,30 @@ int64_t ggml_cuda_moe_scale_reduce_count_diff(ggml_backend_cuda_context & ctx, c
     CUDA_CHECK(cudaMemcpyAsync(&host, count.get(), sizeof(host), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     return (int64_t) host;
+}
+
+void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                         const ggml_tensor *         experts,
+                                         const ggml_tensor *         expert_scale,
+                                         const ggml_tensor *         weights,
+                                         ggml_tensor *               dst) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(expert_scale == nullptr || expert_scale->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(experts));
+    GGML_ASSERT(ggml_is_contiguous(weights));
+    GGML_ASSERT(expert_scale == nullptr || ggml_is_contiguous(expert_scale));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+
+    const int64_t n_embd        = experts->ne[0];
+    const int64_t n_expert_used = experts->ne[1];
+    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+    cudaStream_t  stream        = ctx.stream();
+
+    launch_moe_weighted_reduction((const float *) experts->data,
+                                  expert_scale ? (const float *) expert_scale->data : nullptr,
+                                  (const float *) weights->data,
+                                  (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+    CUDA_CHECK(cudaGetLastError());
 }
