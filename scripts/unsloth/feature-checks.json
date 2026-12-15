@@ -557,6 +557,16 @@
     "unslothai#670": "Qwen4 QSA k-pool generation tags reused across batch contexts, on by default (LLAMA_QSA_KPOOL_REUSE=0 turns it off); byte-identical output, covered by its own test-qsa-kpool-reuse, and there is no feature surface of its own to probe",
     "unslothai#671": "CUDA MoE cache copies the misses of few-token lookups with a small fixed grid, off by default (GGML_CUDA_MOE_COMPACT_FETCH=1 opt-in), extends unslothai#268; transfer path only with identical text, GPU only",
     "unslothai#697": "ggml_gallocr_release keeps the CPU and pinned host compute buffers and the layer-major fit sums count only device buffers, on by default (GGML_GALLOCR_RELEASE_HOST=1 frees the host buffers again), stacked on unslothai#652; allocation placement only, text identical on the RTX 5070 Ti, and there is no feature surface of its own to probe",
-    "unslothai#698": "layer-major MoE cache prompt host preparation (warm input arena, direct host embedding rows, run-based SWA mask fill), off by default (LLAMA_LM_HOST_FAST=1 opt-in), on unslothai#651 merged with unslothai#332; host-side only with identical text, engagement shows as the 'LLAMA_LM_HOST_FAST=1 active' log line"
+    "unslothai#698": "layer-major MoE cache prompt host preparation (warm input arena, direct host embedding rows, run-based SWA mask fill), off by default (LLAMA_LM_HOST_FAST=1 opt-in), on unslothai#651 merged with unslothai#332; host-side only with identical text, engagement shows as the 'LLAMA_LM_HOST_FAST=1 active' log line",
+    "unslothai#692": "HIP MMVQ uses 2 rows per block at 2-8 columns on RDNA2, on by default (GGML_HIP_MMVQ_RDNA2_LEGACY=1 restores); measured on a W6800 (kernels +10-43% at 2-8 columns, MTP decode +8.5%, identical text), HIP RDNA2 only, no feature surface on CPU or CUDA",
+    "unslothai#675": "CUDA fuses the qwen4exp prompt hyper-connection post, norm and q8_1 quantization, off by default (GGML_CUDA_HC_PROMPT_FUSE=1 opt-in); bit-exact, GPU only",
+    "unslothai#676": "the restricted MTP draft head reads its rows in place from the output head, off by default (LLAMA_MTP_DRAFT_HEAD_VIEW=1 opt-in), on unslothai#645; memory layout only with identical text",
+    "unslothai#678": "compact 1D position mask for single-sequence causal flash attention, off by default (LLAMA_FA_POS_MASK=1 opt-in); engagement shows as its log line at the first real ubatch",
+    "unslothai#681": "Vulkan fuses the Qwen4 HC up-projection with the gated HC pre-mix into one shader on RDNA3/4, off by default (GGML_VK_HC_UP_PRE=1 opt-in); Vulkan RDNA only",
+    "unslothai#682": "DFlash2 fused grouped dynamic conv as one internal op, off by default (LLAMA_DFLASH2_CONV_FUSE=1 opt-in); output bit-identical, DFlash2 drafter only",
+    "unslothai#683": "DFlash2 restricted draft head through zero-copy row views, off by default (LLAMA_DFLASH2_HEAD_VIEW=1 opt-in); memory layout only with identical text",
+    "unslothai#688": "CUDA MMQ stream-K fixup kernel, off by default (GGML_CUDA_MMQ_FIXUP_FAST=1 opt-in); GPU only",
+    "unslothai#689": "ggml-cpu barrierless local MUL_MAT_ID input prep for all expert types, off by default (GGML_CPU_MMID_LOCAL_WIDE=1 opt-in), on unslothai#654; same results, no feature surface of its own to probe",
+    "unslothai#674": "llama-server overlaps the MTP catch-up and h_nextn readback with the target verify, off by default (LLAMA_MTP_OVERLAP_TARGET=1 opt-in); scheduling only, MTP draft path, no feature surface of its own to probe; merges the pinned unslothai#588 head and keeps the unslothai#614 read line as it is"
   }
 }
