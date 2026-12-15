@@ -3729,12 +3729,28 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     }
 }
 
+// the QSA row-list attention pads the queries to whole token groups (by 0 rows at decode) past the point where every visible
+// block fits the top-k: walking through that pad keeps the projections on the second stream there too
+// (GGML_CUDA_MIXER_STREAM_PAD=1; unset or 0: the walk stops at the pad and those regions stay on one stream, as before)
+static bool ggml_cuda_mixer_stream_pad() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MIXER_STREAM_PAD");
+    return enabled;
+}
+
 // the projection that produces the attention query: q -> [view, norm, rope, ...] -> mul_mat
-static ggml_tensor * ggml_cuda_mixer_q_proj(ggml_tensor * t) {
+static ggml_tensor * ggml_cuda_mixer_q_proj(ggml_tensor * t, bool * via_pad) {
+    *via_pad = false;
     for (int depth = 0; t != nullptr && depth < 16; ++depth) {
         switch (t->op) {
             case GGML_OP_MUL_MAT:
                 return t;
+            case GGML_OP_PAD:
+                if (!ggml_cuda_mixer_stream_pad()) {
+                    return nullptr;
+                }
+                *via_pad = true;
+                t = t->src[0];
+                break;
             case GGML_OP_VIEW:
             case GGML_OP_RESHAPE:
             case GGML_OP_PERMUTE:
@@ -3799,13 +3815,15 @@ static void ggml_cuda_mixer_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
 
     const auto key = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
 
-    int n_planned = 0;
+    int n_planned     = 0;
+    int n_planned_pad = 0;
     for (int jf = 0; jf < n_nodes; ++jf) {
         ggml_tensor * fa = nodes[jf];
         if (fa->op != GGML_OP_FLASH_ATTN_EXT) {
             continue;
         }
-        ggml_tensor * q_mm = ggml_cuda_mixer_q_proj(fa->src[0]);
+        bool          q_pad = false;
+        ggml_tensor * q_mm  = ggml_cuda_mixer_q_proj(fa->src[0], &q_pad);
         if (q_mm == nullptr) {
             continue;
         }
@@ -3978,12 +3996,20 @@ static void ggml_cuda_mixer_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         stream_ctx.shexp_events.emplace(x, std::move(event));
         taken.emplace_back(ix, jf);
         ++n_planned;
+        n_planned_pad += q_pad;
     }
 
     if (n_planned > 0) {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
             GGML_LOG_INFO("%s: %d attention regions split from their indexer in a graph of %d nodes\n", __func__, n_planned, n_nodes);
+        }
+        if (n_planned_pad > 0) {
+            static std::atomic<bool> logged_pad{false};
+            if (!logged_pad.exchange(true)) {
+                GGML_LOG_INFO("%s: %d attention regions split through the QSA row-list query pad in a graph of %d nodes "
+                              "(GGML_CUDA_MIXER_STREAM_PAD=0: off)\n", __func__, n_planned_pad, n_nodes);
+            }
         }
     }
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
