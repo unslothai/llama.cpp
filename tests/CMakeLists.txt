@@ -449,7 +449,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
-llama_build_and_test(test-dflash2-head-view.cpp  LABEL "model behavior"  LINK ggml)
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    # uses the CPU backend directly and cannot be built with dynamic loading
+    llama_build_and_test(test-dflash2-head-view.cpp  LABEL "model behavior"  LINK ggml)
+endif()
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
