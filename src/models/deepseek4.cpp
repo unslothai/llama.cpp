@@ -1271,6 +1271,20 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
             exp_probs_b = nullptr;
         }
 
+        // with a MoE cache the shared expert is built first and handed to build_moe_ffn, which puts it in the device split
+        // that runs while the CPU computes its experts; the ops and the final add are the same either way
+        const auto build_shexp = [&]() {
+            ggml_tensor * t = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(t, "ffn_shexp", il);
+            return t;
+        };
+        ggml_tensor * ffn_shexp = moe_shexp_early() ? build_shexp() : nullptr;
+        moe_overlap_extra = ffn_shexp;
+
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
                 layer.ffn_up_exps,
@@ -1285,14 +1299,12 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
                 nullptr,
                 nullptr,
                 selected_experts);
+        moe_overlap_extra = nullptr;
         cb(moe_out, "ffn_moe_out", il);
 
-        ggml_tensor * ffn_shexp = build_ffn(cur,
-                layer.ffn_up_shexp, nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
+        if (ffn_shexp == nullptr) {
+            ffn_shexp = build_shexp();
+        }
 
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
@@ -1424,6 +1436,19 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "mtp_ffn_norm", il);
 
     GGML_ASSERT((uint32_t) il >= hparams.dsv4_hash_layer_count && "DEEPSEEK4 MTP does not support hash-routed MTP blocks");
+    // the shared expert as in the main layers: handed to build_moe_ffn with a MoE cache, same ops either way
+    const auto build_shexp = [&]() {
+        ggml_tensor * t = build_ffn(cur,
+                layer.ffn_up_shexp, nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
+                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(t, "mtp_ffn_shexp", il);
+        return t;
+    };
+    ggml_tensor * ffn_shexp = moe_shexp_early() ? build_shexp() : nullptr;
+    moe_overlap_extra = ffn_shexp;
+
     ggml_tensor * moe_out = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             layer.ffn_up_exps,
@@ -1435,14 +1460,12 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il);
+    moe_overlap_extra = nullptr;
     cb(moe_out, "mtp_ffn_moe_out", il);
 
-    ggml_tensor * ffn_shexp = build_ffn(cur,
-            layer.ffn_up_shexp, nullptr,
-            layer.ffn_gate_shexp, nullptr,
-            layer.ffn_down_shexp, nullptr,
-            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
-    cb(ffn_shexp, "mtp_ffn_shexp", il);
+    if (ffn_shexp == nullptr) {
+        ffn_shexp = build_shexp();
+    }
 
     cur = ggml_add(ctx0, moe_out, ffn_shexp);
     cb(cur, "mtp_ffn_out", il);

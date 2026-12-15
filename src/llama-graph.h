@@ -1170,6 +1170,13 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
+    // independent device work (a shared expert) that build_moe_ffn adds between the cached experts and the CPU experts of a
+    // MoE cache with a CPU share, so that the device computes it while the CPU computes its experts; unused on other paths
+    mutable ggml_tensor * moe_overlap_extra = nullptr;
+
+    // whether a model hands its shared expert to build_moe_ffn: a MoE cache is active and LLAMA_MOE_SHEXP_EARLY is not 0
+    bool moe_shexp_early() const;
+
     const llama_hadamard * hdmd;
 
     ggml_tensor * layer_inp_dev;
