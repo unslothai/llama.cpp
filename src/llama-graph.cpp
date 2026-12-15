@@ -182,14 +182,32 @@ void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64
     }
 }
 
+static bool lm_host_fast_enabled_graph() {
+    static const bool enabled = []() {
+        const char * v = getenv("LLAMA_LM_HOST_FAST");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
     if (ubatch->token && tok_host) {
         GGML_ASSERT(!ubatch->is_mixed());
         const int64_t n_tokens = ubatch->n_tokens;
 
-        tok_rows.resize(n_tokens*n_embd);
-        llm_graph_host_get_rows(tok_host, ubatch->token, n_tokens, tok_rows.data());
-        ggml_backend_tensor_set(embd, tok_rows.data(), 0, tok_rows.size()*sizeof(float));
+        if (lm_host_fast_enabled_graph() &&
+                embd->buffer != nullptr &&
+                ggml_backend_buffer_is_host(embd->buffer) &&
+                embd->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(embd) &&
+                embd->ne[0] == n_embd &&
+                embd->ne[1] >= n_tokens) {
+            llm_graph_host_get_rows(tok_host, ubatch->token, n_tokens, (float *) embd->data);
+        } else {
+            tok_rows.resize(n_tokens*n_embd);
+            llm_graph_host_get_rows(tok_host, ubatch->token, n_tokens, tok_rows.data());
+            ggml_backend_tensor_set(embd, tok_rows.data(), 0, tok_rows.size()*sizeof(float));
+        }
     } else if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
