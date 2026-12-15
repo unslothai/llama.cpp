@@ -21,6 +21,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -2364,6 +2365,14 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+bool llm_graph_context::moe_shexp_early() const {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_SHEXP_EARLY");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled && moe_cache != nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2610,6 +2619,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
+        if (!cached && moe_overlap_extra != nullptr) {
+            // the CPU experts of a MoE cache follow its cached experts: work handed over by the model goes in between,
+            // in the device split that runs while the CPU computes (same ops, only their position in the graph moves)
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: shared expert computed next to the cached experts while the CPU computes its experts (LLAMA_MOE_SHEXP_EARLY=0 to disable)\n", __func__);
+            }
+            ggml_build_forward_expand(gf, moe_overlap_extra);
+            moe_overlap_extra = nullptr;
+        }
+
         ggml_tensor * up = nullptr;
 
         if (gate_up_exps) {
