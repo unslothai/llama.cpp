@@ -767,6 +767,18 @@ static bool qsa_allfit_env() {
     return on;
 }
 
+// LLAMA_QSA_ALLFIT_MAX_TOKENS (default 32; 0: no limit) is the largest ubatch that may take the all-fit graph. A prompt keeps
+// the scored graph the context reserved for it: switching graphs at the top-k budget made the scheduler re-reserve, and then
+// re-reserve every later prompt ubatch of growing n_kv (a backend sync and a full re-plan each, about 2 s of an 8K prompt
+// on a 6-core host)
+static uint32_t qsa_allfit_max_tokens() {
+    static const uint32_t n = [] {
+        const char * e = getenv("LLAMA_QSA_ALLFIT_MAX_TOKENS");
+        return e != nullptr && *e != '\0' ? (uint32_t) std::max(0, atoi(e)) : 32u;
+    }();
+    return n == 0 ? UINT32_MAX : n;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -952,7 +964,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // off when the model is split by tensor or row across devices: there the host mask changed the greedy text on
     // 2 GPUs and cost decode speed; -sm layer and a single device keep it
     const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
-    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows;
+    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows && n_tokens <= (int64_t) qsa_allfit_max_tokens();
     inp->allfit_budget = hparams.indexer_top_k / kpool;
     if (inp->all_fit()) {
         // flash attention requires an f16 mask, as in build_qsa_sel
