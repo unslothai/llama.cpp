@@ -1713,6 +1713,14 @@ struct args_set_input_attn_mask {
     bool block_uniform;
 };
 
+static bool lm_host_fast_enabled_kv() {
+    static const bool enabled = []() {
+        const char * v = getenv("LLAMA_LM_HOST_FAST");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
   //const auto & hparams = args.hparams;
@@ -1732,6 +1740,93 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
+
+    // Wrapped-ring 1-or-2-run SWA mask fast path (strictly swa == true, causal, single seq/stream).
+    // Scans columns once O(n_kv) to identify 1 or 2 contiguous monotonic (+1) position runs (covering
+    // both unwrapped caches and wrapped SWA ring buffers), then writes each row once with std::fill.
+    if constexpr (causal && swa && !is_2d && !alibi) {
+        if (lm_host_fast_enabled_kv() &&
+                !args.block_uniform &&
+                n_stream == 1 &&
+                n_tps >= 32 &&
+                n_kv > 0 &&
+                ubatch->n_seqs_unq == 1 &&
+                n_swa > 0 &&
+                (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED)) {
+            const llama_seq_id seq_id = ubatch->seq_id[0][0];
+            bool ok = true;
+            for (int64_t i = 0; i < n_tps; ++i) {
+                if (ubatch->seq_id[i][0] != seq_id || ubatch->pos[i] < 0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+                const int32_t * rows = rows_all;
+                struct swa_run {
+                    int64_t   c0;
+                    int64_t   len;
+                    llama_pos p0;
+                };
+                swa_run runs[2];
+                int n_runs = 0;
+                int64_t c = 0;
+                while (c < n_kv) {
+                    const int32_t j = rows ? rows[c] : (int32_t) c;
+                    if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                        ++c;
+                        continue;
+                    }
+                    const llama_pos p_start = cells.pos_get(j);
+                    if (p_start < 0 || n_runs == 2) {
+                        ok = false;
+                        break;
+                    }
+                    int64_t len = 1;
+                    while (c + len < n_kv) {
+                        const int32_t jn = rows ? rows[c + len] : (int32_t) (c + len);
+                        if (jn < 0 || cells.is_empty(jn) || !cells.seq_has(jn, seq_id)) {
+                            break;
+                        }
+                        if (cells.pos_get(jn) != p_start + (llama_pos) len) {
+                            break;
+                        }
+                        ++len;
+                    }
+                    runs[n_runs++] = { c, len, p_start };
+                    c += len;
+                }
+                if (ok) {
+                    for (int64_t i = 0; i < n_tps; ++i) {
+                        const int64_t p1 = (int64_t) ubatch->pos[i];
+                        const int64_t lo_pos = (swa_type == LLAMA_SWA_TYPE_STANDARD)
+                            ? (p1 - (int64_t) n_swa + 1)
+                            : ((p1 / (int64_t) n_swa) * (int64_t) n_swa);
+                        const int64_t hi_pos = p1;
+
+                        T * row = data + (uint64_t) n_kv * (uint64_t) i;
+                        int64_t cur = 0;
+                        for (int r = 0; r < n_runs; ++r) {
+                            const int64_t v0 = runs[r].c0 + std::max<int64_t>(0, lo_pos - (int64_t) runs[r].p0);
+                            const int64_t v1 = runs[r].c0 + std::min<int64_t>(runs[r].len, hi_pos - (int64_t) runs[r].p0 + 1);
+                            if (v0 < v1) {
+                                if (cur < v0) {
+                                    std::fill(row + cur, row + v0, mask_drop);
+                                }
+                                std::fill(row + v0, row + v1, mask_keep);
+                                cur = v1;
+                            }
+                        }
+                        if (cur < n_kv) {
+                            std::fill(row + cur, row + n_kv, mask_drop);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
