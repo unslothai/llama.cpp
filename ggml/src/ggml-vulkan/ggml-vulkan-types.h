@@ -1367,8 +1367,7 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
-    // host-visible ring for async uploads from pageable host memory (GGML_VK_UPLOAD_RING_MIB, 0 = off); bytes before
-    // upload_ring_used may still be read by recorded copies until the next ggml_vk_synchronize
+    // ring for async pageable host uploads; bytes before upload_ring_used may be read by recorded copies until the next synchronize
     vk_buffer upload_ring;
     size_t upload_ring_used = 0;
     uint32_t upload_ring_idle = 0; // synchronizes since the ring was last used

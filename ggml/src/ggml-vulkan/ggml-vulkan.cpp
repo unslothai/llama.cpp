@@ -15470,13 +15470,8 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
-// Uploads from pageable host memory (e.g. mmap'd expert weights that the scheduler copies to the GPU for an offloaded op)
-// cannot be copied by the GPU directly. They used to be staged through sync_staging with a full ggml_vk_synchronize per
-// upload, which drains the GPU thousands of times per ubatch with experts in host memory. Instead they are memcpy'd now
-// into a bounded host-visible ring and the copy is recorded asynchronously; the ring is only drained (one synchronize)
-// when it is full. GGML_VK_UPLOAD_RING_MIB sets its size, 0 restores the synchronous staging. Without it the ring is
-// on (512 MiB) only for integrated (UMA) AMD devices on Linux, where it was measured a clean win; on NVIDIA the
-// per-upload staging measured faster and on Windows spilled decode measured slower.
+// Pageable host uploads go through a host-visible ring with async copies, drained only when full, instead of one synchronize per upload.
+// Default on only for AMD UMA on Linux; GGML_VK_UPLOAD_RING_MIB sets the size, 0 turns it off.
 static bool ggml_vk_upload_ring_default_on(uint32_t vendor_id, bool uma) {
 #ifdef _WIN32
     GGML_UNUSED(vendor_id);
@@ -15818,8 +15813,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
 
     // every recorded copy has executed: the upload ring is free again
     if (ctx->upload_ring != nullptr) {
-        // released after a long stretch without uploads (decode with the experts computed on the CPU), so the
-        // host-visible allocation is not held through phases that do not need it
+        // release it after a long stretch without uploads (e.g. decode with experts on the CPU)
         ctx->upload_ring_idle = ctx->upload_ring_used == 0 ? ctx->upload_ring_idle + 1 : 0;
         if (ctx->upload_ring_idle > 64) {
             ggml_vk_destroy_buffer(ctx->upload_ring);
