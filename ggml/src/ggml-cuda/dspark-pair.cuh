@@ -161,6 +161,13 @@ struct dspark_pair {
             (const block_q8_0 *) node->src[0]->data, row, row + blocks, (float *) sum->data);
         CUDA_CHECK(cudaGetLastError());
         second = -1;
+        {   // GGML_CUDA_DSPARK_PAIR_TRACE=1: count fused launches recorded on the host (eager runs and graph captures)
+            static const bool tr = [] { const char * t = getenv("GGML_CUDA_DSPARK_PAIR_TRACE"); return t && strcmp(t, "1") == 0; }();
+            static long long hits = 0;
+            if (tr && (++hits <= 3 || hits % 100 == 0)) {
+                fprintf(stderr, "dspark_pair: fused launch %lld\n", hits);
+            }
+        }
         return true;
     }
 };
