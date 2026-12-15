@@ -388,6 +388,7 @@ private:
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
+    friend struct llama_kv_row_pack;
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;

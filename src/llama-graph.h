@@ -571,6 +571,8 @@ public:
     }
     ~llm_graph_input_attn_kv_iswa() = default;
 
+    void set_input_base(const llama_ubatch * ubatch);
+
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
