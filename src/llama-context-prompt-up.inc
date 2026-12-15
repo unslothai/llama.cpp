@@ -65,12 +65,38 @@ struct llama_context::prompt_up {
         std::vector<R> batch;
         size_t off = 0;
         const size_t cap = ggml_nbytes(scratch);
+        const size_t src_es  = gate->nb[2];
+        const size_t next_es = up->nb[2];
+        const size_t src_pad = std::min<size_t>(src_es, 512);
+        const size_t nxt_pad = std::min<size_t>(next_es, 512);
+        const size_t next_total = ggml_nbytes(up);
+        if (src_es == 0 || next_es == 0) {
+            return;
+        }
         for (size_t i = 0; i < n && off < cap; ++i) {
             const auto & r = regions[i];
             if (r.src == gate && r.size) {
-                const size_t len = std::min(r.size, cap - off);
-                batch.push_back({ up, r.src_offset, scratch, off, len });
-                spans.emplace_back(r.src_offset, len);
+                size_t next_off = r.src_offset;
+                size_t next_len = r.size;
+                if (src_es != next_es) {
+                    if (r.src_offset % src_es != 0) {
+                        break;
+                    }
+                    const size_t rem = r.size % src_es;
+                    if (rem != 0 && rem != src_pad) {
+                        break;
+                    }
+                    const size_t e0    = r.src_offset / src_es;
+                    const size_t n_exp = r.size / src_es;
+                    next_off = e0 * next_es;
+                    next_len = n_exp * next_es + (rem ? nxt_pad : 0);
+                }
+                if (next_len == 0 || next_off > next_total || next_len > next_total - next_off) {
+                    break;
+                }
+                const size_t len = std::min(next_len, cap - off);
+                batch.push_back({ up, next_off, scratch, off, len });
+                spans.emplace_back(next_off, len);
                 off += len;
             }
         }
@@ -134,13 +160,23 @@ struct llama_context::prompt_up {
             const char * env = getenv("LLAMA_MOE_PROMPT_UP_DMA");
             return env && strcmp(env, "1") == 0;
         }();
+        // LLAMA_MOE_PROMPT_STAGE_ANY=1 extends prompt_up staging to any 3-bank (gate->up) or
+        // 2-bank fused (gate_up->down) MoE layer in CUDA_Host, regardless of arch, shape, or quant type.
+        static const bool stage_any = [] {
+            const char * env = getenv("LLAMA_MOE_PROMPT_STAGE_ANY");
+            return env && strcmp(env, "1") == 0;
+        }();
         auto & dma = ctx.up_dma;
-        if (!enabled || !n || !ctx.moe_cache || !ctx.lm_merged_active || !ctx.lm_sync_mode ||
-                ctx.model.arch != LLM_ARCH_QWEN4EXP || ctx.model.n_devices() != 1 ||
+        const bool active = enabled || stage_any;
+        const bool shape_ok = stage_any
+            ? (src->ne[0] > 0 && src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] == 1 && src->nb[2] > 512)
+            : (ctx.model.arch == LLM_ARCH_QWEN4EXP &&
+               src->ne[0] == 2048 && src->ne[1] == 512 &&
+               src->ne[2] == 256 && src->ne[3] == 1 &&
+               (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K));
+        if (!active || !n || !ctx.moe_cache || !ctx.lm_merged_active || !ctx.lm_sync_mode ||
+                !shape_ok || ctx.model.n_devices() != 1 ||
                 ctx.backends.size() != 2 || ctx.backends.front().get() != b ||
-                src->ne[0] != 2048 || src->ne[1] != 512 ||
-                src->ne[2] != 256 || src->ne[3] != 1 ||
-                (src->type != GGML_TYPE_Q4_K && src->type != GGML_TYPE_Q5_K) ||
                 !src->buffer || strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)), "CUDA_Host") != 0 ||
                 (dma && dma->main != b)) {
             return ggml_backend_tensor_copy_regions_async(b, r, n);
@@ -156,15 +192,22 @@ struct llama_context::prompt_up {
             return true;
         }
         for (const auto & layer : ctx.model.layers) {
-            if (layer.ffn_gate_exps != src) {
+            const ggml_tensor * next = nullptr;
+            bool same_layout_req = true;
+            if (layer.ffn_gate_exps == src) {
+                next = layer.ffn_up_exps;
+            } else if (stage_any && layer.ffn_gate_up_exps == src) {
+                next = layer.ffn_down_exps;
+                same_layout_req = false;
+            } else {
                 continue;
             }
-            const auto * up = layer.ffn_up_exps;
-            const auto ids = ctx.lm_union_ids.find(up);
-            if (!up || !up->buffer || up->type != src->type || !ggml_are_same_shape(src, up) ||
-                    !ggml_are_same_stride(src, up) || !up->data ||
-                    ggml_backend_buffer_get_type(up->buffer) != ggml_backend_buffer_get_type(src->buffer) ||
-                    ids == ctx.lm_union_ids.end() || it->second != ids->second || !ctx.moe_cache->get_experts(up)) {
+            const auto ids = next ? ctx.lm_union_ids.find(next) : ctx.lm_union_ids.end();
+            const bool layout_ok = next && next->buffer && next->data &&
+                    next->ne[2] == src->ne[2] && next->ne[3] == 1 && next->nb[2] > 512 &&
+                    ggml_backend_buffer_get_type(next->buffer) == ggml_backend_buffer_get_type(src->buffer) &&
+                    (!same_layout_req || (next->type == src->type && ggml_are_same_shape(src, next) && ggml_are_same_stride(src, next)));
+            if (!layout_ok || ids == ctx.lm_union_ids.end() || it->second != ids->second || !ctx.moe_cache->get_experts(next)) {
                 return true;
             }
             if (!dma) {
@@ -176,7 +219,7 @@ struct llama_context::prompt_up {
                 dma->init(b, std::max<size_t>(ctx.lm_pool_reserve, 128u << 20));
             }
             if (dma->main == b) {
-                dma->stage(src, up, r, n);
+                dma->stage(src, next, r, n);
             }
             break;
         }
