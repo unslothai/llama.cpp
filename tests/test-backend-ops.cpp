@@ -5257,6 +5257,44 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+struct test_vk_shexp_gate_add : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    swap_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "VK_SHEXP_GATE_ADD";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, swap_add);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_vk_shexp_gate_add(int64_t n_embd = 2048, int64_t n_tokens = 1, bool swap_add = false)
+        : n_embd(n_embd), n_tokens(n_tokens), swap_add(swap_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * shexp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * moe    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(gate_w, "gate_w");
+        ggml_set_name(x,      "x");
+        ggml_set_name(shexp,  "shexp");
+        ggml_set_name(moe,    "moe");
+
+        ggml_tensor * mm  = ggml_mul_mat(ctx, gate_w, x);
+        ggml_tensor * sig = ggml_sigmoid(ctx, mm);
+        ggml_tensor * mul = ggml_mul(ctx, shexp, sig);
+        ggml_tensor * out = swap_add ? ggml_add(ctx, mul, moe) : ggml_add(ctx, moe, mul);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -5463,6 +5501,43 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
 
             out = ggml_dsv4_hc_pre(ctx, x, weights);
         }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+struct test_vk_hc_up_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t K;
+    const int64_t n_tokens;
+
+    test_vk_hc_up_pre(int64_t n_embd = 2048, int64_t K = 256, int64_t n_tokens = 1)
+        : n_embd(n_embd), K(K), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "VK_HC_UP_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, K, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, 4 * n_embd);
+        ggml_tensor * lo   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, n_tokens);
+        ggml_tensor * xn3  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, 4, n_tokens);
+        ggml_set_name(w_up, "w_up");
+        ggml_set_name(lo,   "lo");
+        ggml_set_name(xn3,  "xn3");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * g3   = ggml_reshape_3d(ctx, gate, n_embd, 4, n_tokens);
+        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx, xn3, g3, 0.25f);
         ggml_set_name(out, "out");
         return out;
     }
@@ -12972,6 +13047,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(1, 4, 1));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
+    for (int64_t n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_vk_hc_up_pre(2048, 256, n));
+    }
+    test_cases.emplace_back(new test_vk_hc_up_pre(64, 64, 2));
+    test_cases.emplace_back(new test_vk_hc_up_pre(64, 512, 3));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
@@ -17019,6 +17099,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 1, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 3, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 5, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 16, true));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(128, 4, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(130, 4, false));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
 

@@ -201,6 +201,16 @@ struct vk_op_push_constants {
     float param4;
 };
 
+struct vk_shexp_gate_add_push_constants {
+    uint32_t ncols;
+    uint32_t n_tokens;
+    uint32_t off_gate_w;
+    uint32_t off_x;
+    uint32_t off_shexp;
+    uint32_t off_moe;
+    uint32_t off_dst;
+};
+
 struct vk_op_sleep_push_constants {
     uint32_t ticks;
 };
