@@ -2059,8 +2059,17 @@ bool llama_model_loader::load_all_data(
 
     // ROCm: copying straight from the mapping pins its pages, and when free RAM is below the weights hipMemcpyAsync hangs; pinned staging buffers avoid that
     // LLAMA_LOAD_MMAP_STAGED: 0 = off, 1 = any device with host buffers and events, unset = ROCm only when available RAM < mapped device tensors + 2 GiB
-    const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED");
-    const int mmap_staged_mode = mmap_staged_env ? atoi(mmap_staged_env) : -1;
+    int mmap_staged_mode = -1;
+    if (const char * mmap_staged_env = getenv("LLAMA_LOAD_MMAP_STAGED")) {
+        const std::string v = mmap_staged_env;
+        if (v == "0" || v == "off" || v == "false") {
+            mmap_staged_mode = 0;
+        } else if (v == "1" || v == "on" || v == "true") {
+            mmap_staged_mode = 1;
+        } else {
+            LLAMA_LOG_WARN("%s: ignoring LLAMA_LOAD_MMAP_STAGED=%s, expected 0 or 1\n", __func__, mmap_staged_env);
+        }
+    }
 
     // Buffer size: balance between memory usage and I/O efficiency
     const size_t buffer_size = alignment != 1 ? LLAMA_DIRECT_IO_BUFFER_SIZE + 2 * alignment
