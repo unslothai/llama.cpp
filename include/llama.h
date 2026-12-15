@@ -1158,6 +1158,17 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Device top-k of small decodes: a decode whose outputs fit in one ubatch (at most 16 rows) keeps its logits rows on
+    // the device and copies only the k largest logits of each row, their token ids and whether the row is finite.
+    // A row is copied in full on the first llama_get_logits_ith / llama_get_logits that reads it.
+    // k = 0 turns it off. Returns false (and leaves it off) when the output device cannot run top-k on the logits.
+    // By default it is used only on CUDA devices; LLAMA_LOGITS_TOPK=1 allows any GPU backend, LLAMA_LOGITS_TOPK=0 keeps it off.
+    LLAMA_API bool llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+
+    // the k largest logits of output i (unordered) and their token ids, when the last decode kept its rows on the device
+    // and row i is finite; returns k, or 0 when they are not available (read the row with llama_get_logits_ith)
+    LLAMA_API int32_t llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** vals);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously
@@ -1223,6 +1234,14 @@ extern "C" {
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+    // Async pinned staging helpers for h_nextn device readback (LLAMA_MTP_OVERLAP_TARGET=1).
+    // llama_queue_embeddings_nextn_rows() queues a D2H copy into pinned host memory on the h_nextn stream
+    // without synchronizing; the returned pointer becomes readable after llama_synchronize(ctx) until
+    // llama_reset_embeddings_nextn_stage(ctx) is called.
+    LLAMA_API bool          llama_has_embeddings_nextn_async_read(const struct llama_context * ctx);
+    LLAMA_API const float * llama_queue_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows);
+    LLAMA_API void          llama_reset_embeddings_nextn_stage(struct llama_context * ctx);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
@@ -1474,6 +1493,17 @@ extern "C" {
     // attach a sampler to the context
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
+
+    // [EXPERIMENTAL]
+    // park (or unpark) the sampler attached to seq_id: it stays in the graph, so the scheduler keeps its reserve and the
+    // graphs their topology, but the raw logits of the sequence's outputs are copied to the host as if no sampler were
+    // attached, and its sampled outputs are not returned; attaching or detaching a sampler unparks the sequence
+    // returns false if seq_id has no sampler
+    LLAMA_API bool llama_set_sampler_parked(struct llama_context * ctx, llama_seq_id seq_id, bool parked);
+
+    // [EXPERIMENTAL]
+    // run now the scheduler reserve that attaching samplers asked for, instead of at the next decode (no-op if none is pending)
+    LLAMA_API void llama_sampler_reserve(struct llama_context * ctx);
 
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
