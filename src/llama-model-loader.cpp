@@ -1932,22 +1932,83 @@ const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, 
     return data;
 }
 
-// MemAvailable in bytes (Linux), -1 when unknown
-static int64_t llama_host_mem_available() {
 #if defined(__linux__)
-    FILE * f = fopen("/proc/meminfo", "r");
+// first integer in a file, -1 when missing or not a number (cgroup v2 writes "max" for no limit)
+static int64_t llama_read_int64_file(const std::string & path) {
+    FILE * f = fopen(path.c_str(), "r");
     if (f == nullptr) {
         return -1;
     }
-    char line[256];
-    int64_t kb = -1;
-    while (fgets(line, sizeof(line), f) != nullptr) {
-        if (sscanf(line, "MemAvailable: %" SCNd64 " kB", &kb) == 1) {
-            break;
-        }
+    int64_t v = -1;
+    if (fscanf(f, "%" SCNd64, &v) != 1) {
+        v = -1;
     }
     fclose(f);
-    return kb < 0 ? -1 : kb * 1024;
+    return v;
+}
+#endif
+
+// MemAvailable in bytes (Linux), capped by the room left under the process's cgroup memory limits, -1 when unknown
+static int64_t llama_host_mem_available() {
+#if defined(__linux__)
+    int64_t avail = -1;
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        int64_t kb = -1;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %" SCNd64 " kB", &kb) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        avail = kb < 0 ? -1 : kb * 1024;
+    }
+
+    // inside a container /proc/meminfo shows the host: walk the cgroup up to the root and keep the tightest limit
+    FILE * cg = fopen("/proc/self/cgroup", "r");
+    if (cg != nullptr) {
+        char line[4096];
+        while (fgets(line, sizeof(line), cg) != nullptr) {
+            std::string entry(line);
+            while (!entry.empty() && entry.back() == '\n') {
+                entry.pop_back();
+            }
+            const size_t c1 = entry.find(':');
+            const size_t c2 = c1 == std::string::npos ? std::string::npos : entry.find(':', c1 + 1);
+            if (c2 == std::string::npos) {
+                continue;
+            }
+            const std::string ctrls = entry.substr(c1 + 1, c2 - c1 - 1);
+            const bool v2 = entry.compare(0, c2, "0:") == 0 && ctrls.empty();
+            const bool v1 = ("," + ctrls + ",").find(",memory,") != std::string::npos;
+            if (!v2 && !v1) {
+                continue;
+            }
+            const std::string root   = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+            const char *      f_max  = v2 ? "/memory.max"     : "/memory.limit_in_bytes";
+            const char *      f_used = v2 ? "/memory.current" : "/memory.usage_in_bytes";
+            std::string rel = entry.substr(c2 + 1);
+            while (true) {
+                const std::string dir = root + (rel == "/" ? "" : rel);
+                const int64_t lim  = llama_read_int64_file(dir + f_max);
+                const int64_t used = llama_read_int64_file(dir + f_used);
+                if (lim >= 0 && used >= 0) {
+                    const int64_t room = lim > used ? lim - used : 0;
+                    if (avail < 0 || room < avail) {
+                        avail = room;
+                    }
+                }
+                const size_t slash = rel.find_last_of('/');
+                if (rel.empty() || rel == "/" || slash == std::string::npos) {
+                    break;
+                }
+                rel = slash == 0 ? "/" : rel.substr(0, slash);
+            }
+        }
+        fclose(cg);
+    }
+    return avail;
 #else
     return -1;
 #endif
