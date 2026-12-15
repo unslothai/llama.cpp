@@ -1500,6 +1500,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
+        params.moe_cache_auto,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 
     if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
@@ -1580,6 +1581,14 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         // decide on the params the model is loaded with, whatever the fit status: a failed or skipped fit leaves the user placement, which then decides like the path without --fit
         // the fitted overrides live in params.tensor_buft_overrides, which mparams points to
         mparams.load_mode = common_moe_cache_load_mode(params, mparams.load_mode, mparams.n_gpu_layers, common_experts_on_offloaded_host(params, mparams.tensor_buft_overrides, mparams.n_gpu_layers));
+    }
+
+    if (params.fit_params && params.moe_cache_auto) {
+        // the fit writes its expert placement into params, keep the cache size it chose with it, so that a reload from params (e.g. the server waking from sleep) gets the same cache
+        params.moe_cache_size = cparams.moe_cache_size;
+        params.moe_cache_auto = false;
+    } else if (params.moe_cache_auto) {
+        LOG_WRN("%s: --moe-cache-mib auto needs --fit on, not using a MoE cache\n", __func__);
     }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
