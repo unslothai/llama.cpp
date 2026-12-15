@@ -30,7 +30,9 @@ static constexpr int      KEEPALIVE_POLL_MS   = 1;
 static void ggml_cuda_keepalive_stop();
 
 struct ggml_cuda_keepalive {
-    int mode = -1; // -1 = auto (Windows, 2+ devices), 0 = off, 1 = forced on
+    // opt-in only (GGML_CUDA_KEEPALIVE=1): on by default it was suspected of slowing Windows multi-GPU decode with a
+    // drafter and CPU experts, and it was never validated on a real Windows multi-GPU machine
+    int mode = 0; // 0 = off, 1 = on for any OS and device count
 
     std::atomic<int64_t> last_us[GGML_CUDA_MAX_DEVICES] = {};
     std::mutex           mutex;
@@ -49,13 +51,7 @@ struct ggml_cuda_keepalive {
         if (env != nullptr) {
             mode = atoi(env) != 0 ? 1 : 0;
         }
-#if !defined(_WIN32)
-        if (mode == -1) {
-            mode = 0;
-        }
-#endif // !defined(_WIN32)
     }
-
 
     int min_devices() const {
         return mode == 1 ? 1 : 2;
