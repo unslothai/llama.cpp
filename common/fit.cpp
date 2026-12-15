@@ -499,9 +499,11 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    dmds_t      dmds_extra;       // memory of the extra model, laid out on the devices of the main model
-    uint32_t    n_ctx_extra = 0;  // context that memory was measured at
-    std::string placement_extra;  // main model placement that memory was measured at, for a shared model
+    dmds_t      dmds_extra;          // memory of the extra model, laid out on the devices of the main model
+    uint32_t    n_ctx_extra = 0;     // context that memory was measured at
+    std::string placement_extra;     // main model placement that memory was measured at, for a shared model
+    bool        share_compute_extra = false; // extra model shares compute buffers with main model (same devices)
+    bool        logged_share_compute = false;
 
     // a context that shares the main model runs on its weights wherever the fit puts them, so its memory follows the placement of the main model as well as the context size
     auto placement_key = [&](const llama_model_params * mp) {
@@ -576,14 +578,31 @@ static void common_params_fit_impl(
                 }
             }
 
+            // pipeline parallelism is only enabled for multi-GPU layer split without a MoE cache
+            const bool no_pp = devs.size() <= 1 || mp->split_mode != LLAMA_SPLIT_MODE_LAYER || cparams->moe_cache_size > 0;
+            share_compute_extra = extra->shares_compute && no_pp && devs_extra == devs;
             n_ctx_extra     = cparams->n_ctx;
             placement_extra = placement;
         }
 
+        size_t saved_dev_compute = 0;
         for (size_t id = 0; id < dmds.size(); id++) {
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            if (share_compute_extra) {
+                const size_t overlap = std::min(dmds[id].mb.compute, dmds_extra[id].mb.compute);
+                if (id < devs.size()) {
+                    saved_dev_compute += overlap;
+                }
+                dmds[id].mb.compute = std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute);
+            } else {
+                dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            }
+        }
+        if (share_compute_extra && !logged_share_compute && saved_dev_compute > 0) {
+            logged_share_compute = true;
+            LOG_INF("%s: draft shares compute buffers with target (LLAMA_SHARE_COMPUTE_BUFFERS=1): charging max(target, draft) compute, saving %.1f MiB VRAM\n",
+                __func__, saved_dev_compute / double(MiB));
         }
     };
 
@@ -1723,8 +1742,10 @@ void common_fit_one_gpu(
         std::vector<ggml_backend_dev_t> devs_1;
         const std::vector<llama_device_memory_data> dm = common_get_device_memory_data_impl(
             params.model.get_paths(), &mp, &cparams, devs_1, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        int64_t need_compute = 0;
         for (size_t i = 0; i + 1 < dm.size(); i++) {
-            need += dm[i].mb.total();
+            need         += dm[i].mb.total();
+            need_compute += dm[i].mb.compute;
         }
 
         if (extra) {
@@ -1737,8 +1758,18 @@ void common_fit_one_gpu(
             std::vector<ggml_backend_dev_t> devs_dft;
             const std::vector<llama_device_memory_data> dd = common_get_device_memory_data_impl(
                 extra->paths_model, &mp_dft, &cp_dft, devs_dft, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            const bool share_cmp = extra->shares_compute && devs_dft == devs_1;
+            int64_t need_dft_compute = 0;
             for (size_t i = 0; i + 1 < dd.size(); i++) {
-                need_dft += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context + dd[i].mb.compute;
+                need_dft         += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context;
+                need_dft_compute += dd[i].mb.compute;
+            }
+            if (share_cmp) {
+                if (need_dft_compute > need_compute) {
+                    need_dft += need_dft_compute - need_compute;
+                }
+            } else {
+                need_dft += need_dft_compute;
             }
         }
     } catch (const std::exception & e) {
@@ -1786,7 +1817,7 @@ static bool common_fit_loads_mapped(const llama_model_params * mparams, const st
 // memory of the extra model, laid out on the devices of the main model (as in common_params_fit_impl)
 // outside is set if the extra model also uses a device the main model does not
 static std::vector<llama_device_memory_data> common_fit_extra_memory(
-        const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs, bool & outside, ggml_log_level log_level) {
+        const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs, bool & outside, ggml_log_level log_level, bool * same_devs = nullptr) {
     std::vector<ggml_backend_dev_t> devs_extra;
     uint32_t ngl_extra = 0;
     uint32_t nsk_extra = 0;
@@ -1801,6 +1832,9 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     }
 
     outside = false;
+    if (same_devs != nullptr) {
+        *same_devs = devs_extra == devs;
+    }
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
     ret.back().mb = measured.back().mb;
     // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
@@ -1906,12 +1940,19 @@ uint32_t common_fit_n_ubatch(
 
             if (extra != nullptr) {
                 extra->cparams->n_ctx = cparams->n_ctx;
-                bool outside = false;
-                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
+                bool outside   = false;
+                bool same_devs = false;
+                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level, &same_devs);
+                const bool no_pp     = devs.size() <= 1 || mparams->split_mode != LLAMA_SPLIT_MODE_LAYER || cparams->moe_cache_size > 0;
+                const bool share_cmp = extra->shares_compute && no_pp && same_devs;
                 for (size_t id = 0; id < dmds.size(); id++) {
                     dmds[id].mb.model   += dmds_extra[id].mb.model;
                     dmds[id].mb.context += dmds_extra[id].mb.context;
-                    dmds[id].mb.compute += dmds_extra[id].mb.compute;
+                    if (share_cmp) {
+                        dmds[id].mb.compute = std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute);
+                    } else {
+                        dmds[id].mb.compute += dmds_extra[id].mb.compute;
+                    }
                 }
                 // a draft device outside the main model's (possibly the same GPU through another backend) has no margin checked here
                 if (outside) {
