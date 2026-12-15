@@ -17,7 +17,7 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
-    int32_t       glu = -1;          // ggml_glu_op of a plain gated FFN of the experts (gate/up GLU, then down), -1 otherwise
+    mutable int32_t glu = -1;        // ggml_glu_op of a plain gated FFN of the experts (gate/up GLU, then down), -1 otherwise
 };
 
 struct llama_moe_cache_lookup {

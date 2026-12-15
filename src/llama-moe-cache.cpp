@@ -100,9 +100,14 @@ static void llama_moe_cache_release_mapped(const void * data, size_t size) {
         return;
     }
 #    if defined(_WIN32)
-    // unlocking pages that are not locked removes them from the working set
-    VirtualUnlock((void *) beg, end - beg);
+    // unlocking pages that are not locked removes them from the working set;
+    // under --mlock the first call only unlocks them, so a second one is needed to drop them
+    if (VirtualUnlock((void *) beg, end - beg)) {
+        VirtualUnlock((void *) beg, end - beg);
+    }
 #    else
+    // MADV_DONTNEED fails on locked pages (--mlock), unlock them first
+    munlock((void *) beg, end - beg);
     // a shared file mapping keeps its contents: a later access reads the file again
     madvise((void *) beg, end - beg, MADV_DONTNEED);
 #    endif
@@ -3651,7 +3656,9 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     GGML_ASSERT(!(dev && in_graph));
 
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
-    bool cpu_part = !dev && !pimpl->pool_mode && !layer.weight_before_ffn && g.loras->empty();
+    bool cpu_part = !dev && !layer.weight_before_ffn && g.loras->empty();
+    // nor with the CPU expert pool, which computes the misses of the in-graph lookup instead
+    cpu_part = cpu_part && !pimpl->pool_mode;
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
     }
@@ -3730,10 +3737,14 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         if (pimpl->pool_mode && g.n_tokens <= pimpl->pool_n_tok_max) {
             pool_handle = pimpl->pool_layer(g, layer);
         }
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], owner, ids, pool_handle >= 0 ? (int32_t) pimpl->cpu_share_q : -1);
-        if (pool_handle >= 0 && !ggml_backend_supports_op(pimpl->backend(il), assign)) {
-            pool_handle = -1;
-            assign = pimpl->build_assign(ctx0, pimpl->groups[ig], owner, ids);
+        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], owner, ids);
+        if (pool_handle >= 0) {
+            ggml_tensor * pool_assign = pimpl->build_assign(ctx0, pimpl->groups[ig], owner, ids, (int32_t) pimpl->cpu_share_q);
+            if (ggml_backend_supports_op(pimpl->backend(il), pool_assign)) {
+                assign = pool_assign;
+            } else {
+                pool_handle = -1;
+            }
         }
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return {};

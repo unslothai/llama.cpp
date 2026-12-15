@@ -2595,7 +2595,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b };
+    const llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b };
     if (gate_exps || gate_up_exps) {
         // the GLUs the CPU expert pool computes like build_experts below: SwiGLU without a clamp, GeGLU
         const bool clamp = il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f;
