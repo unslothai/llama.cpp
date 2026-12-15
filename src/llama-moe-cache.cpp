@@ -971,16 +971,32 @@ struct moe_cache_reader {
         }
     }
 
+    // the scheduler's prefetch copies run on a second backend of the same device: it shares that device's stage when the slots have
+    // events, which order the reuse of a slot across both backends
+    stage * find_stage(ggml_backend_t backend) {
+        const auto it = stages.find(backend);
+        if (it != stages.end()) {
+            return &it->second;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        for (auto & [b, st] : stages) {
+            if (dev != nullptr && ggml_backend_get_device(b) == dev && !st.slots.empty() && st.slots[0].event != nullptr) {
+                return &st;
+            }
+        }
+        return nullptr;
+    }
+
     // the ranges outside of the mappings with direct I/O are uploaded from their source
     void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
-        const auto it = stages.find(backend);
-        if (!ok || it == stages.end()) {
+        stage * stp = ok ? find_stage(backend) : nullptr;
+        if (stp == nullptr) {
             for (const range & r : ranges) {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
             }
             return;
         }
-        stage & st = it->second;
+        stage & st = *stp;
 
         // the workers are idle between uploads
         pieces.clear();
