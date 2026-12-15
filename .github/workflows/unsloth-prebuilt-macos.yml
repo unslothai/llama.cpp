@@ -126,6 +126,9 @@ jobs:
         working-directory: src
         run: |
           set -euo pipefail
+          # LLAMA_FATAL_WARNINGS is -Werror. examples/diffusion, which the DiffusionGemma
+          # step below builds, calls deprecated llama APIs; as on the Linux CPU leg, that
+          # one diagnostic is off so the step can build. Every other warning stays fatal.
           cmake -B build \
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             ${{ matrix.defines }} \
@@ -137,6 +140,7 @@ jobs:
             -DCMAKE_INSTALL_RPATH='@loader_path' \
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
+            -DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations \
             -DLLAMA_BUILD_BORINGSSL=ON \
             -DBORINGSSL_GIT=https://github.com/google/boringssl.git \
             -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON \
@@ -201,7 +205,8 @@ jobs:
               --target llama-diffusion-gemma-visual-server llama-diffusion-cli; then
             echo "built DiffusionGemma binaries"
           else
-            echo "warning: DiffusionGemma binaries failed to build; bundle will omit them"
+            echo "::warning title=DiffusionGemma::macOS ${{ matrix.build }} DiffusionGemma binaries failed to build; bundle will omit them"
+            echo "- DiffusionGemma binaries failed to build; the ${{ matrix.build }} bundle omits them" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit 0
 
