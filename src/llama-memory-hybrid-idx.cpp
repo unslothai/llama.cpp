@@ -355,6 +355,9 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    // most pools of any one sequence of the ubatch, a bound on the pools any of its tokens sees
+    // UINT32_MAX (unknown) for graph reserve, so the worst case is the scored graph
+    uint32_t n_pool_seq_max = UINT32_MAX;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
 };
@@ -691,9 +694,12 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     GGML_ASSERT(ip == st.is_new.size());
 
     // the indexer scores only the pools of the ubatch's sequences
-    st.n_pool_ub = 0;
+    st.n_pool_ub      = 0;
+    st.n_pool_seq_max = 0;
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
-        st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+        const uint32_t n = (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+        st.n_pool_ub     += n;
+        st.n_pool_seq_max = std::max(st.n_pool_seq_max, n);
     }
 
     // in order mode a token's cell gives its rank, and the rank its pool: positions cannot, as an image shares one
@@ -741,6 +747,10 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     return kpool_pad(kpool_cur().n_pool_ub);
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_n_kpool_seq_max() const {
+    return kpool_cur().n_pool_seq_max;
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
