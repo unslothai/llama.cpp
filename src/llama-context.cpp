@@ -1887,7 +1887,7 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
             h_nextn_stage_used = 0;
             return true;
         }
-        ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, out, offset, nbytes);
+        ggml_backend_tensor_get_async(h_nextn_backend, h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
         ggml_backend_synchronize(h_nextn_backend);
         h_nextn_stage_used = 0;
         h_nextn_read_used  = 0;
