@@ -2081,7 +2081,8 @@ bool llama_model_loader::load_all_data(
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_dev_t upload_dev = nullptr;
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (check_tensors || (use_mmap && mmap_staged_mode == 0)) {
+        // mmap validates from the mapping, so only the file-read path needs async uploads off for check_tensors
+        if (use_mmap ? mmap_staged_mode == 0 : check_tensors) {
             return nullptr;
         }
         // Async uploads from pinned memory to GPU memory; with mmap bufs[0] is usually the mapping, so take a device default buffer
