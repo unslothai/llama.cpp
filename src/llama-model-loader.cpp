@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
@@ -2067,7 +2068,11 @@ bool llama_model_loader::load_all_data(
         } else if (v == "1" || v == "on" || v == "true") {
             mmap_staged_mode = 1;
         } else {
-            LLAMA_LOG_WARN("%s: ignoring LLAMA_LOAD_MMAP_STAGED=%s, expected 0 or 1\n", __func__, mmap_staged_env);
+            // load_all_data runs once per buffer context, warn once
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                LLAMA_LOG_WARN("%s: ignoring LLAMA_LOAD_MMAP_STAGED=%s, expected 0 or 1\n", __func__, mmap_staged_env);
+            }
         }
     }
 
