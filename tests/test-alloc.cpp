@@ -695,6 +695,7 @@ static void test_failed_reserve() {
 //
 
 struct mock_gpu {
+    const char * name = "MockGPU";
     size_t total     = 0;
     size_t used      = 0;
     size_t workspace = 0;
@@ -706,15 +707,21 @@ struct mock_gpu {
     ggml_backend_device      dev;
 };
 
+// each mock device keeps its state in its device and buffer type contexts, mock2 is a second device
 static mock_gpu mock;
+static mock_gpu mock2;
 static void (*mock_cpu_free_buffer)(ggml_backend_buffer_t buffer);
 
+static mock_gpu & mock_of(ggml_backend_dev_t dev) { return *(mock_gpu *) dev->context; }
+static mock_gpu & mock_of(ggml_backend_buffer_type_t buft) { return *(mock_gpu *) buft->context; }
+
 static void mock_free_buffer(ggml_backend_buffer_t buffer) {
-    mock.used -= ggml_backend_buffer_get_size(buffer);
+    mock_of(buffer->buft).used -= ggml_backend_buffer_get_size(buffer);
     mock_cpu_free_buffer(buffer);
 }
 
 static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    mock_gpu & mock = mock_of(buft);
     if (mock.used + size > mock.total) {
         return nullptr;
     }
@@ -729,11 +736,11 @@ static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t b
     return buffer;
 }
 
-static const char * mock_buft_get_name(ggml_backend_buffer_type_t) { return "MockGPU"; }
+static const char * mock_buft_get_name(ggml_backend_buffer_type_t buft) { return mock_of(buft).name; }
 static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t) { return 64; }
 static bool mock_buft_is_host(ggml_backend_buffer_type_t) { return false; }
 
-static const char * mock_backend_get_name(ggml_backend_t) { return "MockGPU"; }
+static const char * mock_backend_get_name(ggml_backend_t backend) { return mock_of(backend->device).name; }
 
 static void mock_backend_free(ggml_backend_t backend) {
     ggml_backend_free((ggml_backend_t) backend->context);
@@ -749,6 +756,7 @@ static void mock_get_tensor_async(ggml_backend_t, const ggml_tensor * tensor, vo
 }
 
 static enum ggml_status mock_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    const mock_gpu & mock = mock_of(backend->device);
     if (mock.total - mock.used < mock.workspace) {
         return GGML_STATUS_ALLOC_FAILED;
     }
@@ -758,6 +766,7 @@ static enum ggml_status mock_graph_compute(ggml_backend_t backend, ggml_cgraph *
 
 static void mock_event_record(ggml_backend_t, ggml_backend_event_t) {}
 static void mock_event_wait(ggml_backend_t backend, ggml_backend_event_t) {
+    mock_gpu & mock = mock_of(backend->device);
     if (backend != mock.compute) {
         mock.n_copy_wait++;
     }
@@ -786,24 +795,24 @@ static ggml_backend_t mock_backend_init(ggml_backend_dev_t dev, const char *) {
     return new ggml_backend { &guid, iface, dev, test_cpu_backend_init() };
 }
 
-static const char * mock_dev_get_name(ggml_backend_dev_t) { return "MockGPU"; }
-static void mock_dev_get_memory(ggml_backend_dev_t, size_t * free, size_t * total) {
-    *free  = mock.total - mock.used;
-    *total = mock.total;
+static const char * mock_dev_get_name(ggml_backend_dev_t dev) { return mock_of(dev).name; }
+static void mock_dev_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    *free  = mock_of(dev).total - mock_of(dev).used;
+    *total = mock_of(dev).total;
 }
 static enum ggml_backend_dev_type mock_dev_get_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
 static void mock_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     *props             = {};
-    props->name        = "MockGPU";
-    props->description = "MockGPU";
+    props->name        = mock_of(dev).name;
+    props->description = mock_of(dev).name;
     props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
     mock_dev_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps.async  = true;
     props->caps.events = true;
 }
-static ggml_backend_buffer_type_t mock_dev_get_buffer_type(ggml_backend_dev_t) { return &mock.buft; }
+static ggml_backend_buffer_type_t mock_dev_get_buffer_type(ggml_backend_dev_t dev) { return &mock_of(dev).buft; }
 static bool mock_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op != GGML_OP_SCALE; }
-static bool mock_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) { return buft == &mock.buft; }
+static bool mock_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) { return buft == &mock_of(dev).buft; }
 static bool mock_dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op == GGML_OP_MUL_MAT; }
 static ggml_backend_event_t mock_dev_event_new(ggml_backend_dev_t dev) { return new ggml_backend_event { dev, nullptr }; }
 static void mock_dev_event_free(ggml_backend_dev_t, ggml_backend_event_t event) { delete event; }
@@ -811,8 +820,12 @@ static void mock_dev_event_synchronize(ggml_backend_dev_t, ggml_backend_event_t)
 
 static ggml_log_callback mock_prev_log;
 static void mock_log(enum ggml_log_level level, const char * text, void * user_data) {
-    if (strstr(text, "host weight prefetch: depth") != nullptr) {
-        mock.n_pf_log++;
+    for (mock_gpu * m : { &mock, &mock2 }) {
+        char pattern[64];
+        snprintf(pattern, sizeof(pattern), "%s host weight prefetch: depth", m->name);
+        if (strstr(text, pattern) != nullptr) {
+            m->n_pf_log++;
+        }
     }
     if (getenv("TEST_ALLOC_VERBOSE") != nullptr) {
         mock_prev_log(level, text, user_data);
@@ -840,14 +853,14 @@ static enum ggml_backend_sched_prefetch_mode mock_prefetch_async(const ggml_tens
     return GGML_BACKEND_SCHED_PREFETCH_ASYNC;
 }
 
-// returns the device bytes used after alloc_graph; invalidate: recompute with a changed prefetch callback, which must not use the copy queue
-static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headroom, bool prefetch, mock_alloc mode, int * n_pf_log, int batch = 4,
-        bool invalidate = false) {
+static void mock_setup(mock_gpu & mock, const char * name, size_t total, size_t workspace) {
+    mock.name      = name;
     mock.total     = total;
     mock.used      = 0;
     mock.workspace = workspace;
     mock.n_pf_log  = 0;
-    mock.buft = { { mock_buft_get_name, mock_buft_alloc_buffer, nullptr, mock_buft_get_alignment, nullptr, nullptr, nullptr, mock_buft_is_host }, &mock.dev, nullptr };
+    mock.n_copy_wait = 0;
+    mock.buft = { { mock_buft_get_name, mock_buft_alloc_buffer, nullptr, mock_buft_get_alignment, nullptr, nullptr, nullptr, mock_buft_is_host }, &mock.dev, &mock };
     mock.dev  = {};
     mock.dev.iface.get_name          = mock_dev_get_name;
     mock.dev.iface.get_description   = mock_dev_get_name;
@@ -862,6 +875,13 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
     mock.dev.iface.event_new         = mock_dev_event_new;
     mock.dev.iface.event_free        = mock_dev_event_free;
     mock.dev.iface.event_synchronize = mock_dev_event_synchronize;
+    mock.dev.context                 = &mock;
+}
+
+// returns the device bytes used after alloc_graph; invalidate: recompute with a changed prefetch callback, which must not use the copy queue
+static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headroom, bool prefetch, mock_alloc mode, int * n_pf_log, int batch = 4,
+        bool invalidate = false) {
+    mock_setup(mock, "MockGPU", total, workspace);
 
 #if defined(_WIN32)
     _putenv_s("GGML_SCHED_PREFETCH", prefetch ? "2" : "0");
@@ -870,7 +890,6 @@ static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headr
 #endif
     ggml_backend_t gpu = mock_backend_init(&mock.dev, nullptr);
     mock.compute     = gpu;
-    mock.n_copy_wait = 0;
     mock.n_realloc_unexpected = 0;
     ggml_backend_t cpu = test_cpu_backend_init();
     ggml_backend_t backends[2] = { gpu, cpu };
@@ -1028,6 +1047,103 @@ static void test_prefetch_headroom() {
     run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true, MOCK_ALLOC_DIRECT, &n_pf_log, 4, true);
     GGML_ASSERT(n_pf_log == 1);
 
+    ggml_log_set(mock_prev_log, prev_user_data);
+}
+
+// a device without the headroom drops its own prefetch, not the prefetch of the other devices
+static void test_prefetch_headroom_per_device() {
+    ggml_backend_t cpu = test_cpu_backend_init();
+    if (cpu == nullptr) {
+        printf("skipped, no CPU backend ");
+        return;
+    }
+
+    const size_t MiB = 1024*1024;
+    void * prev_user_data = nullptr;
+    ggml_log_get(&mock_prev_log, &prev_user_data);
+    ggml_log_set(mock_log, prev_user_data);
+
+    mock_setup(mock,  "MockGPU",   64*MiB, 2*MiB + MiB/2);
+    mock_setup(mock2, "MockGPU-B",  3*MiB, MiB);
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", "2");
+#else
+    setenv("GGML_SCHED_PREFETCH", "2", 1);
+#endif
+    ggml_backend_t gpu_a = mock_backend_init(&mock.dev, nullptr);
+    ggml_backend_t gpu_b = mock_backend_init(&mock2.dev, nullptr);
+    mock.compute  = gpu_a;
+    mock2.compute = gpu_b;
+    ggml_backend_t backends[3] = { gpu_a, gpu_b, cpu };
+    ggml_backend_buffer_type_t bufts[3] = { &mock.buft, &mock2.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 3, 256, false, true);
+    ggml_backend_sched_set_prefetch_headroom(sched, 2*MiB + MiB/2);
+
+    const int n = 512;
+    ggml_init_params wparams = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(wparams);
+    ggml_tensor * w[2];
+    for (auto & t : w) {
+        t = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n, n);
+    }
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> ident(n*n, 0.0f);
+    for (int i = 0; i < n; i++) {
+        ident[i*n + i] = 1.0f;
+    }
+    for (auto & t : w) {
+        ggml_backend_tensor_set(t, ident.data(), 0, ggml_nbytes(t));
+    }
+
+    ggml_init_params gparams = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(gparams);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 4);
+    ggml_set_input(x);
+    ggml_tensor * y0 = ggml_mul_mat(ctx, w[0], x);
+    ggml_tensor * y1 = ggml_scale(ctx, y0, 2.0f);
+    ggml_tensor * y2 = ggml_mul_mat(ctx, w[1], y1);
+    ggml_set_output(y2);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y2);
+    ggml_backend_sched_set_tensor_backend(sched, y0, gpu_a);
+    ggml_backend_sched_set_tensor_backend(sched, y2, gpu_b);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+
+    std::vector<float> xv(ggml_nelements(x));
+    for (size_t i = 0; i < xv.size(); i++) {
+        xv[i] = (float) i;
+    }
+    ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> ov(ggml_nelements(y2));
+    ggml_backend_tensor_get(y2, ov.data(), 0, ggml_nbytes(y2));
+    for (size_t i = 0; i < ov.size(); i++) {
+        GGML_ASSERT(ov[i] == 2.0f*xv[i]);
+    }
+
+    // the copy queue of a device with its prefetch waits on the events of its compute queue
+    if (mock.n_copy_wait == 0 || mock2.n_copy_wait != 0) {
+        fprintf(stderr, "\n%s: copy queue waits: %d on %s, %d on %s\n", __func__, mock.n_copy_wait, mock.name, mock2.n_copy_wait, mock2.name);
+    }
+    GGML_ASSERT(mock.n_copy_wait > 0);
+    GGML_ASSERT(mock2.n_copy_wait == 0);
+
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu_a);
+    ggml_backend_free(gpu_b);
+    mock.compute  = nullptr;
+    mock2.compute = nullptr;
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", "");
+#else
+    unsetenv("GGML_SCHED_PREFETCH");
+#endif
+    GGML_ASSERT(mock.used == 0 && mock2.used == 0);
     ggml_log_set(mock_prev_log, prev_user_data);
 }
 
@@ -1600,6 +1716,7 @@ int main() {
     run("test_reallocation", test_reallocation);
     run("test_failed_reserve", test_failed_reserve);
     run("test_prefetch_headroom", test_prefetch_headroom);
+    run("test_prefetch_headroom_per_device", test_prefetch_headroom_per_device);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);

@@ -2228,13 +2228,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
-static bool ggml_backend_sched_prefetch_headroom_ok(ggml_backend_sched_t sched);
-static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched);
+static bool ggml_backend_sched_prefetch_drop_low_headroom(ggml_backend_sched_t sched);
+static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, int backend_id = -1);
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     // like ggml_backend_sched_reserve: a staging arena allocated for this graph must leave the headroom, also when the graph fits the current buffers
-    if (sched->pf_check && !ggml_backend_sched_prefetch_headroom_ok(sched)) {
-        ggml_backend_sched_prefetch_disable(sched);
+    if (sched->pf_check) {
+        ggml_backend_sched_prefetch_drop_low_headroom(sched);
     }
     sched->pf_check = false;
 
@@ -2291,7 +2291,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             return false;
         }
         // the larger graph buffers next to the staging arena must leave the headroom, else drop the arena and reserve again
-        if (!ggml_backend_sched_prefetch_headroom_ok(sched) && ggml_backend_sched_prefetch_disable(sched) &&
+        if (ggml_backend_sched_prefetch_drop_low_headroom(sched) &&
             !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
@@ -2724,11 +2724,13 @@ static bool ggml_backend_sched_prefetch_is_bound(ggml_backend_sched_t sched, con
 }
 
 // a staging arena that a memory measurement (e.g. --fit) did not count only takes the memory that is left: a device with less than
-// pf_headroom free after the reserve drops the prefetch, the backends allocate more while computing (e.g. the CUDA pool)
-static bool ggml_backend_sched_prefetch_headroom_ok(ggml_backend_sched_t sched) {
+// pf_headroom free after the reserve drops its prefetch, the backends allocate more while computing (e.g. the CUDA pool)
+// returns true if an arena was freed
+static bool ggml_backend_sched_prefetch_drop_low_headroom(ggml_backend_sched_t sched) {
     if (sched->pf_headroom == 0) {
-        return true;
+        return false;
     }
+    bool freed = false;
     for (int b = 0; b < sched->n_backends; b++) {
         const struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
         ggml_backend_dev_t dev = sched->backends[b]->device;
@@ -2742,18 +2744,23 @@ static bool ggml_backend_sched_prefetch_headroom_ok(ggml_backend_sched_t sched) 
             GGML_LOG_WARN("%s: %s: %.2f MiB free after %.2f MiB of staging memory, less than %.0f MiB of headroom: host weight prefetch disabled "
                 "(GGML_SCHED_PREFETCH_HEADROOM_MIB)\n", __func__, ggml_backend_name(sched->backends[b]), free/1024.0/1024.0,
                 pf->arena_size/1024.0/1024.0, sched->pf_headroom/1024.0/1024.0);
-            return false;
+            freed = ggml_backend_sched_prefetch_disable(sched, b) || freed;
         }
     }
-    return true;
+    return freed;
 }
 
 // the graph allocator failed with the staging arenas allocated: unbind the copies, free the arenas and disable prefetch, so the allocation can retry with that memory
-// returns false if nothing was freed
-static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched) {
-    bool freed = false;
+// backend_id >= 0: only on that backend; returns false if nothing was freed
+static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, int backend_id) {
+    bool freed      = false;
+    bool pf_remains = false;
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
+        if (backend_id >= 0 && split->backend_id != backend_id) {
+            pf_remains = pf_remains || split->pf_ordinal >= 0;
+            continue;
+        }
         for (int j = 0; j < split->n_inputs; j++) {
             if (ggml_backend_sched_prefetch_is_bound(sched, split, j)) {
                 struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
@@ -2764,10 +2771,13 @@ static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched) {
         split->pf_ordinal = -1;
         split->pf_async   = false;
     }
-    sched->pf_active = false;
+    sched->pf_active = sched->pf_active && pf_remains;
 
     ggml_backend_sched_prefetch_sync(sched);
     for (int b = 0; b < sched->n_backends; b++) {
+        if (backend_id >= 0 && b != backend_id) {
+            continue;
+        }
         struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
         pf->n_bound = 0;
         pf->n_async = 0;
@@ -3252,10 +3262,9 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
             !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             return false;
         }
-    } else if (!ggml_backend_sched_prefetch_headroom_ok(sched)) {
-        // the arena would take the memory the backends allocate while computing: drop it
-        if (ggml_backend_sched_prefetch_disable(sched) &&
-            !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+    } else if (ggml_backend_sched_prefetch_drop_low_headroom(sched)) {
+        // the arena would take the memory the backends allocate while computing: dropped on that device
+        if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             return false;
         }
     }
