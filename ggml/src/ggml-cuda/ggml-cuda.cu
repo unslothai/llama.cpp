@@ -3636,6 +3636,21 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     if (disabled) {
         return;
     }
+    // Only plan decode-sized graphs: neither the second stream nor the fused MoE tail takes more than MMVQ_MAX_BATCH_SIZE /
+    // MMVF_MAX_BATCH_SIZE tokens. In a prompt ubatch the plan can still match the last layer, cropped to the output rows,
+    // and its alloc deps then give the ubatch that returns logits a different node count than the reserved prompt graph,
+    // so the scheduler re-reserves it and every later prompt ubatch (sync plus full re-plan each). The token count is the
+    // largest MUL_MAT_ID batch, the routed experts the plan needs. GGML_CUDA_SHEXP_PLAN_ALL_BATCHES=1 plans every graph.
+    static const bool all_batches = ggml_cuda_env_flag("GGML_CUDA_SHEXP_PLAN_ALL_BATCHES");
+    if (!all_batches) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] != nullptr &&
+                    n->src[2]->ne[1] > std::max(MMVQ_MAX_BATCH_SIZE, MMVF_MAX_BATCH_SIZE)) {
+                return;
+            }
+        }
+    }
     ggml_tensor ** nodes = cgraph->nodes;
     for (int id = 3; id + 1 < cgraph->n_nodes; ++id) {
         ggml_tensor * d = nodes[id];
