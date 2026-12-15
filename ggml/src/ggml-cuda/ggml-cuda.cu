@@ -3671,6 +3671,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         return env != nullptr && atoi(env) == 1;
     }();
 
+    // before any stream plan, which keeps the node order within each stream
+    if (!ggml_cuda_fusion_disabled()) {
+        ggml_cuda_top_k_rows_pair_plan(cgraph);
+    }
+
     if (!enable_graph_optimization) {
         return;
     }

@@ -143,12 +143,13 @@ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 // one thread per list entry, blockIdx.x is the row: the cell of a live pick or an extra cell, else -1
 // the picks are listed in pick order, as in the grouped kernel: the order of top_k is unspecified and the list order
 // is the order of the attention sums
-template <typename T>
+template <typename T, typename T2>
 static __global__ void top_k_rows_kernel(
-        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, T2 * dst2,
         const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t s2d1, const int64_t s2d2, const int64_t s2d3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
@@ -203,18 +204,22 @@ static __global__ void top_k_rows_kernel(
         } else {
             dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
         }
+        if (dst2) {
+            dst2[i1*s2d1 + i2*s2d2 + i3*s2d3 + d] = ggml_cuda_cast<T2>(c >= 0 ? 0.0f : -INFINITY);
+        }
     }
 }
 
 // one block per row, the same list as top_k_rows_kernel without its loop over all picks for every list entry: a counting sort of
 // the picks over the n_pick cells in shared memory. A list entry depends only on the cell of its pick, so picks of the same cell
 // need no order among them; the picks below 0 come first and the picks at or past n_pick last, as in the sorted CPU list
-template <typename T, int block_size>
+template <typename T, typename T2, int block_size>
 static __global__ void top_k_rows_count_kernel(
-        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, T2 * dst2,
         const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
         const int n_top, const int n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t s2d1, const int64_t s2d2, const int64_t s2d3,
         const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
         const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
         const int64_t sb0, const int64_t sb1,
@@ -338,6 +343,9 @@ static __global__ void top_k_rows_count_kernel(
             dst_row[d] = c;
         } else {
             dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+        }
+        if (dst2) {
+            dst2[i1*s2d1 + i2*s2d2 + i3*s2d3 + d] = ggml_cuda_cast<T2>(c >= 0 ? 0.0f : -INFINITY);
         }
     }
 }
@@ -486,17 +494,23 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
-template <typename T>
-static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+// dst2: optional second output of the same ungrouped list (the F16 / F32 mask of an I32 list, see ggml_cuda_op_top_k_rows_pair)
+template <typename T, typename T2 = half>
+static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * dst2 = nullptr) {
     const ggml_tensor * top_k  = dst->src[0];
     const ggml_tensor * score  = dst->src[1];
     const ggml_tensor * blocks = dst->src[2];
     const ggml_tensor * extra  = dst->src[3];
 
     if (ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) > 1) {
+        GGML_ASSERT(dst2 == nullptr);
         top_k_rows_grouped_cuda<T>(ctx, dst);
         return;
     }
+    T2 * dst2_d = dst2 ? (T2 *) dst2->data : nullptr;
+    const int64_t s2d1 = dst2 ? dst2->nb[1]/sizeof(T2) : 0;
+    const int64_t s2d2 = dst2 ? dst2->nb[2]/sizeof(T2) : 0;
+    const int64_t s2d3 = dst2 ? dst2->nb[3]/sizeof(T2) : 0;
 
     const int32_t n_kv  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
     const int64_t n_res = dst->ne[0];
@@ -531,15 +545,16 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         const size_t smem = (n_pick + n_top)*sizeof(int32_t);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
-        ggml_cuda_kernel_launch(top_k_rows_count_kernel<T, count_block_size>, launch_params,
+        ggml_cuda_kernel_launch(top_k_rows_count_kernel<T, T2, count_block_size>, launch_params,
                 (const int32_t *) top_k->data,
                 score  ? (const float   *) score->data  : nullptr,
                 blocks ? (const int32_t *) blocks->data : nullptr,
                 extra  ? (const int32_t *) extra->data  : nullptr,
-                (T *) dst->data,
+                (T *) dst->data, dst2_d,
                 n_res, dst->ne[1], dst->ne[2], n_kv,
                 (int) n_top, (int) n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
                 dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
+                s2d1, s2d2, s2d3,
                 top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
                 score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
                 blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
@@ -555,15 +570,16 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t smem = top_k->ne[0]*sizeof(int32_t);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_rows_kernel<T>, launch_params,
+    ggml_cuda_kernel_launch(top_k_rows_kernel<T, T2>, launch_params,
             (const int32_t *) top_k->data,
             score  ? (const float   *) score->data  : nullptr,
             blocks ? (const int32_t *) blocks->data : nullptr,
             extra  ? (const int32_t *) extra->data  : nullptr,
-            (T *) dst->data,
+            (T *) dst->data, dst2_d,
             n_res, dst->ne[1], dst->ne[2], n_kv,
             top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
             dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
+            s2d1, s2d2, s2d3,
             top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
             score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
             blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
@@ -584,4 +600,105 @@ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
         default:
             GGML_ABORT("unsupported type");
     }
+}
+
+// both outputs of an ungrouped list in one launch: the cell list (I32) and its mask (F16 / F32), the two nodes a QSA layer builds
+// from the same picks for the row-list attention. Same kernel, same cells, the mask cell is 0 where the list holds a cell and -inf
+// elsewhere, exactly what the separate mask launch writes.
+bool ggml_cuda_top_k_rows_pairable(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a->op != GGML_OP_CUSTOM || b->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    const char * ia = ggml_internal_op_id(a);
+    const char * ib = ggml_internal_op_id(b);
+    if (ia == nullptr || ib == nullptr || strcmp(ia, "ggml_internal_top_k_rows") != 0 || strcmp(ib, "ggml_internal_top_k_rows") != 0) {
+        return false;
+    }
+    if (a->type != GGML_TYPE_I32 || (b->type != GGML_TYPE_F16 && b->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (a->src[s] != b->src[s]) {
+            return false;
+        }
+    }
+    if (memcmp(a->op_params, b->op_params, sizeof(a->op_params)) != 0 || ggml_get_op_params_i32(a, GGML_INTERNAL_OP_PARAMS + 1) > 1) {
+        return false;
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (a->ne[d] != b->ne[d]) {
+            return false;
+        }
+    }
+    return a->nb[0] == sizeof(int32_t) && b->nb[0] == ggml_type_size(b->type);
+}
+
+void ggml_cuda_op_top_k_rows_pair(ggml_backend_cuda_context & ctx, ggml_tensor * list, ggml_tensor * mask) {
+    GGML_ASSERT(ggml_cuda_top_k_rows_pairable(list, mask));
+    if (mask->type == GGML_TYPE_F16) {
+        top_k_rows_cuda<int32_t, half>(ctx, list, mask);
+    } else {
+        top_k_rows_cuda<int32_t, float>(ctx, list, mask);
+    }
+}
+
+bool ggml_cuda_top_k_rows_pair_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROWS_PAIR");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// the second node of a pair reads only what the first one reads (the same four sources), so it can run right after it; any
+// node between them that reads the moved node still comes after it. Both outputs stay live until the attention reads them,
+// so the allocator gives them disjoint memory and the one launch may write both
+int ggml_cuda_top_k_rows_pair_plan(ggml_cgraph * cgraph) {
+    if (!ggml_cuda_top_k_rows_pair_enabled()) {
+        return 0;
+    }
+    ggml_tensor ** nodes = cgraph->nodes;
+    const int n_nodes = cgraph->n_nodes;
+    int n_pairs = 0;
+    for (int i = 0; i < n_nodes; ++i) {
+        ggml_tensor * a = nodes[i];
+        if (a->op != GGML_OP_CUSTOM) {
+            continue;
+        }
+        // the partner within a short window after a
+        for (int j = i + 1; j < n_nodes && j <= i + 64; ++j) {
+            ggml_tensor * b = nodes[j];
+            if (!ggml_cuda_top_k_rows_pairable(a, b) && !ggml_cuda_top_k_rows_pairable(b, a)) {
+                continue;
+            }
+            // b must not read anything computed between a and b
+            bool ok = true;
+            for (int k = i + 1; k < j && ok; ++k) {
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    const ggml_tensor * src = b->src[s];
+                    if (src != nullptr && (src == nodes[k] || (src->view_src != nullptr && src->view_src == nodes[k]))) {
+                        ok = false;
+                    }
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            for (int k = j; k > i + 1; --k) {
+                nodes[k] = nodes[k - 1];
+            }
+            nodes[i + 1] = b;
+            ++n_pairs;
+            ++i;
+            break;
+        }
+    }
+    if (n_pairs > 0) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("%s: %d QSA cell list / mask pairs in one launch each (GGML_CUDA_TOP_K_ROWS_PAIR=0: off)\n", __func__, n_pairs);
+        }
+    }
+    return n_pairs;
 }
