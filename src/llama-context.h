@@ -549,6 +549,15 @@ private:
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
     size_t lm_lend_idle();
+    // LLAMA_MOE_PROMPT_LEND=1 (default off): a group that still does not fit borrows MoE cache slots for the prompt; their device
+    // memory is unmapped while the prompt runs and mapped again, with the experts uploaded, before the next small ubatch
+    // (llama_moe_cache::prompt_lend). _FRAC: at most this share of each cache group's slots (0.25); _MARGIN_MIB: asked beyond the
+    // group's need (32)
+    bool    lm_prompt_lend        = false;
+    double  lm_prompt_lend_frac   = 0.25;
+    size_t  lm_prompt_lend_margin = 32u << 20;
+    int64_t lm_n_prompt_lend      = 0;
+    size_t  lm_prompt_lent_bytes  = 0;
     static std::mutex                   lm_ctx_mtx;
     static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
