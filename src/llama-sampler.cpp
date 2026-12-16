@@ -2890,6 +2890,75 @@ struct llama_sampler_grammar {
     std::string grammar_root;
 
     struct llama_grammar * grammar;
+
+    // Opt-in (LLAMA_GRAMMAR_STATE_MASK=1): reuse the last four full masks by exact stack state.
+    // A miss costs an extra clean pass, so it stays off by default.
+    // Stack pointers are valid only for this grammar. Clones start empty.
+    struct mask_entry {
+        llama_grammar_stacks stacks;
+        std::vector<uint64_t> rejected;
+    };
+    std::vector<mask_entry> masks = {};
+    size_t next_mask = 0;
+
+    bool apply_mask(llama_token_data_array * row) {
+        static const bool enabled = [] {
+            const char * v = std::getenv("LLAMA_GRAMMAR_STATE_MASK");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (!enabled || grammar->awaiting_trigger || grammar->partial_utf8.n_remain != 0 ||
+                row->size != size_t(llama_vocab_n_tokens(vocab)) || grammar->stacks.size() > 32) {
+            return false;
+        }
+        for (const auto & stack : grammar->stacks) {
+            if (stack.size() > 32) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if (row->data[i].id != llama_token(i)) {
+                return false;
+            }
+        }
+
+        const mask_entry * mask = nullptr;
+        for (const auto & entry : masks) {
+            if (entry.stacks == grammar->stacks) {
+                mask = &entry;
+                break;
+            }
+        }
+        if (!mask) {
+            // Incoming logits can already be suppressed. Build a grammar-only
+            // mask, independent of all earlier filters and of the model scores.
+            std::vector<llama_token_data> clean(row->size);
+            for (size_t i = 0; i < row->size; ++i) {
+                clean[i].id = llama_token(i);
+            }
+            llama_token_data_array tmp = { clean.data(), clean.size(), -1, false };
+            llama_grammar_apply_impl(*grammar, &tmp);
+            mask_entry entry = { grammar->stacks, std::vector<uint64_t>((row->size + 63) / 64) };
+            for (size_t i = 0; i < row->size; ++i) {
+                if (clean[i].logit == -INFINITY) {
+                    entry.rejected[i / 64] |= uint64_t(1) << (i % 64);
+                }
+            }
+            if (masks.size() < 4) {
+                masks.push_back(std::move(entry));
+                mask = &masks.back();
+            } else {
+                masks[next_mask] = std::move(entry);
+                mask = &masks[next_mask];
+                next_mask = (next_mask + 1) % masks.size();
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if ((mask->rejected[i / 64] >> (i % 64)) & 1) {
+                row->data[i].logit = -INFINITY;
+            }
+        }
+        return true;
+    }
 };
 
 static const char * llama_sampler_grammar_name(const struct llama_sampler * /*smpl*/) {
@@ -2906,6 +2975,9 @@ static void llama_sampler_grammar_accept_impl(struct llama_sampler * smpl, llama
 static void llama_sampler_grammar_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (ctx->grammar) {
+        if (cur_p->size >= 1024 && ctx->apply_mask(cur_p)) {
+            return;
+        }
         llama_grammar_apply_impl(*ctx->grammar, cur_p);
     }
 }
@@ -2937,6 +3009,8 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
                                                  ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
                                                  ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
 
+    ctx->masks.clear();
+    ctx->next_mask = 0;
     llama_grammar_free_impl(ctx->grammar);
     ctx->grammar = grammar_new;
 }
