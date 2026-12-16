@@ -1285,12 +1285,10 @@ static bool hip_verify_shape(ggml_type type, int m, int n, int k) {
         }
         return type == GGML_TYPE_Q6_K && k == 2048 && (m == 12288 || m == 248320);
     }
-    if (n == 3 && (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q6_K)) {
-        return (k == 5120 && (m == 6144 || m == 10240 || m == 12288 || m == 17408 ||
-                              (type == GGML_TYPE_Q6_K && m == 248320))) ||
-               (m == 5120 && (k == 6144 || k == 17408));
-    }
-    return false;
+    return n == 3 && (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q6_K) &&
+           ((k == 5120 && (m == 6144 || m == 10240 || m == 12288 || m == 17408 ||
+                           (type == GGML_TYPE_Q6_K && m == 248320))) ||
+            (m == 5120 && (k == 6144 || k == 17408)));
 }
 
 // Keep the one-wave K traversal and lane-zero result for every row. Reuse each
