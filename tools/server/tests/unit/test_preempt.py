@@ -803,12 +803,12 @@ def test_a_budget_that_holds_no_sequence_parks_by_dropping_the_cells(planner):
         assert "preempted as a last resort by dropping its cells" in text
 
 
-_IMG_URL = "https://huggingface.co/ggml-org/tinygemma3-GGUF/resolve/main/test/11_truck.png"
+_IMG_URL = "https://huggingface.co/ggml-org-dev/tinygemma3-GGUF/resolve/main/test/11_truck.png"
 
 
 def test_a_media_chunk_is_reserved_whole_before_it_is_decoded():
     os.environ["LLAMA_MEDIA_MARKER"] = "<__media__>"
-    server.model_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"
+    server.model_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     server.model_hf_file = None
     server.model_alias = "tinygemma3"
     _start(n_ctx=400, n_batch=64, n_ubatch=64)
@@ -1137,7 +1137,7 @@ def test_a_streamed_response_carries_the_preempt_record_where_a_plain_one_does()
 def test_two_image_chats_that_outgrow_the_parking_budget_both_finish():
     os.environ["LLAMA_MEDIA_MARKER"] = "<__media__>"
     os.environ["LLAMA_ARG_PREEMPT_RAM"] = "1"
-    server.model_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"
+    server.model_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     server.model_hf_file = None
     server.model_alias = "tinygemma3"
     _start(n_ctx=1024, n_slots=2, n_batch=64, n_ubatch=64)
@@ -1638,7 +1638,7 @@ def test_fcfs_runs_the_oldest_to_the_end_of_the_window_beside_a_held_prompt():
 
 
 def test_a_started_slot_trimmed_below_its_sliding_window_prefills_again():
-    server.model_hf_repo = "ggml-org/tinygemma3-GGUF:Q8_0"
+    server.model_hf_repo = "ggml-org-dev/tinygemma3-GGUF:Q8_0"
     server.model_hf_file = None
     server.model_alias = "tinygemma3"
     server.override_kvs = ["gemma3.attention.sliding_window=int:32"]
