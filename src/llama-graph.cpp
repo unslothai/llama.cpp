@@ -2061,12 +2061,54 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+// the draft logits are exact for the token subset and -inf elsewhere: the target verifies every draft, so only acceptance changes
+ggml_tensor * llm_graph_context::build_draft_head(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.draft_head_full || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return nullptr;
+    }
+    // an adapter delta and per-row scales cover the full vocabulary; checked first so an unusable head is never built
+    for (const auto & lora : *loras) {
+        if (lora.first->get_weight(w) != nullptr) {
+            return nullptr;
+        }
+    }
+    ggml_tensor * w_s = get_weight_scale(w);
+    if (w_s != nullptr && ggml_nelements(w_s) != 1) {
+        return nullptr;
+    }
+    const auto * dh = model.get_draft_head(w);
+    if (dh == nullptr) {
+        return nullptr;
+    }
+
+    ggml_tensor * res = ggml_mul_mat_ext(ctx0, dh->w, cur, w_s, get_input_scale(w));
+    if (w->type == GGML_TYPE_NVFP4) {
+        ggml_prec_set_acc(res, GGML_PREC_BF16);
+    }
+    prec_policy.apply(res, w);
+    cb(res, "draft_head_logits", -1);
+
+    const int64_t n_sub     = res->ne[0];
+    const int64_t n_outputs = res->ne[1];
+    const int64_t n_vocab   = w->ne[1];
+    ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+    full = ggml_set_rows(ctx0, full,
+            ggml_reshape_3d(ctx0, res,    1,     n_sub, n_outputs),
+            ggml_reshape_3d(ctx0, dh->d2t, n_sub, 1,     1));
+    return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,
         enum ggml_prec   prec) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    if (ggml_tensor * res_dh = build_draft_head(w, cur_mm)) {
+        return res_dh;
+    }
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
 
     if (w->type == GGML_TYPE_NVFP4) {
