@@ -94,6 +94,7 @@ add_library(${TARGET}
     json.cpp
     json.h
     llguidance.cpp
+    lm-batch.h
     log.cpp
     log.h
     ngram-cache.cpp
