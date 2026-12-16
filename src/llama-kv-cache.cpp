@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -270,6 +271,23 @@ llama_kv_cache::llama_kv_cache(
             map_layer_ids[il] = map_layer_ids[il_reuse];
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
+        }
+    }
+
+    if (n_stream > 1) {
+        const char * env = getenv("LLAMA_KV_SET_ROWS_PER_STREAM");
+        if (env) {
+            set_rows_per_stream = atoi(env) != 0;
+        } else {
+            for (const auto & layer : layers) {
+                if ((layer.k && ggml_nbytes(layer.k) > UINT32_MAX) || (layer.v && ggml_nbytes(layer.v) > UINT32_MAX)) {
+                    set_rows_per_stream = true;
+                    break;
+                }
+            }
+        }
+        if (set_rows_per_stream) {
+            LLAMA_LOG_INFO("%s: writing the cache per stream (%u streams)\n", __func__, n_stream);
         }
     }
 
@@ -1549,9 +1567,49 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
-ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
-    GGML_UNUSED(sinfo);
+// one SET_ROWS per stream slice with stream-local row ids (set_input_k_idxs / set_input_v_idxs); each view is taken from
+// the previous result so every write stays in the graph. nullptr when the streams are not ascending.
+static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tensor * dst, ggml_tensor * cur, ggml_tensor * idxs,
+        const std::vector<llama_seq_id> & strm, int64_t row_ne, int64_t n_rows, size_t row_nb) {
+    const int64_t ns = (int64_t) strm.size();
+    if (ns < 1) {
+        return nullptr;
+    }
+    if (cur->ne[1] % ns != 0) {
+        // only a reserve graph can split rows unevenly over its placeholder streams: one write sizes it the same
+        return ggml_set_rows(ctx, ggml_view_2d(ctx, dst, row_ne, n_rows, row_nb, (size_t) strm[0]*dst->nb[2]), cur, idxs);
+    }
+    for (int64_t s = 1; s < ns; ++s) {
+        if (strm[s] <= strm[s - 1]) {
+            return nullptr;
+        }
+    }
+    const int64_t n_cur = cur->ne[1] / ns;
 
+    ggml_tensor * res  = nullptr;
+    size_t        offs = 0; // byte offset of res within dst
+    for (int64_t s = 0; s < ns; ++s) {
+        const size_t  offs_s = (size_t) strm[s]*dst->nb[2];
+        ggml_tensor * dst_s  = res == nullptr
+            ? ggml_view_2d(ctx, dst, row_ne, n_rows, row_nb, offs_s)
+            : ggml_view_2d(ctx, res, row_ne, n_rows, row_nb, offs_s - offs);
+        ggml_tensor * cur_s  = ggml_view_2d(ctx, cur, cur->ne[0], n_cur, cur->nb[1], s*n_cur*cur->nb[1]);
+        ggml_tensor * idx_s  = ggml_view_1d(ctx, idxs, n_cur, s*n_cur*idxs->nb[0]);
+
+        res  = ggml_set_rows(ctx, dst_s, cur_s, idx_s);
+        offs = offs_s;
+    }
+    return res;
+}
+
+void llama_kv_cache::disable_set_rows_per_stream() {
+    if (set_rows_per_stream) {
+        LLAMA_LOG_INFO("%s: caller writes with global row ids, per-stream writes off\n", __func__);
+    }
+    set_rows_per_stream = false;
+}
+
+ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     ggml_tensor * k = layers[ikv].k;
@@ -1570,6 +1628,12 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     const int64_t n_stream = k->ne[2];
 
+    if (n_stream > 1 && set_rows_per_stream) {
+        ggml_tensor * res = llama_kv_set_rows_per_stream(ctx, k, k_cur, k_idxs, sinfo.strm, k->ne[0], k->ne[1], k->nb[1]);
+        GGML_ASSERT(res != nullptr && "per-stream KV write needs ascending streams");
+        return res;
+    }
+
     if (n_stream > 1) {
         const int64_t kv_size = get_size();
 
@@ -1585,8 +1649,6 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
-    GGML_UNUSED(sinfo);
-
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1605,6 +1667,12 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     // take this branch when FA is enabled (the V cache is not transposed)
     if (!v_trans) {
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
+
+        if (n_stream > 1 && set_rows_per_stream) {
+            ggml_tensor * res = llama_kv_set_rows_per_stream(ctx, v, v_cur, v_idxs, sinfo.strm, v->ne[0], v->ne[1], v->nb[1]);
+            GGML_ASSERT(res != nullptr && "per-stream KV write needs ascending streams");
+            return res;
+        }
 
         if (n_stream > 1) {
             const int64_t kv_size = get_size();
@@ -1633,6 +1701,13 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     }
 
     // in this branch the v_idxs are constructed in such a way that each row is a single head element
+    if (n_stream > 1 && set_rows_per_stream) {
+        v_cur = ggml_reshape_2d(ctx, v_cur, 1, ggml_nelements(v_cur));
+        ggml_tensor * res = llama_kv_set_rows_per_stream(ctx, v, v_cur, v_idxs, sinfo.strm, 1, v->ne[0]*v->ne[1], ggml_element_size(v));
+        GGML_ASSERT(res != nullptr && "per-stream KV write needs ascending streams");
+        return res;
+    }
+
     ggml_tensor * v_view = ggml_reshape_2d(ctx, v, 1, ggml_nelements(v));
 
     v_cur = ggml_reshape_2d(ctx, v_cur, 1, ggml_nelements(v_cur));
@@ -1692,7 +1767,8 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     int64_t * data = (int64_t *) dst->data;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-        const int64_t offs = sinfo.strm[s]*get_size();
+        // per-stream writes address one stream's slice, so their row ids are local to it
+        const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*get_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1709,7 +1785,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*get_size();
+            const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*get_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
@@ -1722,7 +1798,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
         const int64_t n_embd_v_gqa = hparams.n_embd_v_gqa_max();
 
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            const int64_t offs = sinfo.strm[s]*kv_size*n_embd_v_gqa;
+            const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*kv_size*n_embd_v_gqa;
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
                 for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {

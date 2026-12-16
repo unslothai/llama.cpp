@@ -1395,6 +1395,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
 
+    // DSV4 writes these caches with global row ids (compression plans, per-stream fan-out)
+    for (llama_kv_cache * kv : { kv_raw->get_base(), kv_raw->get_swa(), kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+        kv->disable_set_rows_per_stream();
+    }
+
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 
     const uint32_t csa_state_size = is_v41 ? ratio_csa : 2*ratio_csa;
