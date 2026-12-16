@@ -1,4 +1,6 @@
 #include "internal-ops.cuh"
+#include "cpu-experts.cuh"
+#include "moe-cache.cuh"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -214,7 +216,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
-        const int il, const int n_ids, const int n_tokens) {
+        const int il, const int n_ids, const int n_tokens, const int cpu_q) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -229,6 +231,7 @@ static __global__ void cache_assign(
     int32_t * s_ids   = s_miss  + n_ids;       // [n_ids]
     __shared__ int n_uniq;
     __shared__ int n_miss;
+    __shared__ int n_hit_log;
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
@@ -289,6 +292,7 @@ static __global__ void cache_assign(
                 n_hit++;
             }
         }
+        n_hit_log = n_hit;
         // the misses in expert order, so that consecutive experts often get consecutive slots
         for (int i = 1; i < n; ++i) {
             const int32_t k = s_miss[i];
@@ -297,6 +301,31 @@ static __global__ void cache_assign(
                 s_miss[j] = s_miss[j - 1];
             }
             s_miss[j] = k;
+        }
+        // with a CPU share, once every slot is filled only a share of the misses is copied: those of the highest CRF (the experts
+        // used most often), the CPU computes the others, which get no slot (the clock of the layer dithers the rounding of the share)
+        if (cpu_q >= 0 && *st.n_filled >= st.n_slots && n > 0) {
+            const uint32_t dither = ((uint32_t) st.clock[il]*2654435761u + (uint32_t) il*40503u) >> 16;
+            const int n_copy = min(n, (int) (((uint32_t) (65536 - cpu_q)*(uint32_t) n + dither) >> 16));
+            for (int i = 0; i < n_copy; ++i) {
+                int best = i;
+                for (int j = i + 1; j < n; ++j) {
+                    if (st.crf[il*st.n_expert + s_uniq[s_miss[j]]] > st.crf[il*st.n_expert + s_uniq[s_miss[best]]]) {
+                        best = j;
+                    }
+                }
+                const int32_t t = s_miss[i]; s_miss[i] = s_miss[best]; s_miss[best] = t;
+            }
+            // the copied ones in expert order again
+            for (int i = 1; i < n_copy; ++i) {
+                const int32_t k = s_miss[i];
+                int j = i;
+                for (; j > 0 && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                    s_miss[j] = s_miss[j - 1];
+                }
+                s_miss[j] = k;
+            }
+            n = n_copy;
         }
         n_miss = n;
     }
@@ -319,8 +348,8 @@ static __global__ void cache_assign(
                 s_slot[e]    = v;
                 cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
                 dst[n_ids + s_pos[k]] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 0] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 1] = v;
+                st.log[3 + 2*(n_hit_log + i) + 0] = e;
+                st.log[3 + 2*(n_hit_log + i) + 1] = v;
             }
             __syncwarp();
         }
@@ -334,10 +363,13 @@ static __global__ void cache_assign(
         dst[i]           = s;
         dst[2*n_ids + i] = copied ? -1 : s;
         dst[3*n_ids + i] = copied ? s : -1;
+        if (cpu_q >= 0) {
+            dst[4*n_ids + i] = s < 0 ? e : -1;
+        }
     }
 
     if (threadIdx.x == 0) {
-        st.log[0] = n_uniq - n_miss;
+        st.log[0] = n_hit_log;
         st.log[1] = n_miss;
         st.log[2] = n_tokens;
     }
@@ -373,9 +405,16 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // params: layer, n_slots, n_class
 // dst:  I32 [n_used*n_tokens, 4]: the slot of each selected expert, the expert to copy to that slot (-1 if none),
 //       the slot if the expert was cached (else -1), the slot if the expert is copied (else -1)
+//       param 3: 0, or 1 + the CPU share (1/65536): once every slot is filled, the CPU computes a share of the misses (see cache_assign),
+//       their slot is -1 and dst has a fifth plane with their expert (-1 for the others), for ggml_internal_cpu_experts_send
 // a miss takes an empty slot, else the least recently used slot of each class with the max age/2^class
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
+static int cpu_q_of(const ggml_tensor * op) {
+    const int32_t p = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    return p >= 1 && p <= 65537 ? p - 1 : -1;
+}
+
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
     return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
 }
@@ -389,7 +428,7 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
     const int64_t     n_ids = ggml_nelements(ids);
 
     return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
-        op->ne[0] == n_ids && op->ne[1] == 4 && n_ids > 0 &&
+        op->ne[0] == n_ids && op->ne[1] == (cpu_q_of(op) >= 0 ? 5 : 4) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
@@ -402,7 +441,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids));
+        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids), cpu_q_of(dst));
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -780,6 +819,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_moe_cache_lookup_cpu", ggml_cuda_internal_moe_cache_lookup_cpu_supported, ggml_cuda_internal_moe_cache_lookup_cpu },
+    { "ggml_internal_cpu_experts_send",     ggml_cuda_internal_cpu_experts_send_supported,     ggml_cuda_internal_cpu_experts_send     },
+    { "ggml_internal_cpu_experts_recv",     ggml_cuda_internal_cpu_experts_recv_supported,     ggml_cuda_internal_cpu_experts_recv     },
 #endif
     { "ggml_internal_dflash2_conv", ggml_cuda_internal_dflash2_conv_supported, ggml_cuda_internal_dflash2_conv },
 };
