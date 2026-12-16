@@ -8158,6 +8158,31 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     return false;
 }
 
+// Check both consumers of the Qwen4 down projection. The final column count
+// and the nonzero view offset exercise the unfused fallback.
+struct test_hc_down_silu : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * scaled = nullptr;
+    ggml_tensor * act = nullptr;
+
+    test_hc_down_silu(int n, int offset) : n(n), offset(offset) {}
+
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "HC_DOWN_SILU"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { scaled, act }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n);
+        scaled = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        act = ggml_silu(ctx, ggml_view_2d(ctx, scaled, 256, n, scaled->nb[1], offset*sizeof(float)));
+        return ggml_concat(ctx, act, scaled, 0);
+    }
+};
+
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
@@ -19160,6 +19185,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
+
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_hc_down_silu(n, 0));
+    }
+    test_cases.emplace_back(new test_hc_down_silu(3, 4));
 
     // expert rows not a multiple of the small-K mat-vec rows per block
     for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
