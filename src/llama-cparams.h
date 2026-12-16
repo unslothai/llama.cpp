@@ -49,6 +49,7 @@ struct llama_cparams {
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
+    bool fused_kv_rows_prompt; // the same for lists shared by several queries (prompts), else those take the dense mask
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;

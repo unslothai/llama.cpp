@@ -69,12 +69,24 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// list length of kv_rows for this ubatch, 0 for the dense mask
+static uint32_t get_n_kv_rows(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    if (!cparams.fused_kv_rows || !cparams.kv_unified) {
+        return 0;
+    }
+    const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+    if (!cparams.fused_kv_rows_prompt && n_slices > 0 && ubatch.n_tokens > n_slices) {
+        return 0;
+    }
+    return mctx->get_n_kv_rows();
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = get_n_kv_rows(mctx, ubatch, cparams);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -111,7 +123,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = get_n_kv_rows(mctx, ubatch, cparams);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
