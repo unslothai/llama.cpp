@@ -16270,6 +16270,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
 
+    // Gemma-4-26B-A4B global-attention shapes (head 512, 2 KV heads, GQA 8, Q permuted, K/V cache views): the
+    // GGML_HIP_FA_WMMA_512 prompt tiles at -ub 512 (end of an 8K prompt) and -ub 2048 (Studio's spilled 16 GB plan),
+    // plus the n_q = 8 / 9 boundary (8 stays on the tile kernel) and the 3-token MTP verify width.
+    for (const auto & [kv, nb] : std::vector<std::pair<int64_t, int64_t>>{{8192, 512}, {4096, 2048}, {4096, 9}, {4096, 8}, {16384, 3}}) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+            GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, true, false));
+    }
+
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));

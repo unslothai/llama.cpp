@@ -1,8 +1,12 @@
 #include "common.cuh"
+
+#include <atomic>
+#include <cinttypes>
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-wmma512.cuh"
 #include "fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -623,6 +627,32 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
+// GGML_HIP_FA_WMMA_512=1: HIP RDNA3_0 / RDNA4 head-512 prompt tiles on the WMMA kernel (fattn-wmma512.cuh).
+// Read once per process; unset or any other value keeps the tile kernel.
+static bool ggml_cuda_fattn_wmma512_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_HIP_FA_WMMA_512");
+        const bool on = env != nullptr && strcmp(env, "1") == 0;
+        if (on) {
+            GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, F16 K/V) uses WMMA on RDNA3_0/RDNA4\n", __func__);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// Runtime engagement count (launches, not reserve or support queries), logged at 1, 2, 4, 8, ...
+static void ggml_cuda_fattn_wmma512_note_launch(const ggml_tensor * dst) {
+    static std::atomic<int64_t> n_launch{0};
+    const int64_t n = ++n_launch;
+    if ((n & (n - 1)) == 0) {
+        const ggml_tensor * Q = dst->src[0];
+        const ggml_tensor * K = dst->src[1];
+        GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512 launch %" PRId64 " (n_q=%" PRId64 ", heads=%" PRId64 ", kv_heads=%" PRId64 ", n_kv=%" PRId64 ")\n",
+            __func__, n, Q->ne[1], Q->ne[2], K->ne[2], K->ne[1]);
+    }
+}
+
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
 static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
     switch (type) {
@@ -863,6 +893,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
+    // Opt-in: head 512 prompt tiles on RDNA3_0 / RDNA4 WMMA (GGML_HIP_FA_WMMA_512=1, fattn-wmma512.cuh).
+    // Decode and MTP verify (n_q <= 8) keep the tile kernel, so their logits are unchanged.
+    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), amd_wmma_available(cc), GGML_CUDA_CC_IS_RDNA3_0(cc),
+            GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2,
+            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
     // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
     // The WMMA kernel is still much faster than the tile kernel for this case:
     if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
@@ -934,6 +972,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            // by default head 512 never reaches the MMA kernel on AMD WMMA: every such launch is the opt-in
+            if (dst->src[0]->ne[0] == 512 && amd_wmma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+                ggml_cuda_fattn_wmma512_note_launch(dst);
+            }
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
