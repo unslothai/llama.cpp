@@ -466,6 +466,7 @@ static __global__ void __launch_bounds__(HC_MIX2_NWARPS*WARP_SIZE, 1) hc_mix2_up
     GGML_UNUSED_VARS(x, w_norm, rstd, lo_act, w_up, dst, sx1, sx2, sw1, nb_up, sd1, scale, pf);
     NO_DEVICE_CODE;
 #else
+    if (blockIdx.x >= HC_MIX2_N_EMBD/HC_MIX2_UP_E) { return; } // idle extra blocks, see the launch
     constexpr int n_embd = HC_MIX2_N_EMBD;
     constexpr int n_lo   = HC_MIX2_N_LO;
     constexpr int E      = HC_MIX2_UP_E;
@@ -706,7 +707,7 @@ static void hc_mix2_launch(ggml_backend_cuda_context & ctx, const float * x, con
     ggml_cuda_kernel_launch(hc_mix2_down_hip_f32<nt, R>, params_down, x, w_norm, w_down, rstd, lo_inject, lo_act,
             sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
 
-    const ggml_cuda_kernel_launch_params params(dim3(HC_MIX2_N_EMBD/HC_MIX2_UP_E, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+    const ggml_cuda_kernel_launch_params params(dim3(HC_MIX2_N_EMBD/HC_MIX2_UP_E + 8, 1, 1), dim3(HC_MIX2_NWARPS*WARP_SIZE, 1, 1), 0, stream);
     auto kup = hc_mix2_up_f32<nt, GGML_TYPE_Q8_0>;
     switch (type_up) {
         case GGML_TYPE_Q8_0:   break;
