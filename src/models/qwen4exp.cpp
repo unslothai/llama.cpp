@@ -794,6 +794,30 @@ static bool qsa_allfit_env() {
     return on;
 }
 
+// LLAMA_QSA_ALLFIT_MAX_TOKENS (default 32 on ROCm, no limit elsewhere; 0: no limit) is the largest ubatch that may take the
+// all-fit graph. A prompt keeps the scored graph the context reserved for it: switching graphs at the top-k budget made the
+// scheduler re-reserve, and then re-reserve every later prompt ubatch of growing n_kv (a backend sync and a full re-plan
+// each, about 2 s of an 8K prompt on a 6-core host)
+static uint32_t qsa_allfit_max_tokens(const llama_model & model) {
+    // -1: not set
+    static const int64_t env = [] {
+        const char * e = getenv("LLAMA_QSA_ALLFIT_MAX_TOKENS");
+        return e != nullptr && *e != '\0' ? (int64_t) std::max(0, atoi(e)) : (int64_t) -1;
+    }();
+    if (env >= 0) {
+        return env == 0 ? UINT32_MAX : (uint32_t) env;
+    }
+    // the default limit is for ROCm only. Elsewhere the re-reserves it avoids cost little (CUDA: neutral on an A100, about 2%
+    // of pp8192 on an L4) and the scored prompt graph rounds differently from the all-fit one, so the greedy text would
+    // change: other backends keep the all-fit graph for every ubatch unless LLAMA_QSA_ALLFIT_MAX_TOKENS is set
+    for (const auto & d : model.devices) {
+        if (d.dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev)), "ROCm") == 0) {
+            return 32u;
+        }
+    }
+    return UINT32_MAX;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -979,7 +1003,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // off when the model is split by tensor or row across devices: there the host mask changed the greedy text on
     // 2 GPUs and cost decode speed; -sm layer and a single device keep it
     const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
-    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows;
+    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows && n_tokens <= (int64_t) qsa_allfit_max_tokens(model);
     inp->allfit_budget = hparams.indexer_top_k / kpool;
     if (inp->all_fit()) {
         // flash attention requires an f16 mask, as in build_qsa_sel
