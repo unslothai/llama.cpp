@@ -111,3 +111,8 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+// unified memory: the free memory an integrated GPU keeps once the host weights no placement moves (the input layer, for example a
+// per-layer embedding table of 11-20 GB) are resident in the same memory. host_avail is the free host memory (-1 if unknown: the
+// resident bytes are subtracted from dev_free instead)
+int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
