@@ -1297,8 +1297,9 @@ static bool mul_mat_vec_q_wpr_launch(
         return false;
     }
 
-    if (env == 0 || warp_size != 32 || fusion.shared_up != nullptr || !GGML_CUDA_CC_IS_NVIDIA(cc) ||
-            (table_id != MMVQ_PARAMETERS_GENERIC && table_id != MMVQ_PARAMETERS_TURING)) {
+    const bool rdna4_table = table_id == MMVQ_PARAMETERS_RDNA4;
+    if (env == 0 || warp_size != 32 || fusion.shared_up != nullptr ||
+            (!rdna4_table && (!GGML_CUDA_CC_IS_NVIDIA(cc) || (table_id != MMVQ_PARAMETERS_GENERIC && table_id != MMVQ_PARAMETERS_TURING)))) {
         return false;
     }
 
@@ -1306,7 +1307,7 @@ static bool mul_mat_vec_q_wpr_launch(
     const bool turing     = table_id == MMVQ_PARAMETERS_TURING && arch == GGML_CUDA_CC_TURING;
     const bool ampere_ada = table_id == MMVQ_PARAMETERS_GENERIC && arch >= GGML_CUDA_CC_AMPERE && arch < GGML_CUDA_CC_HOPPER;
     const bool sm120      = table_id == MMVQ_PARAMETERS_GENERIC && arch == GGML_CUDA_CC_BLACKWELL;
-    if (env != 2 && !turing && !ampere_ada && !sm120) {
+    if (env != 2 && !turing && !ampere_ada && !sm120 && !rdna4_table) {
         return false;
     }
 
