@@ -495,6 +495,10 @@ llama_context::llama_context(
         lm_sync_ok = getenv("LLAMA_MOE_LAYER_MAJOR_SYNC") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SYNC")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_RELEASE=0: keep the compute buffers a group grew (and the staging slots) after the group
         lm_release = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE")) != 0 : lm_server;
+        lm_release_to_reserve = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE")) != 0;
+        if (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB") != nullptr) {
+            lm_grow_floor = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"))) << 20;
+        }
         lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
         if (getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB") != nullptr) {
             lm_pool_reserve = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB"))) << 20;
@@ -861,6 +865,7 @@ llama_context::llama_context(
                 continue;
             }
             lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
+            lm_buf_normal_dev.emplace_back(b, ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
         }
 
         if (!cparams.flash_attn) {
@@ -3704,6 +3709,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
                 return want;
             }();
+            // growing the compute buffers must leave lm_grow_floor free (the pools' lm_pool_reserve is part of it)
+            if (want > buf_now && lm_grow_floor > lm_pool_reserve) {
+                return want - buf_now + lm_grow_floor;
+            }
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -4414,6 +4423,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_guarded) {
             ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
+            if (lm_grow_floor > lm_pool_reserve) {
+                ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_floor);
+            }
         }
         ggml_status st = run(g);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
@@ -4620,6 +4632,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // only while it runs and decode keeps the headroom it had before the prompt
         if (lm_release && buf_after > buf_before + (16u << 20)) {
             ggml_backend_sched_release_buffers(sched.get());
+            if (lm_release_to_reserve) {
+                // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
+                // buffer at the size its KV length needs and grows it again (a free and a larger allocation per ubatch, whose
+                // freed memory amdgpu returns some ms late, so used VRAM briefly holds both)
+                for (const auto & [b, size] : lm_buf_normal_dev) {
+                    if (size > 0 && !ggml_backend_sched_alloc_released(sched.get(), b, size) && lm_verbose) {
+                        LLAMA_LOG_INFO("%s: compute buffer of %.2f MiB not allocated again after the group\n", __func__, size/1048576.0);
+                    }
+                }
+            }
         }
         static const bool lm_host_fast_keep = []() {
             const char * v = getenv("LLAMA_LM_HOST_FAST");
