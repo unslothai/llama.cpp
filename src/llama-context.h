@@ -516,6 +516,13 @@ private:
     int64_t lm_buf_seen_pos = -1;
     size_t lm_pool_reserve = 128u << 20; // LLAMA_MOE_LAYER_MAJOR_POOL_MIB // free memory a group leaves for the backend pools while it runs
     bool lm_release   = true;  // LLAMA_MOE_LAYER_MAJOR_RELEASE: free the grown compute buffers and staging after a group
+    // LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE (default 1): the release gives back only the growth, the compute buffers go back to
+    // their first-reserve size (lm_buf_normal_dev) instead of to zero; =0: to zero, and the next graphs grow them again at each ubatch
+    bool lm_release_to_reserve = true;
+    std::vector<std::pair<ggml_backend_t, size_t>> lm_buf_normal_dev; // per device backend: compute buffer after the first reserve
+    // LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB (default 512): a group grows the compute buffers only while this much device memory stays
+    // free (the scheduler's alloc headroom during the group is max(lm_pool_reserve, this)); =0: lm_pool_reserve alone
+    size_t lm_grow_floor = 512u << 20;
     // LLAMA_MOE_LAYER_MAJOR_LEND: a group that does not fit frees the compute buffers of idle contexts on its devices (e.g. the
     // MTP or DFlash draft context, idle while the target computes); they allocate them again at their next graph
     bool    lm_lend     = true;

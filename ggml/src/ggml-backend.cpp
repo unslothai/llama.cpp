@@ -3793,6 +3793,21 @@ void ggml_backend_sched_release_buffers(ggml_backend_sched_t sched) {
     ggml_gallocr_release(sched->galloc);
 }
 
+size_t ggml_backend_sched_get_compute_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+}
+
+bool ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size) {
+    GGML_ASSERT(sched);
+    GGML_ASSERT(!sched->is_alloc);
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_alloc_released(sched->galloc, backend_index, size);
+}
+
 void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow) {
     GGML_ASSERT(sched);
     sched->alloc_limit_on = enable;

@@ -1577,6 +1577,62 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+// after a release, ggml_gallocr_alloc_released brings the buffer back at a given size (e.g. the first reserve) in one allocation,
+// and a later graph that fits in it is planned without allocating again
+static void test_alloc_released() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    auto build = [](ggml_context * ctx, ggml_cgraph * graph, size_t size) {
+        ggml_tensor * a = make_input_with_size(ctx, size);
+        ggml_tensor * b = make_input_with_size(ctx, size);
+        ggml_tensor * c = ggml_add(ctx, a, b);
+        assign_names(ctx);
+        ggml_set_output(c);
+        ggml_build_forward_expand(graph, c);
+    };
+    ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    }
+    const size_t first = ggml_gallocr_get_buffer_size(galloc.get(), 0);
+    GGML_ASSERT(first > 0);
+    // in use: refused
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 64);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    }
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) > first);
+
+    ggml_gallocr_release(galloc.get());
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 0);
+    GGML_ASSERT(backend.context->buffers.empty());
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, 0));
+    GGML_ASSERT(ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == first);
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+    ggml_backend_buffer_t buf = backend.context->buffers[0];
+    // allocated again: refused
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        GGML_ASSERT(ggml_graph_node(graph, 0)->buffer == buf);
+    }
+    GGML_ASSERT(backend.context->buffers.size() == 1 && backend.context->buffers[0] == buf);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == first);
+
+    // a buffer type used twice keeps the plain release
+    ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr galloc2 = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_release(galloc2.get());
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc2.get(), 0, first));
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1621,5 +1677,6 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_alloc_released", test_alloc_released);
     return 0;
 }
