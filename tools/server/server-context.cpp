@@ -2270,16 +2270,12 @@ private:
             }
 
             // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
-            // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context.
+            // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context
+            // (its memory buffers only: the breakdown's context column also carries a MoE expert cache, which is never parked).
             preempt_full_state = 0;
             for (llama_context * c : { ctx_tgt, ctx_dft }) {
-                if (c == nullptr) {
-                    continue;
-                }
-                for (const auto & row : common_memory_breakdown_rows(c)) {
-                    if (row.kind == common_memory_breakdown_row::DEVICE || row.kind == common_memory_breakdown_row::HOST) {
-                        preempt_full_state += row.context;
-                    }
+                if (c != nullptr) {
+                    preempt_full_state += llama_memory_size_bytes(llama_get_memory(c));
                 }
             }
 

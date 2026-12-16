@@ -932,6 +932,10 @@ extern "C" {
                     size_t   n_seq_free,
                    int32_t * n_reclaimable);
 
+    // [TAG_PREEMPT] bytes of every buffer the memory holds for all its sequences (KV, recurrent state, indexer), on any device;
+    // an upper bound on the state of one sequence that fills the whole cache. Weights and caches of weights are not included.
+    LLAMA_API size_t llama_memory_size_bytes(llama_memory_t mem);
+
     // [TAG_PREEMPT] run the in-place update a seq_add() recorded, which llama_decode() would otherwise run at the start of the next batch
     // takes the context because the update is a graph; returns 1 when one was run, 0 when none was due, and -1 when one is still due
     // after the call (the update failed): the shifted positions do not match their K yet, so the cells must not be saved or dropped
