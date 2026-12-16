@@ -1607,6 +1607,42 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
+int32_t llama_kv_cache::n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const {
+    // a set, so an id given twice is one owner
+    llama_kv_cells::seq_set_t free_set;
+    for (size_t j = 0; n_reclaimable && j < n_seq_free; ++j) {
+        if (seq_free[j] >= 0 && seq_free[j] < LLAMA_MAX_SEQ) {
+            free_set.set(seq_free[j]);
+        }
+    }
+
+    int64_t n_used    = 0;
+    int64_t n_reclaim = 0;
+
+    for (const auto & cells : v_cells) {
+        n_used += cells.get_used();
+
+        if (!n_reclaimable) {
+            continue;
+        }
+
+        // a cell is reclaimable when every sequence holding it is in seq_free
+        const uint32_t n = cells.used_max_p1();
+
+        for (uint32_t i = cells.used_min(); i < n; ++i) {
+            if (!cells.is_empty(i) && (cells.seq_get_all(i) & ~free_set).none()) {
+                n_reclaim++;
+            }
+        }
+    }
+
+    if (n_reclaimable) {
+        *n_reclaimable = (int32_t) n_reclaim;
+    }
+
+    return (int32_t) n_used;
+}
+
 bool llama_kv_cache::get_can_shift() const {
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {

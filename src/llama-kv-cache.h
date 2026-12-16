@@ -153,6 +153,12 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] one stream: every sequence draws on the same cells
+    bool shares_cells() const override { return get_n_stream() == 1; }
+
+    // [TAG_PREEMPT] counted from the cells of every stream
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
