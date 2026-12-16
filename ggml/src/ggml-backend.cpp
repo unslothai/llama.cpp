@@ -2322,6 +2322,61 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 static bool ggml_backend_sched_prefetch_headroom_ok(ggml_backend_sched_t sched);
 static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched);
 
+static void ggml_backend_sched_on_realloc_shared(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
+    if (sched->callback_realloc != NULL) {
+        sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
+    }
+
+    if (sched->debug_realloc > 0) {
+        // as in ggml_backend_sched_alloc_splits [GGML_SCHED_DEBUG_REALLOC]
+        const bool unexpected = !backend_ids_changed && !graph_size_changed;
+
+        if (unexpected || sched->debug_realloc > 1) {
+            GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
+                    sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
+        }
+    }
+}
+
+static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
+    size_t size = 0;
+    for (int i = 0; i < sched->n_backends; i++) {
+        size += ggml_gallocr_get_buffer_size(sched->galloc, i);
+    }
+    return size;
+}
+
+// the reallocation of ggml_backend_sched_alloc_splits for a scheduler that shares its buffers: it plans each new graph in buffers
+// sized for the graphs of all its users, so only a growth of the buffers is a reallocation
+static bool ggml_backend_sched_realloc_shared(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
+    // the re-allocation may cause the split inputs to be moved to a different address
+    // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+    for (int i = 0; i < sched->n_backends; i++) {
+        ggml_backend_synchronize(sched->backends[i]);
+    }
+
+    const size_t size_prev = ggml_backend_sched_get_buffers_size(sched);
+
+    if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
+        return false;
+    }
+    // the larger graph buffers next to the staging arena must leave the headroom, else drop the arena and reserve again
+    if (!ggml_backend_sched_prefetch_headroom_ok(sched) && ggml_backend_sched_prefetch_disable(sched) &&
+        !ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
+        return false;
+    }
+    if (ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+        ggml_backend_sched_on_realloc_shared(sched, backend_ids_changed, graph_size_changed);
+    }
+    if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+        GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     // like ggml_backend_sched_reserve: a staging arena allocated for this graph must leave the headroom, also when the graph fits the current buffers
     if (sched->pf_check && !ggml_backend_sched_prefetch_headroom_ok(sched)) {
@@ -2355,6 +2410,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
+
+        if (ggml_gallocr_buf_pool_shared(sched->galloc)) {
+            return ggml_backend_sched_realloc_shared(sched, backend_ids_changed, graph_size_changed);
+        }
 
         if (sched->callback_realloc != NULL) {
             sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
@@ -3655,6 +3714,23 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
+void ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_sched_t parent) {
+    GGML_ASSERT(sched && parent && sched->n_backends == parent->n_backends);
+
+    for (int i = 0; i < sched->n_backends; i++) {
+        GGML_ASSERT(ggml_backend_get_device(sched->backends[i]) == ggml_backend_get_device(parent->backends[i]));
+        GGML_ASSERT(sched->bufts[i] == parent->bufts[i]);
+    }
+
+    ggml_gallocr_free(sched->galloc);
+    sched->galloc = ggml_gallocr_new_child(parent->galloc);
+}
+
+bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->is_alloc && ggml_gallocr_can_reuse(sched->galloc);
+}
+
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
@@ -3758,6 +3834,10 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sche
     GGML_ASSERT(sched);
     // weights copied between backends may have state of their own beside the split (a host weight prefetch): such graphs are split and
     // allocated each time, and a plan is not restored over them
+    // a shared allocator whose buffer pool changed generation since alloc_graph cannot save its stale allocation as current
+    if (sched->is_alloc && !ggml_gallocr_can_reuse(sched->galloc)) {
+        return NULL;
+    }
     if (!sched->is_alloc || sched->n_copies != 1 || sched->ctx == NULL || sched->copies_weights) {
         return NULL;
     }
@@ -3896,6 +3976,9 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    if (sched->is_alloc && !ggml_gallocr_can_reuse(sched->galloc)) {
+        ggml_backend_sched_reset(sched);
+    }
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }

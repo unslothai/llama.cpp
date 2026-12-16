@@ -259,6 +259,7 @@ llama_context::llama_context(
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
     cparams.ctx_other = nullptr;
+    ctx_parent        = params.ctx_other;
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -884,9 +885,18 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    if (sched_child) {
+        ctx_parent->ctx_children.push_back(this);
+    }
 }
 
 llama_context::~llama_context() {
+    GGML_ASSERT(ctx_children.empty());
+    if (sched_child) {
+        auto & children = ctx_parent->ctx_children;
+        children.erase(std::remove(children.begin(), children.end(), this), children.end());
+    }
     {
         std::lock_guard<std::mutex> lk(lm_ctx_mtx);
         lm_ctxs.erase(std::remove(lm_ctxs.begin(), lm_ctxs.end(), this), lm_ctxs.end());
@@ -903,6 +913,12 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // the compute buffers shared with the parent context are sized for the graphs of both, not by the expectation of this context
+    if (sched_child) {
+        ggml_opt_free(opt_ctx);
+        return;
+    }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -1037,6 +1053,15 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+// opt-in sharing of the compute buffers of a draft context with its target, see llama_context::sched_shared_parent
+static bool llama_share_compute_buffers() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -1045,8 +1070,28 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    // a draft context becomes a child of its parent when its first scheduler is created
+    llama_context * parent = sched == nullptr ? sched_shared_parent() : nullptr;
+
+    // a context that already shares its compute buffers (a parent with children, or a child) can need a larger
+    // scheduler later (e.g. a reservation with more graph nodes): the new scheduler joins the buffer pool of the
+    // current one, so the family keeps sharing (the pool is refcounted and outlives the replaced scheduler)
+    const bool regrow = sched && (!ctx_children.empty() || sched_child);
+    GGML_ASSERT(!regrow || !params.parallel);
+
+    // the current scheduler is freed once the new one joined its buffer pool
+    ggml_backend_sched_ptr sched_prev;
+    if (regrow) {
+        sched_prev = std::move(sched);
+    }
+
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+    if (parent != nullptr || regrow) {
+        ggml_backend_sched_share_buffers(sched.get(), parent != nullptr ? parent->sched.get() : sched_prev.get());
+    }
+    sched_prev.reset();
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1056,7 +1101,71 @@ void llama_context::sched_new(const sched_params & params) {
         ggml_backend_sched_set_prefetch_headroom(sched.get(), 0);
     }
 
+    if (parent != nullptr) {
+        sched_child = true;
+
+        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context (LLAMA_SHARE_COMPUTE_BUFFERS=1)\n", __func__);
+
+        // the first reservation can grow the shared compute buffers
+        sched_sync_family();
+    }
+
     sched_params_cur = params;
+}
+
+// a context with a parent (the target of a draft context: MTP, DFlash, Eagle3, Gemma4 assistant, a draft model)
+// never computes at the same time as it, so it can allocate its graphs in the compute buffers of the parent
+// opt-in via LLAMA_SHARE_COMPUTE_BUFFERS=1
+llama_context * llama_context::sched_shared_parent() const {
+    llama_context * parent = ctx_parent;
+    if (parent == nullptr) {
+        return nullptr;
+    }
+
+    if (!llama_share_compute_buffers()) {
+        return nullptr;
+    }
+
+    // pipeline parallelism keeps several copies of the split inputs in flight
+    bool ok = parent->sched != nullptr && !cparams.pipeline_parallel && !parent->get_cparams().pipeline_parallel &&
+            parent->backend_ptrs.size() == backend_ptrs.size();
+
+    for (size_t i = 0; ok && i < backend_ptrs.size(); i++) {
+        ok = ggml_backend_get_device(backend_ptrs[i]) == ggml_backend_get_device(parent->backend_ptrs[i]) &&
+            backend_buft[i] == parent->backend_buft[i];
+    }
+
+    if (!ok) {
+        LLAMA_LOG_INFO("%s: the parent context uses other backends or pipeline parallelism, not sharing its compute buffers\n", __func__);
+        return nullptr;
+    }
+
+    return parent;
+}
+
+void llama_context::sched_sync_family() {
+    if (!sched_child && ctx_children.empty()) {
+        return;
+    }
+    auto sync_ctx = [](llama_context * ctx) {
+        if (ctx->sched) {
+            ggml_backend_sched_synchronize(ctx->sched.get());
+        }
+        for (auto & slot : ctx->sched_slots) {
+            if (slot.sched) {
+                ggml_backend_sched_synchronize(slot.sched.get());
+            }
+        }
+    };
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        sync_ctx(root);
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            sync_ctx(child);
+        }
+    }
 }
 
 void llama_context::sched_select(int kind) {
@@ -1085,6 +1194,9 @@ void llama_context::sched_select(int kind) {
 
         sched.reset(ggml_backend_sched_new(
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        if (sched_child) {
+            ggml_backend_sched_share_buffers(sched.get(), ctx_parent->sched.get());
+        }
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -1109,6 +1221,9 @@ void llama_context::sched_slots_free() {
 }
 
 void llama_context::sched_reserve() {
+    // the contexts that share the compute buffers must be done with them, before this context uses or grows them
+    sched_sync_family();
+
     if (!sched_need_reserve) {
         return;
     }
@@ -2485,6 +2600,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+    if (llama_share_compute_buffers() && !ggml_backend_sched_can_reuse(sched.get())) {
+        gf_res_prev_active = nullptr;
+    }
+
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -3570,6 +3690,12 @@ size_t llama_context::lm_lend_idle() {
         if (o == this || !o->sched) {
             continue;
         }
+        // never release compute buffers shared with this context (parent/child or sibling sharing the same pool)
+        const llama_context * my_root = sched_child ? ctx_parent : this;
+        const llama_context * o_root  = o->sched_child ? o->ctx_parent : o;
+        if (my_root == o_root) {
+            continue;
+        }
         // a context that computes now keeps its buffers
         std::unique_lock<std::mutex> ol(o->compute_mtx, std::try_to_lock);
         if (!ol.owns_lock()) {
@@ -4631,6 +4757,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // the device memory the group grew goes back (the next graphs allocate what they need), so a group borrows free memory
         // only while it runs and decode keeps the headroom it had before the prompt
         if (lm_release && buf_after > buf_before + (16u << 20)) {
+            sched_sync_family();
             ggml_backend_sched_release_buffers(sched.get());
             if (lm_release_to_reserve) {
                 // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
@@ -6771,6 +6898,10 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    if (!model.no_alloc() && sched_child) {
+        // the compute buffers shared with the parent context are counted by the parent
+        return ret;
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

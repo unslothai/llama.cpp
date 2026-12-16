@@ -22,6 +22,7 @@ struct common_fit_extra_model {
     llama_context_params * cparams;
     bool shares_model;
     bool backend_sampling = true; // the speculative decoder offloads draft sampling to the backend (its default)
+    bool shares_compute   = false; // draft context shares compute buffers with the target (LLAMA_SHARE_COMPUTE_BUFFERS=1)
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
