@@ -1580,6 +1580,9 @@ struct ggml_backend_cuda_context {
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
 
+    // products an earlier multi-matrix mat-vec launch already computed
+    std::vector<const ggml_tensor *> mmvq_multi_done;
+
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
