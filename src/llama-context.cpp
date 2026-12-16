@@ -4148,9 +4148,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             const char * v = getenv("LLAMA_LM_HOST_FAST");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
+        // LLAMA_MOE_LAYER_MAJOR_KEEP_HOST (default 1): the next group (usually the next batch of the same prompt) reuses the input arena
+        // and the graph results instead of freeing them, trimming the heap and allocating them again (a few ms per group); host
+        // memory only, at most 256 MiB of arena. 0 frees them after each group as before.
+        static const bool lm_keep_host = []() {
+            const char * v = getenv("LLAMA_MOE_LAYER_MAJOR_KEEP_HOST");
+            return v == nullptr || atoi(v) != 0;
+        }();
         lm_arena_old.clear();
         lm_arena_used = 0;
-        if (lm_host_fast_keep && lm_arena && ggml_backend_buffer_get_size(lm_arena.get()) <= (256u << 20)) {
+        if ((lm_host_fast_keep || lm_keep_host) && lm_arena && ggml_backend_buffer_get_size(lm_arena.get()) <= (256u << 20)) {
             for (auto & r : lm_res) {
                 if (r) {
                     r->reset();
