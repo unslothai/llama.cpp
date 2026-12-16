@@ -767,7 +767,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
-        // AMD: the vec kernel for one query per row list (decode, drafts), a prompt stays on the CPU path
+        // AMD: the vec kernel for one query per row list (decode), prompts fail their probe and keep the dense mask
         if (GGML_CUDA_CC_IS_AMD(cc) && mask) {
             float logit_softcap = 0.0f;
             memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
