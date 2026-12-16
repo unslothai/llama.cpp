@@ -23,6 +23,26 @@
 #include <thread>
 #include <vector>
 
+// the device side of the mailbox: release store / acquire load of the int64 sequence words (MSVC has no __atomic builtins)
+static int64_t seq_load_acquire(const char * at) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    const int64_t v = *(const volatile int64_t *) at;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
+    return __atomic_load_n((const int64_t *) at, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static void seq_store_release(char * at, int64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    std::atomic_thread_fence(std::memory_order_release);
+    *(volatile int64_t *) at = v;
+#else
+    __atomic_store_n((int64_t *) at, v, __ATOMIC_RELEASE);
+#endif
+}
+
 static const ggml_cpu_expert_pool_i * get_api(ggml_backend_dev_t cpu) {
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu);
     auto fn = (ggml_cpu_expert_pool_api_t) ggml_backend_reg_get_proc_address(reg, "ggml_cpu_expert_pool_api");
@@ -134,8 +154,8 @@ struct mailbox {
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_LAYER)    = layer;
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_N_TOKENS) = n_tokens;
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_N_IDS)    = n_ids;
-        __atomic_store_n((int64_t *) (mb + GGML_CPU_EXPERT_MB_REQ_SEQ), ++seq, __ATOMIC_RELEASE);
-        while (__atomic_load_n((int64_t *) (mb + GGML_CPU_EXPERT_MB_DONE_SEQ), __ATOMIC_ACQUIRE) != seq) {
+        seq_store_release(mb + GGML_CPU_EXPERT_MB_REQ_SEQ, ++seq);
+        while (seq_load_acquire(mb + GGML_CPU_EXPERT_MB_DONE_SEQ) != seq) {
         }
     }
     const float * y() const { return (const float *) (mb + ggml_cpu_expert_mb_y(n_embd, n_ids_max, n_tok_max)); }
