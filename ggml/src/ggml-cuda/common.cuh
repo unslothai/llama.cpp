@@ -1506,6 +1506,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // a graph was computed with this instance (a copy-only instance, e.g. the scheduler copy queue, is not a compute instance)
+    bool computes = false;
+
 #ifdef USE_CUDA_GRAPH
     // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
