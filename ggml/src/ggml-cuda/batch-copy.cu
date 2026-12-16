@@ -8,7 +8,7 @@
 #include <cstring>
 #include <mutex>
 
-// GGML_CUDA_BATCH_COPY_POOL=1 (CUDA and HIP): stream batched reads/writes through a pinned staging pool, see below.
+// GGML_CUDA_BATCH_COPY_POOL (on by default on CUDA, =1 opts in on HIP, =0 off): stream batched reads/writes through a pinned staging pool, see below.
 #if !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
     const unsigned char * src;
@@ -86,13 +86,13 @@ struct ggml_cuda_batch_copy_mapping {
     }
 };
 
-// GGML_CUDA_BATCH_COPY_POOL=1: a batch the mapped-gather path below would take goes through a persistent pinned
+// GGML_CUDA_BATCH_COPY_POOL (CUDA: on unless =0; HIP: =1): a batch the mapped-gather path below would take goes through a persistent pinned
 // staging pool instead: two buffers of GGML_CUDA_BATCH_COPY_POOL_MIB (default 32) MiB per device, the gather/scatter
 // kernel above moving each chunk between the tensors and a buffer while the CPU copies the other buffer to or from the
 // caller's memory. The caller's memory is never registered (cudaHostRegister/Unregister of the whole state, per call,
 // costs more than the copy for large states), and on HIP, where the mapped gather is not built, a fragmented KV
 // sequence (one range per cell and tensor once several slots decode together) no longer costs one hipMemcpyAsync per
-// range. The bytes copied are the same; 0 or unset keeps the stock path.
+// range. The bytes copied are the same; =0 (and unset on HIP) keeps the stock path.
 static int ggml_cuda_batch_copy_pool_mode() {
     static const int mode = [] {
         const char * env = getenv("GGML_CUDA_BATCH_COPY_POOL");
@@ -100,8 +100,8 @@ static int ggml_cuda_batch_copy_pool_mode() {
         // not measured on ROCm yet: opt-in there
         const int m = env != nullptr && atoi(env) > 0 ? 1 : 0;
 #else
-        // removes the per-call cudaHostRegister of the caller's buffer (3-90 ms per hybrid checkpoint in our traces); off until measured
-        const int m = env != nullptr && atoi(env) > 0 ? 1 : 0;
+        // removes the per-call cudaHostRegister of the caller's buffer (3-90 ms per hybrid checkpoint in our traces); =0 is the stock path
+        const int m = env == nullptr || atoi(env) > 0 ? 1 : 0;
 #endif
         if (m && env != nullptr) {
             GGML_LOG_INFO("%s: GGML_CUDA_BATCH_COPY_POOL=1: batched tensor copies use a pinned staging pool\n", __func__);
