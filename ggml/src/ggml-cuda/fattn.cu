@@ -1356,6 +1356,61 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// Only the split-D pin consumes the compressed cache at this shape. A build
+// without that implementation must always reserve both F16 conversions.
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include("fattn-split-d.cuh")
+#include "fattn-split-d.cuh"
+#define GGML_CUDA_SPLIT_D_RESERVE
+
+// Keep room for the normal MMA path at every depth below the split-D cutoff.
+// At longer depths a single query uses at most 16 * 256 partials and metadata.
+static constexpr size_t split_d_reserve = 2ull*16384*2*512*sizeof(half);
+static_assert(16ull*256*(512*sizeof(float) + sizeof(float2)) <= split_d_reserve, "split-D scratch");
+
+static bool compact_split_d(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_Q8_COMPACT_RESERVE");
+        const char * d = getenv("GGML_CUDA_FA_Q8_SPLIT_D");
+        return s && strcmp(s, "1") == 0 && d && strcmp(d, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    // Strict subset of fattn_split_d::try_launch. Only fixed, zero-offset
+    // cache views. During --fit the aligned CUDA storage has no address yet.
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 512 || q->ne[1] != 1 || q->ne[2] != 16 || q->ne[3] != 1 ||
+            q->nb[0] != 4 || q->nb[1] != 32768 || q->nb[2] != 2048 ||
+            k->ne[1] <= 16384 || k->ne[1] > 262144 || k->ne[1] % 256 ||
+            !mask || mask->op != GGML_OP_NONE || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
+            mask->ne[0] != k->ne[1] || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || k->view_src == v->view_src) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    if (info.device_count != 1 || info.physical_device_count != 1 || device != 0 ||
+            !ampere_mma_available(info.devices[device].cc) || info.devices[device].nsm < 1) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return false;
+        }
+    }
+    for (const auto * t : {k, v}) {
+        if (!t->view_src || t->view_offs ||
+                t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != k->ne[1] || t->ne[2] != 2 ||
+                t->ne[3] != 1 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
@@ -1372,6 +1427,17 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     }
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+
+#ifdef GGML_CUDA_SPLIT_D_RESERVE
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && compact_split_d(device, dst)) {
+        static const bool logged = [] {
+            GGML_LOG_INFO("CUDA: compact Q8 split-D reserve active (64 MiB)\n");
+            return true;
+        }();
+        (void) logged;
+        return GGML_PAD(ggml_nbytes(dst), 128) + split_d_reserve;
+    }
+#endif
 
     bool need_f16_K = false;
     bool need_f16_V = false;
@@ -1407,6 +1473,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+#ifdef GGML_CUDA_SPLIT_D_RESERVE
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && compact_split_d(ctx.device, dst)) {
+        // Never fall through to a full conversion on a shortened allocation.
+        const bool launched = fattn_split_d::try_launch(ctx, dst);
+        GGML_ASSERT(launched);
+        return;
+    }
+#endif
 #if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] == 3 && fattn_verify6::try_launch(ctx, dst)) {
         return;

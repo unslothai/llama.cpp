@@ -20253,6 +20253,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Single-row Q8 shared cache, just below the split-D cutoff and above the compact reserve.
+    for (int kv : { 16128, 32768 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, 1, true, false, 0, 0,
+                GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
     // single token decode with a quantized K/V cache, the CUDA vec kernel groups the Q heads of a K/V head for long K/V
     for (int hs : { 64, 128, 256, }) {
         for (int nr2 : { 2, 3, 4, 6, 8, 12, }) {
