@@ -1124,6 +1124,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_qk_rms;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_pending_kvg;
+    vk_pipeline pipeline_hc_post_norm;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;

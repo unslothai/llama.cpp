@@ -6457,6 +6457,32 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+// Compare the retained residual and normalized output independently.
+struct test_vk_hc_post_norm : public test_case {
+    const int n;
+    const int pitch;
+    ggml_tensor * hp = nullptr;
+    ggml_tensor * y = nullptr;
+
+    test_vk_hc_post_norm(int n, int pitch) : n(n), pitch(pitch) {}
+    std::string vars() override { return VARS_TO_STR2(n, pitch); }
+    std::string op_desc(ggml_tensor *) override { return "VK_HC_POST_NORM"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, y }; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pitch, n);
+        auto * p = ggml_view_2d(ctx, lo, 4, n, lo->nb[1], 256 * sizeof(float));
+        hp = ggml_dsv4_hc_post(ctx, x, r, ggml_scale(ctx, ggml_sigmoid(ctx, p), 2.0f), nullptr);
+        y = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
+        return ggml_concat(ctx, y, hp, 0);
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -16842,6 +16868,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_vk_hc_post_norm(n, 260));
+    }
+    test_cases.emplace_back(new test_vk_hc_post_norm(2, 264));
+
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21));
