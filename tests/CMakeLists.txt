@@ -436,6 +436,8 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-mmid-local.cpp LABEL behavior LINK ggml ARGS --expect-local)
+    set_tests_properties(test-mmid-local PROPERTIES ENVIRONMENT "GGML_CPU_MMID_LOCAL=trace;OMP_DYNAMIC=FALSE")
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
