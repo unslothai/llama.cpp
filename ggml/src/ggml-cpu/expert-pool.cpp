@@ -51,6 +51,28 @@ static inline void cpx_relax() { __asm__ __volatile__("yield" ::: "memory"); }
 static inline void cpx_relax() {}
 #endif
 
+// int64 sequence words in the shared mailbox (written / polled by the CUDA side too): release store / acquire load.
+// GCC and clang use the __atomic builtins; MSVC has none, so it pairs a fence with an aligned volatile 64-bit access
+// (single-copy atomic on x64 and ARM64).
+static inline int64_t cpx_load_acquire(const char * at) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    const int64_t v = *(const volatile int64_t *) at;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return v;
+#else
+    return __atomic_load_n((const int64_t *) at, __ATOMIC_ACQUIRE);
+#endif
+}
+
+static inline void cpx_store_release(char * at, int64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    std::atomic_thread_fence(std::memory_order_release);
+    *(volatile int64_t *) at = v;
+#else
+    __atomic_store_n((int64_t *) at, v, __ATOMIC_RELEASE);
+#endif
+}
+
 namespace {
 
 constexpr int CPX_MAX_CHANNELS = 8;
@@ -379,7 +401,7 @@ void cpx_run(ggml_cpu_expert_pool * p, int ith, int64_t gen) {
 // the last worker to finish a job raises done_seq
 void cpx_finish(ggml_cpu_expert_pool * p) {
     if (p->n_done.fetch_add(1, std::memory_order_acq_rel) == p->n_threads - 1) {
-        __atomic_store_n((int64_t *) (p->job.ch->mb + GGML_CPU_EXPERT_MB_DONE_SEQ), p->job.seq, __ATOMIC_RELEASE);
+        cpx_store_release(p->job.ch->mb + GGML_CPU_EXPERT_MB_DONE_SEQ, p->job.seq);
     }
 }
 
@@ -400,7 +422,7 @@ void cpx_worker(ggml_cpu_expert_pool * p, int ith, int64_t gen0) {
                     continue;
                 }
                 cpx_channel & ch = p->channels[ic];
-                const int64_t req = __atomic_load_n((const int64_t *) (ch.mb + GGML_CPU_EXPERT_MB_REQ_SEQ), __ATOMIC_ACQUIRE);
+                const int64_t req = cpx_load_acquire(ch.mb + GGML_CPU_EXPERT_MB_REQ_SEQ);
                 if (req == ch.seen) {
                     continue;
                 }
@@ -428,7 +450,7 @@ void cpx_worker(ggml_cpu_expert_pool * p, int ith, int64_t gen0) {
                         GGML_LOG_WARN("%s: malformed CPU expert job on channel %d (layer %d), acknowledged without output\n", __func__, ic,
                             *(const volatile int32_t *) (ch.mb + GGML_CPU_EXPERT_MB_LAYER));
                     }
-                    __atomic_store_n((int64_t *) (ch.mb + GGML_CPU_EXPERT_MB_DONE_SEQ), req, __ATOMIC_RELEASE);
+                    cpx_store_release(ch.mb + GGML_CPU_EXPERT_MB_DONE_SEQ, req);
                 }
                 const int64_t t1 = cpx_now_ns();
                 p->st_jobs.fetch_add(1, std::memory_order_relaxed);
@@ -582,7 +604,7 @@ int32_t cpx_add_channel(ggml_cpu_expert_pool * p, void * mailbox, size_t size, i
         ch.n_embd    = n_embd;
         ch.n_ids_max = n_ids_max;
         ch.n_tok_max = n_tok_max;
-        ch.seen      = __atomic_load_n((const int64_t *) (ch.mb + GGML_CPU_EXPERT_MB_REQ_SEQ), __ATOMIC_ACQUIRE);
+        ch.seen      = cpx_load_acquire(ch.mb + GGML_CPU_EXPERT_MB_REQ_SEQ);
         cpx_resize_locked(p, 0, (size_t) n_ids_max*n_tok_max, 0, n_tok_max);
         return ic;
     }
