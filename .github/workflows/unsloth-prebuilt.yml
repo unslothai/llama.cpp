@@ -78,6 +78,16 @@ on:
         default: ''
         required: false
         type: string
+      force_publish:
+        description: 'EMERGENCY ONLY: publish without a passing release-gate record (needs publish=true and force_reason; logged in the run summary and the release notes)'
+        default: false
+        required: false
+        type: boolean
+      force_reason:
+        description: 'Why the release gate is being bypassed (required with force_publish)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -786,6 +796,7 @@ jobs:
       contents: write
       actions: read
       checks: read    # the waiter reads check runs when the jobs API fails
+      statuses: read  # the release gate reads the release-gate/<tag> commit status
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -1076,6 +1087,56 @@ jobs:
           done
           [ "$fail" = 0 ] || { echo "ERROR: refusing to publish a partial release" >&2; exit 1; }
 
+      # Release gate. Nothing above this point knows whether the candidate behaves: the
+      # schedule ages the upstream base forward every night (a new b#### gives a new tag even
+      # when pr-set.json is unchanged), so without this step every green nightly ships. A
+      # candidate publishes only when this exact commit carries a commit status with context
+      # `release-gate/<tag>` (tag = <base>-mix-<pr-set hash>, so the record names the exact
+      # base and pin set) in state success, written by a person after the regression gate
+      # passed. GITHUB_TOKEN has no statuses:write here, so this run cannot satisfy it itself.
+      # A held candidate is not a failure: the run stays green (so unsloth-prebuilt-retry does
+      # not rerun it), keeps its artifacts, and is promoted later by rerunning this job once
+      # the record exists. force_publish (dispatch only) bypasses the gate and is logged.
+      - name: Release gate
+        id: gate
+        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GATE_SHA: ${{ github.sha }}
+          FORCE: ${{ inputs.force_publish == true }}
+          FORCE_REASON: ${{ inputs.force_reason }}
+          GATE_WRITERS: ${{ vars.RELEASE_GATE_WRITERS }}
+        run: |
+          set -euo pipefail
+          . tooling/scripts/unsloth/net_retry.sh
+          export CTX="release-gate/${TAG}"
+          if [ "$FORCE" = "true" ]; then
+            [ -n "$FORCE_REASON" ] || { echo "force_publish=true needs a non-empty force_reason" >&2; exit 1; }
+            echo "::warning::release gate BYPASSED for ${TAG} by ${GITHUB_ACTOR}: ${FORCE_REASON}"
+            printf '### Release gate BYPASSED\n\n`%s` published by `%s` with force_publish: %s\n' "$TAG" "$GITHUB_ACTOR" "$FORCE_REASON" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=true"; echo "mode=forced"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The list endpoint is newest first, so the first matching line is the current verdict.
+          ALL="$(gh_retry api "repos/${GITHUB_REPOSITORY}/commits/${GATE_SHA}/statuses?per_page=100" --paginate \
+                   --jq '.[] | select(.context == $ENV.CTX) | [.state, .creator.login, .created_at, (.target_url // ""), (.description // "")] | @tsv')"
+          REC="$(printf '%s\n' "$ALL" | head -n 1)"
+          IFS=$'\t' read -r STATE WHO WHEN URL DESC <<<"${REC:-}" || true
+          OK=false
+          if [ "${STATE:-}" = "success" ] && [ -n "${WHO:-}" ] && [ "$WHO" != "github-actions[bot]" ]; then
+            if [ -z "$GATE_WRITERS" ] || [[ ",${GATE_WRITERS// /}," == *",${WHO},"* ]]; then OK=true; fi
+          fi
+          if [ "$OK" = "true" ]; then
+            echo "release gate passed for ${TAG}: ${CTX} on ${GATE_SHA} by ${WHO} at ${WHEN} ${URL}"
+            printf '### Release gate passed\n\n`%s` on `%s` by `%s` at %s %s\n\n%s\n' "$CTX" "$GATE_SHA" "$WHO" "$WHEN" "$URL" "$DESC" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=true"; echo "mode=gated"; } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::release gate HELD ${TAG}: no success status '${CTX}' from an allowed writer on ${GATE_SHA} (found: ${STATE:-none} ${WHO:-}). Built, not published; artifacts kept."
+            printf '### Release gate HELD\n\n`%s` was built but not published: commit `%s` has no success status `%s` from an allowed writer (latest: %s %s).\n\nRun the regression gate on this run'"'"'s artifacts, write the status, then rerun the `Assemble metadata + publish` job of this run to publish.\n' \
+              "$TAG" "$GATE_SHA" "$CTX" "${STATE:-none}" "${WHO:-}" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=false"; echo "mode=held"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub release
         id: publish
         # Last resort cap. The uploader has its own 90m phase deadline; if that
@@ -1083,13 +1144,15 @@ jobs:
         # left instead of letting the 350m job cap kill it with no message, and
         # it lets the rescue artifact step below run.
         timeout-minutes: 120
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' && steps.gate.outputs.pass == 'true' }}
         # prs carries PR titles (arbitrary text), so pass it through env
         # rather than inlining it: a title with a quote would otherwise break out
         # of the shell command.
         env:
           PRS_JSON: ${{ needs.resolve.outputs.prs }}
           BASE_FALLBACK: ${{ needs.resolve.outputs.base_fallback }}
+          GATE_MODE: ${{ steps.gate.outputs.mode }}
+          FORCE_REASON: ${{ inputs.force_reason }}
         run: |
           set -eux
           TAG='${{ needs.resolve.outputs.tag }}'
@@ -1115,6 +1178,7 @@ jobs:
           fi
           # Base-tag fallback: say the base is older than the newest aged tag, and which pins refused that one.
           [ -z "$BASE_FALLBACK" ] || NOTES="$(printf '%s\n\n**Base-tag fallback:** %s.' "$NOTES" "$BASE_FALLBACK")"
+          [ "$GATE_MODE" != "forced" ] || NOTES="$(printf '%s\n\n**Release gate bypassed** by %s: %s' "$NOTES" "$GITHUB_ACTOR" "$FORCE_REASON")"
           # Every CUDA archive but windows-arm64 leaves the CUDA runtime to the host (BUILD_INFO.txt
           # names the exact libraries); without it llama.cpp loads no CUDA device and runs on the CPU.
           RUNTIME_NOTE='CUDA archives other than windows-arm64 do not include the CUDA runtime. Put libcudart, libcublas and libcublasLt of the same CUDA major as the archive (cudart64_N, cublas64_N, cublasLt64_N on Windows) on the library path, from a CUDA 12.x or 13.x toolkit or the NVIDIA CUDA runtime and cuBLAS pip wheels, or llama.cpp finds no CUDA device and runs on the CPU. Running llama-server --list-devices should list CUDA0. BUILD_INFO.txt in each archive names the libraries it needs.'
@@ -1193,7 +1257,7 @@ jobs:
       # this it only finds out on its own cron, and Studio reports "no
       # compatible prebuilt" until then.
       - name: Notify whisper.cpp
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
         continue-on-error: true
         env:
@@ -1229,7 +1293,7 @@ jobs:
       # payload and re-resolves the newest aged upstream audio.cpp release, so
       # a new upstream tag is published within hours instead of at its cron.
       - name: Notify audio.cpp
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
         continue-on-error: true
         env:
@@ -1375,7 +1439,8 @@ jobs:
         if: ${{ steps.wait.outputs.published == 'false' }}
         env:
           ATTEMPT: ${{ github.run_attempt }}
-          KEEP_REQUESTED: ${{ inputs.keep_artifacts == true }}
+          # A publish-intent run that did not publish (release gate held it) keeps its bundles for promotion.
+          KEEP_REQUESTED: ${{ inputs.keep_artifacts == true || github.event_name == 'schedule' || inputs.publish == true }}
         run: |
           set -euo pipefail
           out="$(python3 scripts/unsloth/finalize_artifacts.py --jobs "$RUNNER_TEMP/jobs.tsv" \
