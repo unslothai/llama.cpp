@@ -1,4 +1,5 @@
 #include "fit.h"
+#include "fit-moe-cache.h"
 #include "fit-loop.h"
 
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <memory>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -88,6 +90,58 @@ static bool common_fit_moe_cache_auto_vulkan_allowed() {
         return env != nullptr && atoi(env) != 0;
     }();
     return allowed;
+}
+
+// --moe-cache-mib auto: the cache is allocated in whole expert slots, so a budget that overshoots the target by less than a slot
+// measures the same after a 1 MiB step and the plain overshoot steps can stall above the target. After those MOE_CACHE_AUTO_TRIES
+// tries the back-off keeps shrinking with a step that doubles from 2 MiB per try (at most 8 GiB in total), ending at a smaller cache
+// that fits instead of no cache. LLAMA_MOE_CACHE_AUTO_BACKOFF=0 restores giving up after the plain tries.
+static constexpr int MOE_CACHE_AUTO_TRIES         = 4;
+static constexpr int MOE_CACHE_AUTO_BACKOFF_TRIES = 12;
+
+bool common_fit_moe_cache_backoff_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_AUTO_BACKOFF");
+        return env == nullptr || *env == '\0' || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+int common_fit_moe_cache_plain_tries() {
+    return MOE_CACHE_AUTO_TRIES;
+}
+
+int64_t common_fit_moe_cache_search(
+        int64_t cache, int64_t cache_min, bool backoff,
+        const std::function<int64_t(int64_t cache, int64_t & cache_cap)> & measure, int64_t & cache_tested, int * n_tried) {
+    const int64_t MiB = 1024*1024;
+    cache_tested = cache;
+    if (n_tried) {
+        *n_tried = 0;
+    }
+    const int n_tries = MOE_CACHE_AUTO_TRIES + (backoff ? MOE_CACHE_AUTO_BACKOFF_TRIES : 0);
+    for (int i = 0; i < n_tries && cache_min > 0 && cache >= cache_min; i++) {
+        cache_tested = cache;
+        int64_t cache_cap = INT64_MAX;
+        const int64_t overshoot = measure(cache, cache_cap);
+        if (n_tried) {
+            *n_tried = i + 1;
+        }
+        if (overshoot <= 0) {
+            return cache;
+        }
+        int64_t step = GGML_PAD(overshoot, MiB);
+        if (i >= MOE_CACHE_AUTO_TRIES - 1) {
+            // the next try is a back-off try
+            step = std::max(step, (2*MiB) << (i - (MOE_CACHE_AUTO_TRIES - 1)));
+        }
+        cache -= step;
+        if (cache_cap != INT64_MAX) {
+            cache = std::min(cache, cache_cap);
+            cache -= cache % MiB;
+        }
+    }
+    return 0;
 }
 
 // RAII: send llama logs below min_level to the debug log
@@ -651,32 +705,70 @@ static void common_params_fit_impl(
 #if defined(__APPLE__) && defined(__aarch64__)
         unified = unified || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "MTL") == 0;
 #endif
-        for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
-            cparams->moe_cache_size = cache;
-            cache_tested = cache;
-            LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
-            dmds_t dmds;
-            try {
-                dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                add_extra_memory(dmds, mparams);
-            } catch (...) {
-                // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
-                cparams->moe_cache_size = 0;
-                throw;
+        if (!common_fit_moe_cache_backoff_enabled()) {
+            for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
+                cparams->moe_cache_size = cache;
+                cache_tested = cache;
+                LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
+                dmds_t dmds;
+                try {
+                    dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    add_extra_memory(dmds, mparams);
+                } catch (...) {
+                    // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
+                    cparams->moe_cache_size = 0;
+                    throw;
+                }
+                const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
+                const int64_t overshoot = used - target;
+                if (overshoot <= 0) {
+                    // the cache caps itself at the host expert size, so this is a budget
+                    LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
+                        __func__, cache/MiB, (int64_t(dmds[0].free) - used)/MiB);
+                    return true;
+                }
+                cache -= GGML_PAD(overshoot, MiB);
+                if (unified) {
+                    // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
+                    cache = std::min(cache, target - mem_base - int64_t(dmds.back().mb.total()));
+                    cache -= cache % MiB;
+                }
             }
-            const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
-            const int64_t overshoot = used - target;
-            if (overshoot <= 0) {
+        } else {
+            int64_t used     = 0;
+            int64_t dev_free = 0;
+            auto measure = [&](const int64_t cache_try, int64_t & cache_cap) -> int64_t {
+                cparams->moe_cache_size = cache_try;
+                LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache_try/MiB);
+                dmds_t dmds;
+                try {
+                    dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    add_extra_memory(dmds, mparams);
+                } catch (...) {
+                    // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
+                    cparams->moe_cache_size = 0;
+                    throw;
+                }
+                used     = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
+                dev_free = int64_t(dmds[0].free);
+                if (unified) {
+                    // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
+                    cache_cap = target - mem_base - int64_t(dmds.back().mb.total());
+                }
+                return used - target;
+            };
+            int n_tried = 0;
+            const int64_t cache_fit = common_fit_moe_cache_search(
+                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_tried);
+            if (cache_fit > 0) {
+                if (n_tried > common_fit_moe_cache_plain_tries()) {
+                    LOG_INF("%s: moe cache auto: %" PRId64 " MiB did not fit, backed off to %" PRId64 " MiB after %d tries\n",
+                        __func__, cache/MiB, cache_fit/MiB, n_tried);
+                }
                 // the cache caps itself at the host expert size, so this is a budget
                 LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
-                    __func__, cache/MiB, (int64_t(dmds[0].free) - used)/MiB);
+                    __func__, cache_fit/MiB, (dev_free - used)/MiB);
                 return true;
-            }
-            cache -= GGML_PAD(overshoot, MiB);
-            if (unified) {
-                // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
-                cache = std::min(cache, target - mem_base - int64_t(dmds.back().mb.total()));
-                cache -= cache % MiB;
             }
         }
         cparams->moe_cache_size = 0;
