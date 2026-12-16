@@ -55,6 +55,22 @@ uint32_t common_fit_n_ubatch(
                             int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
                      ggml_log_level   log_level);
 
+// MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1), to call after common_fit_n_ubatch, returns the new n_ubatch
+// a MoE cache that does not hold every expert uploads the experts it misses once per prompt ubatch, so the prompt ubatch grows
+// (to 2048 or more, up to n_ubatch_max, raising n_batch with it) and the cache gives up the growth (twice above 2048, as headroom
+// for the backend pools): cparams->moe_cache_size shrinks by it, so the device keeps its margin. Only with one device, a cache in
+// use (experts in host memory), no context growth (sliding-window cache), at most frac of the cache taken and system memory above
+// 1 GiB; n_ubatch is left as is otherwise
+uint32_t common_fit_n_ubatch_moe_cache(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+               llama_context_params * cparams,
+                       const size_t * margins,       // margins of memory to leave per device in bytes
+                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
+                             double   frac,          // largest share of the cache the growth may take
+                            int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
+                     ggml_log_level   log_level);
+
 // print estimated memory to stdout
 void common_fit_print(
      const std::vector<std::string> & paths_model,
