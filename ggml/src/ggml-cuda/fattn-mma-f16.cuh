@@ -500,6 +500,50 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     }
 }
 
+// For a pair of 34-byte blocks, words 0 and 8 contain the two half scales.
+// Each lane reads two aligned payload words. In the first block, bring in
+// the high half of the preceding word to undo the two-byte displacement.
+template<int stride_tile, int nwarps, int rows>
+static __device__ __forceinline__ void fattn_gemma_q8_tile(
+        const block_q8_0 * src, half2 * tile, const int col2, const int width2,
+        const int stride, const int row0) {
+#if defined(TURING_MMA_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static_assert(sizeof(block_q8_0) == 34 && QK8_0 == 32, "bad Q8_0 format");
+    static_assert(rows % 32 == 0 && stride_tile % 32 == 0, "need complete swizzled warp groups");
+    // D=512 uses 64/96/128/256 half2 per slice, including the 64-half2 K tail.
+    const int chunks = width2/4;
+    const int lane = threadIdx.x;
+#pragma unroll
+    for (int t = threadIdx.y*32 + lane; t < rows*chunks; t += nwarps*32) {
+        const int i = t/chunks;
+        const int k = t%chunks;
+        const int r = lane%8;
+        const char * pair = (const char *) (src + int64_t(row0 + i)*stride + col2/16 + 2*(k/8));
+        uint32_t header, a, b;
+        ggml_cuda_memcpy_1<4>(&header, pair + (r < 4 ? 0 : 32));
+        ggml_cuda_memcpy_1<4>(&a, pair + 4 + 8*r);
+        ggml_cuda_memcpy_1<4>(&b, pair + 8 + 8*r);
+        const uint32_t prev = __shfl_up_sync(0xffffffff, b, 1, 4);
+        const uint32_t x = r < 4 ? ((r == 0 ? header : prev) >> 16) | (a << 16) : a;
+        const uint32_t y = r < 4 ? (a >> 16) | (b << 16) : b;
+        const half2 d = __half2half2(__ushort_as_half(uint16_t(r < 4 ? header : header >> 16)));
+        __align__(16) half2 h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t q = (j < 2 ? x : y) ^ 0x80808080u;
+            const uint32_t u = __byte_perm(q, 0x64646464u, j%2 ? 0x4342 : 0x4140);
+            half2 f;
+            memcpy(&f, &u, sizeof(f));
+            h[j] = __hmul2(__hsub2(f, __float2half2_rn(1152.0f)), d);
+        }
+        ggml_cuda_memcpy_1<16>(ggml_cuda_mma::swizzle<stride_tile>(tile, i*stride_tile + k*4, i), h);
+    }
+#else
+    GGML_UNUSED_VARS(src, tile, col2, width2, stride, row0);
+    NO_DEVICE_CODE;
+#endif
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
     typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ,
@@ -594,8 +638,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if constexpr (nstages <= 1) {
             const int k0_diff = min(k0_stop, DKQ/2) - k0_start; // Only load the real head size from global memory.
             constexpr bool use_cp_async = nstages == 1;
-            flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
-                (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+            if constexpr (std::is_same_v<T_K, block_q8_0>) {
+                fattn_gemma_q8_tile<stride_tile_K, nwarps, nbatch_fa>(
+                    K_h2, tile_K, k0_start, k0_diff, stride_K, k_VKQ_0);
+            } else {
+                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_K2, stride_tile_K, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_K, half2>
+                    (K_h2 + k0_start, tile_K, k0_diff, stride_K, k_VKQ_0, k_VKQ_sup, indices);
+            }
             if (use_cp_async) {
                 cp_async_wait_all();
             }
@@ -947,8 +996,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             const int i0_diff = min(i0_stop, DV) - i0_start; // Only load the real head size from global memory.
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
-                flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
-                    (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                if constexpr (std::is_same_v<T_V, block_q8_0>) {
+                    fattn_gemma_q8_tile<stride_tile_V, nwarps, nbatch_fa>(
+                        V_h2, tile_V, i0_start/2, i0_diff/2, stride_V, k_VKQ_0);
+                } else {
+                    flash_attn_load_tile<warp_size, nwarps, nbatch_fa, 2*nbatch_V2, stride_tile_V, use_cp_async, oob_check, use_sparse, KV_indirection, swz, T_V, half2>
+                        (V_h2 + i0_start/2, tile_V, i0_diff/2, stride_V, k_VKQ_0, k_VKQ_sup, indices);
+                }
                 if (use_cp_async) {
                     cp_async_wait_all();
                 }
@@ -2173,9 +2227,10 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
         }
     }
 
+    constexpr bool convert_kv = !std::is_same_v<T_K, block_q8_0>;
     const bool async_kv_preload = nstages == 2 && !use_sparse;
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, convert_kv, convert_kv, true, use_sparse, warp_size_host, async_kv_preload);
 }
 
 
