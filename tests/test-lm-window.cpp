@@ -4,13 +4,25 @@
 // when it divides, n_batch grows to the largest multiple of itself up to the target; never below 2*n_ubatch, never past n_ctx
 #include "lm-batch.h"
 
+#include "common.h"
+#include "llama.h"
+
 #include <cstdio>
 
 static int fails  = 0;
 static int checks = 0;
 
+static int32_t target_of(int32_t b, int32_t ub, int32_t target, int64_t n_ctx, bool resplit_ok) {
+    common_params params;
+    params.n_batch  = b;
+    params.n_ubatch = ub;
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = (uint32_t) n_ctx;
+    return common_lm_batch_target(params, cparams, target, resplit_ok);
+}
+
 static void expect(int32_t b, int32_t ub, int32_t target, int64_t n_ctx, bool resplit_ok, int32_t want) {
-    const int32_t got = common_lm_batch_target(b, ub, target, n_ctx, resplit_ok);
+    const int32_t got = target_of(b, ub, target, n_ctx, resplit_ok);
     checks++;
     if (got != want) {
         fprintf(stderr, "FAIL: b %d ub %d target %d n_ctx %lld resplit %d: got %d, want %d\n",
@@ -59,7 +71,7 @@ int main() {
                         // and the rule from the other side: a non-divisible b outside [ub, 2*ub) never grows
                         if (b % ub != 0 && (b < ub || b >= 2*ub)) {
                             checks++;
-                            if (common_lm_batch_target(b, ub, target, n_ctx, resplit_ok) != b) {
+                            if (target_of(b, ub, target, n_ctx, resplit_ok) != b) {
                                 fprintf(stderr, "FAIL: b %d ub %d grew outside [ub, 2*ub)\n", b, ub);
                                 fails++;
                             }
