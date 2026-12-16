@@ -1694,3 +1694,79 @@ def test_oversubscribed_bounded_chats_are_not_time_sliced():
     parks = [r.body["preempt"]["parks"] for r in results]
     assert 1 <= sum(parks) <= 4, parks
     assert max(parks) == 1, f"a chat was resumed into room the residents still needed and parked again: {parks}"
+
+
+# The contract the Studio side reads (keep in step with its server-preempt patch): /props.preempt {enabled, ram_mib,
+# notices, policy}; it arms only on enabled, ram_mib != 0 and notices >= 2. The server itself reports enabled false
+# without --kv-unified, with one slot, with --preempt-ram 0 (the default), on a cache whose sequences do not share cells
+# (deepseek4) and on a pure recurrent model; -1 means no limit. --help names the flags.
+_STUDIO_KEYS = {"enabled", "ram_mib", "notices", "policy"}
+
+
+@pytest.mark.parametrize("case,enabled,ram_mib", [
+    ("default", False, 0), ("ram", True, 8192), ("unlimited", True, -1), ("ram-0", False, 0),
+    ("one-slot", False, 8192), ("split-cache", False, 8192), ("deepseek4", False, 64), ("recurrent", False, 8192),
+])
+def test_studio_contract_props(case, enabled, ram_mib):
+    if case == "default":
+        os.environ.pop("LLAMA_ARG_PREEMPT_RAM", None)
+    elif case in ("unlimited", "ram-0"):
+        os.environ["LLAMA_ARG_PREEMPT_RAM"] = "-1" if case == "unlimited" else "0"
+    elif case == "deepseek4":
+        os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+        server.model_file = _generated_model("deepseek4", "deepseek4-moe")
+        server.model_hf_repo = server.model_hf_file = None
+    elif case == "recurrent":
+        server.model_hf_repo, server.model_hf_file = "Felladrin/gguf-mamba-130m-hf", "mamba-130m-hf.Q2_K.gguf"
+        server.offline = False
+    if case == "one-slot":
+        server.n_slots = 1
+    if case == "split-cache":
+        server.kv_unified = False
+    _start(n_ctx=256, **({"fa": "on", "n_gpu_layer": 0} if case == "deepseek4" else {}))
+    preempt = server.make_request("GET", "/props").body["preempt"]
+    assert _STUDIO_KEYS <= set(preempt), preempt
+    assert preempt["enabled"] is enabled
+    assert preempt["ram_mib"] == ram_mib
+    assert preempt["notices"] == 2
+    assert preempt["policy"] == "fcfs"
+    studio_arms = preempt["enabled"] is True and preempt["ram_mib"] != 0 and preempt["notices"] >= 2
+    assert studio_arms is enabled
+
+
+def test_studio_contract_help():
+    path = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
+    out = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=60)
+    text = out.stdout + out.stderr
+    assert "--preempt-ram N" in text
+    assert "--preempt-policy {fcfs}" in text
+    assert "default: 0 - disabled, -1 - no limit" in text
+    assert "--preempt-async" not in text
+
+
+@pytest.mark.parametrize("park", ["swap", "recompute"])
+def test_studio_contract_stream_comments(park):
+    """The SSE comment lines, raw: ': preempted' / ': resumed' (+ ': recomputed' after a re-prefill), an index suffix
+    when the request has more than one prompt, and nothing of it in the data events."""
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "8"
+    if park == "recompute":
+        os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "1"
+    _start(n_ctx=512)
+    url = f"http://{server.server_host}:{server.server_port}/completion"
+    for prompts in ([_PROMPT_A], [_PROMPT_A, _PROMPT_B]):
+        comments, contents = [], []
+        with requests.post(url, json={"prompt": prompts if len(prompts) > 1 else prompts[0], "n_predict": 32,
+                                      "ignore_eos": True, "temperature": 0.0, "stream": True}, stream=True, timeout=120) as r:
+            for line in r.iter_lines(decode_unicode=True):
+                if line.startswith(":"):
+                    comments.append(line)
+                elif line.startswith("data: ") and line != "data: [DONE]":
+                    contents.append(json.loads(line[6:]).get("content", ""))
+        notices = [c for c in comments if c.startswith((": preempted", ": resumed", ": recomputed"))]
+        assert notices, comments
+        pattern = r": (preempted|resumed|recomputed) [01]$" if len(prompts) > 1 else r": (preempted|resumed|recomputed)$"
+        assert all(re.match(pattern, c) for c in notices), notices
+        assert sum(c.startswith(": preempted") for c in notices) == sum(c.startswith(": resumed") for c in notices)
+        if park == "recompute" and len(prompts) == 1:
+            assert any(c.startswith(": recomputed") for c in notices), notices
+        assert not any("preempt" in c for c in contents)
