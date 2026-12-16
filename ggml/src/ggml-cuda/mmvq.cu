@@ -1299,20 +1299,20 @@ template <ggml_type type, int cols, int rows>
 static __global__ void mul_mat_vec_q_verify_rows(
         const void * GGML_CUDA_RESTRICT x, const void * GGML_CUDA_RESTRICT vy,
         float * GGML_CUDA_RESTRICT dst, int sx, int sy, int sd) {
-    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
-    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int vr_qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int vr_qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vr_vdr = get_vdr_mmvq(type);
     constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
     static_assert(calc_nwarps(type, cols, MMVQ_PARAMETERS_RDNA4) == 1, "requires a single wave");
     const block_q8_1 * y = (const block_q8_1 *) vy;
     const int row = rows * blockIdx.x;
     const int lane = threadIdx.x;
-    const int kqs = vdr * (lane % (qi/vdr));
+    const int kqs = vr_vdr * (lane % (vr_qi/vr_vdr));
     float tmp[cols][rows] = {};
-    for (int kb = lane / (qi/vdr); kb < sx; kb += vdr * 32 / qi) {
+    for (int kb = lane / (vr_qi/vr_vdr); kb < sx; kb += vr_vdr * 32 / vr_qi) {
 #pragma unroll
         for (int j = 0; j < cols; ++j) {
-            const block_q8_1 * yb = y + j*sy + kb*(qk/QK8_1);
+            const block_q8_1 * yb = y + j*sy + kb*(vr_qk/QK8_1);
 #pragma unroll
             for (int i = 0; i < rows; ++i) {
                 tmp[j][i] += dot(x, yb, (row + i)*sx + kb, kqs);
