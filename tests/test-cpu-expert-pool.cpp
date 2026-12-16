@@ -11,6 +11,9 @@
 #include "ggml-backend.h"
 #include "ggml-cpu-experts.h"
 
+#if defined(_MSC_VER)
+#include <malloc.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -143,10 +146,18 @@ struct mailbox {
     int64_t seq = 0;
     mailbox(int64_t n_embd, int n_ids_max, int n_tok_max) : n_embd(n_embd), n_ids_max(n_ids_max), n_tok_max(n_tok_max) {
         size = ggml_cpu_expert_mb_size(n_embd, n_ids_max, n_tok_max);
+#if defined(_MSC_VER)
+        mb = (char *) _aligned_malloc((size + 63) & ~(size_t) 63, 64); // MSVC has no C11 aligned_alloc
+#else
         mb = (char *) aligned_alloc(64, (size + 63) & ~(size_t) 63);
+#endif
         memset(mb, 0, size);
     }
+#if defined(_MSC_VER)
+    ~mailbox() { _aligned_free(mb); }
+#else
     ~mailbox() { free(mb); }
+#endif
     // play the device: write the job, raise req_seq, wait for done_seq
     void run(int layer, int n_tokens, int n_ids, const float * x, const int32_t * cpu_ids) {
         memcpy(mb + ggml_cpu_expert_mb_ids(n_embd, n_ids_max, n_tok_max), cpu_ids, sizeof(int32_t)*n_ids*n_tokens);
