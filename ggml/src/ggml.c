@@ -5638,7 +5638,11 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        const bool is_pos_mask = mask->type == GGML_TYPE_I32;
+        GGML_ASSERT(mask->type == GGML_TYPE_F16 ||
+            (is_pos_mask && !kv_rows && max_bias == 0.0f && q->ne[3] == 1 &&
+             mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+             mask->ne[0] >= k->ne[1] + q->ne[1]));
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
