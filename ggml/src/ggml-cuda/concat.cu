@@ -21,6 +21,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
 
     const int64_t n = ne0 * ne1 * ne2;
 
+    ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
     for (int64_t i3 = blockIdx.y; i3 < ne3; i3 += gridDim.y) {
         const T * x_slice   = x + i3 * stride_x;
@@ -92,13 +93,14 @@ static void concat_cont_cuda(const ggml_tensor * src0, const ggml_tensor * src1,
                                 stride_x, stride_y, stride_dst);
         return;
     }
+    const ggml_cuda_kernel_launch_params launch_params(grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
     if (dim == 1) {
-        concat_cont<T, 1><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
-                                                                     stride_x, stride_y, stride_dst);
+        ggml_cuda_kernel_launch(concat_cont<T, 1>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                                stride_x, stride_y, stride_dst);
         return;
     }
-    concat_cont<T, 2><<<grid, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
-                                                                 stride_x, stride_y, stride_dst);
+    ggml_cuda_kernel_launch(concat_cont<T, 2>, launch_params, x, y, dst_d, ne00, ne01, ne02, ne0, ne1, ne2, ne3,
+                            stride_x, stride_y, stride_dst);
 }
 
 template <typename T, int dim>
