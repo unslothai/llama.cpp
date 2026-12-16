@@ -12,6 +12,8 @@
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <mutex>
+
 #include <array>
 #include <atomic>
 #include <map>
@@ -547,6 +549,18 @@ private:
     int64_t lm_buf_seen_pos = -1;
     size_t lm_pool_reserve = 128u << 20; // LLAMA_MOE_LAYER_MAJOR_POOL_MIB // free memory a group leaves for the backend pools while it runs
     bool lm_release   = true;  // LLAMA_MOE_LAYER_MAJOR_RELEASE: free the grown compute buffers and staging after a group
+    // LLAMA_MOE_LAYER_MAJOR_LEND: a group that does not fit frees the compute buffers of idle contexts on its devices (e.g. the
+    // MTP or DFlash draft context, idle while the target computes); they allocate them again at their next graph
+    bool    lm_lend     = true;
+    std::mutex compute_mtx; // held by encode / decode: another context only frees this one's compute buffers while it is idle
+    int64_t lm_n_lent   = 0;
+    size_t  lm_lent_bytes = 0;
+    // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
+    size_t  lm_learned_pm  = 0;
+    int64_t lm_learned_pos = -1;
+    size_t lm_lend_idle();
+    static std::mutex                   lm_ctx_mtx;
+    static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
     bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)
     bool lm_sync_ok   = true;  // LLAMA_MOE_LAYER_MAJOR_SYNC: sync mode allowed when the staging slots do not fit
