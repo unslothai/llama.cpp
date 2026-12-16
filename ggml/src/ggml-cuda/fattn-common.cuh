@@ -1752,7 +1752,7 @@ void launch_fattn(
     }
 
     const uint32_t n_head      = Q->ne[2];
-    const uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
+    uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
 
     // banded op reuses the MMA ABI: negative m0 tags the branch, sinks_ptr carries rel_logits, -m0 is E
     // an ordinary m0 is a power of 2 and never negative, whatever max_bias is
@@ -1767,6 +1767,32 @@ void launch_fattn(
     const float m1_arg = max_bias <= 0.0f && !vec_skip_masked ? -1.0f : m1;
 
     GGML_ASSERT(block_dim.x % warp_size == 0);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Inkling-2-Mini indexed bias: the 1024-cell sliding window can be anywhere in a much larger
+    // shared SWA ring (4 slots x 1024 + ubatch cells), so most K/V tiles are fully masked.
+    // n_head_log2 == 0 tells the vec/tile kernels to skip tiles whose mask is all -inf.
+    // It is set after m0/m1 and only with max_bias == 0, where get_alibi_slope never reads it;
+    // a positive head count never yields 0, so the kernel argument list stays unchanged.
+    // GGML_CUDA_INKLING_MASK_TILES=0 disables the skip.
+    if constexpr (DV == 128 && ncols2 == 1 && ncols1 <= 4) {
+        static const bool skip = [] {
+            const char * e = getenv("GGML_CUDA_INKLING_MASK_TILES");
+            return !e || atoi(e) != 0;
+        }();
+        if (skip && bias_indexed && !kv_rows && !stream_k && !use_sparse && mask && mask->ne[2] == 1 &&
+                max_bias == 0.0f && logit_softcap == 0.0f && Q->ne[0] == 128 && Q->ne[1] <= 4 &&
+                n_head == 24 && K->ne[2] == 8 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                K->ne[1] >= 2048 && K->ne[1] <= 8192 && ggml_cuda_info().device_count == 1) {
+            n_head_log2 = 0;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: Inkling indexed FA empty-tile skip active (n_kv = %d, n_q = %d)\n", __func__, int(K->ne[1]), int(Q->ne[1]));
+            }
+        }
+    }
+#endif
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
