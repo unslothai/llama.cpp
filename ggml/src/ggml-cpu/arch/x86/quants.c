@@ -3287,20 +3287,60 @@ void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 }
 
-void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0);
-    assert(nrc == 1);
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-
-    const block_iq2_s * GGML_RESTRICT x = vx;
-    const block_q8_K  * GGML_RESTRICT y = vy;
-
-    const int nb = n / QK_K;
-
 #if defined(__AVX2__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+
+static void ggml_cpu_iq2_s_cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER)
+    int v[4];
+    __cpuidex(v, (int) leaf, (int) sub);
+    for (int i = 0; i < 4; ++i) {
+        r[i] = (unsigned) v[i];
+    }
+#else
+    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+}
+
+// The gathered grid lookup is faster on Intel cores with fast gathers and slower where gathers are microcoded
+// (measured: Alder Lake faster, Zen 2 slower). Default on for Intel CPUs with AVX-VNNI or AMX (Alder Lake and
+// Sapphire Rapids onward, which are also outside the gather data sampling mitigation), off elsewhere.
+// GGML_CPU_IQ2_S_GATHER=0 forces the scalar lookup, =1 forces the gather.
+static int ggml_cpu_iq2_s_gather_enabled(void) {
+    const char * v = getenv("GGML_CPU_IQ2_S_GATHER");
+    if (v && (v[0] == '0' || v[0] == '1') && v[1] == 0) {
+        return v[0] == '1';
+    }
+    unsigned r[4];
+    ggml_cpu_iq2_s_cpuid(0, 0, r);
+    const unsigned max_leaf = r[0];
+    const int intel = r[1] == 0x756e6547 && r[3] == 0x49656e69 && r[2] == 0x6c65746e; // "GenuineIntel"
+    if (!intel || max_leaf < 7) {
+        return 0;
+    }
+    ggml_cpu_iq2_s_cpuid(7, 0, r);
+    const int amx_tile = (r[3] >> 24) & 1;
+    const unsigned max_sub = r[0];
+    int avx_vnni = 0;
+    if (max_sub >= 1) {
+        ggml_cpu_iq2_s_cpuid(7, 1, r);
+        avx_vnni = (r[0] >> 4) & 1;
+    }
+    return amx_tile || avx_vnni;
+}
+
+#if defined(_MSC_VER)
+#define GGML_IQ2_S_AVX2_INLINE __forceinline
+#else
+#define GGML_IQ2_S_AVX2_INLINE inline __attribute__((always_inline))
+#endif
+// gather is a compile-time constant at both call sites, so each path is specialized without a per-block branch
+static GGML_IQ2_S_AVX2_INLINE void ggml_vec_dot_iq2_s_q8_K_avx2(const int nb, float * GGML_RESTRICT s,
+        const block_iq2_s * GGML_RESTRICT x, const block_q8_K * GGML_RESTRICT y, const bool gather) {
 
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
@@ -3335,14 +3375,28 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
         for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
-            const __m256i q2_1 = _mm256_set_epi64x(iq2s_grid[qs[3] | ((qh[ib32+0] << 2) & 0x300)],
-                                                   iq2s_grid[qs[2] | ((qh[ib32+0] << 4) & 0x300)],
-                                                   iq2s_grid[qs[1] | ((qh[ib32+0] << 6) & 0x300)],
-                                                   iq2s_grid[qs[0] | ((qh[ib32+0] << 8) & 0x300)]);
-            const __m256i q2_2 = _mm256_set_epi64x(iq2s_grid[qs[7] | ((qh[ib32+1] << 2) & 0x300)],
-                                                   iq2s_grid[qs[6] | ((qh[ib32+1] << 4) & 0x300)],
-                                                   iq2s_grid[qs[5] | ((qh[ib32+1] << 6) & 0x300)],
-                                                   iq2s_grid[qs[4] | ((qh[ib32+1] << 8) & 0x300)]);
+            __m256i q2_1, q2_2;
+            if (gather) {
+                // Two high bits per index, packed in groups of four.
+                // Keep the low byte and its high pair in the same lane.
+                uint16_t bits;
+                memcpy(&bits, qh + ib32, sizeof(bits));
+                const __m256i high = _mm256_srlv_epi32(_mm256_set1_epi32((int)bits << 8),
+                        _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14));
+                const __m256i low = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)qs));
+                const __m256i idx = _mm256_or_si256(low, _mm256_and_si256(high, _mm256_set1_epi32(0x300)));
+                q2_1 = _mm256_i32gather_epi64((const long long *)iq2s_grid, _mm256_castsi256_si128(idx), 8);
+                q2_2 = _mm256_i32gather_epi64((const long long *)iq2s_grid, _mm256_extracti128_si256(idx, 1), 8);
+            } else {
+                q2_1 = _mm256_set_epi64x(iq2s_grid[qs[3] | ((qh[ib32+0] << 2) & 0x300)],
+                                         iq2s_grid[qs[2] | ((qh[ib32+0] << 4) & 0x300)],
+                                         iq2s_grid[qs[1] | ((qh[ib32+0] << 6) & 0x300)],
+                                         iq2s_grid[qs[0] | ((qh[ib32+0] << 8) & 0x300)]);
+                q2_2 = _mm256_set_epi64x(iq2s_grid[qs[7] | ((qh[ib32+1] << 2) & 0x300)],
+                                         iq2s_grid[qs[6] | ((qh[ib32+1] << 4) & 0x300)],
+                                         iq2s_grid[qs[5] | ((qh[ib32+1] << 6) & 0x300)],
+                                         iq2s_grid[qs[4] | ((qh[ib32+1] << 8) & 0x300)]);
+            }
             qs += 8;
 
             __m256i aux256 = _mm256_set1_epi32(signs[0] | ((uint32_t) signs[1] << 16));
@@ -3372,6 +3426,35 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     *s = 0.125f * hsum_float_8(accumf);
 
+}
+#endif
+
+void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_K == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_iq2_s * GGML_RESTRICT x = vx;
+    const block_q8_K  * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_K;
+
+#if defined(__AVX2__)
+    // read once (a benign race: every thread computes the same value)
+    static int gather_state = -1;
+    int gather = gather_state;
+    if (gather < 0) {
+        gather = ggml_cpu_iq2_s_gather_enabled();
+        gather_state = gather;
+    }
+    if (gather) {
+        ggml_vec_dot_iq2_s_q8_K_avx2(nb, s, x, y, true);
+    } else {
+        ggml_vec_dot_iq2_s_q8_K_avx2(nb, s, x, y, false);
+    }
 #elif defined(__AVX__)
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
