@@ -1434,8 +1434,13 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         return;
     }
 
+    // -sm none (e.g. from common_fit_one_gpu) leaves only the main GPU in the model, which takes that GPU's margin
+    const size_t * margins = params.fit_params_target.data();
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
+        margins += mparams.main_gpu;
+    }
     common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
-        params.fit_params_target.data(),
+        margins,
         std::min(params.n_batch, 4096),
         extra,
         params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
@@ -1498,8 +1503,16 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 
     if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
-        common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr,
-            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+        common_fit_one_gpu(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
+        if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && params.speculative.draft.devices.empty()) {
+            // the draft or MTP context inherits the placement from params, grow the ubatch with it on the same GPU
+            mparams_dft.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mparams_dft.main_gpu     = mparams.main_gpu;
+            mparams_dft.tensor_split = nullptr;
+        }
+        // after the one-GPU placement, so the ubatch grows into what is left on the GPU the model loads on
+        common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
     }
 }
 
