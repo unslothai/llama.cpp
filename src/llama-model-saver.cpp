@@ -592,7 +592,8 @@ void llama_model_saver::add_tensors_from_model() {
     for (const struct llama_layer & layer : model->layers) {
         for (size_t i = 0; i < sizeof(layer)/sizeof(struct ggml_tensor *); ++i) {
             const struct ggml_tensor * tensor = reinterpret_cast<const struct ggml_tensor * const *>(&layer)[i];
-            if (tensor == nullptr || !seen.insert(tensor).second) {
+            // a later layer that shares a host weight holds a view of it (llama_model_shared_host_views)
+            if (tensor == nullptr || !seen.insert(tensor).second || (tensor->view_src && seen.count(tensor->view_src))) {
                 continue;
             }
             add_tensor(tensor);
