@@ -1005,6 +1005,85 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Reuse one K/V conversion for each GQA group in turn. Keep room for the ordinary
+// path through 32K even when sizing a longer graph. Fit has no device addresses.
+static size_t fattn_serial_kv_size(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_SERIAL_KV");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return 0;
+    }
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    constexpr int64_t limit = 32768;
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 512 || q->ne[1] < 1 || q->ne[1] > 2048 ||
+            q->ne[2] != 16 || q->ne[3] != 1 || q->nb[0] != 4 || q->nb[1] != 32768 || q->nb[2] != 2048 ||
+            k->ne[1] <= limit || k->ne[1] > 262144 || k->ne[1] % 256 ||
+            !mask || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[0] != k->ne[1] ||
+            mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != 512 ||
+            dst->ne[1] != 16 || dst->ne[2] != q->ne[1] || dst->ne[3] != 1 ||
+            ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return 0;
+    }
+    // If V aliases K the ordinary conversion already needs only one array.
+    if (v == k || (v->view_src && (v->view_src == k || (v->view_src == k->view_src && v->view_offs == k->view_offs)))) {
+        return 0;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return 0;
+        }
+    }
+    for (const auto * t : {k, v}) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != k->ne[1] || t->ne[2] != 2 ||
+                t->ne[3] != 1 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544) {
+            return 0;
+        }
+    }
+    const auto & info = ggml_cuda_info();
+    if (device != 0 || info.device_count != 1 || info.physical_device_count != 1 ||
+            !ampere_mma_available(info.devices[device].cc)) {
+        return 0;
+    }
+    // Output, packed output of eight heads, then two [512, n_kv] half arrays.
+    // All offsets are multiples of 128. Split-D can still run first for 1-3 rows.
+    static_assert(3*16*256*(512*sizeof(float) + sizeof(float2)) <= 4096*limit, "split-D scratch");
+    const size_t out = ggml_nbytes(dst);
+    return out + std::max(size_t(4096)*limit, out/2 + size_t(2048)*k->ne[1]);
+}
+
+static __global__ void fattn_store_kv_group(const float * src, float * dst, int group) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    dst[(i/4096*2 + group)*4096 + i%4096] = src[i];
+}
+
+static void fattn_serial_kv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // Keep the original token pitch. The non-contiguous Q8 converter reads
+    // every other head and writes a dense half array for the existing MMA op.
+    for (int group = 0; group < 2; ++group) {
+        ggml_tensor q = *dst->src[0], k = *dst->src[1], v = *dst->src[2], part = *dst;
+        for (auto * t : {&q, &k, &v}) {
+            t->ne[2] /= 2;
+            t->data = (char *) t->data + group*t->ne[2]*t->nb[2];
+        }
+        part.src[0] = &q;
+        part.src[1] = &k;
+        part.src[2] = &v;
+        part.ne[1] /= 2;
+        part.nb[2] /= 2;
+        part.nb[3] /= 2;
+        part.data = (char *) dst->data + ggml_nbytes(dst);
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, &part);
+        // A group is 4096 floats per query, exactly 16 blocks of 256.
+        fattn_store_kv_group<<<16*q.ne[1], 256, 0, ctx.stream()>>>((const float *) part.data, (float *) dst->data, group);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif
+
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
@@ -1439,6 +1518,15 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     }
 #endif
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16) {
+        const size_t bytes = fattn_serial_kv_size(device, dst);
+        if (bytes) {
+            return bytes;
+        }
+    }
+#endif
+
     bool need_f16_K = false;
     bool need_f16_V = false;
 
@@ -1498,6 +1586,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
 #if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (fattn_split_d::try_launch(ctx, dst)) {
+                break;
+            }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (fattn_serial_kv_size(ctx.device, dst)) {
+                fattn_serial_kv(ctx, dst);
                 break;
             }
 #endif
