@@ -1870,6 +1870,9 @@ private:
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
             return process_single_task(std::move(task), is_yielding);
         });
+        queue_tasks.on_yield_accepts([](const server_task & task) {
+            return task_allowed_while_yielding(task);
+        });
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
@@ -3323,10 +3326,15 @@ private:
         return n_read;
     }
 
+    // tasks that only read the server state, served by the queue worker while a decode runs (see yield_to_queue)
+    static bool task_allowed_while_yielding(const server_task & task) {
+        return task.type == SERVER_TASK_TYPE_METRICS || task.type == SERVER_TASK_TYPE_SLOT_GET;
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && !task_allowed_while_yielding(task)) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
