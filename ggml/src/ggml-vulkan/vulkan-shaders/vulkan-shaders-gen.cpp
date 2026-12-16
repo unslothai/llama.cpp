@@ -823,6 +823,31 @@ void process_shaders() {
         }
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
 
+        if (tname == "q8_0") {
+            // Match the tree's unary softplus, including the log1p accuracy backport.
+            std::string log1p = "0";
+            if (basename(input_filepath) == "mul_mat_vec.comp" || basename(input_filepath) == "mul_mat_vecq.comp") {
+                std::ifstream utils(std::filesystem::path(input_filepath).parent_path() / "utils.glsl");
+                if (!utils) {
+                    throw std::runtime_error("Cannot read utils.glsl for the GDN gate");
+                }
+                for (std::string line; std::getline(utils, line); ) {
+                    if (line.find("float log1p(") != std::string::npos) {
+                        log1p = "1";
+                        break;
+                    }
+                }
+            }
+            const auto defs = merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"},
+                {"GDN_BETA_GATE", "1"}, {"GDN_LOG1P", log1p}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}});
+            string_to_spv("gdn_beta_f32", shader, merge_maps(defs,
+                {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}));
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+            string_to_spv("gdn_beta_q8", "mul_mat_vecq.comp", merge_maps(defs,
+                {{"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+#endif
+        }
+
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32_subgroup", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32_subgroup", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
 
