@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-lend.h"
 #include "llama-moe-inkling.h"
 
 #include "llama-ext.h"
@@ -8,6 +9,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu-experts.h"
 
@@ -263,6 +265,15 @@ uint64_t llama_moe_cache_available_memory(void) {
 
 namespace {
 
+// LLAMA_MOE_PROMPT_LEND=1: the cache lends slots to layer-major prompt groups (prompt_lend), default off
+static bool llama_moe_cache_prompt_lend_env() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MOE_PROMPT_LEND");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
 // slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
 // CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
@@ -351,6 +362,36 @@ struct moe_cache_lru {
             head[c] = s;
         }
         tail[c] = s;
+        list_of[s] = c;
+    }
+
+    // take slot s out of its list (a slot lent by prompt_lend): no list reaches it until link_head
+    void unlink(int32_t s) {
+        const int from = list_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+        prev[s] = -1;
+        next[s] = -1;
+    }
+
+    // put an unlinked slot at the least recently used end of list c
+    void link_head(int32_t s, int c) {
+        prev[s] = -1;
+        next[s] = head[c];
+        if (head[c] >= 0) {
+            prev[head[c]] = s;
+        } else {
+            tail[c] = s;
+        }
+        head[c] = s;
         list_of[s] = c;
     }
 
@@ -1496,6 +1537,300 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
 
     std::unique_ptr<moe_cache_reader> reader;
+
+    // prompt-time loans of slots (LLAMA_MOE_PROMPT_LEND, see llama-moe-cache-lend.h and prompt_lend)
+    using lend_alloc_t  = ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t, size_t);
+    using lend_chunk_t  = size_t (*)(ggml_backend_buffer_t);
+    using lend_commit_t = size_t (*)(ggml_backend_buffer_t, size_t, size_t);
+    lend_chunk_t  lend_chunk    = nullptr;
+    lend_commit_t lend_decommit = nullptr;
+    lend_commit_t lend_recommit = nullptr;
+    llama_moe_cache_lend_book lend;
+    bool    lend_on       = false; // the device buffers of the cache are lendable
+    size_t  lend_margin   = 64u << 10;
+    bool    lend_log      = getenv("LLAMA_MOE_PROMPT_LEND_LOG") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_LOG")) != 0; // synchronize after a return (timing)
+    bool    lend_stuck    = false; // a return could not map every chunk again: retried before each ubatch
+    int64_t lend_n        = 0;     // loans
+    int64_t lend_n_return = 0;     // returns
+    size_t  lend_bytes    = 0;     // bytes unmapped by the current loans
+    size_t  lend_bytes_max = 0;
+    size_t  lend_restored = 0;     // expert bytes uploaded again by the returns
+    int64_t lend_t_us     = 0;     // host time of the loans and returns
+
+    // the device buffer of device d with lendable memory (every tensor of d.ctx placed as ggml_backend_alloc_ctx_tensors_from_buft
+    // would), nullptr if the backend has no lendable buffers
+    ggml_backend_buffer_t lend_alloc_buf(device & d) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(d.buft);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            return nullptr;
+        }
+        auto fa = (lend_alloc_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_buffer_alloc");
+        auto fc = (lend_chunk_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_chunk");
+        auto fd = (lend_commit_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_decommit");
+        auto fr = (lend_commit_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_recommit");
+        if (fa == nullptr || fc == nullptr || fd == nullptr || fr == nullptr) {
+            return nullptr;
+        }
+        const char * e = getenv("LLAMA_MOE_PROMPT_LEND_CHUNK_MIB");
+        const size_t chunk_hint = e != nullptr ? (size_t) std::max(0, atoi(e)) << 20 : 0;
+        const size_t size = ggml_backend_alloc_ctx_tensors_from_buft_size(d.ctx.get(), d.buft);
+        ggml_backend_buffer_t buf = size > 0 ? fa(d.buft, size, chunk_hint) : nullptr;
+        if (buf == nullptr) {
+            return nullptr;
+        }
+        ggml_tallocr talloc = ggml_tallocr_new(buf);
+        for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
+            enum ggml_status st = GGML_STATUS_SUCCESS;
+            if (t->data == nullptr) {
+                if (t->view_src == nullptr) {
+                    st = ggml_tallocr_alloc(&talloc, t);
+                } else if (t->buffer == nullptr) {
+                    st = ggml_backend_view_init(t);
+                }
+            } else if (t->view_src != nullptr && t->buffer == nullptr) {
+                st = ggml_backend_view_init(t);
+            }
+            if (st != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_WARN("%s: cannot place %s in the lendable buffer, the MoE cache is not lendable\n", __func__, t->name);
+                for (ggml_tensor * u = ggml_get_first_tensor(d.ctx.get()); u != nullptr; u = ggml_get_next_tensor(d.ctx.get(), u)) {
+                    if (u->buffer == buf) {
+                        u->data   = nullptr;
+                        u->buffer = nullptr;
+                    }
+                }
+                ggml_backend_buffer_free(buf);
+                return nullptr;
+            }
+        }
+        lend_chunk    = fc;
+        lend_decommit = fd;
+        lend_recommit = fr;
+        LLAMA_LOG_INFO("%s: MoE cache on %s: %.2f MiB lendable in chunks of %zu KiB (LLAMA_MOE_PROMPT_LEND)\n", __func__,
+            ggml_backend_buft_name(d.buft), size/1048576.0, fc(buf)/1024);
+        return buf;
+    }
+
+    static size_t bank_offset(const ggml_tensor * bank) {
+        return (size_t) ((const char *) bank->data - (const char *) ggml_backend_buffer_get_base(bank->buffer));
+    }
+
+    bool lend_holds(int32_t ig) const {
+        for (const auto & w : lend.win) {
+            if (w.ig == ig) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // unmap whole chunks of slot windows of the groups on backend's device, about `bytes` (each group at most max_frac of its slots),
+    // after evicting their experts; returns the bytes unmapped (the device sees them free)
+    size_t prompt_lend(ggml_backend_t backend, size_t bytes, double max_frac) {
+        if (!lend_on || reader || bytes == 0 || lend_stuck) {
+            return 0;
+        }
+        const int64_t t0 = ggml_time_us();
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        struct cand {
+            int32_t ig;
+            std::vector<size_t> nb;
+            size_t chunk;
+            int64_t n_max;
+            size_t slot_bytes;
+        };
+        std::vector<cand> cands;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.n_slots == 0 || g.banks.empty() || g.sd.il >= 0 || ggml_backend_get_device(devices[g.id].backend) != dev) {
+                continue;
+            }
+            const size_t chunk = lend_chunk(g.banks[0]->buffer);
+            if (chunk == 0) {
+                continue;
+            }
+            cand c { (int32_t) ig, {}, chunk, (int64_t) (max_frac*g.n_slots) - lend.n_held((int32_t) ig), 0 };
+            for (const ggml_tensor * bank : g.banks) {
+                c.nb.push_back(bank->nb[2]);
+                c.slot_bytes += bank->nb[2];
+            }
+            if (c.n_max >= 2) {
+                cands.push_back(std::move(c));
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) { return a.n_max*a.slot_bytes > b.n_max*b.slot_bytes; });
+        size_t left = bytes;
+        std::vector<llama_moe_cache_lend_window> plan;
+        for (const cand & c : cands) {
+            if (left == 0) {
+                break;
+            }
+            const group & g = groups[c.ig];
+            int64_t n = llama_moe_cache_lend_slots(c.nb, left, c.n_max, c.chunk, lend_margin);
+            const std::vector<int32_t> h = lend.held_prefix(c.ig, g.n_slots);
+            int32_t s0 = -1;
+            while (n >= 2 && (s0 = llama_moe_cache_lend_choose_window(g.n_slots, g.lru.key_of.data(), g.lru.list_of.data(), h, (int32_t) n)) < 0) {
+                n = n*3/4;
+            }
+            if (s0 < 0) {
+                continue;
+            }
+            llama_moe_cache_lend_window w;
+            w.ig = c.ig;
+            w.s0 = s0;
+            w.n  = (int32_t) n;
+            size_t freeable = 0;
+            for (const ggml_tensor * bank : g.banks) {
+                const size_t off = bank_offset(bank);
+                const auto r = llama_moe_cache_lend_interior(off + (size_t) s0*bank->nb[2], off + (size_t) (s0 + n)*bank->nb[2], c.chunk, lend_margin);
+                if (r.second > 0) {
+                    w.ranges.push_back(r);
+                    freeable += r.second;
+                }
+            }
+            if (freeable == 0) {
+                continue;
+            }
+            left -= std::min(left, freeable);
+            plan.push_back(std::move(w));
+        }
+        if (plan.empty()) {
+            return 0;
+        }
+        size_t freed = 0;
+        size_t filled = 0;
+        for (auto & w : plan) {
+            group & g = groups[w.ig];
+            // the host must hold the newest state of the group, and no queued graph may still read the window
+            if (g.dev_newer) {
+                download_lookup(g);
+            }
+            download(g);
+            ggml_backend_synchronize(devices[g.id].backend);
+            moe_cache_lru & lru = g.lru;
+            for (int32_t s = w.s0; s < w.s0 + w.n; ++s) {
+                const int32_t key = lru.key_of[s];
+                if (key >= 0) {
+                    const int32_t il = lru.key_layer(key);
+                    const int32_t e  = lru.key_expert(key);
+                    if (lru.slot_map[il] != nullptr && lru.slot_map[il][e] == s) {
+                        lru.slot_map[il][e] = lru.empty;
+                    }
+                    lru.key_of[s] = -1;
+                    lru.n_filled--;
+                    w.evicted.emplace_back(s, key);
+                }
+                lru.unlink(s);
+            }
+            filled += w.evicted.size();
+            g.gen++;
+            g.dev.host_newer = true;
+            ggml_backend_buffer_t buf = g.banks[0]->buffer;
+            for (const auto & r : w.ranges) {
+                freed += lend_decommit(buf, r.first, r.second);
+            }
+            lend.win.push_back(std::move(w));
+        }
+        lend_n++;
+        lend_bytes     += freed;
+        lend_bytes_max  = std::max(lend_bytes_max, lend_bytes);
+        const int64_t dt = ggml_time_us() - t0;
+        lend_t_us += dt;
+        LLAMA_LOG_INFO("llama_moe_cache: prompt loan: %.2f MiB of %.2f MiB asked unmapped (%zu windows, %zu experts evicted, %.2f ms), lent now %.2f MiB\n",
+            freed/1048576.0, bytes/1048576.0, plan.size(), filled, dt/1000.0, lend_bytes/1048576.0);
+        return freed;
+    }
+
+    // upload the evicted experts of a mapped-again window (async on the group's backend) and put its slots back in the lists
+    size_t restore_window(group & g, const llama_moe_cache_lend_window & w) {
+        ggml_backend_t backend = devices[g.id].backend;
+        moe_cache_lru & lru = g.lru;
+        size_t bytes = 0;
+        std::vector<bool> filled(w.n, false);
+        for (const auto & [s, key] : w.evicted) {
+            const int32_t il = lru.key_layer(key);
+            const int32_t e  = lru.key_expert(key);
+            // cached again in another slot meanwhile (e.g. seeded)
+            if (lru.slot_map[il] == nullptr || lru.slot_map[il][e] != lru.empty) {
+                continue;
+            }
+            const layer & ly = layers[il];
+            if (ly.experts.size() != g.banks.size()) {
+                continue;
+            }
+            for (size_t ip = 0; ip < ly.experts.size(); ++ip) {
+                const ggml_tensor * wt   = ly.experts[ip];
+                ggml_tensor       * bank = g.banks[ip];
+                const size_t es = wt->nb[2];
+                ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) wt->data + (size_t) e*es, (size_t) s*bank->nb[2], es);
+                bytes += es;
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t scale_size = rows*sizeof(float);
+                        ggml_backend_tensor_set_async(backend, scale_bank, ly.scales[ip][k].data() + (size_t) e*rows, (size_t) s*scale_size, scale_size);
+                    }
+                }
+            }
+            lru.slot_map[il][e] = s;
+            lru.key_of[s] = key;
+            lru.n_filled++;
+            lru.link_head(s, lru.class_of(key));
+            filled[s - w.s0] = true;
+        }
+        for (int32_t s = w.s0; s < w.s0 + w.n; ++s) {
+            if (!filled[s - w.s0]) {
+                lru.link_head(s, 0); // empty: the first victims
+            }
+        }
+        g.gen++;
+        g.dev.host_newer = true;
+        return bytes;
+    }
+
+    // map every lent window again and restore its experts; a window whose memory the device cannot give back stays lent (its slots
+    // stay out of the lists, the device lookups stay off for its group) and is retried at the next call. Returns true when none is lent.
+    bool prompt_return() {
+        if (lend.empty()) {
+            return true;
+        }
+        const int64_t t0 = ggml_time_us();
+        size_t restored = 0, remapped = 0, still = 0;
+        for (auto it = lend.win.begin(); it != lend.win.end(); ) {
+            group & g = groups[it->ig];
+            ggml_backend_buffer_t buf = g.banks[0]->buffer;
+            size_t left = 0, total = 0;
+            for (const auto & r : it->ranges) {
+                left  += lend_recommit(buf, r.first, r.second);
+                total += r.second;
+            }
+            if (left > 0) {
+                still += left;
+                ++it;
+                continue;
+            }
+            remapped += total;
+            restored += restore_window(g, *it);
+            it = lend.win.erase(it);
+        }
+        lend_bytes = still;
+        lend_n_return++;
+        lend_restored += restored;
+        if (lend_log) {
+            for (const auto & d : devices) {
+                ggml_backend_synchronize(d.backend);
+            }
+        }
+        const int64_t dt = ggml_time_us() - t0;
+        lend_t_us += dt;
+        if (still > 0 && !lend_stuck) {
+            LLAMA_LOG_WARN("llama_moe_cache: prompt loan: %.2f MiB cannot be mapped again (device memory in use), kept lent and retried\n", still/1048576.0);
+        }
+        lend_stuck = still > 0;
+        LLAMA_LOG_INFO("llama_moe_cache: prompt loan returned: %.2f MiB mapped again, %.2f MiB of experts uploaded%s, %.2f ms\n",
+            remapped/1048576.0, restored/1048576.0, lend_log ? " (synchronized)" : " (async)", dt/1000.0);
+        return still == 0;
+    }
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
 
@@ -2035,7 +2370,13 @@ struct llama_moe_cache::impl {
             if (!d.ctx) {
                 continue;
             }
-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            if (!no_alloc && llama_moe_cache_prompt_lend_env()) {
+                d.buf.reset(lend_alloc_buf(d));
+                lend_on = lend_on || d.buf != nullptr;
+            }
+            if (!d.buf) {
+                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+            }
             if (!no_alloc) {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
@@ -2486,7 +2827,7 @@ struct llama_moe_cache::impl {
     }
 
     bool use_device(const group & g, int64_t n_tokens) const {
-        return g.dev_lookup && g.n_slots > 0 && n_tokens > 0 && n_tokens <= max_batch &&
+        return g.dev_lookup && g.n_slots > 0 && n_tokens > 0 && n_tokens <= max_batch && !lend_holds((int32_t) (&g - groups.data())) &&
             std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]) <= g.n_slots;
     }
 
@@ -2823,6 +3164,10 @@ struct llama_moe_cache::impl {
                     (long long) st.n_jobs, (long long) st.n_experts, st.n_jobs > 0 ? (double) st.t_job_us/st.n_jobs : 0.0, (long long) st.n_wake, st.n_threads);
             }
         }
+        // a small ubatch (decode) reads the whole cache, and the device lookups sweep every slot: the prompt loan goes back first
+        if (!lend.empty() && n_tokens <= max_batch) {
+            prompt_return();
+        }
         for (group & g : groups) {
             if (g.n_slots == 0 || !g.dev_lookup) {
                 continue;
@@ -3024,7 +3369,8 @@ struct llama_moe_cache::impl {
 
         bool can_reuse(const llm_graph_params & params) override {
             GGML_UNUSED(params);
-            return true;
+            // a graph that looks up within the graph sweeps every slot: never while some are lent
+            return !(in_graph && cache->lend_holds(ig));
         }
 
         impl * cache;
@@ -3038,7 +3384,7 @@ struct llama_moe_cache::impl {
     bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
-        return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
+        return grp.dev.ok && !lend_holds(ig) && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots;
     }
 
@@ -3742,6 +4088,10 @@ struct llama_moe_cache::impl {
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (lend_n > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prompt loans: %lld, returns %lld, at most %.2f MiB lent, %.2f MiB of experts restored, %.2f ms host\n",
+                (long long) lend_n, (long long) lend_n_return, lend_bytes_max/1048576.0, lend_restored/1048576.0, lend_t_us/1000.0);
+        }
         if (device_lookup && !no_alloc) {
             const stats st = device_stats(false);
             log("device lookups (ubatch <= 32)", st);
@@ -3779,6 +4129,26 @@ llama_moe_cache::~llama_moe_cache() = default;
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
+}
+
+size_t llama_moe_cache::prompt_lend(ggml_backend_t backend, size_t bytes, double max_frac) {
+    return pimpl->prompt_lend(backend, bytes, max_frac);
+}
+
+bool llama_moe_cache::prompt_return() {
+    return pimpl->prompt_return();
+}
+
+bool llama_moe_cache::prompt_lendable() const {
+    return pimpl->lend_on && !pimpl->reader && !pimpl->lend_stuck;
+}
+
+bool llama_moe_cache::prompt_loaned() const {
+    return !pimpl->lend.empty();
+}
+
+size_t llama_moe_cache::prompt_lent() const {
+    return pimpl->lend_bytes;
 }
 
 void llama_moe_cache::prepare(int64_t n_tokens) {

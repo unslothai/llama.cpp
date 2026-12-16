@@ -513,6 +513,13 @@ llama_context::llama_context(
         // free the pair rarely fits and gained nothing measurable
         const bool lm_partial = lm_server && getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL")) != 0;
         lm_lend = getenv("LLAMA_MOE_LAYER_MAJOR_LEND") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LEND")) != 0 : lm_server;
+        lm_prompt_lend = getenv("LLAMA_MOE_PROMPT_LEND") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND")) != 0;
+        if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_FRAC")) {
+            lm_prompt_lend_frac = std::clamp(atof(e), 0.0, 0.5);
+        }
+        if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_MARGIN_MIB")) {
+            lm_prompt_lend_margin = (size_t) std::max(0, atoi(e)) << 20;
+        }
         {
             std::lock_guard<std::mutex> lk(lm_ctx_mtx);
             lm_ctxs.push_back(this);
@@ -2580,6 +2587,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first
+    if (moe_cache && ubatch.n_tokens <= llama_moe_cache::n_small_max && moe_cache->prompt_loaned()) {
+        moe_cache->prompt_return();
+    }
+
     auto * res = gf_small_select(ubatch, mctx, gtype);
     auto * gf  = res->get_gf();
 
@@ -3871,6 +3883,42 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 k_sync   = k_sync_fit;
                 if (lm_verbose) {
                     LLAMA_LOG_INFO("%s: %.2f MiB of compute buffers of idle contexts freed (LLAMA_MOE_LAYER_MAJOR_LEND)\n", __func__, lent/1048576.0);
+                }
+            }
+        }
+        // still smaller than the largest group the batch allows: the MoE cache lends slots for the prompt (LLAMA_MOE_PROMPT_LEND),
+        // sized to that group's need in the mode the choice below takes for it; the memory comes back before decode
+        if (lm_prompt_lend && moe_cache && moe_cache->prompt_lendable()) {
+            const int64_t n_left = (n_tokens_all - n_tokens_prev + (int64_t) cparams.n_ubatch - 1)/(int64_t) cparams.n_ubatch;
+            const int k_t = (int) std::min<int64_t>(ub_max, n_left);
+            if (k_t >= 2 && std::max(k_pf, k_sync) < k_t && free_min != SIZE_MAX) {
+                const bool sync_first = lm_sync_ok && lm_union_ok && lm_cached_frac() >= lm_whole_max;
+                const size_t need_s = lm_sync_ok ? need(k_t, false) : SIZE_MAX;
+                const size_t need_p = need(k_t, true);
+                // prefetch mode (staging slots, the uploads overlap the previous layer) where the choice below prefers it
+                const size_t target = sync_first ? need_s : need_p;
+                if (target != SIZE_MAX && target > free_min) {
+                    const size_t ask = target - free_min + lm_prompt_lend_margin;
+                    size_t lent = 0;
+                    for (auto & bk : backend_ptrs) {
+                        ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                            lent += moe_cache->prompt_lend(bk, ask, lm_prompt_lend_frac);
+                        }
+                    }
+                    if (lent > 0) {
+                        lm_n_prompt_lend++;
+                        lm_prompt_lent_bytes += lent;
+                        const size_t free_before = free_min;
+                        free_min = measure_free();
+                        fit_both();
+                        k_pf   = k_pf_fit;
+                        k_sync = k_sync_fit;
+                        if (lm_verbose) {
+                            LLAMA_LOG_INFO("%s: MoE cache lent %.2f MiB for a group of %d (asked %.2f): %.2f -> %.2f MiB free (LLAMA_MOE_PROMPT_LEND)\n", __func__,
+                                lent/1048576.0, k_t, ask/1048576.0, free_before/1048576.0, free_min/1048576.0);
+                        }
+                    }
                 }
             }
         }
@@ -7077,6 +7125,9 @@ void llama_context::opt_epoch_iter(
             res->reset();
 
             moe_cache_ids.clear();
+            if (moe_cache && moe_cache->prompt_loaned()) {
+                moe_cache->prompt_return();
+            }
             auto * gf = model.build_graph(gparams);
 
             struct ggml_context * ctx_compute_opt;
