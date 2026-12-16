@@ -763,6 +763,11 @@ static __global__ void mul_mat_vec_q(
         vx = fusion.shared_up;
         dst = fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
+    } else if (ncols_dst == 1 && ids) {
+        // MUL_MAT_ID at one column: the only column is 0, and the rows of a slot end at the slot stride, not the
+        // token stride. The guards of a partial last row block (skipped slot zeroing, bias loads, result stores)
+        // use stride_col_dst, so bound them by the slot to keep the stores out of the next slot and past dst.
+        stride_col_dst = stride_channel_dst;
     }
 
     uint32_t channel_x;
