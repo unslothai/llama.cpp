@@ -142,7 +142,8 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
                                   const uint3   ne01,
                                   const uint3   ne02,
                                   const uint3   ne11_fd,
-                                  const uint3   ne12_fd) {
+                                  const uint3   ne12_fd,
+                                  const float   clamp_lim) {
     const src_t * GGML_CUDA_RESTRICT src0 = src0_ptr;
     const idx_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
     dst_t       * GGML_CUDA_RESTRICT dst  = dst_ptr;
@@ -178,6 +179,13 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
     dst_t * dst_row_ptr    = dst + dst_row*s1 + i02*s2 + i03*s3;
 
+    if constexpr (std::is_same_v<src_t, float>) {
+        // fused CLAMP -> VIEW -> SET_ROWS: NaN maps to -clamp_lim, as in the CLAMP kernel
+        if (clamp_lim > 0.0f) {
+            dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(fminf(fmaxf(src0_row[i00], -clamp_lim), clamp_lim));
+            return;
+        }
+    }
     dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
 
     GGML_UNUSED(ne10);
@@ -194,7 +202,7 @@ static void set_rows_cuda(
         const size_t nb01, const size_t nb02, const size_t nb03,
         const size_t nb10, const size_t nb11, const size_t nb12,
         const size_t nb1, const size_t nb2, const size_t nb3,
-        cudaStream_t stream) {
+        cudaStream_t stream, const float clamp_lim = 0.0f) {
 
     const int64_t ne_total = ne00 * ne01 * ne02 * ne03;
     const int num_blocks = (ne_total + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE;
@@ -223,7 +231,7 @@ static void set_rows_cuda(
         ggml_cuda_kernel_launch(k_set_rows<src_t, idx_t, dst_t>, launch_params,
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01,
             s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd, ne01_fd, ne02_fd,
-            ne11_fd, ne12_fd);
+            ne11_fd, ne12_fd, clamp_lim);
     }
 }
 
@@ -419,5 +427,43 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
+    }
+}
+
+template<typename idx_t, typename dst_t>
+static void set_rows_cuda_clamp(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                const float clamp_lim) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    set_rows_cuda((const float *) src0->data, (const idx_t *) src1->data, (dst_t *) dst->data,
+        ne00, ne01, ne02, ne03,
+        ne10, ne11, ne12, ne13,
+        nb01, nb02, nb03,
+        nb10, nb11, nb12,
+        nb1, nb2, nb3,
+        ctx.stream(), clamp_lim);
+}
+
+template<typename idx_t>
+static void set_rows_cuda_clamp(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                const float clamp_lim) {
+    switch (dst->type) {
+        case GGML_TYPE_F32:  set_rows_cuda_clamp<idx_t, float>      (ctx, src0, src1, dst, clamp_lim); break;
+        case GGML_TYPE_F16:  set_rows_cuda_clamp<idx_t, half>       (ctx, src0, src1, dst, clamp_lim); break;
+        case GGML_TYPE_BF16: set_rows_cuda_clamp<idx_t, nv_bfloat16>(ctx, src0, src1, dst, clamp_lim); break;
+        default: GGML_ABORT("unsupported type %s", ggml_type_name(dst->type));
+    }
+}
+
+void ggml_cuda_op_set_rows_clamp(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float clamp_lim) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+
+    if (src1->type == GGML_TYPE_I64) {
+        set_rows_cuda_clamp<int64_t>(ctx, src0, src1, dst, clamp_lim);
+    } else {
+        set_rows_cuda_clamp<int32_t>(ctx, src0, src1, dst, clamp_lim);
     }
 }
