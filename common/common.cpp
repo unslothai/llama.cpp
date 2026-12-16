@@ -1521,7 +1521,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 // layer-major MoE cache prompts (llama_context::decode_layer_major) copy each host expert once per batch, so a batch of two
 // ubatches (the default n_batch 2048 at -ub 1024, or Studio's -b 2 x ub next to an MTP drafter) still uploads the spilled experts
 // of an 8K prompt four or more times. With a MoE cache, n_batch grows to the largest multiple of itself up to
-// LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch) when n_ubatch divides it, so the outputs do not change; the context
+// LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch); when n_ubatch divides it the outputs do not change; the context
 // keeps the device memory a group needs out of the MoE cache. LLAMA_MOE_LAYER_MAJOR=0, LLAMA_MOE_LAYER_MAJOR_SERVER=0, embeddings, or a model split over
 // several GPUs keep n_batch.
 static void common_fit_apply_lm_batch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams) {
@@ -1551,18 +1551,33 @@ static void common_fit_apply_lm_batch(common_params & params, const llama_model_
         n_batch = std::min<int32_t>(n_batch, (int32_t) cparams.n_ctx);
     }
     // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
-    // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
+    // outputs stay bit-identical (e.g. -b 1792 -ub 896 grows to 3584)
     const int32_t n_batch_old = params.n_batch;
-    if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
+    if (n_batch_old <= 0 || params.n_ubatch <= 0) {
         return;
     }
-    n_batch -= n_batch % n_batch_old;
+    // n_ubatch does not divide n_batch (Studio's -ub 1536 at the default -b 2048): every batch is one group of one ubatch, so
+    // each spilled expert is uploaded twice per 2048 tokens. The window grows to the target as well (-b 4096: ubatches of
+    // 1536, 1536, 1024); the ubatch boundaries move, so the outputs change like any other -b (re-split, KLD as -b 4096 by hand).
+    // n_ubatch, the KV cache, the context and the MoE cache stay as they were; a group's extra memory stays under the guard of
+    // decode_layer_major. LLAMA_MOE_LAYER_MAJOR_RESPLIT=0 keeps such an n_batch (the old behaviour).
+    const bool resplit = n_batch_old % params.n_ubatch != 0;
+    if (resplit) {
+        static const bool resplit_ok = getenv("LLAMA_MOE_LAYER_MAJOR_RESPLIT") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RESPLIT")) != 0;
+        // n_batch below n_ubatch caps the ubatch (and so the compute buffers): growing it would grow them
+        if (!resplit_ok || n_batch_old < params.n_ubatch || n_batch_old >= 2*params.n_ubatch) {
+            return;
+        }
+    } else {
+        n_batch -= n_batch % n_batch_old;
+    }
     if (n_batch <= n_batch_old || n_batch < 2*params.n_ubatch) {
         return;
     }
     params.n_batch  = n_batch;
     cparams.n_batch = (uint32_t) n_batch;
-    LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch);
+    LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it%s)\n", __func__, n_batch,
+        resplit ? ", LLAMA_MOE_LAYER_MAJOR_RESPLIT=0 keeps a batch n_ubatch does not divide" : "");
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
