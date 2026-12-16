@@ -5,6 +5,7 @@
 #include "log.h"
 #include "sampling-penalty.h"
 #include "reasoning-budget.h"
+#include "sampling-grammar-tiles.h"
 
 #include "ggml.h"
 
@@ -1331,7 +1332,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         return common_sampler_sample_argmax(gsmpl, logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
     }
 
-    gsmpl->set_logits(ctx, idx);
+    common_grammar_tiles tiles;
+    const bool ranked = grmr && !grammar_first && common_grammar_tiles::enabled() &&
+        grammar_should_apply(gsmpl) && std::strcmp(llama_sampler_name(grmr), "grammar") == 0 &&
+        (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
+        tiles.eligible(gsmpl->params, chain) &&
+        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx) &&
+        tiles.init(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+    if (!ranked || !tiles.select(chain, nullptr, gsmpl->cur, cur_p)) {
+        gsmpl->set_logits(ctx, idx);
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -1385,7 +1396,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    if (!ranked || !tiles.select(chain, grmr, gsmpl->cur, cur_p)) {
+        gsmpl->set_logits(ctx, idx);
+    }
 
     llama_sampler_apply(rbudget,  &cur_p);
 
