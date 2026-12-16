@@ -1642,6 +1642,53 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
 }
 
+// layer-major MoE cache prompts (llama_context::decode_layer_major) copy each host expert once per batch, so a batch of two
+// ubatches (the default n_batch 2048 at -ub 1024, or Studio's -b 2 x ub next to an MTP drafter) still uploads the spilled experts
+// of an 8K prompt four or more times. With a MoE cache, n_batch grows to the largest multiple of itself up to
+// LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch) when n_ubatch divides it, so the outputs do not change; the context
+// keeps the device memory a group needs out of the MoE cache. LLAMA_MOE_LAYER_MAJOR=0, LLAMA_MOE_LAYER_MAJOR_SERVER=0, embeddings, or a model split over
+// several GPUs keep n_batch.
+static void common_fit_apply_lm_batch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams) {
+    if (cparams.moe_cache_size == 0 || params.embedding) {
+        return;
+    }
+    if (mparams.split_mode != LLAMA_SPLIT_MODE_NONE) {
+        int n_gpu = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            n_gpu += type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        const char * srv = getenv("LLAMA_MOE_LAYER_MAJOR_SERVER");
+        if (n_gpu > 1 && (srv == nullptr || atoi(srv) == 0)) {
+            return;
+        }
+    }
+    if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR"); e != nullptr && strcmp(e, "auto") != 0 && atoi(e) == 0) {
+        return;
+    }
+    const char * srv = getenv("LLAMA_MOE_LAYER_MAJOR_SERVER");
+    int32_t n_batch = srv != nullptr && atoi(srv) == 0 ? 0 : 4096;
+    if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH")) {
+        n_batch = std::max(0, atoi(e));
+    }
+    if (cparams.n_ctx > 0) {
+        n_batch = std::min<int32_t>(n_batch, (int32_t) cparams.n_ctx);
+    }
+    // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
+    // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
+    const int32_t n_batch_old = params.n_batch;
+    if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
+        return;
+    }
+    n_batch -= n_batch % n_batch_old;
+    if (n_batch <= n_batch_old || n_batch < 2*params.n_ubatch) {
+        return;
+    }
+    params.n_batch  = n_batch;
+    cparams.n_batch = (uint32_t) n_batch;
+    LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch);
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     // with --fit the MoE cache load mode is decided after the fit has placed the experts
@@ -1649,6 +1696,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    common_fit_apply_lm_batch(params, mparams, cparams);
 
     if (params.fit_params) {
         // the fit may have reduced the MoE cache (it gets the memory left after the layers, it never grows it), the load mode below follows the fitted size
