@@ -32,6 +32,8 @@ def create_server(request):
     server.n_slots = 2
     server.kv_unified = True
     os.environ["LLAMA_ARG_PREEMPT_RAM"] = "8192"
+    # the suite was written for the recompute fallback; the tests named *recompute_off* cover the default (swap parks only)
+    os.environ["LLAMA_ARG_PREEMPT_RECOMPUTE"] = "1"
     server.server_slots = True
     server.server_metrics = True
     server.temperature = 0.0
@@ -57,7 +59,7 @@ def create_server(request):
     for name in ("LLAMA_SERVER_PREEMPT_EVERY",
                  "LLAMA_SERVER_PREEMPT_PLANNER", "LLAMA_ARG_PREEMPT_RAM", "LLAMA_SERVER_PREEMPT_FAIL_SAVE", "LLAMA_ARG_SPEC_DRAFT_P_MIN", "LLAMA_ARG_SPEC_DRAFT_SAMPLING", "LLAMA_ARG_LOG_VERBOSITY",
                  "LLAMA_BATCH_DEBUG", "LLAMA_ARG_CTX_CHECKPOINTS",
-                 "LLAMA_MEDIA_MARKER", "LLAMA_ARG_PREEMPT_POLICY"):
+                 "LLAMA_MEDIA_MARKER", "LLAMA_ARG_PREEMPT_POLICY", "LLAMA_ARG_PREEMPT_RECOMPUTE"):
         os.environ.pop(name, None)
     if _policy is not None:
         os.environ["LLAMA_ARG_PREEMPT_POLICY"] = _policy
@@ -1360,7 +1362,8 @@ def test_props_reports_the_preemption_setup(ram):
     res = server.make_request("GET", "/props")
     assert res.status_code == 200
     preempt = res.body["preempt"]
-    assert sorted(preempt) == ["async", "enabled", "granularity", "notices", "policy", "ram_mib", "recurrent"]
+    assert sorted(preempt) == ["async", "enabled", "granularity", "notices", "policy", "ram_mib", "recompute", "recurrent"]
+    assert preempt["recompute"] is True  # the fixture turns it on; the server default is off
     assert preempt["enabled"] is (ram == "8192")
     assert preempt["ram_mib"] == (8192 if ram == "8192" else 0)
     assert preempt["async"] is False
@@ -1770,3 +1773,82 @@ def test_studio_contract_stream_comments(park):
         if park == "recompute" and len(prompts) == 1:
             assert any(c.startswith(": recomputed") for c in notices), notices
         assert not any("preempt" in c for c in contents)
+
+
+
+# --preempt-recompute (default off): parks are swaps only, so the output is exact; a request the budget could not swap out
+# later waits in the queue instead, and nothing is truncated or re-prefilled.
+def _stream_notices(n_predict: int, prompts: list) -> tuple:
+    url = f"http://{server.server_host}:{server.server_port}/completion"
+    comments, finals, errors = [], [], []
+    with requests.post(url, json={"prompt": prompts, "n_predict": n_predict, "ignore_eos": True, "temperature": 0.0,
+                                  "stream": True, "return_tokens": True, "cache_prompt": False}, stream=True, timeout=600) as r:
+        for line in r.iter_lines(decode_unicode=True):
+            if line.startswith(":"):
+                comments.append(line)
+            elif line.startswith("data: ") and line != "data: [DONE]":
+                d = json.loads(line[6:])
+                if "error" in d:
+                    errors.append(d["error"])
+                elif d.get("stop"):
+                    finals.append(d)
+    return comments, finals, errors
+
+
+@pytest.mark.parametrize("recompute", ["off", "on"])
+def test_a_budget_that_holds_no_sequence_with_recompute_off_queues_instead_of_truncating(recompute):
+    """1 MiB of --preempt-ram holds ~1500 tokens of this model; two generations of 4000 overflow 6144 cells (as in
+    test_a_budget_that_holds_no_sequence_parks_by_dropping_the_cells). Off (the default): no recompute park, the newer
+    request waits until the older one is done, both finish whole. On: the existing path, a park drops its cells."""
+    if recompute == "off":
+        os.environ.pop("LLAMA_ARG_PREEMPT_RECOMPUTE", None)
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = "1"
+    _serve_with_training_context(8192)
+    _start(n_ctx=6144, n_batch=4096)
+    assert server.make_request("GET", "/props").body["preempt"]["recompute"] is (recompute == "on")
+    n_predict = 4000
+    comments, finals, errors = _stream_notices(n_predict, [_PROMPT_A, _PROMPT_B])
+    text = _log()
+    assert errors == [], errors
+    assert len(finals) == 2
+    assert all(f["timings"]["predicted_n"] == n_predict for f in finals)
+    assert "Context size has been exceeded" not in text
+    recomputes = sum((f.get("preempt") or {}).get("recomputes", 0) for f in finals)
+    if recompute == "off":
+        assert "swap parks only (--preempt-recompute is off)" in text
+        assert "request waits:" in text, "the newer request was not queued"
+        assert not any(c.startswith(": recomputed") for c in comments), comments
+        assert recomputes == 0
+        assert "tokens to re-prefill" not in text
+    else:
+        assert "tokens to re-prefill" in text, "no park fell back to recompute"
+        assert any(c.startswith(": recomputed") for c in comments), comments
+        assert recomputes >= 1
+
+
+def test_a_forced_park_the_budget_cannot_swap_with_recompute_off_keeps_the_output_exact():
+    """Forced parks that the budget refuses are not turned into recompute parks: the request stays resident and its
+    tokens equal a never-parked run."""
+    os.environ.pop("LLAMA_ARG_PREEMPT_RECOMPUTE", None)
+    _start(n_ctx=512)
+    reference = _complete(64, _PROMPT_A)
+    server.stop()
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "8"
+    os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "1"  # the first swap fails: off, it must not fall back to a recompute
+    _start(n_ctx=512)
+    res = _complete(64, _PROMPT_A)
+    assert res.status_code == 200
+    assert res.body["tokens"] == reference.body["tokens"]
+    assert res.body["preempt"]["recomputes"] == 0
+    assert res.body["preempt"]["parks"] >= 5  # the later swaps still happen
+
+
+def test_recompute_off_is_the_server_default_and_studio_contract_keys_stay():
+    os.environ.pop("LLAMA_ARG_PREEMPT_RECOMPUTE", None)
+    _start(n_ctx=256)
+    preempt = server.make_request("GET", "/props").body["preempt"]
+    assert preempt["recompute"] is False
+    assert _STUDIO_KEYS <= set(preempt)
+    path = os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")
+    out = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=60)
+    assert "--preempt-recompute" in out.stdout + out.stderr

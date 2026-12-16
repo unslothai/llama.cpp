@@ -700,6 +700,7 @@ struct common_params {
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
     std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
+    bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool    cache_ram_auto      = false; // --cache-ram auto: size the cache from the host RAM available after the model loads
 

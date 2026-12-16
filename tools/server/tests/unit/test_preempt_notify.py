@@ -25,12 +25,14 @@ def create_server():
     server.kv_unified = True
     server.server_slots = True  # _await() reads progress from /slots
     os.environ["LLAMA_ARG_PREEMPT_RAM"] = "8192"
+    # these tests cover the recompute notices too; test_preempt.py covers the default (swap parks only)
+    os.environ["LLAMA_ARG_PREEMPT_RECOMPUTE"] = "1"
     server.temperature = 0.0
     server.seed = 42
     fd, server.log_path = tempfile.mkstemp(suffix=".log")
     os.close(fd)
     yield
-    for name in ("LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_ARG_PREEMPT_RAM"):
+    for name in ("LLAMA_SERVER_PREEMPT_EVERY", "LLAMA_ARG_PREEMPT_RAM", "LLAMA_ARG_PREEMPT_RECOMPUTE"):
         os.environ.pop(name, None)
 
 
