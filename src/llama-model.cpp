@@ -2488,6 +2488,27 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (!plain) {
         return;
     }
+    // a device copy sits beside the full head, which the target keeps. When some layers of the target run on the CPU, a --fit
+    // load pays for the copy with target layers, and each layer moved to the CPU costs more per token than the smaller draft
+    // projection saves (a dense 27B on a 12-16 GB card: 51 instead of 53 of 66 layers on the GPU, decode 4-9% slower). So the
+    // device copy is only made when every layer runs on a GPU; a CPU head (no GPU) is not affected.
+    // LLAMA_MTP_DRAFT_HEAD_PARTIAL=1 makes the copy for a partially offloaded target too (the previous behaviour).
+    if (buft != ggml_backend_cpu_buffer_type()) {
+        static const bool keep_partial = [] {
+            const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_PARTIAL");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (!keep_partial) {
+            for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+                ggml_backend_dev_t dl = dev_layer(il);
+                if (dl == nullptr || ggml_backend_dev_type(dl) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    LLAMA_LOG_INFO("%s: keeping the full MTP draft head: layer %d runs on the CPU, the device memory of the restricted head "
+                            "goes to target layers (LLAMA_MTP_DRAFT_HEAD_PARTIAL=1: restricted head anyway)\n", __func__, il);
+                    return;
+                }
+            }
+        }
+    }
     const std::vector<llama_token> ids = llama_draft_vocab(vocab, n_max);
     const int64_t n_sub = (int64_t) ids.size();
     if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
