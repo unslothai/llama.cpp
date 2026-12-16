@@ -592,6 +592,7 @@ __global__ void router_topk_moe_cuda(const float *         x,
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(block_size % warp_size == 0, "block_size must be a multiple of the warp size");
 
+    if (blockIdx.x >= n_experts) { return; } // idle extra blocks (cliff workaround)
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -639,7 +640,7 @@ __global__ void router_topk_moe_cuda(const float *         x,
         logits[row] = sumf;
         __threadfence(); // the logit is visible to every block before the ticket is
         const unsigned int ticket = atomicAdd(&router_topk_moe_tickets[ticket_idx], 1u);
-        is_last = ticket == gridDim.x - 1;
+        is_last = ticket == n_experts - 1;
     }
     __syncthreads();
 
@@ -816,7 +817,7 @@ void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
     const int ncols2     = src0->ne[0] / 2;
     const int stride_row = src0->nb[1] / sizeof(float);
 
-    const ggml_cuda_kernel_launch_params launch_params(dim3(n_expert, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_expert + 8, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
 
 #define ROUTER_TOPK_MOE_LAUNCH(HB, BS) \
     launch_router_topk_moe_cuda<HB, BS>(launch_params, n_expert, x_d, y_d, logits_d, w_d, ids_d, bias_d, ticket_idx, ncols2, \
