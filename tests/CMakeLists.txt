@@ -449,6 +449,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-conv-fuse calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-dflash2-conv-fuse.cpp  LABEL "model behavior"  LINK ggml)
+endif() # test-dflash2-conv-fuse
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
