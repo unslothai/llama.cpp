@@ -7797,6 +7797,20 @@ int32_t llama_memory_n_cells_used(llama_memory_t mem, const llama_seq_id * seq_f
     return mem->n_cells_used(seq_free, n_seq_free, n_reclaimable);
 }
 
+size_t llama_memory_size_bytes(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & [buft, size] : mem->memory_breakdown()) {
+        GGML_UNUSED(buft);
+        total += size;
+    }
+
+    return total;
+}
+
 int32_t llama_memory_update(llama_context * ctx) {
     if (!ctx) {
         return 0;
