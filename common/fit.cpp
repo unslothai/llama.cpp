@@ -1250,8 +1250,9 @@ static void common_params_fit_impl(
         (fit_moe_cache_env == nullptr || atoi(fit_moe_cache_env) != 0);
 
     // the user overrides come first in every placement written below: the first matching pattern wins
+    // auto starts with no cache, so its accepted --cpu-moe is kept here too, as an explicit size keeps it
     std::vector<llama_model_tensor_buft_override> tbo_user;
-    if (fit_moe_cache && mparams->tensor_buft_overrides) {
+    if ((fit_moe_cache || user_cpu_moe) && mparams->tensor_buft_overrides) {
         for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
             tbo_user.push_back(*tbo);
         }
