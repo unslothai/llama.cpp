@@ -3,6 +3,7 @@
 #include "common.h"
 #include "fit.h"
 #include "log.h"
+#include "sampling-penalty.h"
 #include "reasoning-budget.h"
 
 #include "ggml.h"
@@ -439,6 +440,16 @@ struct common_sampler {
                 g_topk_scan_n_full.fetch_add(1, std::memory_order_relaxed);
             }
             cur.resize(n_vocab);
+            if (common_penalty_scan_enabled() && !grmr && !params.backend_sampling &&
+                    (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
+                    llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+                if (common_penalty_scan(params, chain, logits, n_vocab, cur.data())) {
+                    g_penalty_scan_n_fast.fetch_add(1, std::memory_order_relaxed);
+                    cur_p = { cur.data(), size_t(params.top_k), -1, false };
+                    return;
+                }
+                g_penalty_scan_n_full.fetch_add(1, std::memory_order_relaxed);
+            }
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
             }
@@ -968,6 +979,11 @@ struct common_sampler * common_sampler_init(
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;
+    }
+
+    if (getenv("LLAMA_PENALTY_SCAN_STATS")) {
+        LOG_INF("%s: penalty scan: %llu rows shortlisted, %llu declined\n", __func__,
+                (unsigned long long) g_penalty_scan_n_fast.load(), (unsigned long long) g_penalty_scan_n_full.load());
     }
 
     llama_sampler_free(gsmpl->grmr);
