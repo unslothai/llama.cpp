@@ -1347,7 +1347,105 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
+    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
+        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
+    }
+
     return info;
+}
+
+// bytes of system memory available to new allocations, -1 if unknown
+static int64_t common_host_memory_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (int64_t) status.ullAvailPhys;
+    }
+    return -1;
+#elif defined(__linux__)
+    int64_t avail = -1;
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    int64_t value = 0;
+    std::string unit;
+    while (meminfo >> key >> value >> unit) {
+        if (key == "MemAvailable:") {
+            avail = value * 1024;
+            break;
+        }
+    }
+
+    // a memory-limited cgroup (e.g. a container) has less headroom than the host; lines are id:controllers:path
+    std::ifstream self_cgroup("/proc/self/cgroup");
+    std::string line;
+    while (avail >= 0 && std::getline(self_cgroup, line)) {
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
+        const bool v2 = ctrl == ",,";
+        if (!v2 && ctrl.find(",memory,") == std::string::npos) {
+            continue;
+        }
+        const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        // the limit can sit on any ancestor, up to the mount root (the root of a namespaced container)
+        for (std::string rel = line.substr(c2 + 1);; rel = rel.substr(0, rel.find_last_of('/'))) {
+            std::ifstream max_file(root + rel + (v2 ? "/memory.max" : "/memory.limit_in_bytes"));
+            std::ifstream cur_file(root + rel + (v2 ? "/memory.current" : "/memory.usage_in_bytes"));
+            std::string max_str;
+            int64_t cur = 0;
+            if (max_file >> max_str && max_str != "max" && cur_file >> cur) {
+                avail = std::min(avail, std::max<int64_t>(0, std::stoll(max_str) - cur));
+            }
+            if (rel.empty() || rel == "/") {
+                break;
+            }
+        }
+    }
+    return avail;
+#else
+    return -1;
+#endif
+}
+
+// a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
+// grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
+static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch != common_params().n_ubatch || params.n_ubatch >= params.n_batch) {
+        return; // -ub, a preset or a tool chose the ubatch
+    }
+    if (!params.lora_adapters.empty() || (!params.mmproj.path.empty() && !params.mmproj_use_gpu)) {
+        return; // adapters and a CPU projector load into the memory the fit left, which the growth would take
+    }
+
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    // without a host memory reading (e.g. macOS) the host buffers it adds cannot be budgeted
+    const int64_t host_free = has_gpu ? common_host_memory_available() : -1;
+    if (host_free < 0 || common_get_gguf_info(params.model.path).n_expert == 0) {
+        return;
+    }
+
+    common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
+        params.fit_params_target.data(),
+        std::min(params.n_batch, 4096),
+        extra,
+        params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+        host_free,
+        log_level);
+    if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
+        params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
+        params.n_ubatch_grown = true;
+        COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
+    }
 }
 
 static struct llama_model_params common_model_params_to_llama_impl(common_params & params, bool fit_deferred);
@@ -1357,6 +1455,13 @@ static bool common_experts_on_offloaded_host(const common_params & params, const
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
+    }
+
+    if (params.n_ubatch_grown) {
+        // e.g. a server waking from sleep: fit at the default ubatch again, then grow into what is free now
+        params.n_ubatch        = common_params().n_ubatch;
+        params.n_ubatch_grown  = false;
+        cparams.n_ubatch       = params.n_ubatch;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1383,7 +1488,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
@@ -1391,6 +1496,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         has_draft || spec_mtp ? &extra : nullptr,
         params.moe_cache_auto,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+
+    if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr,
+            params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    }
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

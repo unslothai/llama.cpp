@@ -41,6 +41,20 @@ common_params_fit_status common_fit_params(
                                bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
+// to call after common_fit_params, returns the new n_ubatch
+// grows cparams->n_ubatch in powers of 2 up to n_ubatch_max without changing the weights or the context
+// it stops when a device would go below its margin, system memory below 1 GiB, or the context memory would grow
+uint32_t common_fit_n_ubatch(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+               llama_context_params * cparams,
+                       const size_t * margins,       // margins of memory to leave per device in bytes
+                           uint32_t   n_ubatch_max,  // largest n_ubatch to try
+       const common_fit_extra_model * extra,         // model to fit alongside the main one, nullptr if there is none
+                               bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
+                            int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
+                     ggml_log_level   log_level);
+
 // print estimated memory to stdout
 void common_fit_print(
      const std::vector<std::string> & paths_model,
