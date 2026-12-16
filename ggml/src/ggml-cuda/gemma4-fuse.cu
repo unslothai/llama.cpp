@@ -37,9 +37,34 @@ static bool ggml_cuda_gemma4_on(int mode, int device) {
     return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
 }
 
+static constexpr int64_t GEMMA4_TAIL_MULTI_MAX_ROWS = 16;
+
 static bool ggml_cuda_gemma4_tail_on(int device) {
     static const int mode = ggml_cuda_gemma4_env("GGML_CUDA_FUSE_GEMMA4_TAIL");
     return ggml_cuda_gemma4_on(mode, device);
+}
+
+// GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI: unset = on where measured (RDNA3.0 gfx110x, RDNA4 gfx120x) and the one-row tail is on,
+// "0" = off, "1" = on wherever the tail fusion is not turned off
+static bool ggml_cuda_gemma4_tail_multi_on(int device) {
+    static const bool fusion_disabled =
+        getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
+    static const int tail_mode = ggml_cuda_gemma4_env("GGML_CUDA_FUSE_GEMMA4_TAIL");
+    static const int multi_mode = [] {
+        const char * env = getenv("GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI");
+        if (env == nullptr || (env[0] != '0' && env[0] != '1') || env[1] != '\0') {
+            return -1;
+        }
+        return env[0] - '0';
+    }();
+    if (fusion_disabled || tail_mode == 0 || multi_mode == 0) {
+        return false;
+    }
+    if (multi_mode == 1) {
+        return true;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && ggml_cuda_gemma4_tail_on(device);
 }
 
 // GGML_CUDA_GEMMA4_FUSE_CENSUS=1: log each fused group once per process (by its first node name)
@@ -106,17 +131,26 @@ static const ggml_tensor * ggml_cuda_gemma4_norm_weight(const ggml_tensor * mul,
 #define GEMMA4_PIN(v) asm volatile("" : "+f"(v))
 #endif
 
-// one block, the vector path of rms_norm_f32 (one float4 per thread) for each part:
+// one block per token (row = blockIdx.x), the vector path of rms_norm_f32 (one float4 per thread) for each part:
 //   h  = rms(a)*w0 + r                     RMS_NORM, MUL, ADD
 //   d0 = (rms(h)*scale_r) * s             RMS_NORM, SCALE, MUL
 //   d1 = rms(h)*w1, d2 = rms(h)*w2        RMS_NORM, MUL (x2)
-template <int block_size>
+template <int block_size, bool multi_row = false>
 static __global__ void gemma4_attn_tail_f32(
         const float * a, const float * w0, const float * r, float * h,
         const float * s, float * d0, const float * w1, float * d1, const float * w2, float * d2,
         const int ncols, const float eps0, const float epsr, const float scale_r, const float eps1, const float eps2) {
     ggml_cuda_pdl_lc();
     const int tid = threadIdx.x;
+    if constexpr (multi_row) {
+        const int64_t off = (int64_t) blockIdx.x * ncols;
+        a  += off;
+        r  += off;
+        h  += off;
+        d0 += off;
+        d1 += off;
+        d2 += off;
+    }
 
     extern __shared__ float s_sum[];
 
@@ -215,7 +249,7 @@ struct ggml_cuda_gemma4_tail_match {
     ggml_tensor * h, * d0, * d1, * d2;
 };
 
-static bool ggml_cuda_gemma4_tail_shape(ggml_tensor * const * n, ggml_cuda_gemma4_tail_match & m) {
+static bool ggml_cuda_gemma4_tail_shape(ggml_tensor * const * n, ggml_cuda_gemma4_tail_match & m, int64_t max_rows) {
     for (int k = 0; k < 10; ++k) {
         if (n[k]->op != ggml_cuda_gemma4_tail_ops[k] || n[k]->type != GGML_TYPE_F32) {
             return false;
@@ -236,14 +270,18 @@ static bool ggml_cuda_gemma4_tail_shape(ggml_tensor * const * n, ggml_cuda_gemma
         return false;
     }
     const int64_t ncols = m.a->ne[0];
-    // one token: every tensor is one contiguous F32 row of ncols
+    const int64_t nrows = ggml_nrows(m.a);
+    if (nrows < 1 || nrows > max_rows) {
+        return false;
+    }
+    // every per-token tensor is nrows contiguous F32 rows of ncols
     for (const ggml_tensor * t : { m.a, m.r }) {
-        if (t->type != GGML_TYPE_F32 || t->ne[0] != ncols || ggml_nrows(t) != 1 || !ggml_is_contiguous(t)) {
+        if (t->type != GGML_TYPE_F32 || t->ne[0] != ncols || ggml_nrows(t) != nrows || !ggml_is_contiguous(t)) {
             return false;
         }
     }
     for (int k = 0; k < 10; ++k) {
-        if (n[k]->ne[0] != ncols || ggml_nrows(n[k]) != 1 || !ggml_is_contiguous(n[k])) {
+        if (n[k]->ne[0] != ncols || ggml_nrows(n[k]) != nrows || !ggml_is_contiguous(n[k])) {
             return false;
         }
     }
@@ -266,15 +304,16 @@ static bool ggml_cuda_gemma4_tail_shape(ggml_tensor * const * n, ggml_cuda_gemma
     return true;
 }
 
-static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool multi_on) {
     if (i + 10 > cgraph->n_nodes) {
         return 0;
     }
     ggml_tensor * const * n = cgraph->nodes + i;
     ggml_cuda_gemma4_tail_match m;
-    if (!ggml_cuda_gemma4_tail_shape(n, m)) {
+    if (!ggml_cuda_gemma4_tail_shape(n, m, multi_on ? GEMMA4_TAIL_MULTI_MAX_ROWS : 1)) {
         return 0;
     }
+    const int64_t nrows = ggml_nrows(m.a);
     // the kernel reads every operand from memory, so none may be a node of the group
     for (const ggml_tensor * t : { m.a, m.w0, m.r, m.s, m.w1, m.w2 }) {
         if (ggml_cuda_gemma4_in(t, n, 10)) {
@@ -285,20 +324,24 @@ static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, 
     if (!ggml_can_fuse_subgraph(cgraph, i, 10, ggml_cuda_gemma4_tail_ops, outs, 4)) {
         return 0;
     }
-    // vector path: 16-byte aligned rows
+    // vector path: 16-byte aligned rows (ncols % 4 == 0 keeps every row off = row*ncols 16-byte aligned)
     for (const ggml_tensor * t : { m.a, m.w0, m.r, m.s, m.w1, m.w2, (const ggml_tensor *) m.h, (const ggml_tensor *) m.d0,
                                    (const ggml_tensor *) m.d1, (const ggml_tensor *) m.d2 }) {
         if (!ggml_cuda_gemma4_aligned16(t->data)) {
             return 0;
         }
     }
-    // a and r are read by the thread that writes h at the same column, and all reads end before d0..d2 are written:
-    // h may be a or r exactly, the outputs may sit on a or r, but no output may overlap a weight or another output
-    if ((ggml_cuda_gemma4_overlap(m.h, m.a) && m.h->data != m.a->data) || (ggml_cuda_gemma4_overlap(m.h, m.r) && m.h->data != m.r->data)) {
-        return 0;
-    }
+    // each block reads only its own row of a and r before writing its own row of h, d0..d2:
+    // exact aliasing with a or r is safe, partial overlap (cross-row for nrows > 1) is rejected,
+    // and no output may overlap a weight or another output
     const ggml_tensor * outs_t[4] = { m.h, m.d0, m.d1, m.d2 };
     for (int x = 0; x < 4; ++x) {
+        if (x == 0 || nrows > 1) {
+            if ((ggml_cuda_gemma4_overlap(outs_t[x], m.a) && outs_t[x]->data != m.a->data) ||
+                    (ggml_cuda_gemma4_overlap(outs_t[x], m.r) && outs_t[x]->data != m.r->data)) {
+                return 0;
+            }
+        }
         for (const ggml_tensor * w : { m.w0, m.s, m.w1, m.w2 }) {
             if (ggml_cuda_gemma4_overlap(outs_t[x], w)) {
                 return 0;
@@ -320,13 +363,24 @@ static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, 
     memcpy(&scale_r, (const float *) n[4]->op_params + 0, sizeof(float));
 
     ggml_cuda_gemma4_census("tail", n[0]);
+    if (multi_on) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("gemma4 fuse: multi-token attention tail active (GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI=0 turns it off; nrows = %lld, ncols = %d, bs = %d)\n",
+                          (long long) nrows, ncols, bs);
+        }
+    }
 
-    const ggml_cuda_kernel_launch_params lp{ dim3(1, 1, 1), dim3(bs, 1, 1), bs > WARP_SIZE ? 32 * sizeof(float) : 0, cuda_ctx->stream() };
+    const ggml_cuda_kernel_launch_params lp{ dim3((unsigned int) nrows, 1, 1), dim3(bs, 1, 1), bs > WARP_SIZE ? 32 * sizeof(float) : 0, cuda_ctx->stream() };
 #define GEMMA4_TAIL_LAUNCH(BS)                                                                                         \
-    ggml_cuda_kernel_launch(gemma4_attn_tail_f32<BS>, lp,                                                             \
-        (const float *) m.a->data, (const float *) m.w0->data, (const float *) m.r->data, (float *) m.h->data,      \
-        (const float *) m.s->data, (float *) m.d0->data, (const float *) m.w1->data, (float *) m.d1->data,          \
-        (const float *) m.w2->data, (float *) m.d2->data, ncols, eps0, epsr, scale_r, eps1, eps2)
+    do {                                                                                                               \
+        auto kernel = nrows == 1 ? gemma4_attn_tail_f32<BS, false> : gemma4_attn_tail_f32<BS, true>;                   \
+        ggml_cuda_kernel_launch(kernel, lp,                                                                            \
+            (const float *) m.a->data, (const float *) m.w0->data, (const float *) m.r->data, (float *) m.h->data,     \
+            (const float *) m.s->data, (float *) m.d0->data, (const float *) m.w1->data, (float *) m.d1->data,         \
+            (const float *) m.w2->data, (float *) m.d2->data, ncols, eps0, epsr, scale_r, eps1, eps2);                 \
+    } while (0)
     switch (bs) {
         case 32:   GEMMA4_TAIL_LAUNCH(32);   break;
         case 128:  GEMMA4_TAIL_LAUNCH(128);  break;
@@ -342,15 +396,15 @@ static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, 
 // Moves the two FFN input norms (RMS_NORM of the attention output h, then MUL by a weight) right behind the router input
 // (RMS_NORM, SCALE, MUL of h), so the tail reads RMS_NORM MUL ADD, RMS_NORM SCALE MUL, RMS_NORM MUL, RMS_NORM MUL.
 // The moved nodes read only h and their weights.
-static void ggml_cuda_gemma4_tail_reorder(ggml_cgraph * cgraph) {
+static void ggml_cuda_gemma4_tail_reorder(ggml_cgraph * cgraph, int64_t max_rows, int max_span) {
     ggml_tensor ** nodes = cgraph->nodes;
-    const int max_span = 48;
     for (int a = 2; a + 4 < cgraph->n_nodes; ++a) {
         ggml_tensor * h = nodes[a];
+        const int64_t h_rows = ggml_nrows(h);
         if (h->op != GGML_OP_ADD || nodes[a - 1]->op != GGML_OP_MUL || nodes[a - 2]->op != GGML_OP_RMS_NORM ||
                 nodes[a + 1]->op != GGML_OP_RMS_NORM || nodes[a + 1]->src[0] != h || nodes[a + 2]->op != GGML_OP_SCALE ||
                 nodes[a + 2]->src[0] != nodes[a + 1] || nodes[a + 3]->op != GGML_OP_MUL || nodes[a + 3]->src[0] != nodes[a + 2] ||
-                ggml_nrows(h) != 1) {
+                h_rows < 1 || h_rows > max_rows) {
             continue;
         }
         // the next two RMS_NORM(h) -> MUL(norm, w) pairs within the span
@@ -384,8 +438,9 @@ static void ggml_cuda_gemma4_tail_reorder(ggml_cgraph * cgraph) {
 }
 
 void ggml_cuda_gemma4_fuse_reorder(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    if (ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
-        ggml_cuda_gemma4_tail_reorder(cgraph);
+    const bool multi_on = ggml_cuda_gemma4_tail_multi_on(cuda_ctx->device);
+    if (multi_on || ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
+        ggml_cuda_gemma4_tail_reorder(cgraph, multi_on ? GEMMA4_TAIL_MULTI_MAX_ROWS : 1, multi_on ? 64 : 48);
     }
 }
 
@@ -393,8 +448,9 @@ int ggml_cuda_try_fuse_gemma4(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
-    if (ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
-        if (int n = ggml_cuda_try_fuse_gemma4_tail(cuda_ctx, cgraph, i)) {
+    const bool multi_on = ggml_cuda_gemma4_tail_multi_on(cuda_ctx->device);
+    if (multi_on || ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
+        if (int n = ggml_cuda_try_fuse_gemma4_tail(cuda_ctx, cgraph, i, multi_on)) {
             return n;
         }
     }
