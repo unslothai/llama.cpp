@@ -274,6 +274,20 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+
+        // Tuning aid: GGML_CUDA_MMQ_MOE_J=<n> uses the narrowest tile width >= n for MUL_MAT_ID.
+        static const int J_env = [] {
+            const char * e = getenv("GGML_CUDA_MMQ_MOE_J");
+            return e ? atoi(e) : 0;
+        }();
+        if (ids && J_env > 0) {
+            int nthreads_env = 0;
+            const int J_sel = ggml_cuda_mmq_get_J_best(src0->type, J_env, fallback, cc, smpbo, prec_src1, &nthreads_env);
+            if (J_sel > 0) {
+                J_best        = J_sel;
+                nthreads_best = nthreads_env;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 
