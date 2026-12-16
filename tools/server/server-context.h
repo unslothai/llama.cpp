@@ -58,6 +58,9 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // [TAG_PREEMPT] the /props "preempt" block
+    json preempt = json::object();
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
