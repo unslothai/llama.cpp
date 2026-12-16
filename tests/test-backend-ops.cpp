@@ -13258,7 +13258,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : { 512, 1536, 2816, 4096 }) {
         test_cases.emplace_back(new test_gemma4_attn_tail(n));
     }
-    // multi-token tails (MTP / DFlash verify widths, GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI=1); 17 rows is past the fused limit
+    // multi-token tails (MTP / DFlash verify widths, GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI); 17 rows is past the fused limit
     for (int64_t r : { 2, 3, 4, 8, 16, 17 }) {
         test_cases.emplace_back(new test_gemma4_attn_tail(2816, r));
     }

@@ -44,15 +44,27 @@ static bool ggml_cuda_gemma4_tail_on(int device) {
     return ggml_cuda_gemma4_on(mode, device);
 }
 
-static bool ggml_cuda_gemma4_tail_multi_on() {
+// GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI: unset = on where measured (RDNA3.0 gfx110x, RDNA4 gfx120x) and the one-row tail is on,
+// "0" = off, "1" = on wherever the tail fusion is not turned off
+static bool ggml_cuda_gemma4_tail_multi_on(int device) {
     static const bool fusion_disabled =
         getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_FUSION")) != 0;
     static const int tail_mode = ggml_cuda_gemma4_env("GGML_CUDA_FUSE_GEMMA4_TAIL");
-    static const bool enabled = [] {
+    static const int multi_mode = [] {
         const char * env = getenv("GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI");
-        return env != nullptr && env[0] == '1' && env[1] == '\0';
+        if (env == nullptr || (env[0] != '0' && env[0] != '1') || env[1] != '\0') {
+            return -1;
+        }
+        return env[0] - '0';
     }();
-    return !fusion_disabled && tail_mode != 0 && enabled;
+    if (fusion_disabled || tail_mode == 0 || multi_mode == 0) {
+        return false;
+    }
+    if (multi_mode == 1) {
+        return true;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && ggml_cuda_gemma4_tail_on(device);
 }
 
 // GGML_CUDA_GEMMA4_FUSE_CENSUS=1: log each fused group once per process (by its first node name)
@@ -355,7 +367,7 @@ static int ggml_cuda_try_fuse_gemma4_tail(ggml_backend_cuda_context * cuda_ctx, 
         static bool logged = false;
         if (!logged) {
             logged = true;
-            GGML_LOG_INFO("gemma4 fuse: multi-token attention tail active (GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI=1, nrows = %lld, ncols = %d, bs = %d)\n",
+            GGML_LOG_INFO("gemma4 fuse: multi-token attention tail active (GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI=0 turns it off; nrows = %lld, ncols = %d, bs = %d)\n",
                           (long long) nrows, ncols, bs);
         }
     }
@@ -426,7 +438,7 @@ static void ggml_cuda_gemma4_tail_reorder(ggml_cgraph * cgraph, int64_t max_rows
 }
 
 void ggml_cuda_gemma4_fuse_reorder(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    const bool multi_on = ggml_cuda_gemma4_tail_multi_on();
+    const bool multi_on = ggml_cuda_gemma4_tail_multi_on(cuda_ctx->device);
     if (multi_on || ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
         ggml_cuda_gemma4_tail_reorder(cgraph, multi_on ? GEMMA4_TAIL_MULTI_MAX_ROWS : 1, multi_on ? 64 : 48);
     }
@@ -436,7 +448,7 @@ int ggml_cuda_try_fuse_gemma4(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || !cuda_ctx->stream_context().concurrent_events.empty()) {
         return 0;
     }
-    const bool multi_on = ggml_cuda_gemma4_tail_multi_on();
+    const bool multi_on = ggml_cuda_gemma4_tail_multi_on(cuda_ctx->device);
     if (multi_on || ggml_cuda_gemma4_tail_on(cuda_ctx->device)) {
         if (int n = ggml_cuda_try_fuse_gemma4_tail(cuda_ctx, cgraph, i, multi_on)) {
             return n;
