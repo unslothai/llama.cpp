@@ -500,6 +500,11 @@ struct server_slot {
     bool                 preempt_hold_logged      = false;
     int64_t              preempt_rank             = -1;     // fcfs resume order once rotated out, -1 = by arrival
 
+    // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
+    int32_t              preempt_task_id   = -1;
+    llama_pos            preempt_pos_end   = -1;
+    bool                 preempt_bad_state = false;  // the restore did not match the park: the request is failed, not retried
+
     // [TAG_PREEMPT] Last budget refusal: tokens, held capacity and RAM in use then; -1 when none.
     mutable int32_t      preempt_refused_n    = -1;
     mutable size_t       preempt_refused_held = 0;
@@ -684,6 +689,9 @@ struct server_slot {
 
         preempt_detach();
 
+        preempt_task_id = task ? task->id : -1;
+        preempt_pos_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1;
+
         // prompt.tokens is kept: the resume sizes its request from it.
         mem.seq_rm(id, -1, -1);
 
@@ -706,11 +714,27 @@ struct server_slot {
         const size_t size_tgt = preempt_state_tgt.size();
         const size_t size_dft = preempt_state_dft.size();
 
+        // the saved bytes belong to the task that was parked; a slot is not handed out while parked, so this is a guard
+        if (!task || task->id != preempt_task_id) {
+            SLT_ERR(*this, "parked state of task %d does not belong to task %d, not restored\n", preempt_task_id, task ? task->id : -1);
+            preempt_bad_state = true;
+            return false;
+        }
+
+        // target and draft go back together or not at all
         if (llama_state_seq_set_data_ext(ctx_tgt, preempt_state_tgt.data(), size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt ||
             (size_dft > 0 &&
              llama_state_seq_set_data_ext(ctx_dft, preempt_state_dft.data(), size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
             mem.seq_rm(id, -1, -1);
             n_preempt_fail++;
+            return false;
+        }
+
+        // the restored cells must end where the parked ones did
+        if (const llama_pos pos_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1; pos_end != preempt_pos_end) {
+            SLT_ERR(*this, "restored sequence ends at position %d, parked at %d, not restored\n", pos_end, preempt_pos_end);
+            mem.seq_rm(id, -1, -1);
+            preempt_bad_state = true;
             return false;
         }
 
@@ -885,6 +909,9 @@ struct server_slot {
         preempt_hold_logged  = false;
         preempt_rank         = -1;
         preempt_refused_n    = -1;
+        preempt_task_id      = -1;
+        preempt_pos_end      = -1;
+        preempt_bad_state    = false;
 
         sampler_park_or_detach();
         backend_sampler = false;
@@ -1114,6 +1141,8 @@ struct server_slot {
 
             // [TAG_PREEMPT] A parked slot has no cells, so drop the mirror or the next task prefix-matches an empty cache.
             if (preempt_is_out()) {
+                SLT_INF(*this, "released while parked: %.3f MiB of host RAM returned%s\n", preempt_state_size() / (1024.0 * 1024.0),
+                        preempt_recompute ? " (a recompute park, its tokens dropped)" : "");
                 preempt_state_free();
                 prompt_clear();
             }
@@ -4309,6 +4338,9 @@ private:
 
     bool preempt_batch_abandoned = false;
 
+    // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
+    bool preempt_rewound = false;
+
     // [TAG_PREEMPT] A context shift is pending; llama_decode() would apply it in place, a park must not save it unapplied.
     bool preempt_shift_pending = false;
 
@@ -5018,6 +5050,11 @@ private:
 
         preempt_maybe_out = true;
 
+        // [TAG_PREEMPT] What the pool holds and what only this slot holds, read before the park and checked after it: a memory that
+        // claims shared cells must give them back, or the scheduler would keep choosing victims that free nothing.
+        int32_t n_expect = -1;
+        const int32_t n_used_before = preempt_kv_mem() ? llama_memory_n_cells_used(preempt_kv_mem(), &slot.id, 1, &n_expect) : -1;
+
         // [TAG_PREEMPT] Budget checks do not guarantee the allocation; preempt_save() unwinds on failure, so fall back to a recompute park.
         if (!recompute && !slot.preempt_save()) {
             SLT_WRN(slot, "%s", "the park could not take the host memory the budget allowed, so it drops its cells instead and the resume re-prefills its tokens\n");
@@ -5044,6 +5081,16 @@ private:
 
         if (slot.preempt_recompute) {
             metrics.n_preempt_recompute++;
+        }
+
+        if (n_used_before >= 0) {
+            const int32_t n_freed = n_used_before - llama_memory_n_cells_used(preempt_kv_mem(), nullptr, 0, nullptr);
+
+            SLT_INF(slot, "park freed %d of %d cells (%d held only by this slot)\n", n_freed, n_used_before, n_expect);
+
+            if (n_freed < n_expect) {
+                SLT_WRN(slot, "park freed fewer cells than it was chosen for: %d of %d\n", n_freed, n_expect);
+            }
         }
 
         send_preempt_notice(slot, true);
@@ -5305,6 +5352,12 @@ private:
             const bool recompute = best->preempt_recompute;
 
             if (!best->preempt_restore()) {
+                if (best->preempt_bad_state) {
+                    send_error(*best, "the preempted sequence could not be restored");
+                    best->release();
+                    continue;
+                }
+
                 if (best->n_preempt_fail % 64 == 1) {
                     SLT_WRN(*best, "resume failed (%d in a row, parked %.1f s), staying preempted\n",
                             best->n_preempt_fail, (ggml_time_us() - best->t_preempt_us) / 1e6);
@@ -6824,6 +6877,8 @@ private:
 
     // [TAG_PREEMPT] Retry ladder exhausted: give up the batch, rewind residents to the cache's token boundary and park the smallest. A media chunk mid-prompt keeps the old path.
     bool preempt_last_resort(int32_t off) {
+        preempt_rewound = false;
+
         if (!preempt_last_resort_possible()) {
             return false;
         }
@@ -6859,6 +6914,8 @@ private:
                 slot.rewind_to_cache();
             }
         }
+
+        preempt_rewound = true;
 
         const int32_t n_cells  = n_ctx;
         int32_t       n_parked = 0;
@@ -6962,6 +7019,76 @@ private:
                 send_error(slot, "Context size has been exceeded.");
                 slot.release();
                 slot.prompt_clear();
+            }
+        }
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] terminate_one_slot() for a server that parks: a parked slot holds no cells, so only residents are candidates,
+    // sized by the cells ending them frees. After the last resort rewound the residents the batch is given up; otherwise the
+    // victim's undecoded entries are removed and the rest continue. Returns false when fewer than two residents run.
+    bool preempt_terminate_one_resident(int32_t off, const std::string & reason) {
+        server_slot * victim   = nullptr;
+        int32_t       n_victim = -1;
+        int           n_res    = 0;
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || slot.preempt_is_out()) {
+                continue;
+            }
+
+            n_res++;
+
+            int32_t n = preempt_kv_reclaim({ slot.id });
+            if (n < 0) {
+                n = slot.prompt.n_tokens();
+            }
+
+            if (!victim || n > n_victim) {
+                victim   = &slot;
+                n_victim = n;
+            }
+        }
+
+        if (n_res < 2) {
+            return false;
+        }
+
+        SRV_WRN("terminating resident slot %d (%d cells) to free space, %d parked slot(s) kept, %d other resident(s) continue\n",
+                victim->id, n_victim, (int) std::count_if(slots.begin(), slots.end(), [](const server_slot & s) { return s.preempt_is_out(); }), n_res - 1);
+
+        send_error(*victim, reason);
+        victim->release();
+        victim->prompt_clear();
+        victim->i_batch = -1;
+        victim->spec_draft.clear();
+        victim->spec_i_batch.clear();
+
+        if (preempt_rewound) {
+            preempt_rewound = false;
+            return true;  // the caller gives the batch up
+        }
+
+        std::vector<int32_t> remap(batch.tokens.size(), -1);
+        std::vector<server_batch::token> kept;
+        kept.reserve(batch.tokens.size());
+        for (int32_t i = 0; i < (int32_t) batch.tokens.size(); i++) {
+            if (i >= off && batch.tokens[i].id_slot == victim->id) {
+                continue;
+            }
+            remap[i] = (int32_t) kept.size();
+            kept.push_back(batch.tokens[i]);
+        }
+        batch.tokens = std::move(kept);
+
+        auto remap_idx = [&](int32_t & i) {
+            i = i >= 0 && i < (int32_t) remap.size() ? remap[i] : -1;
+        };
+        for (auto & slot : slots) {
+            remap_idx(slot.i_batch);
+            for (auto & i : slot.spec_i_batch) {
+                remap_idx(i);
             }
         }
 
@@ -7100,6 +7227,17 @@ private:
 
                     // [TAG_PREEMPT] A parked slot holds no cells but keeps its tokens, so it could be taken for the largest; end the residents only, below.
                     if (ret == 1 && preempt_any_out()) {
+                        const bool rewound = preempt_rewound;
+
+                        if (!kv_full_abort_all() && preempt_terminate_one_resident(off, err)) {
+                            n_batch = llama_n_batch(ctx_tgt);
+                            if (rewound) {
+                                preempt_batch_abandoned = true;
+                                return true;
+                            }
+                            return false;
+                        }
+
                         SRV_WRN("%s", "parked slots hold no cells: ending the resident slots only\n");
                     } else
                     if (ret == 1 && !kv_full_abort_all() && terminate_one_slot(off, err)) {
