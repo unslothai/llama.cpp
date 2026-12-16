@@ -20098,6 +20098,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Gemma global attention. Interleave both KV heads in each token, as in the cache.
+    // Width four is a fallback control for the one-to-three query CUDA kernel.
+    for (int nb : { 1, 2, 3, 4 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 16384, nb, true, false, 0, 0,
+                GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {
