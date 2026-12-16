@@ -1755,6 +1755,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREEMPT_POLICY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--preempt-recompute"},
+        {"--no-preempt-recompute"},
+        string_format("when --preempt-ram cannot hold a generating sequence, park it by dropping its cells and re-prefilling its "
+            "tokens on resume; the output may then differ from an uninterrupted run. When disabled, only swap parks are used and "
+            "new requests wait in the queue while the budget could not swap them out (default: %s)",
+            params.preempt_recompute ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.preempt_recompute = value;
+        }
+    ).set_env("LLAMA_ARG_PREEMPT_RECOMPUTE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",

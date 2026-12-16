@@ -2268,6 +2268,25 @@ private:
             if (preempt_unshared && params_base.kv_unified && params_base.preempt_ram_mib != 0) {
                 SRV_WRN("%s", "preemption: off, this cache keeps its own cells per sequence even when unified, so parking one frees no room for another\n");
             }
+
+            // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
+            // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context.
+            preempt_full_state = 0;
+            for (llama_context * c : { ctx_tgt, ctx_dft }) {
+                if (c == nullptr) {
+                    continue;
+                }
+                for (const auto & row : common_memory_breakdown_rows(c)) {
+                    if (row.kind == common_memory_breakdown_row::DEVICE || row.kind == common_memory_breakdown_row::HOST) {
+                        preempt_full_state += row.context;
+                    }
+                }
+            }
+
+            if (params_base.preempt_ram_mib > 0 && !params_base.preempt_recompute && preempt_full_state > 0) {
+                SRV_INF("preemption: swap parks only (--preempt-recompute is off); one full-size state is %.1f MiB, so up to %d requests run at once\n",
+                        preempt_full_state / (1024.0 * 1024.0), preempt_max_active());
+            }
         }
 
         {
@@ -4417,6 +4436,9 @@ private:
     // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
     bool preempt_rewound = false;
 
+    // [TAG_PREEMPT] Bytes of the whole cache (target + draft contexts): an upper bound on one parked sequence's state.
+    size_t preempt_full_state = 0;
+
     // [TAG_PREEMPT] A context shift is pending; llama_decode() would apply it in place, a park must not save it unapplied.
     bool preempt_shift_pending = false;
 
@@ -4896,7 +4918,8 @@ private:
         }
 
         if (victim && !preempt_fits_budget(*victim)) {
-            if (!recompute) {
+            // [TAG_PREEMPT] Without --preempt-recompute a generating victim the budget cannot swap stays resident.
+            if (!recompute || !preempt_may_drop(*victim)) {
                 return nullptr;
             }
 
@@ -4952,6 +4975,58 @@ private:
     // [TAG_PREEMPT] The one check every victim and rotation selector applies, and preempt_park() enforces: see server_task::preempt_resumable().
     static bool preempt_parkable(const server_slot & slot) {
         return slot.task && slot.task->preempt_resumable();
+    }
+
+    // [TAG_PREEMPT] Dropping cells is token-exact only for a slot that has not generated yet: its prompt restarts and nothing was sent.
+    bool preempt_may_drop(const server_slot & slot) const {
+        return params_base.preempt_recompute || slot.state != SLOT_STATE_GENERATING;
+    }
+
+    // [TAG_PREEMPT] Requests in flight (resident or parked) when only swap parks are allowed: one resident plus as many full-size states as the budget holds.
+    int32_t preempt_max_active() const {
+        const size_t budget = preempt_ram_budget();
+
+        if (params_base.preempt_recompute || budget == SIZE_MAX || preempt_full_state == 0) {
+            return INT32_MAX;
+        }
+
+        return (int32_t) std::min<size_t>(INT32_MAX - 1, budget / preempt_full_state) + 1;
+    }
+
+    // [TAG_PREEMPT] A never-started parkable request waits while the older requests in flight already use every swap the budget can hold; released in arrival order.
+    bool preempt_concurrency_held(const server_slot & slot) const {
+        if (params_base.preempt_recompute || !slot.task || slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 ||
+            !preempt_parkable(slot) || !preempt_last_resort_possible()) {
+            return false;
+        }
+
+        const int32_t n_max = preempt_max_active();
+
+        if (n_max == INT32_MAX) {
+            return false;
+        }
+
+        std::vector<const server_slot *> older;
+
+        for (const auto & other : slots) {
+            if (&other != &slot && other.task && other.is_processing() && other.task->id < slot.task->id) {
+                older.push_back(&other);
+            }
+        }
+
+        std::sort(older.begin(), older.end(), [](const server_slot * a, const server_slot * b) { return a->task->id < b->task->id; });
+
+        int32_t n_active = 0;
+
+        for (const auto * other : older) {
+            const bool waiting = other->state == SLOT_STATE_STARTED && other->n_preempt == 0 && preempt_parkable(*other) && n_active >= n_max;
+
+            if (!waiting) {
+                n_active++;
+            }
+        }
+
+        return n_active >= n_max;
     }
 
     bool preempt_victim_eligible(server_slot & slot, const server_slot * exempt, bool recompute) {
@@ -5019,6 +5094,10 @@ private:
 
     // [TAG_PREEMPT] A never-resident prompt waits while the head's reservation stands. Re-prefills, resumed prompts, and empty or rejected prompts go on.
     bool preempt_held(const server_slot & slot) const {
+        if (preempt_concurrency_held(slot)) {
+            return true;
+        }
+
         if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task) {
             return false;
         }
@@ -5060,6 +5139,12 @@ private:
         }
 
         slot.preempt_hold_logged = true;
+
+        if (preempt_concurrency_held(slot) || !preempt_reserved_for) {
+            SLT_INF(slot, "request waits: %d older requests in flight already use every swap --preempt-ram %d MiB can hold (--preempt-recompute is off)\n",
+                    preempt_max_active(), params_base.preempt_ram_mib);
+            return;
+        }
 
         SLT_INF(slot, "prompt held: slot %d has been parked %.1f s and is owed the cells first\n",
                 preempt_reserved_for->id, (ggml_time_us() - preempt_reserved_for->t_preempt_us) / 1e6);
@@ -5136,6 +5221,12 @@ private:
             SLT_WRN(slot, "%s", "the park could not take the host memory the budget allowed, so it drops its cells instead and the resume re-prefills its tokens\n");
 
             recompute = true;
+        }
+
+        // [TAG_PREEMPT] A generating sequence is not dropped without --preempt-recompute: it stays resident and keeps its output exact.
+        if (recompute && !preempt_may_drop(slot)) {
+            SLT_DBG(slot, "%s", "not parked: the budget cannot swap it and --preempt-recompute is off\n");
+            return false;
         }
 
         if (recompute) {
@@ -5372,7 +5463,7 @@ private:
                     drop_futile();
 
                     // [TAG_PREEMPT] A resident the budget cannot swap is rotated by dropping its cells, since waiting has no bound. The head waits longer for this, as it costs the resident a full re-prefill.
-                    if (!pick && budget_refused && ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_RECOMPUTE_US) {
+                    if (!pick && budget_refused && params_base.preempt_recompute && ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_RECOMPUTE_US) {
                         rotate_pick(true);
                         drop_futile();
 
@@ -5450,7 +5541,8 @@ private:
 
             metrics.n_resume++;
 
-            send_preempt_notice(*best, false, recompute);
+            // [TAG_PREEMPT] A prompt restarted before its first token sent nothing, so without --preempt-recompute it is not announced as a recompute.
+            send_preempt_notice(*best, false, recompute && (params_base.preempt_recompute || !best->preempt_tokens.empty()));
 
             if (recompute) {
                 SLT_WRN(*best, "resumed after %.2f s: %d tokens to re-prefill, kv %d/%d, preemptions %d\n",
@@ -6944,6 +7036,7 @@ private:
             { "recurrent",   preempt_recurrent },
             { "granularity", 1 },
             { "policy",      "fcfs" },
+            { "recompute",   params_base.preempt_recompute },
         };
     }
 
