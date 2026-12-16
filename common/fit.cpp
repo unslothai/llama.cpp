@@ -757,6 +757,44 @@ static void common_params_fit_impl(
         }
     }
 
+    // without a MoE cache the user overrides (-ot, --cpu-moe, --n-cpu-moe, also with --rpc) are kept as constraints too: an -ot that pins a
+    // tensor used to abort the whole fit, so every layer stayed in device memory; LLAMA_FIT_USER_OVERRIDES=0 restores that abort
+    // --moe-cache-mib auto keeps its own handling (it accepts only a lone --cpu-moe, which is the placement it writes)
+    {
+        const char * env = getenv("LLAMA_FIT_USER_OVERRIDES");
+        const bool keep_user_overrides = nd > 0 && !fit_moe_cache && !moe_cache_auto && (env == nullptr || atoi(env) != 0);
+        if (keep_user_overrides && tbo_user.empty() && mparams->tensor_buft_overrides) {
+            for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
+                tbo_user.push_back(*tbo);
+            }
+            if (!tbo_user.empty()) {
+                LOG_INF("%s: keeping %zu tensor override(s) set by the user, fitting the rest around them (LLAMA_FIT_USER_OVERRIDES=0 disables)\n",
+                    __func__, tbo_user.size());
+
+                // the fit never moves a tensor the user placed, so weights the user put on a device that cannot hold them are an error here,
+                // not a placement the load would fail on later: measure them with no layers in device memory
+                const int32_t ngl_user = mparams->n_gpu_layers;
+                mparams->n_gpu_layers = 0;
+                const dmds_t dmds_user = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                mparams->n_gpu_layers = ngl_user;
+                for (size_t id = 0; id < nd; id++) {
+                    const int64_t model_user = int64_t(dmds_user[id].mb.model);
+                    if (model_user > dmds_user[id].free) {
+                        throw common_params_fit_exception("the tensor overrides set by the user put " + std::to_string(model_user/MiB) +
+                            " MiB of weights on " + dev_names[id] + ", more than its " + std::to_string(dmds_user[id].free/MiB) +
+                            " MiB of free memory, abort");
+                    }
+                    if (model_user + margins[id] > dmds_user[id].free) {
+                        LOG_WRN("%s: the tensor overrides set by the user put %" PRId64 " MiB of weights on %s: less than the %" PRId64
+                            " MiB margin of its %" PRId64 " MiB of free memory is left\n",
+                            __func__, model_user/MiB, dev_names[id].c_str(), margins[id]/MiB, dmds_user[id].free/MiB);
+                    }
+                }
+            }
+        }
+    }
+
     // adds the memory of the extra contexts to the memory data d of the placement with model params mp: add_extra_memory takes the
     // placement where it is known (a shared context measured at the placement being tried), else the memory data only
     const auto add_extra_memory_at = [](auto & add, dmds_t & d, const llama_model_params * mp) {

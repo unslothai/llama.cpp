@@ -1365,6 +1365,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
+        // a lazily read tensor always stays in host memory: say so when a user override (-ot) asks for a device, instead of ignoring it silently
+        if (is_lazy && tensor_buft_overrides) {
+            const std::string tensor_name = tn.str();
+            for (const auto * o = tensor_buft_overrides; o->pattern != nullptr; ++o) {
+                if (std::regex_search(tensor_name, std::regex(o->pattern))) {
+                    if (o->buft && !ggml_backend_buft_is_host(o->buft)) {
+                        LLAMA_LOG_WARN("llama_model_loader: %s (%zu MiB) is read lazily from the host mapping; ignoring the override to %s "
+                                "(--lazy-mode off loads it like other tensors)\n",
+                                tensor_name.c_str(), ggml_nbytes(t_meta) / 1024 / 1024, ggml_backend_buft_name(o->buft));
+                    }
+                    break;
+                }
+            }
+        }
+
         if (is_lazy) {
             if (is_matmul_weight) {
                 matmul_weight_bufts[tn.str()] = lazy_read::buft();
