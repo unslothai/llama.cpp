@@ -787,6 +787,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
     return ggml_mul(ctx0, normalized, gated);
 }
 
+// LLAMA_QSA_ALLFIT_BYPASS=0 always scores the blocks, even when every visible block fits the selection
+static bool qsa_allfit_env() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_QSA_ALLFIT_BYPASS");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_QSA_ALLFIT_MAX_TOKENS (default 32 on ROCm, no limit elsewhere; 0: no limit) is the largest ubatch that may take the
+// all-fit graph. A prompt keeps the scored graph the context reserved for it: switching graphs at the top-k budget made the
+// scheduler re-reserve, and then re-reserve every later prompt ubatch of growing n_kv (a backend sync and a full re-plan
+// each, about 2 s of an 8K prompt on a 6-core host)
+static uint32_t qsa_allfit_max_tokens(const llama_model & model) {
+    // -1: not set
+    static const int64_t env = [] {
+        const char * e = getenv("LLAMA_QSA_ALLFIT_MAX_TOKENS");
+        return e != nullptr && *e != '\0' ? (int64_t) std::max(0, atoi(e)) : (int64_t) -1;
+    }();
+    if (env >= 0) {
+        return env == 0 ? UINT32_MAX : (uint32_t) env;
+    }
+    // the default limit is for ROCm only. Elsewhere the re-reserves it avoids cost little (CUDA: neutral on an A100, about 2%
+    // of pp8192 on an L4) and the scored prompt graph rounds differently from the all-fit one, so the greedy text would
+    // change: other backends keep the all-fit graph for every ubatch unless LLAMA_QSA_ALLFIT_MAX_TOKENS is set
+    for (const auto & d : model.devices) {
+        if (d.dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev)), "ROCm") == 0) {
+            return 32u;
+        }
+    }
+    return UINT32_MAX;
+}
+
 // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
 class llama_model_qwen4exp::llm_graph_input_kpool : public llm_graph_input_i {
 public:
@@ -797,6 +830,68 @@ public:
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
                               ubatch, new_pool_pos);
+        // graphs that do not read the mask (the MTP draft's K/V-append pass) leave it unallocated
+        if (allfit_mask && allfit_mask->buffer) {
+            set_input_allfit_mask();
+        }
+    }
+
+    // every visible block fits the top-k, so the top-k keeps them all whatever their scores
+    bool all_fit() const {
+        return allfit_on && mctx->get_n_kpool_seq_max() <= allfit_budget;
+    }
+
+    // the mask build_qsa_sel would make when all visible blocks fit, from the inputs set_input_kpool just filled:
+    // the top-k then holds every visible (finite score) block, so the cells of the blocks the pool mask keeps
+    // plus the tail cells, both only below n_kv (padding and missing cells are the n_kv sentinel)
+    void set_input_allfit_mask() {
+        GGML_ASSERT(ggml_backend_buffer_is_host(allfit_mask->buffer));
+        GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
+
+        const int64_t n_pool   = pool_mask->ne[0];
+        const int64_t n_tokens = pool_mask->ne[1];
+        const int64_t n_tail   = tail_idxs->ne[0];
+        const int64_t n_cells  = allfit_mask->ne[0];
+        GGML_ASSERT(allfit_mask->ne[1] == n_tokens && n_cells == (int64_t) n_kv);
+        GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == n_pool);
+
+        const ggml_fp16_t * pm = (const ggml_fp16_t *) pool_mask->data;
+        const int32_t     * pi = (const int32_t *) pool_idxs->data;
+        const int32_t     * ti = (const int32_t *) tail_idxs->data;
+
+        auto fill = [&](auto * data) {
+            using T = std::remove_pointer_t<decltype(data)>;
+            const T keep = llama_cast<T>(0.0f);
+            const T drop = llama_cast<T>(-INFINITY);
+
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                T * row = data + i*n_cells;
+                std::fill(row, row + n_cells, drop);
+                auto put = [&](int32_t c) {
+                    if (c >= 0 && c < n_cells) {
+                        row[c] = keep;
+                    }
+                };
+                for (int64_t ip = 0; ip < n_pool; ++ip) {
+                    // the indexer adds the pool mask to the score: 0 keeps the block, -inf drops it
+                    if (!(ggml_fp16_to_fp32(pm[i*n_pool + ip]) > -INFINITY)) {
+                        continue;
+                    }
+                    for (int64_t k = 0; k < (int64_t) kpool; ++k) {
+                        put(pi[ip*kpool + k]);
+                    }
+                }
+                for (int64_t k = 0; k < n_tail; ++k) {
+                    put(ti[i*n_tail + k]);
+                }
+            }
+        };
+        if (allfit_mask->type == GGML_TYPE_F16) {
+            fill((ggml_fp16_t *) allfit_mask->data);
+        } else {
+            GGML_ASSERT(allfit_mask->type == GGML_TYPE_F32);
+            fill((float *) allfit_mask->data);
+        }
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -817,6 +912,8 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
+        // the all-fit graph has no scorer: rebuild when the context crosses the top-k budget, either way
+        res &= (allfit_mask != nullptr) == all_fit();
 
         return res;
     }
@@ -850,9 +947,12 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          cell to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
+    ggml_tensor * allfit_mask   = nullptr; // F16/F32 [n_kv, n_tokens] the selection mask when all visible blocks fit, else null
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool     allfit_on     = false; // the bypass may be used (env, not training)
+    uint32_t allfit_budget = 0;     // blocks the top-k keeps: indexer_top_k / kpool
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
@@ -899,6 +999,27 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->new_pool_rep);
     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
     ggml_set_input(inp->new_pool_pos);
+
+    // when no token of the ubatch sees more complete blocks than the top-k keeps, the selection is every visible block
+    // whatever the scores: the QSA layers then skip the indexer query, scores and top-k and share one mask set on the host
+    // off when the model is split by tensor or row across devices: there the host mask changed the greedy text on
+    // 2 GPUs and cost decode speed; -sm layer and a single device keep it
+    const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
+    inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows && n_tokens <= (int64_t) qsa_allfit_max_tokens(model);
+    inp->allfit_budget = hparams.indexer_top_k / kpool;
+    if (inp->all_fit()) {
+        // flash attention requires an f16 mask, as in build_qsa_sel
+        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        inp->allfit_mask = ggml_new_tensor_2d(ctx0, type_mask, inp->n_kv, n_tokens);
+        ggml_set_input(inp->allfit_mask);
+        ggml_set_name(inp->allfit_mask, "qsa_allfit_mask");
+
+        // nothing reads the scorer inputs now, but set_input fills them all: a view keeps each one a node source,
+        // the only place the graph allocator looks for an input that grew with the cache (see build_layer_kv_only)
+        for (ggml_tensor * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs }) {
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
+        }
+    }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
 }
@@ -1003,6 +1124,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
     if (writes_only) {
         return nullptr;
+    }
+    // every visible block fits the top-k: the scored path below would keep them all, set_input built that mask
+    if (inp_kpool->allfit_mask) {
+        return inp_kpool->allfit_mask;
     }
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
