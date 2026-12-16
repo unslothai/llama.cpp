@@ -1491,6 +1491,12 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    for (int i = 0; i < 2; ++i) {
+        if (self_k_pos[i] && self_k_pos[i]->buffer) {
+            (i ? attn_ctx->get_swa() : attn_ctx->get_base())->set_input_cell_pos(self_k_pos[i], ubatch);
+        }
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1503,6 +1509,26 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    // padded banded: query i is at cell n_kv_used - n_tokens + i, the op aligns it to n_kv - n_tokens + i,
+    // so band column j holds distance j - (n_kv - n_kv_used)
+    for (int i = 0; i < 2; ++i) {
+        ggml_tensor * shift = self_rel_shift[i];
+        if (!shift || !shift->buffer) {
+            continue;
+        }
+        const auto *   kv_ctx = i ? attn_ctx->get_swa() : attn_ctx->get_base();
+        const uint32_t n_used = kv_ctx->get_n_kv_pos_contiguous();
+        const int32_t  ext    = i ? extent_swa : extent;
+        GGML_ASSERT(n_used > 0 && n_used <= n_kv_banded[i] && n_kv_banded[i] - n_used < n_rel_pad);
+        GGML_ASSERT(shift->ne[0] == ext + (int64_t) n_rel_pad);
+        const int32_t delta = n_kv_banded[i] - n_used;
+        std::vector<int32_t> data(shift->ne[0]);
+        for (int32_t j = 0; j < (int32_t) data.size(); ++j) {
+            data[j] = j >= delta && j - delta < ext ? j - delta : ext;
+        }
+        ggml_backend_tensor_set(shift, data.data(), 0, ggml_nbytes(shift));
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1518,6 +1544,70 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+}
+
+uint32_t llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(
+        const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const {
+    // one sequence whose cells are its positions: the cell distance is the position distance
+    const uint32_t n_used = ubatch.n_seqs_unq == 1 ? kv->get_n_kv_pos_contiguous() : 0;
+    use_pos = banded_pos != 0 && (n_used == 0 || banded_pos == 2);
+    if (use_pos) {
+        return kv->get_n_kv();
+    }
+    if (!banded_pad || n_used == 0) {
+        return n_used;
+    }
+    // padded: the shift table covers a padding of less than n_rel_pad cells, one sequence alone in the cache always
+    // fits; else the positions, if allowed
+    const uint32_t n_kv = kv->get_n_kv();
+    if (n_used <= n_kv && n_kv - n_used < n_rel_pad) {
+        return n_kv;
+    }
+    use_pos = banded_pos != 0;
+    return use_pos ? n_kv : 0;
+}
+
+void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_iswa_context * kv,
+        const llama_ubatch & ubatch, uint32_t (&n)[2], bool (&use_pos)[2]) const {
+    for (int i = 0; i < 2; ++i) {
+        n[i]       = 0;
+        use_pos[i] = false;
+    }
+    if (!banded) {
+        return;
+    }
+    for (int i = 0; i < (banded_swa_dense ? 1 : 2); ++i) {
+        // without the positions a ubatch of several sequences is dense at runtime, so the reserved worst case
+        // (a ubatch of every sequence) is dense too, else the dense graph outgrows the reserved buffer
+        n[i] = get_n_kv_banded(i ? kv->get_swa() : kv->get_base(), ubatch, use_pos[i]);
+    }
+    const uint32_t n_tokens = ubatch.n_tokens;
+    // the reserve graph: the cache offers the banded path for a ubatch of placeholder positions (all 0),
+    // while at runtime it does so only for consecutive ones
+    if (n[0] > 0 && n_tokens > 1 && ubatch.pos[0] == ubatch.pos[n_tokens - 1]) {
+        if (banded_pos) {
+            // a gap, several sequences or a wrapped SWA cache take the positions at runtime: reserve that graph,
+            // it holds the contiguous one
+            for (int i = 0; i < 2; ++i) {
+                if (!use_pos[i]) {
+                    n[i]       = (i ? kv->get_swa() : kv->get_base())->get_n_kv();
+                    use_pos[i] = true;
+                }
+            }
+        } else {
+            // without the positions a cache whose cells are not the positions is dense: a wrapped SWA cache,
+            // a sequence that does not start at cell 0
+            n[0] = 0;
+            n[1] = 0;
+        }
+    }
+    // a padded span of 2 or more tokens (drafts, prompt tails) of the full-attention cache takes the positions when the
+    // causal attention applies: it then needs neither the shift table nor the n_kv x n_tokens mask, which the reserve graph
+    // (a full ubatch, causal) does not hold, so the first such span would grow the compute buffers
+    if (banded_causal_ok && banded_pad && n_tokens > 1 && banded_pos != 0 && n[0] > 0 && !use_pos[0]) {
+        n[0]       = kv->get_base()->get_n_kv();
+        use_pos[0] = true;
+    }
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1550,6 +1640,16 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    if (banded) {
+        uint32_t n[2];
+        bool     use_pos[2];
+        get_n_kv_banded(attn_ctx, params.ubatch, n, use_pos);
+        for (int i = 0; i < 2; ++i) {
+            res &= n[i] == n_kv_banded[i];
+            res &= use_pos[i] == (self_k_pos[i] != nullptr);
+        }
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
