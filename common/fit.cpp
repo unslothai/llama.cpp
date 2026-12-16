@@ -1,4 +1,8 @@
 #include "fit.h"
+#include "fit-loop.h"
+
+#include <cstdlib>
+#include <cstring>
 
 #include "common.h"
 #include "json.h"
@@ -337,6 +341,19 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+    // Inkling-2-Mini visits blocks 6-17 three times per token: when its experts spill, keep those banks
+    // on the GPU first. Only ordinary single-GPU fits, without an explicit placement or a cache.
+    // LLAMA_FIT_LOOP_EXPERTS=0 restores the plain layer order.
+    const char * loop = std::getenv("LLAMA_FIT_LOOP_EXPERTS");
+    if (!(loop && std::strcmp(loop, "0") == 0) && nd == 1 && hp_ngl == 24 && hp_n_expert == 128 &&
+            cparams->moe_cache_size == 0 && !mparams->kv_overrides &&
+            (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides->pattern) &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ret[0].prefer_loop_experts = common_fit_inkling_loop([&](const char * key, const char * value) {
+            char buf[32];
+            return llama_model_meta_val_str(model, key, buf, sizeof(buf)) >= 0 && std::strcmp(buf, value) == 0;
+        });
+    }
 
     if (moe_cache_min_size) {
         *moe_cache_min_size = llama_model_moe_cache_min_size(model);
@@ -1153,6 +1170,14 @@ static void common_params_fit_impl(
         }
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
+            // Reorder expert overflow only when every dense layer fits. Apply the same
+            // permutation to all probes and to the final placement.
+            const bool core_first = dmds_full[id].prefer_loop_experts && cparams->moe_cache_size == 0 &&
+                    ngl_per_device[id].n_layer == hp_ngl + 1 && il0 < 18;
+            if (core_first) {
+                LOG_TRC("%s: Inkling loop experts first, first overflow block %u (rank %u)\n",
+                        __func__, common_fit_loop_block(il0), il0);
+            }
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
                 if (itbo + 1 >= ntbo) {
                     tensor_buft_overrides[itbo].pattern = nullptr;
@@ -1162,7 +1187,8 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
                         + std::to_string(ntbo) + " is insufficient for model");
                 }
-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
+                const uint32_t block = core_first ? common_fit_loop_block(il) : il;
+                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
                 tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
                 itbo++;
             }
