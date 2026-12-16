@@ -506,6 +506,10 @@ private:
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
+    // placeholders for the target tensors of a shared MTP head measured without a target, see cparams.tok_embd_tgt
+    ggml_context_ptr        ctx_tgt_placeholder;
+    ggml_backend_buffer_ptr buf_tgt_placeholder;
+
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
