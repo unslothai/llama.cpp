@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <cstdlib>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1263,6 +1264,74 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+#if defined(GGML_USE_HIP) && defined(__linux__)
+// GGML_HIP_VERIFY_ROWS: unset (or any other value) = default, four rows per wave at four columns only
+// (three columns measured no gain); 0 = off; 2 or 4 = that many rows at both three and four columns.
+static int hip_verify_rows(int ncols_dst) {
+    static const int setting = [] {
+        const char * s = std::getenv("GGML_HIP_VERIFY_ROWS");
+        return s && (s[0] == '0' || s[0] == '2' || s[0] == '4') && !s[1] ? s[0] - '0' : -1;
+    }();
+    return setting >= 0 ? setting : (ncols_dst == 4 ? 4 : 0);
+}
+
+// Only dense Qwen4 (four columns) and Qwen3.8 (three columns) projection shapes.
+// All give at least 512 whole blocks even at four rows per wave.
+static bool hip_verify_shape(ggml_type type, int m, int n, int k) {
+    if (n == 4) {
+        if (type == GGML_TYPE_Q8_0) {
+            return (k == 256 && m == 8192) || ((k == 512 || k == 4096) && m == 2048) ||
+                   (k == 2048 && (m == 8192 || m == 12288));
+        }
+        return type == GGML_TYPE_Q6_K && k == 2048 && (m == 12288 || m == 248320);
+    }
+    if (n == 3 && (type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q6_K)) {
+        return (k == 5120 && (m == 6144 || m == 10240 || m == 12288 || m == 17408 ||
+                              (type == GGML_TYPE_Q6_K && m == 248320))) ||
+               (m == 5120 && (k == 6144 || k == 17408));
+    }
+    return false;
+}
+
+// Keep the one-wave K traversal and lane-zero result for every row. Reuse each
+// Q8_1 activation across independent weight rows, with no inter-wave reduction.
+template <ggml_type type, int cols, int rows>
+static __global__ void mul_mat_vec_q_verify_rows(
+        const void * GGML_CUDA_RESTRICT x, const void * GGML_CUDA_RESTRICT vy,
+        float * GGML_CUDA_RESTRICT dst, int sx, int sy, int sd) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(type);
+    static_assert(calc_nwarps(type, cols, MMVQ_PARAMETERS_RDNA4) == 1, "requires a single wave");
+    const block_q8_1 * y = (const block_q8_1 *) vy;
+    const int row = rows * blockIdx.x;
+    const int lane = threadIdx.x;
+    const int kqs = vdr * (lane % (qi/vdr));
+    float tmp[cols][rows] = {};
+    for (int kb = lane / (qi/vdr); kb < sx; kb += vdr * 32 / qi) {
+#pragma unroll
+        for (int j = 0; j < cols; ++j) {
+            const block_q8_1 * yb = y + j*sy + kb*(qk/QK8_1);
+#pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                tmp[j][i] += dot(x, yb, (row + i)*sx + kb, kqs);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < cols; ++j) {
+#pragma unroll
+        for (int i = 0; i < rows; ++i) {
+            const float sum = warp_reduce_sum<32>(tmp[j][i]);
+            if (lane == 0) {
+                dst[j*sd + row + i] = sum;
+            }
+        }
+    }
+}
+#endif
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1293,6 +1362,40 @@ static void mul_mat_vec_q_switch_ncols_dst(
     constexpr int vdr                   = get_vdr_mmvq(type);
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
+
+#if defined(GGML_USE_HIP) && defined(__linux__)
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS) {
+        if ((ncols_dst == 3 || ncols_dst == 4) && !has_ids && cc == GGML_CUDA_CC_OFFSET_AMD + 0x1201 &&
+            warp_size == 32 && ggml_cuda_info().device_count == 1 && ggml_cuda_info().physical_device_count == 1 &&
+            hip_verify_rows(ncols_dst) && hip_verify_shape(type, nrows_x, ncols_dst, ncols_x) &&
+            nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 && nsamples_x == 1 && nsamples_dst == 1 &&
+            stride_row_x == ncols_x / qk && stride_col_y >= ncols_x / QK8_1 && stride_col_dst == nrows_x &&
+            !fusion.gate && !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale &&
+            !fusion.shared_up && !fusion.shared_gate && !fusion.shared_dst) {
+            const auto launch = [&](auto tag) {
+                constexpr int rows = decltype(tag)::value;
+                const ggml_cuda_kernel_launch_params params(dim3(nrows_x / rows), dim3(32), 0, stream);
+                if constexpr (type != GGML_TYPE_Q8_0) {
+                    if (ncols_dst == 3) {
+                        ggml_cuda_kernel_launch(mul_mat_vec_q_verify_rows<type, 3, rows>, params,
+                            vx, vy, dst, stride_row_x, stride_col_y, stride_col_dst);
+                        return;
+                    }
+                }
+                if constexpr (type != GGML_TYPE_IQ4_XS) {
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_verify_rows<type, 4, rows>, params,
+                        vx, vy, dst, stride_row_x, stride_col_y, stride_col_dst);
+                }
+            };
+            if (hip_verify_rows(ncols_dst) == 2) {
+                launch(std::integral_constant<int, 2>{});
+            } else {
+                launch(std::integral_constant<int, 4>{});
+            }
+            return;
+        }
+    }
+#endif
 
     const auto should_use_small_k = [&](int c_ncols_dst) {
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do

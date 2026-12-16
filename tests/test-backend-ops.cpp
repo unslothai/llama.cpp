@@ -17854,6 +17854,46 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases(test_mode mode, c
             test_cases = make_test_cases_perf();
             break;
         }
+
+        // Opt-in test and perf cases. The largest head alone occupies about 1 GiB.
+        static const bool verify_rows = [] {
+            const char * s = std::getenv("GGML_TEST_HIP_VERIFY_ROWS");
+            return s && s[0] == '1' && !s[1];
+        }();
+        if (verify_rows && (mode == MODE_TEST || mode == MODE_PERF)) {
+            struct test_verify_rows : test_mul_mat {
+                test_verify_rows(ggml_type t, int m, int n, int k) : test_mul_mat(t, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+                std::string op_desc(ggml_tensor *) override { return "HIP_VERIFY_ROWS"; }
+            };
+            auto add = [&](ggml_type t, int m, int n, int k) {
+                test_cases.emplace_back(new test_verify_rows(t, m, n, k));
+            };
+            add(GGML_TYPE_Q8_0, 8192, 4, 256);
+            for (int k : {512, 4096}) {
+                add(GGML_TYPE_Q8_0, 2048, 4, k);
+            }
+            for (int m : {8192, 12288}) {
+                add(GGML_TYPE_Q8_0, m, 4, 2048);
+            }
+            add(GGML_TYPE_Q6_K, 12288, 4, 2048);
+            add(GGML_TYPE_Q6_K, 248320, 4, 2048);
+            add(GGML_TYPE_Q6_K, 248320, 3, 5120);
+            for (ggml_type t : {GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K}) {
+                for (int m : {6144, 10240, 12288, 17408}) {
+                    add(t, m, 3, 5120);
+                }
+                for (int k : {6144, 17408}) {
+                    add(t, 5120, 3, k);
+                }
+            }
+            // Negative controls: other widths, short grids, tails, other types.
+            for (int n : {1, 2, 3, 5}) {
+                add(GGML_TYPE_Q8_0, 8192, n, 2048);
+            }
+            add(GGML_TYPE_Q6_K, 1024, 3, 5120);
+            add(GGML_TYPE_IQ4_XS, 5121, 3, 6144);
+            add(GGML_TYPE_Q4_K, 8192, 4, 2048);
+        }
     } else {
         test_cases = make_test_cases_from_file(test_file_path);
     }
