@@ -1609,6 +1609,42 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
     }
 }
 
+// A large shared attention mask is copied at the first global layer and stays live
+// until the last. Place its device copy with the inputs, before short-lived expert
+// buffers fragment the arena. This does not move the upload or keep it as an output.
+static bool ggml_backend_sched_early_mask(ggml_backend_sched_t sched, ggml_backend_t backend, const ggml_tensor * node) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_SCHED_EARLY_FA_MASK");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || sched->n_backends != 2 || backend != sched->backends[0]) {
+        return false;
+    }
+    const ggml_tensor * mask = node->src[3];
+    const ggml_tensor * q = node->src[0];
+    if (mask->type != GGML_TYPE_F16 || !(mask->flags & GGML_TENSOR_FLAG_INPUT) ||
+            mask->ne[0] < 131072 || mask->ne[0] > 262144 || mask->ne[1] != 896 ||
+            mask->ne[2] != 1 || mask->ne[3] != 1 || !ggml_is_contiguous(mask) ||
+            q->ne[0] != 512 || q->ne[1] != 896 || q->ne[2] != 16 || q->ne[3] != 1) {
+        return false;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        const ggml_tensor * kv = node->src[i];
+        if (kv->type != GGML_TYPE_Q8_0 || kv->ne[0] != 512 || kv->ne[1] != mask->ne[0] ||
+                kv->ne[2] != 2 || kv->ne[3] != 1) {
+            return false;
+        }
+    }
+    ggml_backend_dev_t host = ggml_backend_get_device(sched->backends[1]);
+    if (!host || ggml_backend_dev_type(host) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1;
+}
+
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
@@ -1970,6 +2006,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             if (sched->n_copies > 1) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                            } else if (j == 3 && node->op == GGML_OP_FLASH_ATTN_EXT &&
+                                    ggml_backend_sched_early_mask(sched, backend, node)) {
+                                ggml_set_input(tensor_copy);
                             }
                             tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
                             SET_CAUSE(tensor_copy, "4.cpy");
