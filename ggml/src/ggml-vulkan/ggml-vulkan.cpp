@@ -4851,6 +4851,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 #endif
 
+    static const bool conv_replay = [] {
+        const char * e = getenv("GGML_VK_CONV_REPLAY");
+        return e && strcmp(e, "1") == 0;
+    }();
+    if (conv_replay && is_rdna3_or_4 && vk_instance.device_indices.size() == 1) {
+        ggml_vk_create_pipeline(device, device->pipeline_conv_replay, "conv_replay", conv_replay_len,
+                conv_replay_data, "main", 5, 3*sizeof(uint32_t), {64, 1, 1}, {}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     static const bool pending_kvg = [] {
         const char * e = getenv("GGML_VK_GDN_PENDING");
@@ -15468,6 +15476,25 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_GET_ROWS:
+        if (ctx->num_additional_fused_ops == 7 && ctx->fused_ops_write_mask == 0x88) {
+            const ggml_tensor * x = cgraph->nodes[node_idx + 1]->src[1];
+            const ggml_tensor * dst = cgraph->nodes[node_idx + 3];
+            const ggml_tensor * w = cgraph->nodes[node_idx + 6]->src[1];
+            const ggml_tensor * y = cgraph->nodes[node_idx + 7];
+            auto pipeline = ctx->device->pipeline_conv_replay;
+            static const bool logged = [] {
+                GGML_LOG_INFO("ggml_vulkan: fused convolution replay (conv_replay)\n");
+                return true;
+            }();
+            (void) logged;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            const std::array<uint32_t, 3> pc = { uint32_t(x->ne[1]), uint32_t(x->nb[1]/4), uint32_t(dst->ne[1]) };
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
+                    { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1),
+                      ggml_vk_tensor_subbuffer(ctx, x), ggml_vk_tensor_subbuffer(ctx, w),
+                      ggml_vk_tensor_subbuffer(ctx, y) }, pc, { 8192, 1, 1 });
+            break;
+        }
         if (ctx->fused_topk_qsa) {
             ggml_vk_topk_qsa(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -17895,6 +17922,143 @@ static bool ggml_vk_hc_post_norm(const ggml_backend_vk_context * ctx, const ggml
     return true;
 }
 
+// One replay row. A thread owns one channel across the entire window, so
+// gathering and replacing the same history is safe even for repeated IDs.
+static constexpr ggml_op conv_replay_ops[] = {
+    GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY,
+    GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
+};
+
+static bool ggml_vk_conv_replay(ggml_backend_vk_context * ctx, const ggml_cgraph * g, const int * idx, bool scheduling) {
+    const int outputs[] = { idx[3], idx[7] };
+    if (idx[7] >= g->n_nodes || g->nodes[idx[1]]->op != GGML_OP_CONCAT ||
+        !ggml_can_fuse_subgraph_ext(g, idx, 8, conv_replay_ops, outputs, 2)) {
+        return false;
+    }
+    auto at = [&](int k) { return g->nodes[idx[k]]; };
+    const ggml_tensor * hist = at(0)->src[0];
+    const ggml_tensor * ids  = at(0)->src[1];
+    const ggml_tensor * x    = at(1)->src[1];
+    const ggml_tensor * dst  = at(3);
+    const ggml_tensor * w    = at(6)->src[1];
+    const ggml_tensor * y    = at(7);
+    const int64_t n = x->ne[1];
+    const int64_t rows = dst->ne[1];
+    auto shape = [](const ggml_tensor * t, int64_t a, int64_t b) {
+        return t->type == GGML_TYPE_F32 && t->ne[0] == a && t->ne[1] == b && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+    if (n < 1 || n > 4 || (rows != 3 && rows != 3 + n) || rows > hist->ne[1] ||
+        hist->ne[1] < 5 || hist->ne[1] > 7 || !shape(hist, 8192, hist->ne[1]) ||
+        ids->type != GGML_TYPE_I32 || ids->ne[0] != 3 || ggml_nelements(ids) != 3 ||
+        !shape(x, 8192, n) || x->nb[0] != 4 || (x->nb[1] != 12288*4 && x->nb[1] != 8192*4) ||
+        !shape(at(0), 8192, 3) || !shape(at(1), 8192, 3 + n) || ggml_get_op_params_i32(at(1), 0) != 1 ||
+        !shape(at(2), 8192, rows) || at(2)->view_src != at(1) || at(2)->view_offs != size_t(3 + n - rows)*8192u*4u ||
+        !shape(dst, 8192, rows) || dst->view_src != (hist->view_src ? hist->view_src : hist) ||
+        dst->view_offs != hist->view_offs || ggml_node_get_use_count(g, idx[3]) != 0 ||
+        !shape(at(4), 3 + n, 8192) || at(4)->view_src != at(1) || at(4)->view_offs ||
+        at(4)->nb[0] != 8192*4 || at(4)->nb[1] != 4 || !shape(at(5), 3 + n, 8192) ||
+        !shape(w, 4, 8192) || !shape(at(6), 8192, n) || !shape(y, 8192, n) ||
+        ggml_get_unary_op(y) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    for (int k = 1; k < 8; ++k) {
+        if (at(k)->src[0] != at(k == 4 ? 1 : k - 1)) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { hist, ids, dst, w, y }) {
+        if (!ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    for (int k : { 0, 1, 2, 5, 6 }) {
+        if (!ggml_is_contiguous(at(k))) {
+            return false;
+        }
+    }
+    if (scheduling) {
+        return true;
+    }
+    for (const ggml_tensor * t : { hist, ids, x, dst, w, y }) {
+        if (!t->buffer || !ggml_backend_buffer_is_vk(t->buffer) || get_misalign_bytes(ctx, t)) {
+            return false;
+        }
+    }
+    if (dst->data != hist->data || (vk_tensor_offset(w) + w->view_offs) % 16 || ggml_vk_tensors_overlap(hist, y, false)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { ids, x, w }) {
+        if (ggml_vk_tensors_overlap(dst, t, false) || ggml_vk_tensors_overlap(y, t, false)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Delay the window chain past independent pending-state clears and copies.
+// Preserve the relative order of everything else, including all producers.
+static void ggml_vk_group_conv_replay(ggml_backend_vk_context * ctx, ggml_cgraph * g,
+                                      ggml_backend_graph_optimize_params * params) {
+    auto base = [](ggml_tensor * t) { return t && t->view_src ? t->view_src : t; };
+    for (int i = 0; i + 7 < g->n_nodes; ++i) {
+        auto * get = g->nodes[i];
+        if (get->op != GGML_OP_GET_ROWS || get->ne[0] != 8192 || get->ne[1] != 3) {
+            continue;
+        }
+        // The store and transpose branches may be interleaved.
+        int idx[8] = { i };
+        ggml_tensor * chain[8] = { get };
+        for (int j = i + 1; j < g->n_nodes && j < i + 48 && !chain[7]; ++j) {
+            auto * t = g->nodes[j];
+            for (int k = 1; k < 8; ++k) {
+                if (!chain[k] && t->op == conv_replay_ops[k] && t->src[0] && t->src[0] == chain[k == 4 ? 1 : k - 1]) {
+                    idx[k] = j;
+                    chain[k] = t;
+                    break;
+                }
+            }
+        }
+        if (!chain[7] || !chain[3] || !ggml_vk_conv_replay(ctx, g, idx, true)) {
+            continue;
+        }
+        auto * x = g->nodes[idx[1]]->src[1];
+        auto * w = g->nodes[idx[6]]->src[1];
+        bool independent = true;
+        for (int j = i + 1; j < idx[7] && independent; ++j) {
+            if (std::find(idx, idx + 8, j) != idx + 8) {
+                continue;
+            }
+            auto * t = g->nodes[j];
+            if (ggml_op_is_empty(t->op)) {
+                continue;
+            }
+            for (auto * input : { get->src[0], get->src[1], x, w }) {
+                if (base(t) == base(input)) {
+                    independent = false;
+                }
+            }
+            for (auto * src : t->src) {
+                if (base(src) == base(get->src[0])) {
+                    independent = false;
+                }
+            }
+        }
+        if (independent) {
+            int out = i;
+            for (int j = i + 1; j < idx[7]; ++j) {
+                if (std::find(idx, idx + 8, j) == idx + 8) {
+                    g->nodes[out++] = g->nodes[j];
+                }
+            }
+            std::copy_n(chain, 8, g->nodes + out);
+            // Keep the uploaded indices and QKV live until the output is allocated.
+            params->add_alloc_dep(params->user_data, get->src[1], g->nodes[idx[7]]);
+            params->add_alloc_dep(params->user_data, x, g->nodes[idx[7]]);
+            i = idx[7];
+        }
+    }
+}
+
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor *rms = cgraph->nodes[node_idx + 0];
@@ -18695,6 +18859,18 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             fusion_string = "PENDING_KVG";
         }
 
+        // The history read and write deliberately alias. Check the other
+        // inputs against both outputs in the replay matcher.
+        if (cgraph->nodes[i]->op == GGML_OP_GET_ROWS && ctx->device->pipeline_conv_replay &&
+            !ctx->device->disable_fusion && !ctx->num_additional_fused_ops) {
+            const int idx[] = { i, i+1, i+2, i+3, i+4, i+5, i+6, i+7 };
+            if (ggml_vk_conv_replay(ctx, cgraph, idx, false)) {
+                ctx->num_additional_fused_ops = 7;
+                ctx->fused_ops_write_mask = (1u << 3) | (1u << 7);
+                fusion_string = "CONV_REPLAY";
+            }
+        }
+
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
@@ -19276,6 +19452,11 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 }
             }
         }
+    }
+    if (ctx->device->pipeline_conv_replay && !ctx->device->disable_fusion && params && params->add_alloc_dep) {
+        auto ordered = *graph;
+        ordered.nodes = new_order.data();
+        ggml_vk_group_conv_replay(ctx, &ordered, params);
     }
     // Replace the graph with the new order.
     for (int i = 0; i < graph->n_nodes; ++i) {
