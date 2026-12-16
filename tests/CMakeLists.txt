@@ -426,6 +426,8 @@ endif()
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
+# needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
+llama_build(test-qsa-kpool-reuse.cpp)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 
