@@ -395,6 +395,10 @@ set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-downlo
 llama_build_and_test(test-memory-cells-used.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-memory-cells-used PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# [TAG_PREEMPT] a park frees the sequence's cells, another sequence may use them, and the restore continues bit for bit
+llama_build_and_test(test-memory-park.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-memory-park PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-mlock-budget.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)

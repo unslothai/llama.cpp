@@ -272,6 +272,200 @@ def test_forced_parks_do_not_change_the_output():
     text = _log()
     assert text.count("preempted on request") >= 6
     assert text.count("resumed after") >= 6
+    # parks are synchronous: the cells are released only once the copy is in host RAM, never while a copy is in flight
+    assert "park issued in" not in text and "restore issued in" not in text
+    assert server.make_request("GET", "/props").body["preempt"]["async"] is False
+
+
+def test_cancelling_a_parked_request_frees_its_memory_and_the_reused_slot_starts_clean():
+    """P0: a request cancelled while parked returns its host RAM and its cells, and a later request on the same slot id
+    cannot pick up the parked state of the cancelled one."""
+    _serve_with_training_context(16384)
+    _start(n_ctx=8192, cache_ram=0)
+    prompt_x = _prompt_of(40, "Once upon a time there was")
+    prompt_y = _prompt_of(4000, "The quick brown fox")
+    reference_y = _complete(32, prompt_y, id_slot=1)
+    assert reference_y.status_code == 200
+
+    with ThreadPoolExecutor(1) as pool:
+        x = pool.submit(_complete, 7000, prompt_x, 0)
+        _await(lambda: _n_decoded(_slot_view(0)) >= 3000, "the first request decoding", alive=lambda: not x.done(), poll=0.002)
+        # 40 + 7000 beside 4000 + 1000 do not fit 8192 cells: the newer request is parked, and dropped while it waits;
+        # a parked stream pings every second here, which is when the server sees the client gone
+        url = f"http://{server.server_host}:{server.server_port}/completion"
+        parked = False
+        with requests.post(url, json={"prompt": prompt_y, "id_slot": 1, "n_predict": 1000, "ignore_eos": True,
+                                      "temperature": 0.0, "seed": 42, "stream": True, "sse_ping_interval": 1},
+                           stream=True, timeout=60) as r:
+            for line in r.iter_lines(decode_unicode=True):
+                if line and line.startswith(": preempted"):
+                    parked = True
+                    break
+        assert parked, "the newer request was not parked"
+        _await(lambda: not _slot_view(1)["is_processing"], "the cancelled slot coming back", poll=0.01)
+        x = x.result()
+    assert x.status_code == 200 and x.body["timings"]["predicted_n"] == 7000
+    assert "released while parked" in _log(), "the request was not cancelled while parked"
+
+    assert _slot_view(1)["is_preempted"] is False
+    metrics = _metrics()
+    assert metrics["preempt_ram_bytes"] == 0, "a cancelled parked request kept its host RAM"
+    assert metrics["requests_preempted"] == 0
+
+    # its cells came back: one request can take the whole pool without parking anybody
+    res = _complete(3, _prompt_of(8100, "whole pool"), id_slot=0)
+    assert res.status_code == 200, res.body
+    assert res.body["preempt"]["parks"] == 0
+    assert "Context size has been exceeded" not in _log()
+
+    # the same slot id gets the next request's own output
+    res = _complete(32, prompt_y, id_slot=1)
+    assert res.status_code == 200
+    assert res.body["tokens"] == reference_y.body["tokens"]
+    assert res.body["preempt"]["parks"] == 0
+
+
+@pytest.mark.parametrize("park", ["swap", "recompute"])
+def test_a_stream_through_parks_has_no_lost_or_repeated_text(park):
+    """P0: the resumed stream carries every token once: swap restores the cells, recompute replays the committed tokens
+    with emission off."""
+    _start(n_ctx=512)
+    reference = _complete(64, _PROMPT_A)
+    assert reference.status_code == 200
+    server.stop()
+
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "8"
+    if park == "recompute":
+        os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "1"
+    _start(n_ctx=512)
+    pieces, tokens = [], []
+    final = None
+    for data in server.make_stream_request("POST", "/completion", data={
+        "n_predict": 64, "prompt": _PROMPT_A, "ignore_eos": True, "return_tokens": True, "temperature": 0.0, "seed": 42,
+        "stream": True,
+    }):
+        pieces.append(data.get("content", ""))
+        tokens.extend(data.get("tokens", []))
+        if data.get("stop"):
+            final = data
+    assert final is not None
+    assert "".join(pieces) == reference.body["content"]
+    assert tokens == reference.body["tokens"]
+    assert final["preempt"]["parks"] >= 6
+    assert final["preempt"]["recomputes"] == (1 if park == "recompute" else 0)
+
+
+@pytest.mark.parametrize("park", ["swap", "recompute"])
+def test_an_mtp_draft_and_its_target_park_and_resume_together(park):
+    """P0: parks fall between steps, after the verify has committed target and draft; target and draft states go back
+    together, so a forced park every few tokens leaves the output and the drafts unchanged."""
+    path = os.environ.get("LLAMA_SERVER_TEST_MTP_MODEL")
+    if not path:
+        pytest.skip("set LLAMA_SERVER_TEST_MTP_MODEL to a gguf carrying an MTP head")  # ty: ignore[too-many-positional-arguments]
+    server.model_file = path
+    server.model_hf_repo = server.model_hf_file = None
+    server.spec_type = "draft-mtp"
+    _start(n_ctx=1024, n_gpu_layer=0)
+    reference = _complete(64, "Once upon a time")
+    assert reference.status_code == 200, reference.body
+    server.stop()
+
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "5"
+    if park == "recompute":
+        os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "1"
+    _start(n_ctx=1024, n_gpu_layer=0)
+    res = _complete(64, "Once upon a time")
+    assert res.status_code == 200, res.body
+    assert res.body["preempt"]["parks"] >= 4
+    if park == "swap":
+        assert res.body["tokens"] == reference.body["tokens"]
+        assert res.body["timings"]["draft_n_accepted"] == reference.body["timings"]["draft_n_accepted"]
+    else:
+        # a re-prefill is not byte-exact with MTP in general, but every token is emitted once and the run completes
+        assert res.body["timings"]["predicted_n"] == 64
+        assert res.body["preempt"]["recomputes"] == 1
+
+
+@pytest.mark.parametrize("park", ["swap", "recompute"])
+def test_a_decode_that_runs_out_of_cells_mid_batch_resumes_from_what_was_committed(park):
+    """P0: a real out-of-cells decode in the middle of a batch of several ubatches. llama_decode() reports it before any
+    ubatch runs (nothing of the batch is committed); the last resort rewinds every resident to what its memory holds
+    (seq_pos_max), parks, and the outputs equal a run on a pool that never filled."""
+    n_predict = 460
+    _start(n_ctx=2048, n_batch=512, n_ubatch=64)
+    reference = _complete_together(n_predict, (500, 200))
+    assert reference.status_code == 200, reference.body
+    server.stop()
+
+    os.environ["LLAMA_SERVER_PREEMPT_PLANNER"] = "off"
+    if park == "recompute":
+        os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "1"
+    _start(n_ctx=1024, n_batch=512, n_ubatch=64)
+    response = _complete_together(n_predict, (500, 200))
+    assert response.status_code == 200, response.body
+    text = _log()
+    _assert_recovered(text, "preempted as a last resort")
+    assert "last resort: batch given up" in text
+    for got, want in zip(response.body, reference.body):
+        assert got["tokens"] == want["tokens"]
+        assert got["content"] == want["content"]
+    if park == "recompute":
+        assert sum(b["preempt"]["recomputes"] for b in response.body) >= 1
+
+
+def test_every_park_frees_the_cells_it_was_chosen_for():
+    """P0: a victim is chosen by the cells only it holds (llama_memory_n_cells_used reclaimable), and the park is checked
+    against the pool: the server logs the cells the pool actually lost, never fewer than the victim was charged."""
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "8"
+    _start(n_ctx=512)
+    res = _complete_all(48)
+    _assert_completed(res, 48)
+    text = _log()
+    freed = [int(m) for m in re.findall(r"park freed (\d+) of (?:\d+) cells", text)]
+    assert freed, "no park reported what it freed"
+    assert all(n > 0 for n in freed)
+    assert "park freed fewer cells than it was chosen for" not in text
+
+
+@pytest.mark.parametrize("park", ["swap", "recompute"])
+def test_a_park_keeps_the_sampler_grammar_penalties_and_stop_state(park):
+    """P0: a resume, recompute included, re-samples nothing: the RNG, the penalty window, the grammar and the stop-string
+    matcher carry on where they were, so a probabilistic constrained stream equals the one never parked."""
+    data = {
+        "n_predict": 80, "prompt": _PROMPT_A, "return_tokens": True,
+        "temperature": 0.9, "top_k": 20, "seed": 1234, "repeat_penalty": 1.3, "repeat_last_n": 32,
+        "presence_penalty": 0.4, "frequency_penalty": 0.2, "grammar": "root ::= [a-z ,.]+",
+    }
+    _start(n_ctx=512)
+    reference = server.make_request("POST", "/completion", data=data)
+    assert reference.status_code == 200, reference.body
+    words = reference.body["content"].split(" ")
+    assert len(words) > 8, reference.body["content"]
+    # a stop string found well after the first parks, so the matcher's partial state crosses one
+    stop = " " + words[len(words) // 2] + " " + words[len(words) // 2 + 1]
+    with_stop = dict(data, stop=[stop], stream=True)
+    ref_stream = "".join(d.get("content", "") for d in server.make_stream_request("POST", "/completion", data=with_stop))
+    server.stop()
+
+    os.environ["LLAMA_SERVER_PREEMPT_EVERY"] = "5"
+    if park == "recompute":
+        os.environ["LLAMA_SERVER_PREEMPT_FAIL_SAVE"] = "2"
+    _start(n_ctx=512)
+    got = server.make_request("POST", "/completion", data=data)
+    assert got.status_code == 200, got.body
+    assert got.body["tokens"] == reference.body["tokens"]
+    assert got.body["content"] == reference.body["content"]
+    assert got.body["preempt"]["parks"] >= 10
+    if park == "recompute":
+        assert got.body["preempt"]["recomputes"] == 1
+    pieces, final = [], None
+    for d in server.make_stream_request("POST", "/completion", data=with_stop):
+        pieces.append(d.get("content", ""))
+        if d.get("stop"):
+            final = d
+    assert "".join(pieces) == ref_stream
+    assert final is not None and final.get("stopping_word") == stop
+    assert final["preempt"]["parks"] >= 1
 
 
 @pytest.mark.parametrize("knob", ["planner", "last-resort", "last-resort-unlimited"])
