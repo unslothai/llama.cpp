@@ -3805,6 +3805,42 @@ struct test_set : public test_case {
     }
 };
 
+// Vulkan replay stores. Expand the strided value view before the three
+// CPYs, matching the order after graph optimization. Check every output.
+struct test_pending_kvg : public test_case {
+    int64_t tokens;
+    int64_t stride;
+    std::vector<ggml_tensor *> stores;
+
+    test_pending_kvg(int64_t tokens, int64_t stride) : tokens(tokens), stride(stride) {}
+
+    std::string vars() override { return VARS_TO_STR2(tokens, stride); }
+    std::string op_desc(ggml_tensor *) override { return "PENDING_KVG"; }
+    double max_nmse_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return stores; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 16, tokens);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, tokens);
+        auto * v = ggml_view_3d(ctx, x, 128, 32, tokens, 128*sizeof(float), stride*sizeof(float),
+                                (stride - 4096)*sizeof(float));
+        auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 32, tokens);
+        stores.clear();
+        if (gf) {
+            ggml_build_forward_expand(gf, v);
+        }
+        for (ggml_tensor * t : { k, v, g }) {
+            auto * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, t->ne[0], t->ne[1], tokens);
+            stores.push_back(ggml_cpy(ctx, t, dst));
+            if (gf) {
+                ggml_build_forward_expand(gf, stores.back());
+            }
+        }
+        return stores.back();
+    }
+};
+
 // GGML_OP_CPY
 struct test_cpy : public test_case {
     const ggml_type type_src;
@@ -17637,6 +17673,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_set(GGML_TYPE_I32, GGML_TYPE_I32, {6, 5, 4, 3}, dim, false));
         test_cases.emplace_back(new test_set(GGML_TYPE_I32, GGML_TYPE_I32, {6, 5, 4, 3}, dim, true));
     }
+
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_pending_kvg(n, 8192));
+    }
+    test_cases.emplace_back(new test_pending_kvg(3, 4096));
 
     // same-type copy
     for (ggml_type type : all_types) {
