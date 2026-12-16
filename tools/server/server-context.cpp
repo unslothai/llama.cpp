@@ -1143,6 +1143,7 @@ private:
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+    int prefill_busy_max = 0; // env: LLAMA_SERVER_PREFILL_BUSY_MAX
 
     int n_empty_consecutive = 0;
 
@@ -1615,6 +1616,15 @@ private:
 
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+            }
+        }
+
+        {
+            const char * LLAMA_SERVER_PREFILL_BUSY_MAX = getenv("LLAMA_SERVER_PREFILL_BUSY_MAX");
+            prefill_busy_max = LLAMA_SERVER_PREFILL_BUSY_MAX ? atoi(LLAMA_SERVER_PREFILL_BUSY_MAX) : 0;
+
+            if (prefill_busy_max > 0) {
+                SRV_WRN("LLAMA_SERVER_PREFILL_BUSY_MAX = %d\n", prefill_busy_max);
             }
         }
 
@@ -3983,12 +3993,18 @@ private:
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
 
+        // a step that already carries sampled/drafted tokens takes at most prefill_busy_max prompt
+        // tokens, so one long prompt can't hold every generating slot for a full n_batch of prefill
+        const int32_t n_batch_prompt = prefill_busy_max > 0 && batch.size() > 0
+            ? std::min(n_batch, batch.size() + prefill_busy_max)
+            : n_batch;
+
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
-                if (!add_ok || batch.size() >= n_batch) {
+                if (!add_ok || batch.size() >= n_batch_prompt) {
                     return; // batch is full, skip remaining slots
                 }
 
@@ -4446,8 +4462,13 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a prompt that can't split still has to go in whole
+                    const int32_t n_batch_fill = slot.can_split() ? n_batch_prompt : n_batch;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    // the decision outputs stay in one batch, so the cap doesn't apply past their first position
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                           batch.size() < (n_decision_first >= 0 && slot.prompt.n_tokens() >= n_decision_first ? n_batch : n_batch_fill)) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
