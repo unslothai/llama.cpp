@@ -1657,12 +1657,74 @@ public:
     }
 };
 
+// DFlash2 restricted draft head (LLAMA_DFLASH2_HEAD_VIEW=1): per sequence, switch the drafter back to the full
+// head when the prompt (>= 16 tokens, >= 1/4 outside the subset) or the generated text (>= 16 tokens, >= 1/8 outside)
+// leaves the subset. Inert when the view is off: llama_model_dflash2_head_n_outside() then returns -1.
+struct common_dflash2_head_fallback {
+    std::vector<uint8_t>   full;
+    std::vector<int32_t>   gen_total;
+    std::vector<int32_t>   gen_outside;
+    std::vector<llama_pos> last_pos;
+
+    void ensure(uint32_t n_seq) {
+        if (full.size() < n_seq) {
+            full.resize(n_seq, 0);
+            gen_total.resize(n_seq, 0);
+            gen_outside.resize(n_seq, 0);
+            last_pos.resize(n_seq, -1);
+        }
+    }
+
+    void begin(const llama_model * model, uint32_t n_seq, llama_seq_id seq_id, const llama_tokens & prompt) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        ensure(n_seq);
+        full[seq_id]        = 0;
+        gen_total[seq_id]   = 0;
+        gen_outside[seq_id] = 0;
+        last_pos[seq_id]    = -1;
+        if (prompt.size() >= 16) {
+            const int32_t n_out = llama_model_dflash2_head_n_outside(model, prompt.data(), (int32_t) prompt.size());
+            if (n_out >= 0 && n_out * 4 >= (int32_t) prompt.size()) {
+                full[seq_id] = 1;
+            }
+        }
+    }
+
+    // counts each new anchor token once; true when any drafting sequence needs the full head
+    bool update(const llama_model * model, uint32_t n_seq, const common_speculative_draft_params_vec & dparams) {
+        ensure(n_seq);
+        bool any_full = false;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            if (!full[seq_id] && dp.pos0 != last_pos[seq_id] && dp.id_last != LLAMA_TOKEN_NULL) {
+                last_pos[seq_id] = dp.pos0;
+                const int32_t n_out = llama_model_dflash2_head_n_outside(model, &dp.id_last, 1);
+                if (n_out >= 0) {
+                    ++gen_total[seq_id];
+                    gen_outside[seq_id] += n_out;
+                    if (gen_total[seq_id] >= 16 && gen_outside[seq_id] * 8 >= gen_total[seq_id]) {
+                        full[seq_id] = 1;
+                    }
+                }
+            }
+            any_full = any_full || full[seq_id];
+        }
+        return any_full;
+    }
+};
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
+    common_dflash2_head_fallback head_fallback;
     std::vector<int64_t>      dflash2_seed;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
@@ -1688,6 +1750,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+        head_fallback.begin(llama_get_model(params.ctx_dft), n_seq, seq_id, prompt);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1722,6 +1785,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (batch.size() == 0) {
             return;
         }
+        llama_set_dflash2_head_full(ctx_dft, head_fallback.update(llama_get_model(ctx_dft), n_seq, dparams));
 
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());

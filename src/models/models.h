@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <mutex>
 
 class llama_memory_hybrid_idx_context;
 
@@ -1734,6 +1735,33 @@ struct llama_model_dflash : public llama_model_base {
 
     // DSpark block input from mask_embd, run by the base layers and the Mistral Large 4 graph
     static ggml_tensor * build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens);
+
+    // DFlash2 restricted draft head view (LLAMA_DFLASH2_HEAD_VIEW=1): zero-copy contiguous row views of output.weight
+    struct dflash2_head_view {
+        std::vector<std::pair<int64_t, int64_t>> runs;
+        std::vector<uint8_t>                     in_subset;
+        ggml_tensor *                            d2t         = nullptr;
+        ggml_context *                           ctx         = nullptr;
+        ggml_backend_buffer_t                    buf         = nullptr;
+        const ggml_tensor *                      src_w       = nullptr;
+        bool                                     initialized = false;
+        bool                                     usable      = false;
+
+        ~dflash2_head_view() {
+            if (buf) {
+                ggml_backend_buffer_free(buf);
+            }
+            if (ctx) {
+                ggml_free(ctx);
+            }
+        }
+    };
+
+    mutable dflash2_head_view head_view;
+    mutable std::mutex        head_view_mtx;
+
+    const dflash2_head_view * get_dflash2_head_view(const ggml_tensor * output) const;
+    int32_t                   dflash2_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
