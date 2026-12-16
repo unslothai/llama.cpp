@@ -49,6 +49,10 @@ GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
 GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 
+// computing a node in place over a view parent (a view at offset 0 of a tensor with no other users) is on by default; a backend
+// whose fused kernels read and write such aliased tensors at once can turn it off for its buffer (GGML_ALLOC_VIEW_REUSE=1 forces it on, =0 off, for every buffer)
+GGML_API void           ggml_gallocr_set_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id, bool enable);
+
 // pre-allocate buffers from a measure graph - does not allocate or modify the graph
 // call with a worst-case graph to avoid buffer reallocations
 // not strictly required for single buffer usage: ggml_gallocr_alloc_graph will reallocate the buffers automatically if needed
