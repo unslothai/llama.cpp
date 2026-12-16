@@ -1751,16 +1751,68 @@ enum common_params_fit_status common_fit_params(
         bool moe_cache_auto,
         ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
-    common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
-    try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
-        LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
-    } catch (const common_params_fit_exception & e) {
-        LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_FAILURE;
-    } catch (const std::runtime_error & e) {
-        LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_ERROR;
+    auto fit_once = [&]() {
+        common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        try {
+            common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
+            LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+        } catch (const common_params_fit_exception & e) {
+            LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+        } catch (const std::runtime_error & e) {
+            LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_ERROR;
+        }
+        return status;
+    };
+    common_params_fit_status status;
+    if (!llama_mtp_verify_kv_requested()) {
+        status = fit_once();
+    } else {
+        // LLAMA_MTP_VERIFY_KV=1 moves K/V banks of CPU layers to the GPU (src/llama-kv-cache.cpp). Fit without and
+        // with the move, and keep it only when it costs neither a target layer nor context.
+        const size_t nd = llama_max_devices();
+        const size_t no = llama_max_tensor_buft_overrides();
+        struct snapshot {
+            llama_model_params mparams;
+            llama_context_params cparams;
+            llama_context_params cparams_extra;
+            std::vector<float> split;
+            std::vector<llama_model_tensor_buft_override> tbo;
+        };
+        auto save = [&]() {
+            snapshot s{*mparams, *cparams, extra && extra->cparams ? *extra->cparams : llama_context_params{},
+                       std::vector<float>(tensor_split, tensor_split + nd),
+                       std::vector<llama_model_tensor_buft_override>(tensor_buft_overrides, tensor_buft_overrides + no)};
+            return s;
+        };
+        auto restore = [&](const snapshot & s) {
+            *mparams = s.mparams;
+            *cparams = s.cparams;
+            if (extra && extra->cparams) {
+                *extra->cparams = s.cparams_extra;
+            }
+            std::copy(s.split.begin(), s.split.end(), tensor_split);
+            std::copy(s.tbo.begin(), s.tbo.end(), tensor_buft_overrides);
+        };
+        const snapshot in = save();
+        llama_mtp_verify_kv_allow(false);
+        const common_params_fit_status status_off = fit_once();
+        const snapshot off = save();
+        restore(in);
+        llama_mtp_verify_kv_allow(true);
+        status = fit_once();
+        const bool on_ok  = status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        const bool off_ok = status_off == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        if (off_ok && (!on_ok || mparams->n_gpu_layers < off.mparams.n_gpu_layers || cparams->n_ctx < off.cparams.n_ctx)) {
+            LOG_INF("%s: MTP verify KV declined: %d GPU layers and %u ctx with it, %d and %u without\n", __func__,
+                    on_ok ? mparams->n_gpu_layers : -1, on_ok ? cparams->n_ctx : 0, off.mparams.n_gpu_layers, off.cparams.n_ctx);
+            restore(off);
+            llama_mtp_verify_kv_allow(false);
+            status = status_off;
+        } else if (on_ok) {
+            LOG_INF("%s: MTP verify KV allowed: %d GPU layers with and without it\n", __func__, mparams->n_gpu_layers);
+        }
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

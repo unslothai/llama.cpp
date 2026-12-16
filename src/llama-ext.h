@@ -200,3 +200,16 @@ LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_t
 LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
 
 LLAMA_API uint64_t llama_moe_cache_available_memory(void);
+
+//
+// MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
+//
+
+// whether the env opt-in is set (read once per process)
+LLAMA_API bool llama_mtp_verify_kv_requested();
+
+// process-wide gate under the opt-in; --fit turns it off when the move would cost a target layer
+LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
+
+// opt-in set and allowed
+LLAMA_API bool llama_mtp_verify_kv_enabled();

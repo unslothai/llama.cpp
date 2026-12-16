@@ -4,8 +4,10 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -131,6 +133,28 @@ static ggml_tensor * llama_kv_cache_finite(ggml_context * ctx, ggml_tensor * cur
 //
 // llama_kv_cache
 //
+
+static bool mtp_verify_kv_requested() {
+    static const bool v = [] {
+        const char * s = getenv("LLAMA_MTP_VERIFY_KV");
+        return s && strcmp(s, "1") == 0;
+    }();
+    return v;
+}
+
+static std::atomic<bool> mtp_verify_kv_allowed{true};
+
+bool llama_mtp_verify_kv_requested() {
+    return mtp_verify_kv_requested();
+}
+
+void llama_mtp_verify_kv_allow(bool allow) {
+    mtp_verify_kv_allowed.store(allow);
+}
+
+bool llama_mtp_verify_kv_enabled() {
+    return mtp_verify_kv_requested() && mtp_verify_kv_allowed.load();
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -340,6 +364,25 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // MTP verify K/V placement (see the device choice below): dense Qwen3.8-27B geometry with its MTP block
+    // loaded, Q8_0 K/V, one sequence, one CUDA device. The moved banks are sized from the context: at most
+    // 3, within the memory of 3 banks at 32K cells (3 up to 32K, 1 at 64K and 96K, none above 96K).
+    uint32_t mtp_kv_max = 0;
+    uint32_t n_mtp_kv   = 0;
+    if (offload && llama_mtp_verify_kv_enabled() && !other && !v_trans && !is_mla && !is_indexer && n_seq_max == 1 &&
+            type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0 && model.arch == LLM_ARCH_QWEN35 &&
+            hparams.n_layer_all == 65 && hparams.n_layer_nextn == 1 && hparams.n_embd == 5120 &&
+            model.layers.size() == 65 && model.layers.back().nextn.eh_proj && model.n_devices() == 1) {
+        auto * gpu = model.dev_output();
+        ggml_backend_reg_t reg = gpu ? ggml_backend_dev_backend_reg(gpu) : nullptr;
+        if (gpu && reg && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1) {
+            const size_t bank   = 2 * ggml_row_size(GGML_TYPE_Q8_0, 4 * 256) * (size_t) kv_size;
+            const size_t budget = 3 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 4 * 256) * (size_t) 32768;
+            mtp_kv_max = (uint32_t) std::min<size_t>(3, budget / std::max<size_t>(1, bank));
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -393,6 +436,18 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
+            // One MTP proposal gives the target two queries. With 24 heads CUDA takes the Q rotation and
+            // attention even when the layer weights are on the CPU, so a CPU-homed K/V history is uploaded
+            // on every verify pass. Opt-in (LLAMA_MTP_VERIFY_KV=1): place the first K/V banks of CPU layers
+            // with the output GPU instead. The same choice is made in the --fit dry runs, which also turn it
+            // off (llama_mtp_verify_kv_allow) when it would cost a target layer.
+            if (n_mtp_kv < mtp_kv_max && il < 64 && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    hparams.n_head(il) == 24 && hparams.n_head_kv(il) == 4 &&
+                    hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256) {
+                dev = model.dev_output();
+                n_mtp_kv++;
+                LLAMA_LOG_INFO("%s: MTP verify KV layer %u on %s\n", __func__, il, ggml_backend_dev_name(dev));
+            }
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
