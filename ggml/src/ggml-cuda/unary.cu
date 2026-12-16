@@ -114,6 +114,60 @@ static __device__ __forceinline__ float op_trunc(float x) {
     return trunc(x);
 }
 
+// unary_op_kernel(_strided) (F32, contiguous dst) that also writes the q8_1 copy of dst in rows of ne10 values padded to ne10q, as
+// quantize_q8_1 lays out the src1 of mul_mat_vec_q: thread i computes column i % ne10q of row i / ne10q (0 in the padding) and
+// quantizes it with the lanes, reductions and expressions of quantize_q8_1, so both outputs are bit-identical to the unary op
+// followed by quantize_q8_1.
+template <float (*op)(float)>
+static __global__ void unary_op_q8_1_kernel(const float * x, float * dst, void * vy, const int64_t kq, const int64_t ne10,
+        const int64_t ne10q, const int64_t ne00, const int64_t ne01, const int64_t ne02, const size_t nb00, const size_t nb01,
+        const size_t nb02, const size_t nb03) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= kq) {
+        return;
+    }
+
+    const int64_t row = i / ne10q;
+    const int64_t col = i - row*ne10q;
+
+    ggml_cuda_pdl_sync();
+    float xi = 0.0f;
+    if (col < ne10) {
+        const int64_t e  = row*ne10 + col;
+        int64_t rem = e;
+        const int64_t i0 = rem % ne00; rem /= ne00;
+        const int64_t i1 = rem % ne01; rem /= ne01;
+        const int64_t i2 = rem % ne02;
+        const int64_t i3 = rem / ne02;
+        xi = op(*(const float *) ((const char *) x + i0*nb00 + i1*nb01 + i2*nb02 + i3*nb03));
+        dst[e] = xi;
+    }
+
+    block_q8_1 * y = (block_q8_1 *) vy;
+
+    const int64_t ib  = i / QK8_1;
+    const int64_t iqs = i % QK8_1;
+
+    float amax = fabsf(xi);
+
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int sum = warp_reduce_sum<QK8_1>((int) q);
+
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, d * sum);
+}
+
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     ggml_cuda_pdl_lc();
@@ -181,6 +235,20 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     void * dst_d = dst->data;
 
     cudaStream_t stream = ctx.stream();
+
+    // a mul_mat_vec_q reads dst: write its q8_1 src1 in the same kernel (see ggml_cuda_src1_cache_put)
+    int64_t ne10 = 0;
+    void * vy = src0->type == GGML_TYPE_F32 && ggml_are_same_shape(src0, dst) ? ggml_cuda_src1_cache_put(ctx, dst, &ne10) : nullptr;
+    if (vy != nullptr) {
+        static_assert(CUDA_NEG_BLOCK_SIZE % QK8_1 == 0, "a warp must cover whole q8_1 blocks");
+        const int64_t ne10q = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+        const int64_t kq    = ggml_nelements(dst) / ne10 * ne10q;
+        const int64_t num_blocks = (kq + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_op_q8_1_kernel<op>, launch_params, (const float *) src0_d, (float *) dst_d, vy, kq, ne10, ne10q,
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3]);
+        return;
+    }
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
