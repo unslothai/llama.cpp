@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-park-pool.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -530,10 +531,9 @@ struct server_slot {
     }
 
     void preempt_state_free() {
-        preempt_state_tgt.clear();
-        preempt_state_tgt.shrink_to_fit();
-        preempt_state_dft.clear();
-        preempt_state_dft.shrink_to_fit();
+        // LLAMA_PREEMPT_PARK_KEEP_MIB: the buffers stay warm for the next park (unset: freed as before)
+        server_park_pool::instance().give(preempt_state_tgt);
+        server_park_pool::instance().give(preempt_state_dft);
     }
 
     size_t preempt_state_required() const {
@@ -665,8 +665,8 @@ struct server_slot {
         }
 
         try {
-            preempt_state_tgt.resize(size_tgt);
-            preempt_state_dft.resize(size_dft);
+            server_park_pool::instance().take(preempt_state_tgt, size_tgt);
+            server_park_pool::instance().take(preempt_state_dft, size_dft);
         } catch (const std::bad_alloc & e) {
             SLT_ERR(*this, "failed to allocate %.3f MiB for the preemption state: %s\n",
                     (size_tgt + size_dft) / (1024.0 * 1024.0), e.what());
@@ -688,6 +688,12 @@ struct server_slot {
         }
 
         preempt_detach();
+
+        if (server_park_pool::instance().enabled()) {
+            const auto & pool = server_park_pool::instance();
+            SLT_INF(*this, "park buffers: %zu warm / %zu new so far, pool holds %.1f of %.1f MiB (LLAMA_PREEMPT_PARK_KEEP_MIB)\n",
+                    pool.n_reused, pool.n_fresh, pool.held_bytes() / (1024.0 * 1024.0), pool.keep_bytes() / (1024.0 * 1024.0));
+        }
 
         preempt_task_id = task ? task->id : -1;
         preempt_pos_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1;
