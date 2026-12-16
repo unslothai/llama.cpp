@@ -1312,6 +1312,14 @@ extern "C" {
     LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // Async pinned staging helpers for h_nextn device readback (LLAMA_MTP_OVERLAP_TARGET=1).
+    // llama_queue_embeddings_nextn_rows() queues a D2H copy into pinned host memory on the h_nextn stream
+    // without synchronizing; the returned pointer becomes readable after llama_synchronize(ctx) until
+    // llama_reset_embeddings_nextn_stage(ctx) is called.
+    LLAMA_API bool          llama_has_embeddings_nextn_async_read(const struct llama_context * ctx);
+    LLAMA_API const float * llama_queue_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows);
+    LLAMA_API void          llama_reset_embeddings_nextn_stage(struct llama_context * ctx);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
