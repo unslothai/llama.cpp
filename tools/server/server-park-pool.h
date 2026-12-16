@@ -7,8 +7,9 @@
 // the resume frees it with shrink_to_fit(). A park of a few hundred MiB therefore maps fresh pages every time: the
 // zero fill of resize() faults in and clears every 4 KiB page before the copy, and the free unmaps them again. With
 // LLAMA_PREEMPT_PARK_KEEP_MIB=N (N > 0) the released buffers stay in this process-wide pool, up to N MiB in total, and
-// the next park takes the smallest one that holds its state, already faulted in (and, on Linux, advised for huge pages
-// when it was first allocated). The bytes a park writes are the same either way: only where they live changes.
+// the next park takes the smallest one that holds its state, already faulted in. On Linux, LLAMA_PREEMPT_PARK_HUGEPAGE=1
+// also advises new pool buffers for huge pages (off by default: with the common THP defrag=madvise setting the first
+// touch can stall in direct compaction). The bytes a park writes are the same either way: only where they live changes.
 // Unset or 0: take() is resize() and give() is clear() + shrink_to_fit(), exactly as before.
 
 #include <algorithm>
@@ -138,8 +139,19 @@ public:
     size_t n_fresh  = 0;
 
 private:
+    static bool huge_env() {
+        static const bool res = [] {
+            const char * v = std::getenv("LLAMA_PREEMPT_PARK_HUGEPAGE");
+            return v != nullptr && std::atoi(v) > 0;
+        }();
+        return res;
+    }
+
     static void advise_huge(void * p, size_t n) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (!huge_env()) {
+            return;
+        }
         // only the 2 MiB aligned interior can take huge pages; a failure (THP off) changes nothing
         constexpr uintptr_t huge = (uintptr_t) 2 << 20;
         const uintptr_t b = ((uintptr_t) p + huge - 1) & ~(huge - 1);
