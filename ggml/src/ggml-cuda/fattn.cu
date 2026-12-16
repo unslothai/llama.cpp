@@ -877,7 +877,252 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "kv-resident.cuh"
+
+static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+static bool ggml_cuda_kv_resident_gather_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_KV_RESIDENT_GATHER");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+// K/V laid out like the KV cache: one stream, each cell one contiguous row of ne[0]*ne[2] elements (all heads)
+static bool ggml_cuda_kv_resident_is_cell_rows(const ggml_tensor * t) {
+    return t->ne[3] == 1 && ggml_is_contiguously_allocated(t) &&
+        t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
+}
+
+static bool ggml_cuda_tensor_is_kv_resident(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buf = t->buffer ? t->buffer : (t->view_src ? t->view_src->buffer : nullptr);
+    if (buf == nullptr) {
+        return false;
+    }
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    return buft != nullptr && ggml_backend_buft_is_cuda_kv_resident(buft);
+}
+
+// Pass 1: deduplicate positive cell ids in kv_rows into dense slots [1 .. n_unique], reserving slot 0 for cell 0
+// so negative (-1) padding clamped via max(row, 0) reads real cell 0 identically to the ungathered path.
+static __global__ void fattn_kv_resident_dedup_mark(
+        const int32_t * __restrict__ kv_rows,
+        int32_t       * __restrict__ cell_slot,
+        int32_t       * __restrict__ unique_cells,
+        int32_t       * __restrict__ n_unique,
+        const int64_t n_entries,
+        const int32_t n_kv) {
+    const int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_entries) {
+        return;
+    }
+    if (k == 0) {
+        cell_slot[0]    = 1;
+        unique_cells[0] = 0;
+    }
+    const int32_t c = kv_rows[k];
+    if (c > 0 && c < n_kv) {
+        if (atomicCAS(&cell_slot[c], 0, -1) == 0) {
+            const int32_t slot = 1 + atomicAdd(n_unique, 1);
+            cell_slot[c]       = slot + 1;
+            unique_cells[slot] = c;
+        }
+    }
+}
+
+// Pass 2: rewrite kv_rows from full-cache cell ids to compact VRAM staging slot ids (preserving negative padding).
+static __global__ void fattn_kv_resident_remap_rows(
+        const int32_t * __restrict__ kv_rows_in,
+        const int32_t * __restrict__ cell_slot,
+        int32_t       * __restrict__ kv_rows_out,
+        const int64_t n_entries,
+        const int32_t n_kv) {
+    const int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_entries) {
+        return;
+    }
+    const int32_t c = kv_rows_in[k];
+    if (c < 0) {
+        kv_rows_out[k] = c;
+    } else if (c == 0 || c >= n_kv) {
+        kv_rows_out[k] = 0;
+    } else {
+        kv_rows_out[k] = cell_slot[c] - 1;
+    }
+}
+
+static __device__ __forceinline__ void fattn_kv_resident_copy_row_warp(
+        char * __restrict__ dst, const char * __restrict__ src, const size_t row_bytes, const int lane) {
+    if (((row_bytes | (uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        const int4 * s4 = (const int4 *) src;
+        int4       * d4 = (int4 *) dst;
+        const size_t n4 = row_bytes >> 4;
+        for (size_t i = (size_t) lane; i < n4; i += WARP_SIZE) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (size_t i = (size_t) lane; i < row_bytes; i += WARP_SIZE) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+// Pass 3: one warp per unique cell copies K[c] (and V[c] if distinct) once from the VMM buffer into VRAM staging.
+static __global__ void fattn_kv_resident_gather_rows(
+        const int32_t * __restrict__ unique_cells,
+        const int32_t * __restrict__ n_unique,
+        const char    * __restrict__ K_src,
+        char          * __restrict__ K_dst,
+        const size_t                 K_row_bytes,
+        const char    * __restrict__ V_src,
+        char          * __restrict__ V_dst,
+        const size_t                 V_row_bytes,
+        const int32_t                n_stage_cap) {
+    const int32_t total_unique = 1 + *n_unique;
+    const int32_t slot = (int32_t) (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE);
+    if (slot >= total_unique || slot >= n_stage_cap) {
+        return;
+    }
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int32_t c = unique_cells[slot];
+    fattn_kv_resident_copy_row_warp(K_dst + (size_t) slot * K_row_bytes, K_src + (size_t) c * K_row_bytes, K_row_bytes, lane);
+    if (V_dst != nullptr) {
+        fattn_kv_resident_copy_row_warp(V_dst + (size_t) slot * V_row_bytes, V_src + (size_t) c * V_row_bytes, V_row_bytes, lane);
+    }
+}
+
+// Called first by the vec and mma launchers. The staged K/V carry no buffer, so the launcher called below does not
+// gather again.
+static bool ggml_cuda_fattn_kv_resident_gather_dispatch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool use_vec) {
+    if (!ggml_cuda_kv_resident_gather_enabled()) {
+        return false;
+    }
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!K || !V || !kv_rows || kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows)) {
+        return false;
+    }
+    if (!ggml_cuda_tensor_is_kv_resident(K) && !ggml_cuda_tensor_is_kv_resident(V)) {
+        return false;
+    }
+    if (!ggml_cuda_kv_resident_is_cell_rows(K) || !ggml_cuda_kv_resident_is_cell_rows(V) ||
+            K->ne[1] != V->ne[1] || K->ne[1] <= 0 || K->ne[1] > INT32_MAX) {
+        return false;
+    }
+
+    const int64_t n_entries = ggml_nelements(kv_rows);
+    const int64_t n_kv      = K->ne[1];
+    if (n_entries <= 0) {
+        return false;
+    }
+    const int64_t n_stage_cap = std::min<int64_t>(n_kv, n_entries + 1);
+    if (n_stage_cap > 65536) {
+        return false;
+    }
+
+    const bool   V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const size_t K_row_bytes = K->nb[1];
+    const size_t V_row_bytes = V->nb[1];
+    const size_t stage_bytes = (size_t) n_stage_cap * (K_row_bytes + (V_is_K_view ? 0 : V_row_bytes));
+    if (stage_bytes > (64ULL << 20)) {
+        return false;
+    }
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("CUDA: kv-resident QSA GPU gather active (GGML_CUDA_KV_RESIDENT_GATHER=1, n_kv=%lld, n_stage_cap=%lld, stage_mib=%.2f)\n",
+            (long long) n_kv, (long long) n_stage_cap, (double) stage_bytes / (1024.0 * 1024.0));
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+
+    ggml_cuda_pool_alloc<char>    K_stage(pool, (size_t) n_stage_cap * K_row_bytes);
+    ggml_cuda_pool_alloc<char>    V_stage(pool);
+    if (!V_is_K_view) {
+        V_stage.alloc((size_t) n_stage_cap * V_row_bytes);
+    }
+    ggml_cuda_pool_alloc<int32_t> kv_rows_stage(pool, (size_t) n_entries);
+
+    {
+        // Dedup scratch freed in LIFO order before FA kernel allocates its own pool scratch.
+        ggml_cuda_pool_alloc<int32_t> cell_slot_and_cnt(pool, (size_t) n_kv + 1);
+        ggml_cuda_pool_alloc<int32_t> unique_cells(pool, (size_t) n_stage_cap);
+
+        CUDA_CHECK(cudaMemsetAsync(cell_slot_and_cnt.ptr, 0, ((size_t) n_kv + 1) * sizeof(int32_t), stream));
+
+        constexpr int threads = 256;
+        const int blocks_entries = (int) ((n_entries + threads - 1) / threads);
+        fattn_kv_resident_dedup_mark<<<blocks_entries, threads, 0, stream>>>(
+            (const int32_t *) kv_rows->data, cell_slot_and_cnt.ptr, unique_cells.ptr,
+            cell_slot_and_cnt.ptr + n_kv, n_entries, (int32_t) n_kv);
+        CUDA_CHECK(cudaGetLastError());
+
+        fattn_kv_resident_remap_rows<<<blocks_entries, threads, 0, stream>>>(
+            (const int32_t *) kv_rows->data, cell_slot_and_cnt.ptr, kv_rows_stage.ptr, n_entries, (int32_t) n_kv);
+        CUDA_CHECK(cudaGetLastError());
+
+        constexpr int warps_per_block = threads / WARP_SIZE;
+        const int blocks_gather = (int) ((n_stage_cap + warps_per_block - 1) / warps_per_block);
+        fattn_kv_resident_gather_rows<<<blocks_gather, threads, 0, stream>>>(
+            unique_cells.ptr, cell_slot_and_cnt.ptr + n_kv,
+            (const char *) K->data, K_stage.ptr, K_row_bytes,
+            V_is_K_view ? nullptr : (const char *) V->data, V_is_K_view ? nullptr : V_stage.ptr, V_row_bytes,
+            (int32_t) n_stage_cap);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    ggml_tensor K_tmp       = *K;
+    ggml_tensor V_tmp       = *V;
+    ggml_tensor kv_rows_tmp = *kv_rows;
+    ggml_tensor dst_tmp     = *dst;
+
+    K_tmp.buffer    = nullptr;
+    K_tmp.data      = K_stage.ptr;
+    K_tmp.ne[1]     = n_stage_cap;
+    K_tmp.nb[3]     = (size_t) n_stage_cap * K_tmp.nb[1];
+    K_tmp.view_src  = nullptr;
+    K_tmp.view_offs = 0;
+
+    V_tmp.buffer    = nullptr;
+    V_tmp.data      = V_is_K_view ? K_stage.ptr : V_stage.ptr;
+    V_tmp.ne[1]     = n_stage_cap;
+    V_tmp.nb[3]     = (size_t) n_stage_cap * V_tmp.nb[1];
+    V_tmp.view_src  = V_is_K_view ? &K_tmp : nullptr;
+    V_tmp.view_offs = 0;
+
+    kv_rows_tmp.data      = kv_rows_stage.ptr;
+    kv_rows_tmp.view_src  = nullptr;
+    kv_rows_tmp.view_offs = 0;
+
+    dst_tmp.src[1] = &K_tmp;
+    dst_tmp.src[2] = &V_tmp;
+    dst_tmp.src[5] = &kv_rows_tmp;
+
+    if (use_vec) {
+        ggml_cuda_flash_attn_ext_vec(ctx, &dst_tmp);
+    } else {
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, &dst_tmp);
+    }
+    return true;
+}
+#endif
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, false)) {
+        return;
+    }
+#endif
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
@@ -986,6 +1231,11 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 }
 
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, true)) {
+        return;
+    }
+#endif
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
