@@ -1261,6 +1261,13 @@ struct ggml_backend_sched_prefetch {
 };
 
 struct ggml_backend_sched {
+    int expert_split;
+    bool expert_tried;
+    bool expert_pending;
+    ggml_backend_t expert_copy;
+    ggml_backend_event_t expert_start;
+    ggml_backend_event_t expert_done;
+
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
 
@@ -2964,6 +2971,129 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     return false;
 }
 
+// The next copy normally reuses storage from this split. Only issue it early
+// when it misses every operand and result, including the in-place GLU inputs.
+static bool ggml_sched_disjoint_up(const ggml_cgraph * up, const ggml_cgraph * next, const ggml_tensor * dst) {
+    if (!dst->data || dst->view_src || !ggml_is_contiguous(dst) || next->n_nodes == 0 ||
+            up->n_nodes < 2 || up->n_nodes > 8 || up->n_nodes % 2 != 0) {
+        return false;
+    }
+    const uintptr_t start = (uintptr_t) dst->data;
+    const size_t size = ggml_nbytes(dst);
+    auto separate = [=](const ggml_tensor * t) {
+        const uintptr_t p = (uintptr_t) t->data;
+        return p && (p < start ? start - p >= ggml_nbytes(t) : p - start >= size);
+    };
+    // Every down reader must use exactly the routing already available to its
+    // up product. Never pull a readback across the node that produces its IDs.
+    int j = 0;
+    for (int i = 0; i < up->n_nodes; i += 2) {
+        const ggml_tensor * mm = up->nodes[i];
+        const ggml_tensor * glu = up->nodes[i+1];
+        if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[0] != up->nodes[0]->src[0] ||
+                mm->ne[0] != 512 || mm->ne[1] != 8 || mm->ne[2] != 1024 || mm->ne[3] != 1 ||
+                glu->op != GGML_OP_GLU || glu->src[1] != mm) {
+            return false;
+        }
+        for (const ggml_tensor * t : { mm, glu }) {
+            if (!separate(t)) {
+                return false;
+            }
+            for (const auto * src : t->src) {
+                if (src && !separate(src)) {
+                    return false;
+                }
+            }
+        }
+        while (j < next->n_nodes && next->nodes[j]->src[0] != dst) {
+            ++j;
+        }
+        if (j == next->n_nodes || next->nodes[j]->op != GGML_OP_MUL_MAT_ID ||
+                next->nodes[j]->src[1] != glu || next->nodes[j]->src[2] != mm->src[2]) {
+            return false;
+        }
+        ++j;
+    }
+    for (; j < next->n_nodes; ++j) {
+        if (next->nodes[j]->src[0] == dst) {
+            return false;
+        }
+    }
+    return true;
+}
+
+ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, ggml_backend_t backend,
+        ggml_cgraph * graph, ggml_tensor ** src, ggml_tensor ** dst, ggml_cgraph ** next) {
+    if (sched->n_copies != 1 || sched->n_backends != 2 || backend != sched->backends[0] ||
+            sched->expert_pending || sched->events[0][0] || !sched->backends[1]->device ||
+            ggml_backend_dev_type(sched->backends[1]->device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return nullptr;
+    }
+    auto dev = backend->device;
+    auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            strcmp(ggml_backend_reg_name(reg), "CUDA") || ggml_backend_reg_dev_count(reg) != 1) {
+        return nullptr;
+    }
+    const int i = sched->expert_split;
+    if (i < 0 || i + 1 >= sched->n_splits || graph != &sched->splits[i].graph ||
+            sched->splits[i].n_inputs != 1 || sched->splits[i].backend_id != 0) {
+        return nullptr;
+    }
+    auto * down = &sched->splits[i+1];
+    if (down->backend_id != 0 || !down->n_inputs || !down->graph.n_nodes) {
+        return nullptr;
+    }
+#ifdef GGML_SCHED_MAX_PREFETCH_DEPTH
+    // The host-prefetch pin has per-split input records and its own events.
+    if (sched->pf_active || !ggml_backend_sched_split_input_requires_copy(sched, &down->inputs[0])) {
+        return nullptr;
+    }
+    *src = down->inputs[0].tensor;
+    *dst = ggml_backend_sched_split_input_copy(sched, down, 0);
+#else
+    *src = down->inputs[0];
+    *dst = tensor_copy(*src, 0, 0);
+#endif
+    *next = &down->graph;
+    if (!*src || !(*src)->buffer || (*src)->view_src || !*dst || (*next)->nodes[0]->src[0] != *dst || !ggml_backend_sched_is_host_weight(*src) ||
+            !(*src)->data || strcmp(ggml_backend_buffer_name((*src)->buffer), "CUDA_Host") ||
+            (*src)->ne[0] != 512 || (*src)->ne[1] != 2048 || (*src)->ne[2] != 256 || (*src)->ne[3] != 1 ||
+            ((*src)->type != GGML_TYPE_Q5_K && (*src)->type != GGML_TYPE_Q6_K) ||
+            !ggml_sched_disjoint_up(graph, *next, *dst)) {
+        return nullptr;
+    }
+    if (!sched->expert_tried) {
+        sched->expert_tried = true;
+        sched->expert_copy = ggml_backend_dev_init(dev, nullptr);
+        sched->expert_start = ggml_backend_event_new(dev);
+        sched->expert_done  = ggml_backend_event_new(dev);
+    }
+    auto queue = sched->expert_copy;
+    if (!queue || !sched->expert_start || !sched->expert_done || !queue->iface.set_tensor_async ||
+            !queue->iface.event_wait || !queue->iface.event_record || !backend->iface.event_wait || !backend->iface.event_record) {
+        return nullptr;
+    }
+    // All earlier users of this arena and writes to the expert cache precede the fork.
+    ggml_backend_event_record(sched->expert_start, backend);
+    ggml_backend_event_wait(queue, sched->expert_start);
+    sched->expert_pending = true;
+    return queue;
+}
+
+// Join even if submitting the up split fails. The next split can then reuse
+// the arena as usual and the ordinary scheduler synchronization covers both streams.
+struct ggml_sched_expert_join {
+    ggml_backend_sched_t sched;
+    ~ggml_sched_expert_join() {
+        if (sched->expert_pending) {
+            ggml_backend_event_record(sched->expert_done, sched->expert_copy);
+            ggml_backend_event_wait(sched->backends[0], sched->expert_done);
+            sched->expert_pending = false;
+        }
+    }
+};
+
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
@@ -3174,6 +3304,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
+        sched->expert_split = split_id;
+        ggml_sched_expert_join join { sched };
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
@@ -3380,6 +3512,12 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    if (sched->expert_copy) {
+        ggml_backend_synchronize(sched->expert_copy);
+        ggml_backend_free(sched->expert_copy);
+    }
+    ggml_backend_event_free(sched->expert_start);
+    ggml_backend_event_free(sched->expert_done);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);

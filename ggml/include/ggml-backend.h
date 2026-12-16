@@ -403,6 +403,11 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // During an expert copy callback, get a disjoint next weight and a queue
+    // joined after this split. The caller must suppress the matching second copy.
+    GGML_API ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, ggml_backend_t backend,
+            struct ggml_cgraph * graph, struct ggml_tensor ** src, struct ggml_tensor ** dst, struct ggml_cgraph ** next);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
