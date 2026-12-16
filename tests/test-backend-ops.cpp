@@ -18572,6 +18572,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  128, n,  2560, {1, 1}, {1, 1}));
     }
 
+    // BF16 mat-vec with short rows (CUDA: one warp per row): nw 2..8, partial last chunks (K 96, 300, 350), a partial last block
+    for (int k : {96, 192, 256, 300, 350, 448, 512}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1003, 1, k, {1, 1}, {1, 1}));
+    }
+    // the same with a row stride longer than the row
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1003, 1, 192, {1, 1}, {1, 1}, {0, 1, 2, 3}, 256));
+    // the same with the fused bias written in place (x_bias == dst)
+    test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
+
     for (int n : {2, 4, 6, 8}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,   64, n, 4608, {1, 1}, {1, 1}));
@@ -20606,6 +20615,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         false, 1, 1, false, false, false, true, {2, 1}));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 31, 257,
         false, 1, 1, false, false, false, true, {1, 1}));
+    // BF16 mat-vec with short rows and a fused bias (CUDA: one warp per row)
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_BF16, GGML_GLU_OP_SWIGLU, 1, 1003, 256,
+        false, 1, 1, false, true, false, false, {1, 1}));
 
     for (ggml_type type : base_types) {
         for (bool with_gate : {false, true}) {
