@@ -15,6 +15,23 @@ struct llama_model;
 struct llama_context;
 
 //
+// resident KV window (--kv-resident)
+//
+
+// a request for the llama_kv_cache instances constructed on this thread while a llama_kv_resident_scope holds it:
+// the K/V of the layers that pass `layer` go to a buffer that keeps only the pages of the n_cells most recently
+// written cells of every sequence (and the first page of every stream) in device memory, the rest in host memory
+struct llama_kv_resident_params {
+    uint32_t n_cells = 0; // 0 = off
+    std::function<bool(int32_t il)> layer;
+};
+
+struct llama_kv_resident_scope {
+    explicit llama_kv_resident_scope(const llama_kv_resident_params * params);
+    ~llama_kv_resident_scope();
+};
+
+//
 // llama_kv_cache
 //
 
@@ -285,6 +302,9 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    // resident KV window: keep the pages of the cells written by the applied ubatch in device memory
+    void kv_resident_update(const slot_info & sinfo);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -346,6 +366,34 @@ private:
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
+
+    // resident KV window state, declared after ctxs_bufs so that it goes first on destruction
+    struct kv_resident_state {
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_backend_buffer_t      buf  = nullptr; // nullptr with no_alloc
+
+        size_t   page       = 0; // bytes
+        size_t   dev_bytes  = 0; // device memory of the buffer
+        size_t   n_dev      = 0; // device pages
+        uint32_t n_cells    = 0; // cells of every stream kept in device memory
+        uint32_t sink_cells = 0; // first cells of every stream kept in device memory
+        uint64_t tick       = 0;
+        uint64_t n_updates  = 0;
+
+        struct region {
+            size_t   offs;     // byte offset of the stream in the buffer
+            size_t   row;      // bytes per cell
+            uint32_t n_recent; // pages for the recent cells
+        };
+        std::vector<region>   regions;   // one per streamed tensor and stream
+        std::vector<uint64_t> page_tick; // last write of each page
+        std::vector<uint8_t>  page_hot;
+
+        int  (*set_hot)(ggml_backend_buffer_t, const int32_t *, int) = nullptr;
+        void (*stats)(ggml_backend_buffer_t, uint64_t *)             = nullptr;
+
+        ~kv_resident_state();
+    } kvres;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

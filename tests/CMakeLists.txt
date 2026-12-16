@@ -308,6 +308,9 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
+# resident KV window equivalence, needs a CUDA device and a model: test-kv-resident MODEL.gguf [f16|q8_0|q4_0]
+llama_build(test-kv-resident.cpp LINK llama)
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
