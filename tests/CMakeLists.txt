@@ -406,6 +406,9 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
+llama_build(test-qsa-compact-indexer.cpp)
+
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
