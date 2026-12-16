@@ -8158,6 +8158,37 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     return false;
 }
 
+// Qwen4 recurrent Q/K: two 128-wide RMS norms over strided views of one row, then the same scale on both.
+// Built in rms, rms, scale, scale order (the order the model graph reaches the Vulkan backend); n = 5 is the
+// unfused control.
+struct test_qk_rms_pair : public test_case {
+    const int n;
+    ggml_tensor * qs = nullptr;
+    ggml_tensor * ks = nullptr;
+
+    test_qk_rms_pair(int n) : n(n) {}
+
+    std::string vars() override { return VARS_TO_STR1(n); }
+    std::string op_desc(ggml_tensor *) override { return "QK_RMS_PAIR"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { qs, ks }; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n);
+        ggml_tensor * q = ggml_view_3d(ctx, x, 128, 16, n, 128*sizeof(float), 8192*sizeof(float), 0);
+        ggml_tensor * k = ggml_view_3d(ctx, x, 128, 16, n, 128*sizeof(float), 8192*sizeof(float), 2048*sizeof(float));
+        ggml_tensor * qn = ggml_rms_norm(ctx, q, 1e-6f);
+        ggml_tensor * kn = ggml_rms_norm(ctx, k, 1e-6f);
+        ggml_build_forward_expand(gf, qn);
+        ggml_build_forward_expand(gf, kn);
+        qs = ggml_scale(ctx, qn, 0.08838834764831845f);
+        ks = ggml_scale(ctx, kn, 0.08838834764831845f);
+        ggml_build_forward_expand(gf, qs);
+        ggml_build_forward_expand(gf, ks);
+        return ggml_concat(ctx, qs, ks, 0);
+    }
+};
+
 // Check both consumers of the Qwen4 down projection. The final column count
 // and the nonzero view offset exercise the unfused fallback.
 struct test_hc_down_silu : public test_case {
@@ -16360,6 +16391,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_unary_softplus_neg());
     test_cases.emplace_back(new test_unary_elu_small(-1e-5f));
     test_cases.emplace_back(new test_unary_elu_small(-1.0f));
+    for (int n : {1, 2, 3, 4, 5}) {
+        test_cases.emplace_back(new test_qk_rms_pair(n));
+    }
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (int op = 0; op < GGML_UNARY_OP_COUNT; op++) {
