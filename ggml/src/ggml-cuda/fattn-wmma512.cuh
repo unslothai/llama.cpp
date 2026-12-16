@@ -2,8 +2,9 @@
 #pragma once
 
 // HIP RDNA3_0 (gfx1100-1103) and RDNA4 (gfx1200/1201): WMMA flash attention for the DKQ == DV == 512 prompt
-// tiles (Gemma 4 global-attention layers). Opt-in with GGML_HIP_FA_WMMA_512=1; unset, the tile kernel keeps
-// head 512 exactly as before (the kernel guard and the config rows below are only reachable through it).
+// tiles (Gemma 4 global-attention layers). GGML_HIP_FA_WMMA_512: unset = on for gfx1100 only, "1" = on for
+// RDNA3_0 (gfx1100-1103) and RDNA4, any other value = off; when off, the tile kernel keeps head 512 exactly as before (the kernel
+// guard and the config rows below are only reachable through this path).
 //
 // Scope, so decode stays bit-identical: prompt ubatches only (n_q > 8; Studio's MTP verify is 3 tokens and
 // stays on the tile kernel like n_q = 1 decode), F16 K/V, the GQA-packed launch (ncols2 >= 2), which on AMD

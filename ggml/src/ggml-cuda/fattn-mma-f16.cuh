@@ -143,7 +143,7 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
 
 static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_rdna(const int DKQ, const int DV, const int ncols,
         const bool is_rdna3_0 = false) {
-    // GGML_HIP_FA_WMMA_512 rows for DKQ == DV == 512, see fattn-wmma512.cuh (only reachable through that opt-in).
+    // GGML_HIP_FA_WMMA_512 rows for DKQ == DV == 512, see fattn-wmma512.cuh (only reachable through that path).
     {
         const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(DKQ, DV, ncols, is_rdna3_0);
         if (r.nthreads != 0) {

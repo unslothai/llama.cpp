@@ -627,18 +627,26 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
-// GGML_HIP_FA_WMMA_512=1: HIP RDNA3_0 / RDNA4 head-512 prompt tiles on the WMMA kernel (fattn-wmma512.cuh).
-// Read once per process; unset or any other value keeps the tile kernel.
-static bool ggml_cuda_fattn_wmma512_enabled() {
-    static const bool enabled = [] {
+// GGML_HIP_FA_WMMA_512: HIP head-512 prompt tiles on the WMMA kernel (fattn-wmma512.cuh).
+// Unset: on for gfx1100 only (the measured RDNA3_0 part), off elsewhere. "1": on for all of RDNA3_0 (gfx1100-1103)
+// and RDNA4. Any other value: off (tile kernel).
+// The variable is read once per process.
+static bool ggml_cuda_fattn_wmma512_enabled(const int cc) {
+    static const int mode = [] {
         const char * env = getenv("GGML_HIP_FA_WMMA_512");
-        const bool on = env != nullptr && strcmp(env, "1") == 0;
+        if (env == nullptr) {
+            return -1;
+        }
+        const bool on = strcmp(env, "1") == 0;
         if (on) {
             GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, F16 K/V) uses WMMA on RDNA3_0/RDNA4\n", __func__);
         }
-        return on;
+        return on ? 1 : 0;
     }();
-    return enabled;
+    if (mode == -1) {
+        return cc == GGML_CUDA_CC_RDNA3; // gfx1100 exactly; gfx1101 / gfx1102 / gfx1103 stay opt-in until measured
+    }
+    return mode == 1;
 }
 
 // Runtime engagement count (launches, not reserve or support queries), logged at 1, 2, 4, 8, ...
@@ -893,9 +901,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // Opt-in: head 512 prompt tiles on RDNA3_0 / RDNA4 WMMA (GGML_HIP_FA_WMMA_512=1, fattn-wmma512.cuh).
+    // Head 512 prompt tiles on WMMA (fattn-wmma512.cuh): default on gfx1100, GGML_HIP_FA_WMMA_512=1 widens it to RDNA3_0 + RDNA4, =0 turns it off.
     // Decode and MTP verify (n_q <= 8) keep the tile kernel, so their logits are unchanged.
-    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), amd_wmma_available(cc), GGML_CUDA_CC_IS_RDNA3_0(cc),
+    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(cc), amd_wmma_available(cc), GGML_CUDA_CC_IS_RDNA3_0(cc),
             GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2,
             K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)) {
         return BEST_FATTN_KERNEL_MMA_F16;
