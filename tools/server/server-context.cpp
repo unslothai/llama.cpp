@@ -4466,7 +4466,9 @@ private:
                     const int32_t n_batch_fill = slot.can_split() ? n_batch_prompt : n_batch;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_fill) {
+                    // the decision outputs stay in one batch, so the cap doesn't apply past their first position
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                           batch.size() < (n_decision_first >= 0 && slot.prompt.n_tokens() >= n_decision_first ? n_batch : n_batch_fill)) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
