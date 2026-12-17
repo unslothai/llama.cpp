@@ -44,6 +44,22 @@ def poisoned_model(token: int = POISON_TOKEN) -> str:
     return dst
 
 
+def output_rows_model(name: str, edit) -> str:
+    # stories260K with rows of its (untied, F32) output matrix edited, so only the logits of those tokens change
+    src = clean_model()
+    dst = f"./tmp/stories260K-{name}.gguf"
+    if not os.path.exists(dst):
+        shutil.copyfile(src, dst + ".part")
+        reader = GGUFReader(dst + ".part", "r+")
+        out = next(t for t in reader.tensors if t.name == "output.weight")
+        assert out.tensor_type.name == "F32"
+        edit(out.data)
+        reader.data.flush()
+        del reader
+        os.replace(dst + ".part", dst)
+    return dst
+
+
 @pytest.fixture(autouse=True)
 def create_server():
     global server
@@ -172,3 +188,37 @@ def test_nonfinite_logits_during_speculative_decoding():
         content += data.get("content", "")
     assert error is not None and ERROR_TEXT in error["message"]
     assert len(content) < len(ref.body["content"]) + 32
+
+
+def nan_rows(w):
+    w[[7, 123, 400], :] = np.nan
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_nonfinite_partial_nan_logits(temperature):
+    # three NaN logits in an otherwise finite row: the argmax comparisons skip NaN, so a greedy pick alone looks valid
+    server.model_file = output_rows_model("nan-rows", nan_rows)
+    server.start()
+    res = complete(tokens(PREFIX), temperature)
+    assert res.status_code == 500
+    assert ERROR_TEXT in res.body["error"]["message"]
+
+
+def huge_rows(w):
+    row = w[400, :].copy()
+    w[400, :] = row * 1e30
+    w[401, :] = row * -1e30
+
+
+def test_huge_finite_logits_pass():
+    # not a goal of the guard: huge but finite logits (about +-1e30) are valid floats, so the task must go on as usual
+    server.model_file = output_rows_model("huge-rows", huge_rows)
+    server.start()
+    res = server.make_request("POST", "/completion", data={
+        "prompt": tokens(PREFIX),
+        "n_predict": 8,
+        "temperature": 0.0,
+        "return_tokens": True,
+    })
+    assert res.status_code == 200
+    assert res.body["tokens"][0] in (400, 401)
