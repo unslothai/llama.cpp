@@ -30,3 +30,17 @@ static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need,
 static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
 }
+
+// integrated GPU with weights mapped in system memory: the mapped weights the GPU does not hold are read from the same RAM its
+// buffers take, so the GPU keeps a reserve for their working set: min(25% of those weights, max(4 GiB, 10% of system RAM)).
+// override_mib >= 0 (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB) replaces it, 0 = no reserve
+static inline int64_t common_fit_igpu_mapped_reserve(int64_t mapped_cpu, int64_t host_total, int64_t override_mib) {
+    if (override_mib >= 0) {
+        return override_mib * 1024 * 1024;
+    }
+    if (mapped_cpu <= 0) {
+        return 0;
+    }
+    const int64_t cap = std::max<int64_t>(int64_t(4) * 1024 * 1024 * 1024, host_total / 10);
+    return std::min(mapped_cpu / 4, cap);
+}

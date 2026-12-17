@@ -79,6 +79,10 @@ bool common_fit_weights_mapped(const llama_model_params * mparams);
 void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used);
 // true (and logs why) if the last fit refused the load: the caller must not load the model
 bool common_fit_refuses_load();
+// integrated GPUs with weights mapped in system memory: add common_fit_igpu_mapped_reserve to their target in margins (used by the fit)
+// dev_free: free memory per device, model_total: weight bytes of the whole model
+void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
+        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins);
 
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {

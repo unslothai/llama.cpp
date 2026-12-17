@@ -43,6 +43,25 @@ int main() {
     // the run's measured low point after load: 0.11 GiB available, below the floor
     check(!common_fit_host_fits(int64_t(0.11*GiB), 0, 0), "0.11 GiB available is below the 1 GiB floor");
 
+    // the iGPU reserve for the mapped-weight working set, same run: 222180 MiB of weights, the iGPU reports 99436 MiB free and has a
+    // target of 17675 MiB (--fit-target 16384 + projector 1291), so at most 81761 MiB of weights fit on it and 140419 MiB stay mapped
+    {
+        const int64_t mapped_cpu = (222180 - (99436 - 17675))*MiB;
+        const int64_t host_total = 130198*MiB;
+        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, -1);
+        check(reserve == host_total/10, "b_amdci: the reserve is capped at 10% of RAM (13019 MiB), not 25% of the mapped weights (35104 MiB)");
+        check(reserve/MiB == 13019, "b_amdci: 13019 MiB reserve");
+        const int64_t placement = (99436 - 17675)*MiB - reserve;
+        check(placement/MiB == 68741, "b_amdci: the iGPU placement drops from 81761 to 68741 MiB"); 
+        check(common_fit_igpu_mapped_reserve(8*GiB, host_total, -1) == 2*GiB, "small spill: 25% of the mapped weights");
+        check(common_fit_igpu_mapped_reserve(0, host_total, -1) == 0, "nothing mapped: no reserve");
+        check(common_fit_igpu_mapped_reserve(100*GiB, 16*GiB, -1) == 4*GiB, "16 GiB box: the 4 GiB floor of the cap");
+        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 0) == 0, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=0: off");
+        check(common_fit_igpu_mapped_reserve(mapped_cpu, host_total, 2048) == 2048*MiB, "LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=2048");
+        // with the reserve the placement leaves 113 MiB host buffers + 68741 MiB iGPU out of 117156 MiB: 48301 MiB for mapped pages
+        check(common_fit_host_left(117156*MiB, 113*MiB, placement)/MiB == 48301, "b_amdci: 48301 MiB left for the mapped working set instead of 35405");
+    }
+
     if (n_fail) {
         printf("%d check(s) failed\n", n_fail);
         return 1;

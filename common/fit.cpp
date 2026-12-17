@@ -575,6 +575,16 @@ static void common_params_fit_impl(
             margins.push_back(margins_s[id]);
         }
     }
+    {
+        // integrated GPUs keep a reserve for the working set of the weights left mapped in system memory
+        std::vector<int64_t> dev_free;
+        int64_t model_total = int64_t(dmds_full.back().mb.model);
+        for (size_t id = 0; id < nd; id++) {
+            dev_free.push_back(dmds_full[id].free);
+            model_total += int64_t(dmds_full[id].mb.model);
+        }
+        common_fit_add_igpu_mapped_reserve(devs, dev_free, model_total, common_fit_weights_mapped(mparams), margins);
+    }
 
     std::vector<std::string> dev_names;
     {
@@ -1637,4 +1647,42 @@ void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free,
     // a failed fit leaves the params unfitted and the caller would load with them: common_fit_refuses_load() stops that load
     g_fit_refusal = reason;
     throw common_params_fit_exception("the model does not fit at this context size (LLAMA_FIT_ALLOW_SHORTFALL=1 loads anyway)");
+}
+
+
+void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
+        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins) {
+    constexpr int64_t MiB = 1024*1024;
+    if (!weights_mapped) {
+        return;
+    }
+    const char *  env          = getenv("LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB");
+    const int64_t override_mib = env != nullptr ? std::max(0, atoi(env)) : -1;
+    int64_t host_total = 0;
+    if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        size_t free = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(cpu, &free, &total);
+        host_total = int64_t(total);
+    }
+    static bool logged = false;
+    for (size_t id = 0; id < devs.size() && id < margins.size() && id < dev_free.size(); id++) {
+        if (ggml_backend_dev_type(devs[id]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        // the weights that cannot be on the GPU even if it fills to its target stay mapped in system memory
+        const int64_t on_dev_max = std::max<int64_t>(0, dev_free[id] - margins[id]);
+        const int64_t mapped_cpu = std::max<int64_t>(0, model_total - on_dev_max);
+        const int64_t reserve    = common_fit_igpu_mapped_reserve(mapped_cpu, host_total, override_mib);
+        if (reserve <= 0) {
+            continue;
+        }
+        margins[id] += reserve;
+        if (!logged) {
+            logged = true;
+            LOG_INF("%s: %s shares system memory with %" PRId64 " MiB of mapped weights: keeping %" PRId64 " MiB more free for "
+                "their working set (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB sets it, 0 = off)\n", __func__, ggml_backend_dev_name(devs[id]),
+                mapped_cpu/MiB, reserve/MiB);
+        }
+    }
 }
