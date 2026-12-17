@@ -17,6 +17,21 @@ struct llama_context;
 // llama_kv_cache
 //
 
+// while one is alive, the caches created on this thread are written with global row ids, one SET_ROWS across all streams of
+// a layer (DSV4): their ctor keeps a layer whose merged write the device cannot run in system memory.
+// kv_unified_requested: --kv-unified was given but these caches keep a stream per sequence (for the messages)
+// per_stream_ok: the writer switches to per-stream ids when the cache turns per-stream writes on, so only a layer whose single
+// stream the device cannot write either is kept in system memory
+struct llama_kv_cache_global_rows_scope {
+    llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok = false);
+    ~llama_kv_cache_global_rows_scope();
+};
+
+// whether a cache layer of n_stream x [n_embd, kv_size] on dev will be written per stream: above UINT32_MAX bytes, where dev
+// cannot write all streams at once but can write one, or as LLAMA_KV_SET_ROWS_PER_STREAM says (for writers that must size
+// their cache for it before creating it)
+bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -211,7 +226,8 @@ public:
     ggml_tensor * get_v_scale(int32_t il) const;
 
     // for callers that build their own global row ids instead of using set_input_k_idxs / set_input_v_idxs
-    void disable_set_rows_per_stream();
+    // kv_unified_requested: --kv-unified was given but this cache keeps a stream per sequence (for the error hint)
+    void disable_set_rows_per_stream(bool kv_unified_requested = false);
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -309,6 +325,9 @@ private:
     // one SET_ROWS per stream: Vulkan without 64-bit indexing cannot run a merged write over a layer tensor > 4 GiB
     // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
     bool set_rows_per_stream = false;
+
+    // a layer's device cannot run one SET_ROWS over all its streams but can per stream: write per stream
+    bool merged_write_unsupported = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;

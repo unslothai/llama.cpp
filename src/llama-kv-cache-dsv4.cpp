@@ -1247,6 +1247,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_rs_seq(n_rs_seq),
     rs_idx(n_seq_max, 0),
     rs_max(n_seq_max, 0) {
+    // every cache below is written with global row ids (disable_set_rows_per_stream at the end)
+    llama_kv_cache_global_rows_scope global_rows(unified);
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1397,7 +1399,7 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
 
     // DSV4 writes these caches with global row ids (compression plans, per-stream fan-out)
     for (llama_kv_cache * kv : { kv_raw->get_base(), kv_raw->get_swa(), kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
-        kv->disable_set_rows_per_stream();
+        kv->disable_set_rows_per_stream(unified);
     }
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);

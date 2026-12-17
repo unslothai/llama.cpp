@@ -15,6 +15,60 @@
 #include <stdexcept>
 #include <unordered_map>
 
+static thread_local int  llama_kv_cache_global_rows_depth      = 0;
+static thread_local bool llama_kv_cache_global_rows_kvu        = false;
+static thread_local bool llama_kv_cache_global_rows_per_stream = false;
+
+llama_kv_cache_global_rows_scope::llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok) {
+    llama_kv_cache_global_rows_depth++;
+    llama_kv_cache_global_rows_kvu        = kv_unified_requested;
+    llama_kv_cache_global_rows_per_stream = per_stream_ok;
+}
+
+llama_kv_cache_global_rows_scope::~llama_kv_cache_global_rows_scope() {
+    llama_kv_cache_global_rows_depth--;
+    llama_kv_cache_global_rows_kvu        = false;
+    llama_kv_cache_global_rows_per_stream = false;
+}
+
+// what a user can change when one write over all streams of a layer is too large for the device: these caches keep a
+// stream per sequence whatever --kv-unified says, so only the number of slots and the context size help
+static const char * llama_kv_merged_write_hint(bool kv_unified_requested, uint32_t n_stream) {
+    if (n_stream <= 1) {
+        return "use a smaller context";
+    }
+    return kv_unified_requested ? "this cache type does not honor --kv-unified yet, use fewer --parallel slots or a smaller context"
+                                : "use fewer --parallel slots or a smaller context";
+}
+
+// whether dev can run one SET_ROWS into a [n_embd, n_rows] cache tensor of type, as cpy_k/cpy_v do with global row ids
+static bool llama_kv_merged_write_supported(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t n_rows) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * dst  = ggml_new_tensor_2d(ctx.get(), type, n_embd, n_rows);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, 1);
+    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+    return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, rows, ids));
+}
+
+bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream) {
+    if (n_stream <= 1) {
+        return false;
+    }
+    if (const char * env = getenv("LLAMA_KV_SET_ROWS_PER_STREAM")) {
+        return atoi(env) != 0;
+    }
+    if (ggml_row_size(type, n_embd)*kv_size*n_stream > UINT32_MAX) {
+        return true;
+    }
+    return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+        !llama_kv_merged_write_supported(dev, type, n_embd, kv_size*n_stream) && llama_kv_merged_write_supported(dev, type, n_embd, kv_size);
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -221,6 +275,42 @@ llama_kv_cache::llama_kv_cache(
             dev_name = ggml_backend_dev_name(dev);
         }
 
+        // with several streams a write without per-stream ids is one SET_ROWS over all streams of the layer; where the device cannot
+        // run that (e.g. Vulkan above its storage buffer range) the scheduler would abort on the pre-allocated tensor. Then write
+        // per stream if the writer can (any cache outside a llama_kv_cache_global_rows_scope, or one that allows it), else keep
+        // the layer in system memory. LLAMA_KV_HOST_FALLBACK=0: keep it on the device
+        ggml_backend_dev_t dev_kv = buft != ggml_backend_cpu_buffer_type() ? ggml_backend_buft_get_device(buft) : nullptr;
+        const uint32_t n_embd_v_kv = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        auto write_supported = [&](int64_t n_rows) {
+            return llama_kv_merged_write_supported(dev_kv, type_k, hparams.n_embd_k_gqa(il), n_rows) &&
+                (is_mla || llama_kv_merged_write_supported(dev_kv, type_v, n_embd_v_kv, n_rows));
+        };
+        bool relocate = false;
+        if (dev_kv != nullptr && !write_supported(int64_t(kv_size)*n_stream)) {
+            // with one stream there is no smaller write to fall back to
+            const bool per_stream_ok = n_stream > 1 && (llama_kv_cache_global_rows_depth == 0 || llama_kv_cache_global_rows_per_stream);
+            if (per_stream_ok && write_supported(kv_size)) {
+                merged_write_unsupported = true;
+            } else {
+                relocate = llama_kv_cache_global_rows_depth > 0;
+            }
+        }
+        if (relocate) {
+            static const bool host_fallback = [] {
+                const char * env = getenv("LLAMA_KV_HOST_FALLBACK");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            const int64_t n_rows = int64_t(kv_size)*n_stream;
+            if (host_fallback) {
+                LLAMA_LOG_WARN("%s: layer %u K cache (%.2f MiB, %u streams) cannot be written on %s: one write covers the whole layer, "
+                    "keeping this layer's cache in system memory (LLAMA_KV_HOST_FALLBACK=0 to keep it on the device); to keep it on the device, %s\n",
+                    __func__, il, ggml_row_size(type_k, hparams.n_embd_k_gqa(il))*double(n_rows)/1024.0/1024.0, n_stream, dev_name,
+                    llama_kv_merged_write_hint(llama_kv_cache_global_rows_kvu, n_stream));
+                buft     = ggml_backend_cpu_buffer_type();
+                dev_name = "CPU";
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
         ggml_context * ctx = ctx_for_buft(buft);
@@ -279,6 +369,8 @@ llama_kv_cache::llama_kv_cache(
         if (env) {
             set_rows_per_stream = atoi(env) != 0;
         } else {
+            // a device that cannot write all streams of a layer at once (see the layer loop) needs per-stream writes too
+            set_rows_per_stream = merged_write_unsupported;
             for (const auto & layer : layers) {
                 if ((layer.k && ggml_nbytes(layer.k) > UINT32_MAX) || (layer.v && ggml_nbytes(layer.v) > UINT32_MAX)) {
                     set_rows_per_stream = true;
@@ -1547,11 +1639,41 @@ static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tenso
     return res;
 }
 
-void llama_kv_cache::disable_set_rows_per_stream() {
+void llama_kv_cache::disable_set_rows_per_stream(bool kv_unified_requested) {
     if (set_rows_per_stream) {
         LLAMA_LOG_INFO("%s: caller writes with global row ids, per-stream writes off\n", __func__);
     }
     set_rows_per_stream = false;
+
+    static const bool check = [] {
+        const char * env = getenv("LLAMA_KV_MERGED_WRITE_CHECK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (n_stream <= 1 || !check) {
+        return;
+    }
+
+    // with global row ids every write is one SET_ROWS into all streams of a layer (cpy_k/cpy_v); a backend that cannot
+    // run it on the device holding the cache (e.g. Vulkan, whose storage buffer binding is limited to 4 GiB) would make
+    // the scheduler abort on the pre-allocated cache tensor, so fail here with the sizes instead
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t == nullptr || t->buffer == nullptr || !ggml_is_contiguous(t)) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (!llama_kv_merged_write_supported(dev, t->type, t->ne[0], t->ne[1]*t->ne[2])) {
+                throw std::runtime_error(format(
+                    "layer %u %s cache (%.2f MiB, %u streams) cannot be written on %s: one write covers the whole layer, which this "
+                    "backend does not support at this size; %s",
+                    layer.il, t == layer.k ? "K" : "V", ggml_nbytes(t)/1024.0/1024.0, n_stream, ggml_backend_dev_name(dev),
+                    llama_kv_merged_write_hint(kv_unified_requested, n_stream)));
+            }
+        }
+    }
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
