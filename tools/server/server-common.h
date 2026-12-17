@@ -460,6 +460,10 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // MoE cache lookups while the request ran, left at 0 when another slot shared a decode
+    uint64_t n_moe_cache_hits   = 0;
+    uint64_t n_moe_cache_misses = 0;
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;
@@ -578,6 +582,11 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
+
+    // MoE cache lookups, kept across sleep (a wake creates a new context)
+    uint64_t n_moe_cache_hits   = 0;
+    uint64_t n_moe_cache_misses = 0;
+    uint64_t moe_cache_bytes    = 0;
 
     void init() {
         t_start = ggml_time_us();

@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <vector>
 
@@ -589,4 +590,7 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    llama_moe_cache_stats moe_stats_base; // MoE cache stats at the last perf reset
+    std::atomic<bool> in_compute{false}; // encode / decode running: perf reads must not touch the device
 };
