@@ -501,8 +501,94 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 #endif
 }
 
-// placeholder implementation for Apple targets
+#if defined(__AVX2__)
+static inline int q8_k_hmax(__m256i v) {
+    __m128i h = _mm_max_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    h = _mm_max_epi32(h, _mm_srli_si128(h, 8));
+    return _mm_cvtsi128_si32(_mm_max_epi32(h, _mm_srli_si128(h, 4)));
+}
+
+static void quantize_q8_k_block_avx2(const float * x, block_q8_K * y) {
+    // Separate maxima by sign. Integer comparisons also catch non-finite inputs.
+    const __m256i sign = _mm256_set1_epi32(INT32_MIN);
+    __m256i pos = _mm256_setzero_si256();
+    __m256i neg = _mm256_setzero_si256();
+    for (int i = 0; i < QK_K; i += 8) {
+        const __m256i bits = _mm256_castps_si256(_mm256_loadu_ps(x + i));
+        pos = _mm256_max_epi32(pos, bits);
+        neg = _mm256_max_epi32(neg, _mm256_xor_si256(bits, sign));
+    }
+    const int p = q8_k_hmax(pos);
+    const int n = q8_k_hmax(neg);
+    const int peak = p > n ? p : n;
+    // Ties, zero or tiny blocks and non-finite values take the reference, which keeps the
+    // first signed maximum and leaves the bsums of an all-zero block untouched.
+    if (p == n || peak < 0x04000000 || peak >= 0x7f800000) {
+        quantize_row_q8_K_ref(x, y, QK_K);
+        return;
+    }
+    float magnitude;
+    memcpy(&magnitude, &peak, sizeof(magnitude));
+    const float scale = (p > n ? -127.0f : 127.0f) / magnitude;
+    const __m256 mul = _mm256_set1_ps(scale);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    __m256 residual = _mm256_setzero_ps();
+    for (int i = 0; i < QK_K; i += 64) {
+        __m256i sums[2];
+        for (int j = 0; j < 2; ++j) {
+            __m256i q[4];
+            for (int l = 0; l < 4; ++l) {
+                const __m256 v = _mm256_mul_ps(mul, _mm256_loadu_ps(x + i + 32*j + 8*l));
+                q[l] = _mm256_cvtps_epi32(v);
+                const __m256 err = _mm256_sub_ps(v, _mm256_cvtepi32_ps(q[l]));
+                residual = _mm256_max_ps(residual, _mm256_andnot_ps(_mm256_castsi256_ps(sign), err));
+            }
+            const __m256i a = _mm256_packs_epi32(q[0], q[1]);
+            const __m256i b = _mm256_packs_epi32(q[2], q[3]);
+            const __m256i bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), order);
+            _mm256_storeu_si256((__m256i *)(y->qs + i + 32*j), bytes);
+            const __m256i pairs = _mm256_maddubs_epi16(_mm256_set1_epi8(1), bytes);
+            sums[j] = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        }
+        const __m256i s = _mm256_hadd_epi32(sums[0], sums[1]);
+        const __m128i lo = _mm256_castsi256_si128(s);
+        const __m128i hi = _mm256_extracti128_si256(s, 1);
+        const __m128i groups = _mm_hadd_epi32(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+        _mm_storel_epi64((__m128i *)(y->bsums + i/16), _mm_packs_epi32(groups, groups));
+    }
+    // The reference may contract scale*x + 12582912 into an FMA. Recompute
+    // near half-integers (one product ulp is at most 2^-17 for |v| < 128).
+    if (_mm256_movemask_ps(_mm256_cmp_ps(residual, _mm256_set1_ps(0.49998f), _CMP_GE_OQ))) {
+        quantize_row_q8_K_ref(x, y, QK_K);
+        return;
+    }
+    y->d = 1.0f / scale;
+}
+#endif
+
 void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__AVX2__)
+    if (k == 0) {
+        return;
+    }
+#if defined(_MSC_VER)
+    static __declspec(thread) int enabled = -1;
+#else
+    static _Thread_local int enabled = -1;
+#endif
+    if (enabled < 0) {
+        // on by default, GGML_CPU_AVX2_Q8_K=0 restores the scalar reference conversion
+        const char * env = getenv("GGML_CPU_AVX2_Q8_K");
+        enabled = !(env && strcmp(env, "0") == 0);
+    }
+    if (enabled && _MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST) {
+        assert(k % QK_K == 0);
+        for (int64_t i = 0; i < k/QK_K; ++i) {
+            quantize_q8_k_block_avx2(x + i*QK_K, (block_q8_K *) y + i);
+        }
+        return;
+    }
+#endif
     quantize_row_q8_K_ref(x, y, k);
 }
 
