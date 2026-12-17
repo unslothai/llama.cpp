@@ -47,6 +47,25 @@ static int64_t inkling2_dense_kv_max() {
     return v;
 }
 
+// ROCm: ubatches of at least this many tokens take the dense attention with the indexed relative bias (the FA tile
+// kernel) instead of the banded op. The banded MMA kernel needs NVIDIA Turing or newer, so on ROCm a ubatch past the
+// banded decode kernel runs the scalar F32 kernel, one warp per query over every cell: 74% of an 8K prompt on a
+// 7900 XTX, where the dense path is 3.2x faster at 8K tokens and 4x at 16K. Smaller ubatches (drafts, speculative
+// verify, prompt tails) keep the banded decode kernel. LLAMA_INKLING_ROCM_DENSE_NMIN=0 keeps the banded op for every ubatch
+static constexpr int64_t n_tokens_rocm_dense_min = n_tokens_banded_min + 1;
+
+static int64_t inkling2_rocm_dense_n_min() {
+    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_ROCM_DENSE_NMIN", n_tokens_rocm_dense_min);
+    return v == 0 ? INT64_MAX : v;
+}
+
+// a ROCm prompt ubatch of n_tokens on the layer device dev: the dense path with flash attention reads the relative
+// bias through its indices and never materializes it, so it runs in one FA call per layer, not in query-row chunks
+static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
+    return dev && n_tokens >= inkling2_rocm_dense_n_min() &&
+        strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+}
+
 static int inkling2_banded_pos_mode() {
     static const int mode = [] {
         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
@@ -365,6 +384,9 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
         return false;
     }
     if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return false;
+    }
+    if (inkling2_rocm_dense(dev, n_tokens)) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -695,6 +717,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             const int64_t n_rows_all = std::max({ int64_t(64), n_kq_bias_max/(n_kv_max*n_head)/64*64,
                     GGML_PAD((n_tokens + n_kq_chunk_max - 1)/n_kq_chunk_max, 64) });
             const int64_t n_rows_max = std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
+            // a ROCm prompt ubatch with flash attention: one FA call, the chunks would only add compute buffer
+            if (cparams.flash_attn && inkling2_rocm_dense(model.dev_layer(il), n_tokens)) {
+                cur = build_attn(inp,
+                        nullptr, nullptr,
+                        Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
+            } else
             if (n_rows_max == n_seq_tokens) {
                 cur = build_attn(inp,
                         nullptr, nullptr,
