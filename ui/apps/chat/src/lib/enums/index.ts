@@ -22,6 +22,7 @@ export {
 	StreamConnectionState,
 	ContentPartType,
 	ConversationSelectionMode,
+	ConversationShareScope,
 	ErrorDialogType,
 	MessageRole,
 	MessageType,
@@ -52,23 +53,11 @@ export {
 	MimeTypeVideo,
 	MimeTypeImage,
 	MimeTypePrefix,
-	MimeTypeIncludes,
-	UriPattern,
 	MimeTypeText,
 	SpecialFileType
 } from './files.enums';
 
-export { HfEntryType, HfModelSort, SidecarForm } from './huggingface.enums';
-
-export {
-	MCPConnectionPhase,
-	MCPLogLevel,
-	MCPTransportType,
-	HealthCheckStatus,
-	MCPContentType,
-	MCPRefType,
-	JsonSchemaType
-} from './mcp.enums';
+export { HfModelSort, SidecarForm } from './huggingface.enums';
 
 export {
 	ModelAuxSidecar,
@@ -94,7 +83,13 @@ export {
 	ServerModelsSseEventType
 } from './llama-server.enums';
 
-export { ParameterSource, SyncableParameterType, SettingsFieldType } from './settings.enums';
+export {
+	ParameterSource,
+	SettingsFieldBlock,
+	SettingsFieldType,
+	SettingsPlatform,
+	SyncableParameterType
+} from './settings.enums';
 
 export {
 	ColorLevel,
@@ -114,15 +109,24 @@ export {
 export { KeyboardKey } from './keyboard.enums';
 
 export {
+	BackgroundTaskStatus,
+	BackgroundTasksServerEvent,
 	BuiltInTool,
+	BypassConfirmStep,
 	GlobSearchType,
+	JsonSchemaType,
 	SearchChatsMessageSelection,
 	SearchChatsOrder,
+	ServerToolType,
+	ToolEnvironment,
 	ToolSource,
 	ToolPermissionDecision,
+	ToolPermissionMode,
 	ToolResponseField
 } from './tools.enums';
 
 export { SplashOrientation } from './splash.enums';
 
 export { ChatFormVoiceState, VoiceInputMode, VoiceMode, VoiceModelRole } from './voice.enums';
+
+export { AddSheetPage, ModelsSheetPage, SettingsSheetPage } from './sheet.enums';
