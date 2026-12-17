@@ -297,6 +297,22 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);
 
+    {
+        // an explicit -ub, even at the default, keeps --fit from growing the ubatch of a MoE model
+        common_params ub_params;
+        assert(!ub_params.n_ubatch_set && ub_params.fit_ubatch);
+        argv = {"binary_name", "-m", "model.gguf", "-ub", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
+        assert(ub_params.n_ubatch == 512 && ub_params.n_ubatch_set);
+
+        common_params fitu_params;
+        argv = {"binary_name", "-m", "model.gguf", "-fitu", "off"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fitu_params, LLAMA_EXAMPLE_COMMON));
+        assert(!fitu_params.fit_ubatch && !fitu_params.n_ubatch_set);
+        argv = {"binary_name", "-m", "model.gguf", "--fit-ubatch", "maybe"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), fitu_params, LLAMA_EXAMPLE_COMMON));
+    }
+
     argv = {"binary_name", "--verbose"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.verbosity > 1);
