@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cmath>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -67,6 +68,38 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+// LLAMA_SERVER_NONFINITE_GUARD=0 turns off the check below
+static bool server_nonfinite_guard_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_NONFINITE_GUARD");
+        return env == nullptr || std::string(env) != "0";
+    }();
+    return enabled;
+}
+
+// true if the last sampling of smpl ran on non-finite logits
+// a non-finite hidden state makes the whole logits row NaN; the samplers carry the NaN into the candidates (logit or p),
+// and an argmax over a NaN row selects a token with logit -INFINITY, so the candidates are enough to tell, whichever
+// path filled them (host row, device top-k, backend sampling); the scan stops after the first 1024 of a full-vocab array
+// a device argmax that returns only the token leaves nothing to check
+static bool server_sampled_nonfinite(common_sampler * smpl) {
+    const llama_token_data_array * cur_p = common_sampler_get_candidates(smpl, false);
+    if (cur_p == nullptr || cur_p->data == nullptr || cur_p->size == 0) {
+        return false;
+    }
+    const size_t n = std::min<size_t>(cur_p->size, 1024);
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(cur_p->data[i].logit) || std::isnan(cur_p->data[i].p)) {
+            return true;
+        }
+    }
+    if (cur_p->selected < 0 || (size_t) cur_p->selected >= cur_p->size) {
+        return false;
+    }
+    const llama_token_data & sel = cur_p->data[cur_p->selected];
+    return std::isnan(sel.logit) || std::isnan(sel.p) || sel.logit == -INFINITY;
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -2323,6 +2356,17 @@ private:
 
     void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
         send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
+    }
+
+    // the slot sampled from non-finite logits: its sequence state (KV cells, recurrent state) is poisoned, and every
+    // later request that reuses it would decode garbage again, so end the task with an error and drop all of that state:
+    // the cells of its sequence, its context checkpoints and its tokens (an empty prompt is never saved to the prompt cache)
+    void slot_reset_nonfinite(server_slot & slot, const char * where) {
+        SLT_WRN(slot, "non-finite logits (%s): n_tokens = %d, n_gen = %d, ending the task and clearing the slot state\n",
+                where, slot.prompt.n_tokens(), (int) slot.stats.n_gen);
+        send_error(slot, "the model produced non-finite logits; the slot state was reset", ERROR_TYPE_SERVER);
+        slot.prompt_clear();
+        slot.release();
     }
 
     void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
@@ -4865,6 +4909,11 @@ private:
 
             slot.i_batch = -1;
 
+            if (server_nonfinite_guard_enabled() && server_sampled_nonfinite(slot.smpl.get())) {
+                slot_reset_nonfinite(slot, "sample");
+                return;
+            }
+
             common_sampler_accept(slot.smpl.get(), id, true);
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
@@ -4942,6 +4991,12 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
+                // the candidates are those of the last verified position
+                if (server_nonfinite_guard_enabled() && server_sampled_nonfinite(slot.smpl.get())) {
+                    slot_reset_nonfinite(slot, "draft verify");
+                    return;
+                }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
