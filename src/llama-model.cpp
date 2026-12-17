@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-mlock-budget.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2002,7 +2003,7 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
 
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
-    const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
+    bool use_mlock            = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
     const int n_layer_all = hparams.n_layer_all;
@@ -2194,6 +2195,68 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_prec_policy(ml);
+
+    // locking more than the memory left cannot succeed: with an unlimited RLIMIT_MEMLOCK (root, DGX OS) mlock faults in and
+    // pins every page until the OOM killer ends the process, so load pageable instead. Counted: the non-lazy weights in host
+    // buffers (lazy ones are never locked) and, on an integrated GPU, its weights, which come from the same memory.
+    // A limited RLIMIT_MEMLOCK smaller than what this process would lock stops mlock part way, leaving an arbitrary prefix of
+    // the model locked: load pageable then too, and say why. Counted against it: what the loader locks, the host buffers and
+    // the prefix of each file mapping up to its last mapped non-lazy tensor (llama_mlock grows from the start of the mapping).
+    // LLAMA_MLOCK_OVERCOMMIT=1 locks anyway, as before
+    if (use_mlock && !ml.no_alloc) {
+        // LLAMA_MLOCK_AVAILABLE_MIB and LLAMA_MLOCK_LIMIT_MIB override the readings, so a test can exercise each outcome on any host
+        const char * avail_env = getenv("LLAMA_MLOCK_AVAILABLE_MIB");
+        const uint64_t avail = avail_env ? uint64_t(strtoull(avail_env, nullptr, 10))*1024*1024 : llama_mlock::available_memory();
+        const char * limit_env = getenv("LLAMA_MLOCK_LIMIT_MIB");
+        const uint64_t limit = limit_env ? uint64_t(strtoull(limit_env, nullptr, 10))*1024*1024 : llama_mlock::lock_limit_left();
+        const bool overcommit = llama_mlock_overcommit_env(getenv("LLAMA_MLOCK_OVERCOMMIT"));
+        uint64_t need = 0;
+        uint64_t lock = 0;
+        std::vector<uint64_t> map_end(ml.files.size(), 0);
+        for (auto & [key, ctx] : ml.ctx_map) {
+            if (key.lazy) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+            const bool host = ggml_backend_buft_is_host(key.buft);
+            const bool igpu = dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            // as the buffer creation below: a mapped context wraps the file mapping, which the loader locks
+            ggml_backend_dev_t map_dev = dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            bool maps = false;
+            if (ml.use_mmap && use_mmap_buffer && map_dev != nullptr) {
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(map_dev, &props);
+                maps = props.caps.buffer_from_host_ptr && key.buft == ggml_backend_dev_buffer_type(map_dev);
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+                const uint64_t n = ggml_nbytes(t);
+                if (host || igpu) {
+                    need += n;
+                }
+                if (maps) {
+                    if (const auto * w = ml.get_weight(ggml_get_name(t))) {
+                        map_end[w->idx] = std::max<uint64_t>(map_end[w->idx], w->offs + n);
+                    }
+                } else if (host) {
+                    lock += n;
+                }
+            }
+        }
+        for (uint64_t end : map_end) {
+            lock += end;
+        }
+        if (!llama_mlock_budget_allows(need, avail, overcommit)) {
+            LLAMA_LOG_WARN("%s: not locking the model: %zu MiB of weights would be locked in memory, but only %zu MiB is "
+                "available; loading it pageable (set LLAMA_MLOCK_OVERCOMMIT=1 to lock anyway)\n",
+                __func__, size_t(need/(1024*1024)), size_t(avail/(1024*1024)));
+            use_mlock = false;
+        } else if (!llama_mlock_rlimit_allows(lock, limit, overcommit)) {
+            LLAMA_LOG_WARN("%s: not locking the model: %zu MiB would be locked, but RLIMIT_MEMLOCK leaves only %zu MiB; "
+                "loading it pageable (raise 'ulimit -l', or set LLAMA_MLOCK_OVERCOMMIT=1 to lock up to the limit)\n",
+                __func__, size_t(lock/(1024*1024)), size_t(limit/(1024*1024)));
+            use_mlock = false;
+        }
+    }
 
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
