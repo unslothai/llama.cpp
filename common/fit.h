@@ -62,6 +62,13 @@ std::vector<common_fit_shortfall> common_fit_last_shortfalls();
 void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra);
 void common_fit_reset_shortfalls();
 
+// bytes of a device's free memory target the server can still move to the CPU (the projector); the fit shrinks n_ubatch only for
+// the part of a shortfall that these and the extra model on the device cannot cover
+void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
+bool common_fit_shortfalls_covered();
+// smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
+uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
+
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {
     enum kind_t { DEVICE, HOST, BUFFER_TYPE };
