@@ -15,6 +15,14 @@
 #include <utility>
 #include <vector>
 
+// slots a group may still lend: at most cap (the max_frac share) minus what it holds already, and never so many that fewer than
+// min(slots, experts) stay linked. A seed or a host lookup of one layer plans up to min(slots, experts) distinct experts against
+// the group's slot count; with fewer slots linked (a loan, or a window that could not be mapped again) its eviction finds no
+// candidate and aborts.
+static inline int64_t llama_moe_cache_lend_spare(int64_t slots, int64_t experts, int64_t cap, int64_t held) {
+    return std::max<int64_t>(0, std::min(cap, slots - experts) - held);
+}
+
 // bytes [begin, end) of a bank that a window covers; the whole chunks inside [begin + margin, end), as (offset, size), size 0 if none.
 // margin keeps the first bytes of the window mapped: a kernel reading the slot before the window may read a little past its end
 static inline std::pair<size_t, size_t> llama_moe_cache_lend_interior(size_t begin, size_t end, size_t chunk, size_t margin) {

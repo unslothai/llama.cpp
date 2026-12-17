@@ -217,7 +217,30 @@ static void test_loans() {
     }
 }
 
+// a loan never leaves fewer than min(slots, experts) slots of a group linked
+static void test_spare() {
+    CHECK(llama_moe_cache_lend_spare(38, 128, 9, 0) == 0, "singleton layer with fewer slots than experts lends nothing");
+    CHECK(llama_moe_cache_lend_spare(128, 128, 32, 0) == 0, "a whole layer of slots lends nothing");
+    CHECK(llama_moe_cache_lend_spare(144, 128, 36, 10) == 6, "second window");
+    CHECK(llama_moe_cache_lend_spare(144, 128, 36, 16) == 0, "no spare slots");
+    CHECK(llama_moe_cache_lend_spare(1144, 128, 286, 8) == 278, "the share still binds");
+    CHECK(llama_moe_cache_lend_spare(2009, 256, 502, 0) == 502, "Qwen4 16 GB group unchanged");
+    for (int64_t slots = 1; slots <= 600; slots += 7) {
+        for (int64_t experts = 1; experts <= 300; experts += 13) {
+            const int64_t cap = slots/4;
+            int64_t held = 0;
+            for (int k = 0; k < 6; ++k) {
+                const int64_t n = llama_moe_cache_lend_spare(slots, experts, cap, held);
+                CHECK(n >= 0 && held + n <= cap, "spare over the share");
+                held += n;
+                CHECK(slots - held >= std::min(slots, experts), "fewer than a layer linked (%lld slots, %lld experts, %lld held)", (long long) slots, (long long) experts, (long long) held);
+            }
+        }
+    }
+}
+
 int main() {
+    test_spare();
     test_interior();
     test_slots();
     test_loans();

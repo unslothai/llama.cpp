@@ -1449,6 +1449,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * state = nullptr;
         uint64_t dev_gen    = UINT64_MAX;
         bool     dev_newer  = false;
+        mutable bool lend_clamp_logged = false; // prompt_lend logged that a layer's slots stay linked
         int64_t  dev_tokens = 0;
         size_t   expert_bytes = 0;
         bool     dev_ok       = false;
@@ -1649,7 +1650,16 @@ struct llama_moe_cache::impl {
             if (chunk == 0) {
                 continue;
             }
-            cand c { (int32_t) ig, {}, chunk, (int64_t) (max_frac*g.n_slots) - lend.n_held((int32_t) ig), 0 };
+            // a whole layer's worth of slots stays linked (see llama_moe_cache_lend_spare)
+            const int64_t cap   = (int64_t) (max_frac*g.n_slots);
+            const int64_t held  = lend.n_held((int32_t) ig);
+            const int64_t spare = llama_moe_cache_lend_spare(g.n_slots, g.lru.n_expert, cap, held);
+            if (spare < cap - held && !g.lend_clamp_logged) {
+                g.lend_clamp_logged = true;
+                LLAMA_LOG_INFO("%s: group %zu: %d slots for %d experts, at most %lld lent (%lld held) so a layer's experts stay linked\n",
+                    __func__, ig, g.n_slots, g.lru.n_expert, (long long) (spare + held), (long long) held);
+            }
+            cand c { (int32_t) ig, {}, chunk, spare, 0 };
             for (const ggml_tensor * bank : g.banks) {
                 c.nb.push_back(bank->nb[2]);
                 c.slot_bytes += bank->nb[2];
