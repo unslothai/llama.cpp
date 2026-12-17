@@ -25,6 +25,8 @@ enum common_layer_fraction_t {
     LAYER_FRACTION_MOE  = 4, // everything but sparse MoE weights
 };
 
+static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
+
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -270,6 +272,7 @@ static void common_params_fit_impl(
     }
     constexpr int64_t MiB = 1024*1024;
     common_fit_reset_shortfalls();
+    g_fit_refusal.clear();
     typedef std::vector<llama_device_memory_data> dmds_t;
     const llama_model_params default_mparams = llama_model_default_params();
 
@@ -844,6 +847,20 @@ static void common_params_fit_impl(
                 common_fit_note_device(devs[jd], dmds_full[jd].free - mem[jd], margins[jd], dmds_extra.empty() ? 0 : int64_t(dmds_extra[jd].mb.total()));
             }
         }
+        if (id == 0) {
+            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap)
+            const int64_t host_free = common_fit_host_free();
+            int64_t host_need = -1;
+            if (host_free >= 0) {
+                llama_model_params mparams_host = *mparams;
+                set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
+                const dmds_t dmds_host = common_get_device_memory_data_impl(
+                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                const llama_memory_breakdown_data & host = dmds_host.back().mb;
+                host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
+            }
+            common_fit_check_shortfall(mparams, host_free, host_need); // throws (and refuses the load) if nothing more can be done
+        }
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
@@ -1270,7 +1287,7 @@ void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int6
     if (projected_free >= target) {
         return;
     }
-    g_fit_shortfalls.push_back({ dev, target - projected_free, extra });
+    g_fit_shortfalls.push_back({ dev, target - projected_free, extra, projected_free });
     if (!known) {
         constexpr int64_t MiB = 1024*1024;
         LOG_WRN("%s: %s is projected to keep %" PRId64 " MiB free, %" PRId64 " MiB below its target of %" PRId64 " MiB: "
@@ -1310,4 +1327,73 @@ uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
     const char * min_env = getenv("LLAMA_FIT_UBATCH_MIN");
     const int    n_min   = min_env != nullptr ? atoi(min_env) : 64;
     return uint32_t(std::min<int>(std::max(n_min, 1), int(n_ubatch)));
+}
+
+int64_t common_fit_host_free() {
+#if defined(__linux__)
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f == nullptr) {
+        return -1;
+    }
+    char line[256];
+    long long kib = -1;
+    while (fgets(line, sizeof(line), f) != nullptr) {
+        if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return kib < 0 ? -1 : int64_t(kib) * 1024;
+#else
+    return -1; // unknown: no host check
+#endif
+}
+
+bool common_fit_weights_mapped(const llama_model_params * mparams) {
+    return llama_supports_mmap() && (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK ||
+        mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
+}
+
+bool common_fit_refuses_load() {
+    if (g_fit_refusal.empty()) {
+        return false;
+    }
+    LOG_ERR("%s: not loading the model: %s\n", __func__, g_fit_refusal.c_str());
+    return true;
+}
+
+void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need) {
+    constexpr int64_t MiB = 1024*1024;
+    constexpr int64_t host_margin = 1024*MiB;
+    std::string reason;
+    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
+        // the projector and the draft model the server can still move to the CPU count as free
+        int64_t movable = sf.extra;
+        for (const auto & sc : g_fit_sidecars) {
+            movable += sc.first == sf.dev ? sc.second : 0;
+        }
+        if (sf.deficit > movable) {
+            reason += string_format("%s%s is %" PRId64 " MiB short of its free memory target with the fewest layers it can hold, "
+                "n_ubatch = %s and the projector and draft model on the CPU", reason.empty() ? "" : "; ",
+                sf.dev ? ggml_backend_dev_name(sf.dev) : "?", (sf.deficit - movable)/MiB, "the smallest allowed");
+        }
+    }
+    if (host_free >= 0 && host_need >= 0 && host_free - host_need < host_margin) {
+        reason += string_format("%ssystem memory: this placement needs %" PRId64 " MiB (KV cache, compute buffers%s) of %" PRId64
+            " MiB available, keeping %" PRId64 " MiB free", reason.empty() ? "" : "; ", host_need/MiB,
+            common_fit_weights_mapped(mparams) ? "" : ", weights", host_free/MiB, host_margin/MiB);
+    }
+    if (reason.empty()) {
+        return;
+    }
+    reason += ". Lower the context size (-c), use fewer parallel slots, free device or system memory, or lower --fit-target";
+    const char * env = getenv("LLAMA_FIT_ALLOW_SHORTFALL");
+    if (env != nullptr && atoi(env) != 0) {
+        LOG_WRN("%s: %s (loading anyway: LLAMA_FIT_ALLOW_SHORTFALL is set)\n", __func__, reason.c_str());
+        return;
+    }
+    LOG_ERR("%s: the model does not fit at this context size: %s\n", __func__, reason.c_str());
+    // a failed fit leaves the params unfitted and the caller would load with them: common_fit_refuses_load() stops that load
+    g_fit_refusal = reason;
+    throw common_params_fit_exception("the model does not fit at this context size (LLAMA_FIT_ALLOW_SHORTFALL=1 loads anyway)");
 }
