@@ -1319,9 +1319,11 @@ private:
                     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
                         if (ggml_backend_dev_get(i) == dev) {
                             if (i < params_base.fit_params_target.size()) {
-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                                params_base.fit_params_target[i] += size;
-                                common_fit_set_sidecar(dev, int64_t(size));
+                                // the projector runs in a context of its own: one more backend (cuBLAS handle and workspace) on dev
+                                const size_t size_ctx = size + size_t(common_fit_backend_overhead(dev));
+                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size_ctx / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+                                params_base.fit_params_target[i] += size_ctx;
+                                common_fit_set_sidecar(dev, int64_t(size_ctx));
                             }
                             break;
                         }

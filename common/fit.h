@@ -82,6 +82,8 @@ bool common_fit_refuses_load();
 // the split of the draft model over its devices when the last fit measured it (free memory, the loader default then) into
 // tensor_split[0..n); false if there is none (one device, an explicit split, no draft) or LLAMA_FIT_DRAFT_SPLIT=0
 bool common_fit_extra_split(float * tensor_split, size_t n);
+// device memory each further context (draft, projector) takes on dev beyond its buffers (backend, cuBLAS handle and workspace)
+int64_t common_fit_backend_overhead(ggml_backend_dev_t dev);
 // integrated GPUs with weights mapped in system memory: add common_fit_igpu_mapped_reserve to their target in margins (used by the fit)
 // dev_free: free memory per device, model_total: weight bytes of the whole model
 void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
