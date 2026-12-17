@@ -1745,6 +1745,79 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+// GGML_CPU_MMID_LOCAL=1 opts in. Use trace to check dispatch in a separate process.
+static bool ggml_cpu_mmid_local = false;
+static bool ggml_cpu_mmid_local_trace = false;
+
+// One token, eight distinct routes. Up/gate broadcast one activation,
+// down has a separate activation for each route.
+// Give each worker an interval of the concatenated outputs. Quantize just
+// the routes it touches locally, without publishing a shared activation.
+static bool ggml_cpu_mmid_try_local(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * w = dst->src[0];
+    const struct ggml_tensor * x = dst->src[1];
+    const struct ggml_tensor * ids = dst->src[2];
+    const int64_t rows = w->ne[1];
+    const int nth = params->nth;
+    const int64_t k = w->ne[0];
+    const bool down = k == 512 && rows == 2048 && x->ne[1] == 8 &&
+        (w->type == GGML_TYPE_Q5_K || w->type == GGML_TYPE_Q6_K);
+    const bool broadcast = k == 2048 && rows == 512 && x->ne[1] == 1 &&
+        (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K);
+    if ((!down && !broadcast) || params->use_ref || nth < 2 || ggml_is_numa() ||
+            dst->src[3] || dst->src[4] || x->type != GGML_TYPE_F32 ||
+            ids->ne[0] != 8 || ids->ne[1] != 1 ||
+            type_traits_cpu[w->type].vec_dot_type != GGML_TYPE_Q8_K) {
+        return false;
+    }
+
+    // All workers must make the same fallback decision before anyone writes.
+    int32_t expert[8];
+    for (int i = 0; i < 8; ++i) {
+        memcpy(&expert[i], (const char *) ids->data + i*ids->nb[0], sizeof(int32_t));
+        if (expert[i] < 0 || expert[i] >= w->ne[2]) {
+            return false;
+        }
+        for (int j = 0; j < i; ++j) {
+            if (expert[j] == expert[i]) {
+                return false;
+            }
+        }
+    }
+
+    if (ggml_cpu_mmid_local_trace && params->ith == 0) {
+        GGML_LOG_INFO("mmid-local %s %s k=%d nth=%d\n", w->name, ggml_type_name(w->type), (int) k, nth);
+    }
+
+    // 16 floats per line. Halve the grain when needed to stay within
+    // the original static split's maximum of 8*ceil(rows/nth) outputs.
+    const int step = ((rows + nth - 1)/nth) % 2 == 0 ? 16 : 8;
+    const int64_t begin = (8*rows/step * params->ith      / nth)*step;
+    const int64_t end   = (8*rows/step * (params->ith + 1)/ nth)*step;
+    const ggml_vec_dot_t dot = type_traits_cpu[w->type].vec_dot;
+    const ggml_from_float_t pack = type_traits_cpu[GGML_TYPE_Q8_K].from_float;
+    block_q8_K packed[2048/QK_K] = {0};
+    if (broadcast) {
+        pack((const float *) x->data, packed, k);
+    }
+    for (int64_t pos = begin; pos < end; ) {
+        const int slot = (int) (pos/rows);
+        const int64_t stop = MIN(end, (slot + 1)*rows);
+        if (down) {
+            pack((const float *) ((const char *) x->data + slot*x->nb[1]), packed, k);
+        }
+        const char * weight = (const char *) w->data + expert[slot]*w->nb[2];
+        float * out = (float *) ((char *) dst->data + slot*dst->nb[1]);
+        for (; pos < stop; ++pos) {
+            const int64_t row = pos - slot*rows;
+            dot(k, out + row, 0, weight + row*w->nb[1], 0, packed, 0, 1);
+        }
+    }
+    return true;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1777,6 +1850,10 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb0 <= nb1);
     GGML_ASSERT(nb1 <= nb2);
     GGML_ASSERT(nb2 <= nb3);
+
+    if (ggml_cpu_mmid_local && ggml_cpu_mmid_try_local(params, dst)) {
+        return;
+    }
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
@@ -4111,6 +4188,14 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+        {
+            const char * env = getenv("GGML_CPU_MMID_LOCAL");
+            if (env && !getenv("GGML_CPU_TILED_MM_FORCE")) {
+                ggml_cpu_mmid_local_trace = strcmp(env, "trace") == 0;
+                ggml_cpu_mmid_local = ggml_cpu_mmid_local_trace || strcmp(env, "1") == 0;
+            }
+        }
+
         // initialize GELU, Quick GELU, SILU and EXP F32 tables
         {
             const uint64_t t_start = ggml_time_us(); UNUSED(t_start);
