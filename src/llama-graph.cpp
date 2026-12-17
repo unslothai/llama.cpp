@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -4428,6 +4429,16 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     return (llm_graph_input_dsv4 *) res->add_input(std::move(inp));
 }
 
+// Older graph inputs have no replay rows or in-place guarantee.
+template <typename Input>
+static auto llm_pending_in_place(const Input * inp) -> decltype(inp->rs_in_place) {
+    return inp->rs_in_place;
+}
+
+static inline bool llm_pending_in_place(...) {
+    return false;
+}
+
 ggml_tensor * llm_graph_context::build_rs(
         ggml_tensor * s,
         ggml_tensor * state_copy,
@@ -4454,9 +4465,12 @@ ggml_tensor * llm_graph_context::build_rs(
     // NOTE: assuming the copy destinations are ALL contained between rs_head and rs_head + n_rs
     // one gather of the states i0..n_rs (ubatch states then extra states), sized by n_rs so the reserve covers every split
     // {state_size, rs_size} -> {state_size, n_rs - i0}
-    const int64_t i0 = n_rs - state_copy->ne[0];
+    // No row map means that the pending row is already at rs_head. Keep
+    // a view node in place of GET_ROWS so the allocation plan stays sized.
+    const int64_t i0 = state_copy ? n_rs - state_copy->ne[0] : 0;
 
-    ggml_tensor * states_all = ggml_get_rows(ctx0, states, state_copy);
+    ggml_tensor * states_all = state_copy ? ggml_get_rows(ctx0, states, state_copy) :
+        ggml_view_2d(ctx0, states, state_size, n_seqs, states->nb[1], rs_head*states->nb[1]);
 
     ggml_tensor * output_states;
     if (get_state_rows) {
@@ -4566,7 +4580,31 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
-    return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
+    // Vulkan GDN only reads the pending cells. store_inputs replaces them
+    // afterwards. With several slots the memory context must certify that
+    // the sole active cell is in place. The initial clear still runs.
+    static const bool vk_pending = [] {
+        const char * e = std::getenv("GGML_VK_GDN_PENDING");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    bool direct = vk_pending && !get_state_rows && hparams.ssm_d_state == 128 &&
+        hparams.ssm_n_group == 16 && hparams.ssm_d_inner == 4096 && hparams.ssm_dt_rank == 32 &&
+        n_seqs == 1 && kv_state->get_n_rs() == 1 && state_copy == inp->s_copy &&
+        (s->ne[1] == 1 || llm_pending_in_place(inp)) &&
+        s->type == GGML_TYPE_F32 && s->buffer && sched &&
+        (std::strncmp(s->name, "cache_spk_l", 11) == 0 ||
+         std::strncmp(s->name, "cache_spv_l", 11) == 0 ||
+         std::strncmp(s->name, "cache_spgb_l", 12) == 0);
+    if (direct) {
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(s->buffer));
+        direct = dev && std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0;
+        for (int i = 0; direct && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            auto * other = ggml_backend_get_device(ggml_backend_sched_get_backend(sched, i));
+            direct = other == dev || (other && (ggml_backend_dev_type(other) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                                               ggml_backend_dev_type(other) == GGML_BACKEND_DEVICE_TYPE_ACCEL));
+        }
+    }
+    return build_rs(s, direct ? nullptr : state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows, in_place, from_cache);
 }
