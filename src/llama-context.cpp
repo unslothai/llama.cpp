@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-lm-floor.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -427,6 +428,27 @@ llama_context::llama_context(
         lm_release_to_reserve = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE")) != 0;
         if (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB") != nullptr) {
             lm_grow_floor = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"))) << 20;
+            if (lm_server) {
+                LLAMA_LOG_INFO("%s: layer-major grow floor %zu MiB (env)\n", __func__, lm_grow_floor >> 20);
+            }
+        } else {
+            // unset: 512 MiB on cards of 15 GiB and more, 0 below (see llama-lm-floor.h); GPU devices only (no CPU, host or meta)
+            uint64_t min_total = 0;
+            for (const auto & dev : model.devices) {
+                if (dev.is_meta || dev.dev == nullptr || ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(dev.dev, &fr, &tot);
+                if (tot > 0 && (min_total == 0 || tot < min_total)) {
+                    min_total = tot;
+                }
+            }
+            lm_grow_floor = llama_lm_grow_floor_default(min_total);
+            if (lm_server) {
+                LLAMA_LOG_INFO("%s: layer-major grow floor %zu MiB (vram-default, smallest device %.0f MiB)\n", __func__,
+                    lm_grow_floor >> 20, min_total/1048576.0);
+            }
         }
         lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
         if (getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB") != nullptr) {
