@@ -417,6 +417,15 @@ extern "C" {
     // The correct way to use this API is to discard the deallocated tensors and create new ones.
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
+    // The split and allocation of the graph allocated last, kept so that the same graph can become current again without being split
+    // and allocated: plan_save after the graph was allocated (NULL if it uses pipeline parallel copies or copies weights between backends),
+    // plan_restore right after a reset. The graph's tensors must be unchanged since that allocation. plan_restore returns false, and
+    // changes nothing, if the plan is no longer valid (a compute buffer was replaced since): allocate the graph as usual then.
+    typedef struct ggml_backend_sched_plan * ggml_backend_sched_plan_t;
+    GGML_API ggml_backend_sched_plan_t ggml_backend_sched_plan_save   (ggml_backend_sched_t sched);
+    GGML_API bool                      ggml_backend_sched_plan_restore(ggml_backend_sched_t sched, ggml_backend_sched_plan_t plan);
+    GGML_API void                      ggml_backend_sched_plan_free   (ggml_backend_sched_plan_t plan);
+
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 

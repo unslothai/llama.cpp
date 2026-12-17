@@ -586,6 +586,10 @@ private:
         ggml_backend_t        backend;
     };
 
+    struct gf_small_plan_free {
+        void operator()(ggml_backend_sched_plan_t plan) const { ggml_backend_sched_plan_free(plan); }
+    };
+
     struct gf_small_entry {
         llm_graph_result_ptr res;
         ggml_backend_sched_t sched = nullptr;
@@ -595,6 +599,10 @@ private:
 
         // the tensors as built: allocating rewrites them
         std::vector<gf_small_tensor> state;
+
+        // the scheduler's split and allocation of the graph, saved when the next graph is selected: swapping the graph in again restores
+        // them instead of splitting and allocating it (LLAMA_SCHED_SIZE_CACHE=0 disables)
+        std::unique_ptr<ggml_backend_sched_plan, gf_small_plan_free> plan;
     };
 
     std::array<gf_small_entry, (GF_SMALL_MAX + 1)*2*GF_SMALL_WAYS> gf_small;
@@ -602,6 +610,10 @@ private:
     gf_small_entry * gf_small_cur   = nullptr;
     uint64_t         gf_small_epoch = 1;
     uint64_t         gf_small_uses  = 0;
+
+    uint64_t n_small_plan_saves    = 0;
+    uint64_t n_small_plan_restores = 0;
+    uint64_t n_small_plan_stale    = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
