@@ -61,7 +61,9 @@ def output_rows_model(name: str, edit) -> str:
 
 
 @pytest.fixture(autouse=True)
-def create_server():
+def create_server(monkeypatch):
+    # pin-set trees clamp K/V writes on CUDA (LLAMA_KV_FINITE), which would hide the poisoned embedding; ignored elsewhere
+    monkeypatch.setenv("LLAMA_KV_FINITE", "0")
     global server
     server = ServerPreset.tinyllama2()
     server.model_hf_repo = None
