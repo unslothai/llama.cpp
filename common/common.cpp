@@ -1281,7 +1281,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     common_fit_apply(params, mparams, cparams);
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = common_fit_refuses_load() ? nullptr : common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;
     }

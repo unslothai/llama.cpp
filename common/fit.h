@@ -54,6 +54,7 @@ struct common_fit_shortfall {
     ggml_backend_dev_t dev;
     int64_t deficit; // bytes below the target
     int64_t extra;   // bytes of the extra (draft) model the fit placed on the device
+    int64_t free;    // projected free bytes, negative if even this placement does not fit
 };
 
 std::vector<common_fit_shortfall> common_fit_last_shortfalls();
@@ -68,6 +69,15 @@ void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
 bool common_fit_shortfalls_covered();
 // smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
 uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
+// available system memory in bytes (MemAvailable), -1 if unknown
+int64_t common_fit_host_free();
+// the weights in system memory are mapped from the file (page cache), not allocated
+bool common_fit_weights_mapped(const llama_model_params * mparams);
+// last rung of the fit: a device still below its target after the sidecars move and n_ubatch reached its floor, or system memory
+// below host_need + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
+void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need);
+// true (and logs why) if the last fit refused the load: the caller must not load the model
+bool common_fit_refuses_load();
 
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {
