@@ -19,6 +19,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2188,6 +2189,8 @@ struct llama_vocab::impl {
     std::vector<token_data>                      id_to_token;
 
     std::vector<llama_token> cache_special_tokens;
+    std::once_flag grammar_once;
+    std::unique_ptr<llama_grammar_index> grammar_index;
     std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
     using bpe_rank_key = std::pair<std::string_view, std::string_view>;
     struct pair_hash {
@@ -4424,6 +4427,83 @@ enum llama_vocab_type llama_vocab::get_type() const {
 
 enum llama_vocab_pre_type llama_vocab::get_pre_type() const {
     return pimpl->pre_type;
+}
+
+// Admit only complete, canonical UTF-8 without embedded NULs. Keep unusual
+// encodings in the original decoder, which can discard an earlier prefix.
+static bool grammar_index_word(const std::string & s, bool & plain) {
+    plain = true;
+    for (size_t i = 0; i < s.size();) {
+        const uint8_t c = s[i++];
+        if (c < 128) {
+            if (!c) {
+                return false;
+            }
+            plain &= c >= 32 && c != 127 && c != '"' && c != '\\';
+            continue;
+        }
+        const size_t n = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (c < 0xc2 || c > 0xf4 || n > s.size() - i) {
+            return false;
+        }
+        const uint8_t b = s[i];
+        if ((c == 0xe0 && b < 0xa0) || (c == 0xed && b >= 0xa0) ||
+            (c == 0xf0 && b < 0x90) || (c == 0xf4 && b >= 0x90)) {
+            return false;
+        }
+        for (size_t j = 0; j < n; ++j) {
+            if ((s[i++] & 0xc0) != 0x80) {
+                return false;
+            }
+        }
+    }
+    return !s.empty();
+}
+
+static void grammar_index_split(llama_grammar_index & index, llama_grammar_index::node & node,
+                                const std::vector<std::string> & pieces, size_t depth) {
+    std::vector<llama_token> groups[129];
+    for (size_t i = node.begin; i < node.end; ++i) {
+        const llama_token id = index.ids[i];
+        const auto & s = pieces[id];
+        const uint8_t c = depth < s.size() ? uint8_t(s[depth]) : 0;
+        groups[std::min<int>(128, c)].push_back(id);
+    }
+    size_t begin = node.begin;
+    for (int c = 0; c <= 128; ++c) {
+        const auto & group = groups[c];
+        if (!group.empty()) {
+            std::copy(group.begin(), group.end(), index.ids.begin() + begin);
+            node.children.push_back({uint8_t(c), begin, begin + group.size(), {}});
+            if (c != 0 && c != 128 && group.size() > 128 && depth < 3) {
+                grammar_index_split(index, node.children.back(), pieces, depth + 1);
+            }
+            begin += group.size();
+        }
+    }
+}
+
+const llama_grammar_index & llama_vocab::grammar_index() const {
+    std::call_once(pimpl->grammar_once, [&] {
+        const auto & pieces = pimpl->cache_token_to_piece;
+        auto index = std::make_unique<llama_grammar_index>();
+        index->ids.reserve(pieces.size());
+        for (llama_token id = 0; id < (llama_token) pieces.size(); ++id) {
+            bool plain;
+            if (is_eog(id) || !grammar_index_word(pieces[id], plain)) {
+                index->special.push_back(id);
+            } else {
+                index->ids.push_back(id);
+                if (!plain) {
+                    index->escaped.push_back(id);
+                }
+            }
+        }
+        index->root.end = index->ids.size();
+        grammar_index_split(*index, index->root, pieces, 0);
+        pimpl->grammar_index = std::move(index);
+    });
+    return *pimpl->grammar_index;
 }
 
 uint32_t llama_vocab::n_tokens() const {

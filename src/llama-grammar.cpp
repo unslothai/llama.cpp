@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <cmath>
+#include <cstdlib>
 #include <algorithm>
 #include <atomic>
 #include <future>
@@ -1402,6 +1403,176 @@ struct llama_grammar_piece_filter {
     }
 };
 
+// Only an ASCII-bounded character class can rule out the high-byte subtree.
+static bool grammar_index_ascii(const llama_grammar_element * p) {
+    do {
+        if (p->value >= 128) {
+            return false;
+        }
+        ++p;
+        if (p->type == LLAMA_GRETYPE_CHAR_RNG_UPPER) {
+            if (p->value >= 128) {
+                return false;
+            }
+            ++p;
+        }
+    } while (p->type == LLAMA_GRETYPE_CHAR_ALT);
+    return true;
+}
+
+static bool grammar_index_narrow(const llama_grammar_stacks & stacks) {
+    if (stacks.size() > 64) {
+        return false;
+    }
+    for (const auto & s : stacks) {
+        if (!s.empty() && (s.back()->type != LLAMA_GRETYPE_CHAR || !grammar_index_ascii(s.back()))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The older accept_chr signature takes a non-const grammar. Only its output stacks change.
+// A self-loop covering the plain JSON alphabet can consume every plain
+// piece. Never infer this from a bounded repetition or a token rule.
+static bool grammar_index_plain(const llama_grammar & grammar) {
+    for (const auto & s : grammar.stacks) {
+        if (s.empty() || s.back()->type != LLAMA_GRETYPE_CHAR_NOT || !grammar_index_ascii(s.back())) {
+            continue;
+        }
+        bool covers = true;
+        for (int c = 32; c < 127; ++c) {
+            if (c != '"' && c != '\\' && !llama_grammar_match_char(s.back(), c).first) {
+                covers = false;
+                break;
+            }
+        }
+        if (covers) {
+            llama_grammar_stacks after;
+            llama_grammar_accept_chr(const_cast<llama_grammar &>(grammar), s, 128, after);
+            if (std::find(after.begin(), after.end(), s) != after.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void grammar_index_walk(const llama_grammar & grammar, const llama_grammar_index & index,
+                               const llama_grammar_index::node & parent, const llama_grammar_stacks & stacks,
+                               const llama_token_data * row, std::vector<llama_token_data> & pending) {
+    for (const auto & child : parent.children) {
+        if (child.byte == 128) {
+            continue;
+        }
+        if (child.byte != 0) {
+            llama_grammar_stacks next;
+            for (const auto & s : stacks) {
+                llama_grammar_accept_chr(const_cast<llama_grammar &>(grammar), s, child.byte, next);
+            }
+            if (next.empty()) {
+                continue;
+            }
+            if (!child.children.empty() && grammar_index_narrow(next)) {
+                grammar_index_walk(grammar, index, child, next, row, pending);
+                continue;
+            }
+        }
+        // Recheck the complete piece from the original state, including
+        // word ends and any branch that stopped being narrow.
+        for (size_t i = child.begin; i < child.end; ++i) {
+            pending.push_back(row[index.ids[i]]);
+        }
+    }
+}
+
+// A named token can be opaque even when its spelling is ordinary text.
+// Delegate it to the matcher. Older trees do not have opaque token ranges.
+template<class G>
+static auto grammar_index_opaque(const G & g, const llama_token_data_array & row,
+                                 std::vector<llama_token_data> & pending, int) -> decltype(g.opaque_tokens.empty()) {
+    for (const auto & r : g.opaque_tokens) {
+        if (r.second - r.first > 4096) {
+            return false;
+        }
+        for (size_t i = r.first; i <= r.second && i < row.size; ++i) {
+            pending.push_back(row.data[i]);
+        }
+    }
+    return true;
+}
+
+template<class G>
+static bool grammar_index_opaque(const G &, const llama_token_data_array &, std::vector<llama_token_data> &, long) {
+    return true;
+}
+
+static bool grammar_index_apply(const llama_grammar & grammar, llama_token_data_array * row) {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_GRAMMAR_INDEX");
+        return e && e[0] == '1' && !e[1];
+    }();
+    if (!enabled || !grammar.vocab || grammar.awaiting_trigger || grammar.partial_utf8.n_remain ||
+        grammar.stacks.empty() || row->size != grammar.vocab->n_tokens()) {
+        return false;
+    }
+    const bool narrow = grammar_index_narrow(grammar.stacks);
+    if (!narrow && !grammar_index_plain(grammar)) {
+        return false;
+    }
+    if (narrow) {
+        // Avoid expanding wide classes through the radix tree.
+        int width = 0;
+        for (int c = 1; c < 128; ++c) {
+            for (const auto & s : grammar.stacks) {
+                if (!s.empty() && llama_grammar_match_char(s.back(), c).first) {
+                    if (++width > 32) {
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < row->size; ++i) {
+        if (row->data[i].id != (llama_token) i) {
+            return false;
+        }
+    }
+
+    const auto & index = grammar.vocab->grammar_index();
+    std::vector<llama_token_data> pending;
+    for (llama_token id : index.special) {
+        pending.push_back(row->data[id]);
+    }
+    if (narrow) {
+        grammar_index_walk(grammar, index, index.root, grammar.stacks, row->data, pending);
+    } else {
+        if (!grammar_index_opaque(grammar, *row, pending, 0)) {
+            return false;
+        }
+        for (llama_token id : index.escaped) {
+            pending.push_back(row->data[id]);
+        }
+    }
+    if (pending.size() >= row->size / 2) {
+        return false;
+    }
+    if (!pending.empty()) {
+        llama_token_data_array part = { pending.data(), pending.size(), -1, false };
+        llama_grammar_apply_impl(grammar, &part);
+    }
+    if (narrow) {
+        for (size_t i = 0; i < row->size; ++i) {
+            row->data[i].logit = -INFINITY;
+        }
+    }
+    for (const auto & tok : pending) {
+        row->data[tok.id].logit = tok.logit;
+    }
+    return true;
+}
+
 void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
     llama_grammar_stacks stacks_new;
     stacks_new.reserve(grammar->stacks.size());
@@ -1863,6 +2034,9 @@ static void llama_grammar_apply_pieces(const struct llama_grammar & grammar, lla
     }
 
     if (grammar.awaiting_trigger) {
+        return;
+    }
+    if (cur_p->size >= 65536 && grammar_index_apply(grammar, cur_p)) {
         return;
     }
 
