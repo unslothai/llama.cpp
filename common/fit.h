@@ -113,3 +113,8 @@ common_device_memory_data_vec common_get_device_memory_data(
 // per-layer embedding table of 11-20 GB) are resident in the same memory. host_avail is the free host memory (-1 if unknown: the
 // resident bytes are subtracted from dev_free instead)
 int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
+
+// unified memory: whether the load maps the input-layer weights instead of holding them resident (then common_fit_uma_free is not
+// applied). auto_maps: load mode auto maps on these devices; mlock_maps: mmap+mlock counts as mapped (its lazily read tables are
+// never locked)
+bool common_fit_uma_load_maps(enum llama_load_mode load_mode, bool auto_maps, bool mlock_maps);

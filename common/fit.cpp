@@ -96,6 +96,17 @@ static int64_t common_fit_host_avail() {
     return -1;
 }
 
+bool common_fit_uma_load_maps(enum llama_load_mode load_mode, bool auto_maps, bool mlock_maps) {
+    switch (load_mode) {
+        case LLAMA_LOAD_MODE_MMAP:       return true;
+        // the lazily read tables (which the unmapped measurement counts as input) are mapped and never locked
+        case LLAMA_LOAD_MODE_MMAP_MLOCK: return mlock_maps;
+        // load mode auto maps the model only where every device supports mmap (an integrated GPU does not)
+        case LLAMA_LOAD_MODE_AUTO:       return auto_maps;
+        default:                         return false;
+    }
+}
+
 int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident) {
     if (host_resident <= 0) {
         return dev_free;
@@ -212,9 +223,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
             all_mmap = all_mmap && props.caps.mmap_support;
             sum_free += int64_t(ret[i].free);
         }
-        // load mode auto maps the model only where every device supports mmap (an integrated GPU does not)
-        const bool mapped = mparams->load_mode == LLAMA_LOAD_MODE_MMAP ||
-            (mparams->load_mode == LLAMA_LOAD_MODE_AUTO && all_mmap && llama_supports_mmap());
+        // LLAMA_FIT_UMA_MLOCK_MAPPED=0: mmap+mlock counts as unmapped, as before
+        static const bool mlock_mapped = getenv("LLAMA_FIT_UMA_MLOCK_MAPPED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_MLOCK_MAPPED")) != 0;
+        const bool mapped = common_fit_uma_load_maps(mparams->load_mode, all_mmap && llama_supports_mmap(), mlock_mapped);
         size_t input = 0;
         size_t lazy  = 0;
         llama_model_host_fixed_weights(model, &input, &lazy);

@@ -30,6 +30,17 @@ int main() {
     check(common_fit_uma_free(dev_free, -1, ple) == dev_free - ple, "unknown host memory: the table comes off the reported free memory");
     check(common_fit_uma_free(dev_free, 10 * GiB, ple) == 0, "never below zero");
 
+    // the load modes that map the input layer, so the cap above is not applied (a DGX Spark under mmap+mlock was capped to 0 MiB:
+    // its 129 GB lazily read engram table counted as resident, though mmap+mlock maps it and never locks it)
+    check(common_fit_uma_load_maps(LLAMA_LOAD_MODE_MMAP, false, false), "mmap maps");
+    check(common_fit_uma_load_maps(LLAMA_LOAD_MODE_MMAP_MLOCK, false, true), "mmap+mlock maps");
+    check(!common_fit_uma_load_maps(LLAMA_LOAD_MODE_MMAP_MLOCK, true, false), "mmap+mlock with the kill switch: unmapped, as before");
+    check(common_fit_uma_load_maps(LLAMA_LOAD_MODE_AUTO, true, false), "auto maps where every device supports mmap");
+    check(!common_fit_uma_load_maps(LLAMA_LOAD_MODE_AUTO, false, true), "auto on an integrated GPU: unmapped");
+    check(!common_fit_uma_load_maps(LLAMA_LOAD_MODE_NONE, true, true), "none: unmapped");
+    check(!common_fit_uma_load_maps(LLAMA_LOAD_MODE_MLOCK, true, true), "mlock (a locked copy): unmapped");
+    check(!common_fit_uma_load_maps(LLAMA_LOAD_MODE_DIRECT_IO, true, true), "direct io: unmapped");
+
     if (fails == 0) {
         printf("test-fit-uma: OK\n");
     }
