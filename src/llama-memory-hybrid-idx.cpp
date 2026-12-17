@@ -132,6 +132,8 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         llama_kv_cache::slot_info_vec_t heads_idx;
         if (mem_idx) {
             heads_idx = heads_attn;
+            // pin-kvu-fast-rows: the indexer cache mirrors the attention cache's cells, so it takes the same shared flags
+            mem_idx->kvufast_batch(ubatches);
         }
 
         return std::make_unique<llama_memory_hybrid_idx_context>(

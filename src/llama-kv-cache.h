@@ -327,7 +327,22 @@ public:
     // resident KV window: keep the pages of the cells written by the applied ubatch in device memory
     void kv_resident_update(const slot_info & sinfo);
 
+    // pin-kvu-fast: one active sequence of a unified cache takes the path of a 1-slot cache (llama-kv-cache-kvufast.cpp)
+    // a sequence is shared once a batch holds it with another sequence or the cache holds a cell without it; that sticks
+    // (a park keeps it) until the sequence starts again from position 0 with no cells
+    void kvufast_batch(const std::vector<llama_ubatch> & ubatches);
+
+    // the only sequence of the ubatch was never shared and every used cell holds it
+    bool kvufast_lone(const llama_ubatch & ubatch) const;
+
+    // a lone ubatch of a non-SWA cache attends densely, as a 1-slot cache does, instead of over row lists
+    bool kvufast_dense(const llama_ubatch & ubatch) const;
+
 private:
+    std::bitset<LLAMA_MAX_SEQ> kvufast_shared;
+
+    mutable bool kvufast_lone_last = false;
+
     const llama_model & model;
     const llama_hparams & hparams;
 

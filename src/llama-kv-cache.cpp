@@ -1178,6 +1178,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // pin-kvu-fast-rows: the shared flags of the batch's sequences, before any slot search
+    kvufast_batch(ubatches);
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -4004,6 +4007,10 @@ bool llama_kv_cache_context::apply() {
     kv->kv_resident_update(sinfos[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    // pin-kvu-fast-rows: one lone sequence attends densely, as in a 1-slot cache
+    if (n_kv_rows > 0 && kv->kvufast_dense(ubatches[i_cur])) {
+        n_kv_rows = 0;
+    }
 
     i_pos_contiguous = SIZE_MAX;
 
