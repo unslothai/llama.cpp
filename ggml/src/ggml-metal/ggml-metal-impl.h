@@ -494,6 +494,8 @@ typedef struct {
     uint64_t nb_r3;
     uint64_t nb_s1;
     uint64_t nb_s2;
+    uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
+    uint64_t nb_i3;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -537,6 +539,8 @@ typedef struct {
     uint64_t nb_r3;
     uint64_t nb_s1;   // per-query sinks, 0 for one sink per head
     uint64_t nb_s2;
+    uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
+    uint64_t nb_i3;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
