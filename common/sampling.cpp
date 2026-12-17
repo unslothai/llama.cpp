@@ -6,6 +6,10 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "../src/llama-ext.h"
+
+#include <atomic>
+#include <cstdlib>
 
 #include <algorithm>
 #include <cctype>
@@ -611,11 +615,76 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// set while a caller that reads only the sampled token is on this thread (common_sampler_ids_only_scope)
+static thread_local int common_sampler_ids_only_depth = 0;
+
+common_sampler_ids_only_scope::common_sampler_ids_only_scope() {
+    common_sampler_ids_only_depth++;
+}
+
+common_sampler_ids_only_scope::~common_sampler_ids_only_scope() {
+    common_sampler_ids_only_depth--;
+}
+
+// LLAMA_SAMPLER_RAW_DRAW (no grammar) / LLAMA_SAMPLER_RAW_GRAMMAR (grammar): unset or 1 on, 0 off,
+// "trace" on + log every draw. LLAMA_SAMPLER_DISABLE_FAST_DIST turns both off.
+static int common_sampler_raw_mode(bool grammar) {
+    auto read = [](const char * key) {
+        if (std::getenv("LLAMA_SAMPLER_DISABLE_FAST_DIST")) {
+            return 0;
+        }
+        const char * e = std::getenv(key);
+        if (!e || *e == '\0') {
+            return 1;
+        }
+        return std::strcmp(e, "trace") == 0 ? 2 : int(std::strcmp(e, "0") != 0);
+    };
+    static const int plain = read("LLAMA_SAMPLER_RAW_DRAW");
+    static const int ruled = read("LLAMA_SAMPLER_RAW_GRAMMAR");
+    return grammar ? ruled : plain;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
+
+    // token-only draw straight from the logits row for a plain temp 1 dist chain (opt-in, see sampling.h)
+    const int raw_mode = common_sampler_ids_only_depth > 0 && !grammar_first ? common_sampler_raw_mode(gsmpl->grmr != nullptr) : 0;
+    if (raw_mode) {
+        const auto & p = gsmpl->params;
+        if (!p.backend_sampling && !p.n_probs && !p.mirostat &&
+                p.temp == 1.0f && p.top_k <= 0 && p.top_p == 1.0f && p.min_p == 0.0f &&
+                (!gsmpl->grmr || std::strcmp(llama_sampler_name(gsmpl->grmr), "grammar") == 0) &&
+                (!gsmpl->rbudget || common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING) &&
+                llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+            const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            const llama_token tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+            if (tok != LLAMA_TOKEN_NULL) {
+                // Match the usual draw-then-check path. Accept still runs only in the caller.
+                llama_token_data one = { tok, 1.0f, 0.0f };
+                llama_token_data_array trial = { &one, 1, -1, false };
+                if (grammar_should_apply(gsmpl)) {
+                    llama_sampler_apply(gsmpl->grmr, &trial);
+                }
+                const bool valid = trial.data[0].logit != -INFINITY;
+                static std::atomic<uint64_t> hits[2] = {};
+                const auto count = 1 + hits[gsmpl->grmr != nullptr].fetch_add(1, std::memory_order_relaxed);
+                if (raw_mode == 2 || (count & (count - 1)) == 0) {
+                    LOG_INF("raw dist draw: count=%llu grammar=%d valid=%d row=%d vocab=%d\n",
+                            (unsigned long long) count, int(gsmpl->grmr != nullptr), int(valid), idx, n);
+                }
+                if (valid) {
+                    gsmpl->cur_p = { nullptr, 0, -1, true };
+                    return tok;
+                }
+                // The first draw already advanced the real RNG. Retry once with the full mask.
+                grammar_first = true;
+            }
+        }
+    }
 
     llama_token id = LLAMA_TOKEN_NULL;
 
