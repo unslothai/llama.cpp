@@ -1365,6 +1365,35 @@ private:
 
         n_ctx = llama_n_ctx(ctx_tgt);
 
+        // --fit left a device below its free memory target (fixed context, nothing more to move to system memory): load the
+        // projector, then the draft model, on the CPU rather than into the missing memory. LLAMA_FIT_SIDECAR_SPILL=0 keeps them
+        const char * spill_env = getenv("LLAMA_FIT_SIDECAR_SPILL");
+        if (params_base.fit_params && (spill_env == nullptr || atoi(spill_env) != 0)) {
+            for (const common_fit_shortfall & sf : common_fit_last_shortfalls()) {
+                int64_t left = sf.deficit;
+                const char * dev_name = sf.dev ? ggml_backend_dev_name(sf.dev) : "?";
+                if (has_mmproj && mparams.use_gpu) {
+                    const auto it = mmproj_usage.backend_mem_usage.find(sf.dev);
+                    if (it != mmproj_usage.backend_mem_usage.end()) {
+                        mparams.use_gpu = false;
+                        left -= int64_t(it->second);
+                        SRV_WRN("--fit left %s %.0f MiB below its target: the projector loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
+                            dev_name, sf.deficit / 1048576.0);
+                    }
+                }
+                if (left > 0 && has_draft && sf.extra > 0 && params_base.speculative.draft.n_gpu_layers != 0) {
+                    params_base.speculative.draft.n_gpu_layers = 0;
+                    left -= sf.extra;
+                    SRV_WRN("--fit left %s %.0f MiB below its target: the draft model loads on the CPU (LLAMA_FIT_SIDECAR_SPILL=0 to keep it on the GPU)\n",
+                        dev_name, sf.deficit / 1048576.0);
+                }
+                if (left > 0) {
+                    SRV_WRN("%s stays %.0f MiB below its --fit-target: decoding may run out of device memory (lower -c / --fit-ctx or free device memory)\n",
+                        dev_name, left / 1048576.0);
+                }
+            }
+        }
+
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
         if (has_spec) {

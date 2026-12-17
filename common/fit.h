@@ -48,6 +48,20 @@ void common_fit_print(
 
 void common_memory_breakdown_print(const llama_context * ctx);
 
+// devices the last common_fit_params left below their free memory target, e.g. the context is fixed by --fit-ctx and nothing
+// more could move to system memory: the fit still loads, so a projector or draft model loaded next goes into the missing memory
+struct common_fit_shortfall {
+    ggml_backend_dev_t dev;
+    int64_t deficit; // bytes below the target
+    int64_t extra;   // bytes of the extra (draft) model the fit placed on the device
+};
+
+std::vector<common_fit_shortfall> common_fit_last_shortfalls();
+
+// used by the fit: record the projection of a device, warn when it is below its target
+void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra);
+void common_fit_reset_shortfalls();
+
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {
     enum kind_t { DEVICE, HOST, BUFFER_TYPE };
