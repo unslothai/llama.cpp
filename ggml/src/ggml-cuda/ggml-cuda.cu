@@ -91,6 +91,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cfloat>
+#include <chrono>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -100,6 +101,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -682,6 +684,23 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
+// cuMemSetAccess on a just-mapped range can return a transient CUDA_ERROR_NOT_READY on a nearly full device (Windows / WSL2): retry with a short sleep
+static CUresult ggml_cuda_mem_set_access(CUdeviceptr ptr, size_t size, const CUmemAccessDesc * desc, size_t count) {
+    CUresult r = cuMemSetAccess(ptr, size, desc, count);
+#if !defined(GGML_USE_MUSA)
+#if defined(GGML_USE_HIP)
+    const CUresult not_ready = hipErrorNotReady;
+#else
+    const CUresult not_ready = CUDA_ERROR_NOT_READY;
+#endif // defined(GGML_USE_HIP)
+    for (int i = 0; i < 20 && r == not_ready; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(i < 10 ? 1 : 10));
+        r = cuMemSetAccess(ptr, size, desc, count);
+    }
+#endif // !defined(GGML_USE_MUSA)
+    return r;
+}
+
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
@@ -797,14 +816,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     access_descs.push_back(access);
                 }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
+                CU_CHECK(ggml_cuda_mem_set_access(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
             } else {
                 // set access for non P2P
                 CUmemAccessDesc access = {};
                 access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access.location.id = physical_device;
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
+                CU_CHECK(ggml_cuda_mem_set_access(start_ptr, reserve_size, &access, 1));
             }
 
             // add to the pool
