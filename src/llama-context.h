@@ -514,7 +514,7 @@ private:
 
     // LLAMA_MOE_PROMPT_RING=1 (default off, needs LLAMA_MOE_PROMPT_LEND=1): layer-major groups in sync mode upload the uncached
     // experts one layer ahead into a ring paid for by the prompt loan (llama-context-prompt-ring.inc); _DEPTH: expert tensors the
-    // ring holds (3)
+    // ring holds (3); _PREDICT=1: upload ahead only the uncached experts the tensor last routed (default: all uncached)
     struct prompt_ring;
     std::unique_ptr<prompt_ring> lm_ring;
     bool lm_prompt_ring = false;

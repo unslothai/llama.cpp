@@ -3985,6 +3985,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                             if (!lm_ring) {
                                 lm_ring = std::make_unique<prompt_ring>();
                                 lm_ring->ahead = 2*lm_ring_depth;
+                                lm_ring->predict = getenv("LLAMA_MOE_PROMPT_RING_PREDICT") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_RING_PREDICT")) != 0;
                             }
                             const bool ok = lm_ring->alloc(ring_dev, ring_bytes);
                             if (lm_verbose || !ok) {
@@ -6023,14 +6024,18 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
             const size_t n_cache = st.regions.size();
             size_t used = 0, n_used = 0;
             std::vector<std::pair<size_t, size_t>> host;
+            // an upload whose experts the ring holds only in part (a prediction missed some) is split
+            std::vector<llama_moe_ring_piece> pieces;
             for (const auto & [offset, size] : st.uploads) {
-                const size_t ro = llama_moe_ring_find(en->runs, offset, size);
-                if (ro != SIZE_MAX) {
-                    st.regions.push_back({ ring->ring, en->start + ro, dst, offset, size });
-                    used   += size;
-                    n_used += size/expert_size;
-                } else {
-                    host.push_back({ offset, size });
+                llama_moe_ring_split(en->runs, offset, size, pieces);
+                for (const auto & pc : pieces) {
+                    if (pc.roff != SIZE_MAX) {
+                        st.regions.push_back({ ring->ring, en->start + pc.roff, dst, pc.off, pc.size });
+                        used   += pc.size;
+                        n_used += pc.size/expert_size;
+                    } else {
+                        host.push_back({ pc.off, pc.size });
+                    }
                 }
             }
             const size_t n_dev = st.regions.size();
@@ -6053,7 +6058,7 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
                     }
                 }
             }
-            ring->release(lctx->moe_cache.get(), backend, src, ok && n_dev > n_cache, ok ? used : 0, ok ? host_bytes : 0);
+            ring->release(lctx->moe_cache.get(), backend, src, ok && n_dev > n_cache, ok ? used : 0, ok ? host_bytes : 0, st.all ? nullptr : &st.used);
             if (ok) {
                 if (n_cache > 0) {
                     lctx->moe_cache->count_batch(src, std::vector<ggml_backend_copy_region>(st.regions.begin(), st.regions.begin() + n_cache));

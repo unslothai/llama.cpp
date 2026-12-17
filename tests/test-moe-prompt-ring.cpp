@@ -109,6 +109,49 @@ static void test_runs(std::mt19937 & rng) {
             CHECK(memcmp(ring.data() + ro, host.data() + off, size) == 0, "ring bytes differ from the host bytes");
         }
 
+        // a predicted subset: every upload splits into pieces that tile it, the ring pieces hold the host bytes
+        {
+            std::vector<uint8_t> pred(n_expert);
+            for (auto & p : pred) {
+                p = u(rng) < 0.6;
+            }
+            if (rng() % 5 == 0) {
+                pred.clear();
+            }
+            std::vector<bool> skip;
+            std::vector<llama_moe_ring_run> pr;
+            const size_t ptot = llama_moe_ring_runs_pred(n_expert, es, cached, pred, skip, pr);
+            std::vector<uint8_t> pring(ptot);
+            for (const auto & r : pr) {
+                for (int64_t e = r.e0; e <= r.e1; ++e) {
+                    CHECK(!cached[e] && (pred.empty() || pred[e]), "unpredicted or cached expert in a predicted run");
+                }
+                memcpy(pring.data() + r.roff, host.data() + r.off, r.len);
+            }
+            std::vector<llama_moe_ring_piece> pcs;
+            for (const auto & [off, size] : stock_uploads(n_expert, es, used, cached)) {
+                llama_moe_ring_split(pr, off, size, pcs);
+                size_t pos = off;
+                for (const auto & pc : pcs) {
+                    CHECK(pc.off == pos && pc.size > 0, "pieces do not tile the upload");
+                    if (pc.roff != SIZE_MAX) {
+                        CHECK(pc.roff + pc.size <= pring.size() && memcmp(pring.data() + pc.roff, host.data() + pc.off, pc.size) == 0, "piece bytes differ");
+                    } else {
+                        // a host piece holds no byte any run holds
+                        for (const auto & r : pr) {
+                            CHECK(pc.off + pc.size <= r.off || pc.off >= r.off + r.len, "host piece overlaps a run");
+                        }
+                    }
+                    pos += pc.size;
+                }
+                CHECK(pos == off + size, "pieces do not cover the upload");
+                if (pred.empty()) {
+                    const size_t ro = llama_moe_ring_find(pr, off, size);
+                    CHECK((ro != SIZE_MAX) == (pcs.size() == 1 && pcs[0].roff != SIZE_MAX), "split and find disagree");
+                }
+            }
+        }
+
         // the cache changed after the ring upload: whatever is found still holds the host bytes
         std::vector<bool> cached2 = cached;
         for (int64_t e = 0; e < n_expert; ++e) {

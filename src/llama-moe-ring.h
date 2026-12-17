@@ -57,6 +57,44 @@ static inline size_t llama_moe_ring_runs(int64_t n_expert, size_t es, const std:
     return total;
 }
 
+// runs of the experts to upload ahead: uncached (cached[e] == false) and, with a prediction, predicted (pred[e] != 0; an empty
+// pred predicts every expert)
+static inline size_t llama_moe_ring_runs_pred(int64_t n_expert, size_t es, const std::vector<bool> & cached, const std::vector<uint8_t> & pred,
+        std::vector<bool> & skip, std::vector<llama_moe_ring_run> & out) {
+    skip.assign(n_expert, false);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        skip[e] = cached[e] || (!pred.empty() && !pred[e]);
+    }
+    return llama_moe_ring_runs(n_expert, es, skip, out);
+}
+
+// the host bytes [off, off + size) as pieces in order: (host offset, size, offset in the entry or SIZE_MAX for bytes no run holds)
+struct llama_moe_ring_piece {
+    size_t off;
+    size_t size;
+    size_t roff;
+};
+
+static inline void llama_moe_ring_split(const std::vector<llama_moe_ring_run> & runs, size_t off, size_t size, std::vector<llama_moe_ring_piece> & out) {
+    out.clear();
+    const size_t end = off + size;
+    // the first run that ends after off
+    auto it = std::upper_bound(runs.begin(), runs.end(), off, [](size_t o, const llama_moe_ring_run & r) { return o < r.off + r.len; });
+    size_t pos = off;
+    for (; pos < end && it != runs.end() && it->off < end; ++it) {
+        if (it->off > pos) {
+            out.push_back({ pos, it->off - pos, SIZE_MAX });
+            pos = it->off;
+        }
+        const size_t e = std::min(end, it->off + it->len);
+        out.push_back({ pos, e - pos, it->roff + (pos - it->off) });
+        pos = e;
+    }
+    if (pos < end) {
+        out.push_back({ pos, end - pos, SIZE_MAX });
+    }
+}
+
 // offset in the entry of the host bytes [off, off + size), or SIZE_MAX if no run holds all of them
 static inline size_t llama_moe_ring_find(const std::vector<llama_moe_ring_run> & runs, size_t off, size_t size) {
     // the last run that starts at or before off

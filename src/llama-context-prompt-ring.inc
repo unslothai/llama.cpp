@@ -19,6 +19,10 @@ struct llama_context::prompt_ring {
     ggml_tensor *           ring = nullptr;
     llama_moe_ring_fifo     fifo;
     int                     ahead = 6;      // tensors issued at most ahead of the consumer
+    bool                    predict = false; // upload ahead only the uncached experts the tensor's last copy routed (LLAMA_MOE_PROMPT_RING_PREDICT)
+    // per expert tensor: the experts its last routed copy used (kept across prompts)
+    std::unordered_map<const ggml_tensor *, std::vector<uint8_t>> hist;
+    std::vector<bool> skip;
 
     struct entry {
         const ggml_tensor * w = nullptr;
@@ -159,13 +163,16 @@ struct llama_context::prompt_ring {
     }
 
     void advance(llama_moe_cache * mc) {
+        static const std::vector<uint8_t> all;
         while (next < (int) seq.size() && next < consumer + ahead) {
             entry & en = seq[next];
             if (en.state != 0) {
                 next++;
                 continue;
             }
-            const size_t len = runs_of(mc, main, en.w, cached, regions, en.runs);
+            runs_of(mc, main, en.w, cached, regions, en.runs);
+            const auto h = predict ? hist.find(en.w) : hist.end();
+            const size_t len = llama_moe_ring_runs_pred(en.w->ne[2], en.w->nb[2], cached, h != hist.end() ? h->second : all, skip, en.runs);
             if (len == 0 || len > fifo.cap) {
                 en.state = 2;
                 n_skipped++;
@@ -240,9 +247,13 @@ struct llama_context::prompt_ring {
     }
 
     // after the copy reading the entry of w was queued on b (read = false: nothing read it)
-    void release(llama_moe_cache * mc, ggml_backend_t b, const ggml_tensor * w, bool read, size_t used, size_t host) {
+    void release(llama_moe_cache * mc, ggml_backend_t b, const ggml_tensor * w, bool read, size_t used, size_t host, const std::vector<bool> * routed) {
         const int id = index.at(w);
         entry & en = seq[id];
+        if (routed != nullptr && (int64_t) routed->size() == w->ne[2]) {
+            auto & hv = hist[w];
+            hv.assign(routed->begin(), routed->end());
+        }
         if (read) {
             en.done = get_event();
             if (en.done == nullptr) {
