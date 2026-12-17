@@ -4803,6 +4803,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
+    static const bool qk_rms = [] {
+        const char * e = getenv("GGML_VK_QK_RMS_PAIR");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (qk_rms && is_rdna3_or_4 && device->subgroup_arithmetic && device->subgroup_require_full_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_qk_rms, "qk_rms_pair", qk_rms_pair_len, qk_rms_pair_data,
+                "main", 4, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1, true, true);
+    }
+
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
     // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
     for (auto & moe : device->pipeline_moe_vec) {
@@ -13683,6 +13692,23 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
     ggml_tensor * rms = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = rms->src[0];
 
+    if (ctx->num_additional_fused_ops >= 3 && cgraph->nodes[node_idx + 1]->op == GGML_OP_RMS_NORM) {
+        const int last = node_idx + ctx->num_additional_fused_ops;
+        const ggml_tensor * k = cgraph->nodes[node_idx + 1]->src[0];
+        const ggml_tensor * oq = cgraph->nodes[last - 1];
+        const ggml_tensor * ok = cgraph->nodes[last];
+        vk_op_push_constants pc = { uint32_t(src0->nb[2]/sizeof(float)), uint32_t(src0->ne[1]),
+                                    op_params[0], ggml_get_op_params_f32(oq, 0), 0.0f, 0.0f };
+        auto pipeline = ctx->device->pipeline_qk_rms;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, k),
+                  ggml_vk_tensor_subbuffer(ctx, oq), ggml_vk_tensor_subbuffer(ctx, ok) },
+                pc, { uint32_t(src0->ne[1]), uint32_t(src0->ne[2]), 2 });
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
+
     if (ctx->fused_rms_norm_mode == RMS_NORM_VIEW_SET_ROWS) {
         GGML_ASSERT(ctx->num_additional_fused_ops == 2);
         ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
@@ -17376,6 +17402,46 @@ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool 
     return false;
 }
 
+// Two independent 128-wide RMS norms followed by their two scalar scales.
+// The optimizer can put metadata-only views between the pairs. Leave them
+// in place and validate the actual four compute nodes, including both users.
+static int ggml_vk_qk_rms_span(ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i, bool scheduling = false) {
+    if (i + 3 >= g->n_nodes || g->nodes[i]->op != GGML_OP_RMS_NORM || !ctx->device->pipeline_qk_rms ||
+        g->nodes[i + 1]->op != GGML_OP_RMS_NORM) {
+        return 0;
+    }
+    int j = i + (scheduling ? 3 : 2);
+    while (j < i + 4 && j + 1 < g->n_nodes &&
+           (g->nodes[j]->op == GGML_OP_VIEW || g->nodes[j]->op == GGML_OP_RESHAPE)) {
+        ++j;
+    }
+    const int nodes[] = { i, i + 1, j, j + 1 };
+    const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_SCALE };
+    if (j + 1 >= g->n_nodes || !ggml_can_fuse_subgraph_ext(g, nodes, 4, ops, nodes + 2, 2)) {
+        return 0;
+    }
+    const ggml_tensor * q = g->nodes[i]->src[0];
+    const ggml_tensor * k = g->nodes[i + 1]->src[0];
+    const ggml_tensor * oq = g->nodes[j];
+    const ggml_tensor * ok = g->nodes[j + 1];
+    if (oq->src[0] != g->nodes[i] || ok->src[0] != g->nodes[i + 1] ||
+        q->ne[0] != 128 || q->ne[1] != 16 || q->ne[2] < 1 || q->ne[2] > 4 || q->ne[3] != 1 ||
+        q->nb[0] != sizeof(float) || q->nb[1] != 128*sizeof(float) || q->nb[2] != 8192*sizeof(float) ||
+        !ggml_are_same_stride(q, k) || !ggml_is_contiguous(oq) || !ggml_is_contiguous(ok) ||
+        oq->view_src || ok->view_src || g->nodes[i]->op_params[0] != g->nodes[i + 1]->op_params[0] ||
+        oq->op_params[0] != ok->op_params[0] || oq->op_params[1] != 0 || ok->op_params[1] != 0) {
+        return 0;
+    }
+    for (const ggml_tensor * t : {q, k, oq, ok}) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(q, t) ||
+            (!scheduling && (!t->buffer || !ggml_backend_buffer_is_vk(t->buffer) || get_misalign_bytes(ctx, t) != 0))) {
+            return 0;
+        }
+    }
+    // The generic fusion check below also rejects input/output overlap.
+    return !scheduling && ggml_vk_tensors_overlap(oq, ok, false) ? 0 : j + 1 - i;
+}
+
 static constexpr std::initializer_list<ggml_op> hc_down_ops {
     GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY
 };
@@ -18022,6 +18088,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_VIEW_SET_ROWS;
                 fusion_string = "RMS_NORM_VIEW_SET_ROWS";
                 std::fill_n(op_srcs_fused_elementwise, 3, false);
+            } else if (int span = ggml_vk_qk_rms_span(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = span;
+                ctx->fused_ops_write_mask |= 1u << (span - 1);
+                fusion_string = "QK_RMS_PAIR";
+                std::fill_n(op_srcs_fused_elementwise, span + 1, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
@@ -18753,6 +18824,21 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     // Replace the graph with the new order.
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
+    }
+    // Without MTP, the independent beta sigmoid often separates the two
+    // norms from their scales. Move that single read-only op before both
+    // norms, before allocation. The pair check excludes other RMS users.
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_qk_rms) {
+        for (int i = 0; i + 4 < graph->n_nodes; ++i) {
+            if (graph->nodes[i]->op != GGML_OP_RMS_NORM) {
+                continue;
+            }
+            const ggml_tensor * beta = graph->nodes[i + 2];
+            if (beta->op == GGML_OP_UNARY && ggml_get_unary_op(beta) == GGML_UNARY_OP_SIGMOID &&
+                !beta->view_src && ggml_vk_qk_rms_span(ctx, graph, i, true)) {
+                std::rotate(graph->nodes + i, graph->nodes + i + 2, graph->nodes + i + 3);
+            }
+        }
     }
 }
 
