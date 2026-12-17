@@ -11,6 +11,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-lm-floor.h"
+#include "llama-lm-reserve.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -495,6 +497,35 @@ llama_context::llama_context(
         lm_sync_ok = getenv("LLAMA_MOE_LAYER_MAJOR_SYNC") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_SYNC")) != 0 : lm_server;
         // LLAMA_MOE_LAYER_MAJOR_RELEASE=0: keep the compute buffers a group grew (and the staging slots) after the group
         lm_release = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE")) != 0 : lm_server;
+        lm_release_to_reserve = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE")) != 0;
+        lm_reserve_mode = llama_lm_reserve_mode_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB"), getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO"));
+        lm_floor_adaptive = llama_lm_floor_adaptive_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"), getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO"));
+        // LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP (llama-lm-reserve.h): the adaptive headroom is capped near what a group needs
+        lm_headroom_cap = llama_lm_headroom_cap_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP"));
+        if (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB") != nullptr) {
+            lm_grow_floor = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"))) << 20;
+            if (lm_server) {
+                LLAMA_LOG_INFO("%s: layer-major grow floor %zu MiB (env)\n", __func__, lm_grow_floor >> 20);
+            }
+        } else {
+            // unset: 512 MiB on cards of 15 GiB and more, 0 below (see llama-lm-floor.h); GPU devices only (no CPU, host or meta)
+            uint64_t min_total = 0;
+            for (const auto & dev : model.devices) {
+                if (dev.is_meta || dev.dev == nullptr || ggml_backend_dev_type(dev.dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                size_t fr = 0, tot = 0;
+                ggml_backend_dev_memory(dev.dev, &fr, &tot);
+                if (tot > 0 && (min_total == 0 || tot < min_total)) {
+                    min_total = tot;
+                }
+            }
+            lm_grow_floor = llama_lm_grow_floor_default(min_total);
+            if (lm_server) {
+                LLAMA_LOG_INFO("%s: layer-major grow floor %zu MiB (vram-default, smallest device %.0f MiB)\n", __func__,
+                    lm_grow_floor >> 20, min_total/1048576.0);
+            }
+        }
         lm_union_ok = getenv("LLAMA_MOE_LAYER_MAJOR_UNION") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_UNION")) != 0;
         if (getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB") != nullptr) {
             lm_pool_reserve = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_POOL_MIB"))) << 20;
@@ -861,6 +892,66 @@ llama_context::llama_context(
                 continue;
             }
             lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
+            lm_buf_normal_dev.emplace_back(b, ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
+        }
+
+        // layer-major reserve auto v1 (llama-lm-reserve.h): keep free only what a group needs beyond the free memory after load
+        if (lm_reserve_mode == LLAMA_LM_RESERVE_MEASURED && lm_server && lm_enabled && lm_auto && moe_cache && !model.no_alloc() &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_ubatch > 0 && lm_largest_host > 0) {
+            size_t free_dev = SIZE_MAX;
+            for (auto & bk : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    free_dev = std::min(free_dev, fr);
+                }
+            }
+            if (free_dev != SIZE_MAX) {
+                const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
+                const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
+                const char * e_max = getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO_MAX_MIB");
+                const size_t cap_max = (size_t) std::max(0, e_max ? atoi(e_max) : 1024) << 20;
+                llama_lm_reserve_in in;
+                in.free_dev     = free_dev;
+                in.buf_now      = lm_buf_normal;
+                in.base         = lm_buf_normal;
+                in.staging      = depth*lm_largest_host;
+                in.per_member   = lm_per_member;
+                in.grow_floor   = lm_grow_floor;
+                in.floor_adaptive = lm_floor_adaptive;
+                in.pool_reserve = lm_pool_reserve;
+                in.k_want       = lm_ub_max;
+                in.sync_ok      = lm_sync_ok;
+                in.k_sync_min   = lm_union_ok ? 2 : 3;
+                // as the fixed reserve: never more than a quarter of the cache
+                in.cap          = std::min(cap_max, cparams.moe_cache_size/4);
+                const llama_lm_reserve_out r = llama_lm_reserve_auto(in);
+                LLAMA_LOG_INFO("%s: layer-major reserve auto: need %.0f MiB, free %.0f MiB, reserved %.0f MiB (" LLAMA_LM_RESERVE_AUTO_MARKER
+                    ", a group of %d needs %.0f MiB, grow floor %s %zu MiB; LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO=0 disables)\n", __func__,
+                    r.need_min/1048576.0, free_dev/1048576.0, r.reserve/1048576.0, lm_ub_max, r.need_want/1048576.0,
+                    lm_floor_adaptive ? "adaptive up to" : "fixed", lm_grow_floor >> 20);
+                if (r.reserve > 0) {
+                    // the cache cannot give memory back: make it again, smaller (a target context, so the default context type)
+                    moe_cache.reset();
+                    cparams.moe_cache_size -= r.reserve;
+                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+                    moe_cache->warm();
+                    sched_need_reserve = true;
+                    sched_reserve();
+                    lm_buf_normal = 0;
+                    lm_buf_normal_dev.clear();
+                    for (auto & b : backend_ptrs) {
+                        if (llama_lm_buf_is_host(b)) {
+                            continue;
+                        }
+                        lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
+                        lm_buf_normal_dev.emplace_back(b, ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
+                    }
+                    LLAMA_LOG_INFO("%s: MoE cache: %.2f MiB kept free for layer-major prompts (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n", __func__,
+                        r.reserve/1048576.0);
+                }
+            }
         }
 
         if (!cparams.flash_attn) {
@@ -3704,6 +3795,15 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
                 return want;
             }();
+            // an adaptive floor (llama-lm-reserve.h) asks only for the pools' reserve here and becomes the headroom that stays free
+            // after the growth (lm_grow_headroom)
+            if (lm_floor_adaptive) {
+                return llama_lm_group_need(want, buf_now, lm_grow_floor, lm_pool_reserve, true);
+            }
+            // growing the compute buffers must leave lm_grow_floor free (the pools' lm_pool_reserve is part of it)
+            if (want > buf_now && lm_grow_floor > lm_pool_reserve) {
+                return want - buf_now + lm_grow_floor;
+            }
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -3759,6 +3859,18 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 LLAMA_LOG_INFO("%s: a group of 2 without staging needs %.2f MiB\n", __func__, need(2, false)/1048576.0);
             }
             return 0;
+        }
+        // the group's allocation headroom: the fixed floor, or what stays free after its planned growth (need = growth + pool)
+        lm_grow_headroom = llama_lm_grow_headroom(free_min, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_grow_floor, lm_pool_reserve,
+            lm_floor_adaptive);
+        // with memory to spare, keep free only about what the group needs (mult x its growth and the pools' reserve)
+        if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
+            lm_grow_headroom = llama_lm_grow_headroom_capped(lm_grow_headroom, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_pool_reserve,
+                lm_floor_adaptive, lm_headroom_cap);
+        }
+        if (lm_verbose && lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
+            LLAMA_LOG_INFO("%s: grow floor adaptive: %.2f MiB kept free while the group grows (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n", __func__,
+                lm_grow_headroom/1048576.0);
         }
         if (lm_verbose) {
             LLAMA_LOG_INFO("%s: %.2f MiB free, %.0f%% of the host experts cached: groups of up to %d ubatches, %s\n", __func__,
@@ -4414,6 +4526,13 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_guarded) {
             ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
+            if (lm_grow_floor > lm_pool_reserve) {
+                ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_floor);
+            }
+            // adaptive floor: what stays free after the group's planned growth, between lm_pool_reserve and lm_grow_floor
+            if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
+                ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_headroom);
+            }
         }
         ggml_status st = run(g);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
@@ -4620,6 +4739,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // only while it runs and decode keeps the headroom it had before the prompt
         if (lm_release && buf_after > buf_before + (16u << 20)) {
             ggml_backend_sched_release_buffers(sched.get());
+            if (lm_release_to_reserve) {
+                // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
+                // buffer at the size its KV length needs and grows it again (a free and a larger allocation per ubatch, whose
+                // freed memory amdgpu returns some ms late, so used VRAM briefly holds both)
+                for (const auto & [b, size] : lm_buf_normal_dev) {
+                    if (size > 0 && !ggml_backend_sched_alloc_released(sched.get(), b, size) && lm_verbose) {
+                        LLAMA_LOG_INFO("%s: compute buffer of %.2f MiB not allocated again after the group\n", __func__, size/1048576.0);
+                    }
+                }
+            }
         }
         static const bool lm_host_fast_keep = []() {
             const char * v = getenv("LLAMA_LM_HOST_FAST");
