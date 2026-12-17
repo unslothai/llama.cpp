@@ -406,6 +406,7 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+llama_build_and_test(test-moe-scale-reduce.cpp LABEL "main behavior" LINK ggml)
 
 # needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
 llama_build(test-qsa-compact-indexer.cpp)

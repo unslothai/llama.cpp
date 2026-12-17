@@ -38,6 +38,7 @@
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/keepalive.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmid.cuh"
@@ -2864,6 +2865,15 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
             scale->nb[0], scale->nb[1], scale->nb[2], scale->nb[3]);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+// GGML_CUDA_MOE_SCALE_REDUCE (fusion.cu): the fused expert reduction runs the MUL_MAT_ID itself and skips the scale pass
+bool ggml_cuda_moe_scale_reduce_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_id(ctx, dst);
+}
+
+void ggml_cuda_moe_scale_reduce_apply_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_mul_mat_scale(ctx, dst);
 }
 
 // mirrors the dispatch of ggml_cuda_mul_mat, so a member never changes kernels
