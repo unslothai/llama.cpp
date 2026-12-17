@@ -1168,6 +1168,28 @@ uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
     return galloc->generation;
 }
 
+void ggml_gallocr_release(ggml_gallocr_t galloc) {
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        bool freed = false;
+        for (int j = 0; j < i; j++) {
+            if (galloc->buffers[j] == galloc->buffers[i]) {
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            ggml_vbuffer_free(galloc->buffers[i]);
+        }
+    }
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        galloc->buffers[i] = NULL;
+    }
+    galloc->generation++;
+    // the assignments point into the freed buffers: the next ggml_gallocr_alloc_graph must reserve again
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
+}
+
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 
