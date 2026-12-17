@@ -8,6 +8,7 @@
 #include "../src/llama-ext.h"
 
 #include <array>
+#include <cstring>
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
@@ -334,6 +335,102 @@ struct common_fit_draft_target {
         }
     }
 
+    // what add_hookup measured with the extra model of the current fit
+    static inline thread_local std::vector<llama_device_memory_data> hookup;
+
+    // what the speculative decoder adds to the target once the draft is attached (common_speculative_impl_draft_dflash and
+    // eagle3): extraction of the target layers the draft reads grows the target's compute buffers, and DFlash/DSpark decoders
+    // read them from a device buffer of n_layers x n_embd x n_batch floats on the target's output device
+    // (llama_context::layer_inp_dev_alloc); added to dmds_extra (laid out on devs, host last). LLAMA_FIT_DRAFT_HOOKUP=0: off
+    void add_hookup(const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs,
+            std::vector<llama_device_memory_data> & dmds_extra, ggml_log_level log_level) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_FIT_DRAFT_HOOKUP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || ctx == nullptr || dmds_extra.size() != devs.size() + 1) {
+            return;
+        }
+
+        std::vector<int32_t> ids;
+        char arch[64] = {0};
+        {
+            struct user_data_t {
+                ggml_log_callback callback;
+                void * user_data;
+                ggml_log_level min_level;
+            } ud;
+            llama_log_get(&ud.callback, &ud.user_data);
+            ud.min_level = log_level;
+            llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                const user_data_t * ud = (const user_data_t *) user_data;
+                ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+            }, &ud);
+            llama_model_params mp = *extra->mparams;
+            mp.no_alloc  = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model * dft = common_model_load(extra->paths_model, mp);
+            llama_log_set(ud.callback, ud.user_data);
+            if (dft == nullptr) {
+                return;
+            }
+            const int32_t * p = llama_model_target_layer_ids(dft);
+            ids.assign(p, p + llama_model_target_layer_ids_n(dft));
+            llama_model_meta_val_str(dft, "general.architecture", arch, sizeof(arch));
+            llama_model_free(dft);
+        }
+        if (ids.empty()) {
+            return;
+        }
+
+        auto dev_index = [&](ggml_backend_dev_t dev) {
+            for (size_t id = 0; id < devs.size(); id++) {
+                if (devs[id] == dev) {
+                    return id;
+                }
+            }
+            return devs.size(); // host
+        };
+
+        const llama_memory_breakdown before = llama_get_memory_breakdown(ctx);
+        const int32_t n_layer = llama_model_n_layer(model);
+        uint32_t n_inp     = 0;
+        bool     ascending = true;
+        for (size_t k = 0; k < ids.size(); k++) {
+            ascending = ascending && (k == 0 || ids[k] > ids[k - 1]);
+            if (ids[k] >= 0 && ids[k] < n_layer) {
+                llama_set_embeddings_layer_inp(ctx, (uint32_t) ids[k], true);
+                n_inp++;
+            }
+        }
+        llama_sched_reserve(ctx);
+        const llama_memory_breakdown after = llama_get_memory_breakdown(ctx);
+
+        std::vector<int64_t> added(devs.size() + 1, 0);
+        for (const auto & [buft, mb] : after) {
+            const auto it = before.find(buft);
+            const int64_t grown = int64_t(mb.compute) - (it == before.end() ? 0 : int64_t(it->second.compute));
+            if (grown > 0) {
+                added[dev_index(ggml_backend_buft_get_device(buft))] += grown;
+            }
+        }
+
+        const char * dev_env = getenv("LLAMA_DFLASH_DEV");
+        if (strcmp(arch, "dflash") == 0 && ascending && n_inp > 0 && (dev_env == nullptr || atoi(dev_env) != 0)) {
+            const int64_t bytes = int64_t(n_inp) * llama_model_n_embd(model) * llama_n_batch(ctx) * int64_t(sizeof(float));
+            ggml_backend_dev_t dev = llama_model_get_dev_output(model);
+            added[dev == nullptr ? devs.size() : dev_index(dev)] += bytes;
+        }
+
+        for (size_t id = 0; id < added.size(); id++) {
+            if (added[id] > 0) {
+                dmds_extra[id].mb.context += added[id];
+                LOG_TRC("%s: the draft's hookup on the target adds %" PRId64 " MiB on %s\n", __func__, added[id]/(1024*1024),
+                    id < devs.size() ? ggml_backend_dev_name(devs[id]) : "the host");
+            }
+        }
+    }
+
     ~common_fit_draft_target() {
         *cparams_dft = cparams_dft_orig;
         for (llama_sampler * chain : chains) {
@@ -393,6 +490,12 @@ static void common_params_fit_impl(
                 draft_target.reset(new common_fit_draft_target(
                     paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
             }
+            // at the placement the extra model is measured with, once per context size: a later placement with fewer target
+            // layers on a device usually costs less there, so this errs toward over-pricing
+            common_fit_draft_target::hookup = dmds_t(devs.size() + 1);
+            if (draft_target) {
+                draft_target->add_hookup(extra, devs, common_fit_draft_target::hookup, log_level);
+            }
 
             dmds_t measured;
             try {
@@ -427,6 +530,9 @@ static void common_params_fit_impl(
             n_ctx_extra = cparams->n_ctx;
         }
 
+        for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
+            dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
+        }
         for (size_t id = 0; id < dmds.size(); id++) {
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
