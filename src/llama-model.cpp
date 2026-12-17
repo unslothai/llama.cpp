@@ -2030,7 +2030,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // buffers (lazy ones are never locked) and, on an integrated GPU, its weights, which come from the same memory.
     // LLAMA_MLOCK_OVERCOMMIT=1 locks anyway, as before
     if (use_mlock && !ml.no_alloc) {
-        const uint64_t avail = llama_mlock::available_memory();
+        // LLAMA_MLOCK_AVAILABLE_MIB overrides the reading, so a test can exercise both outcomes on any host
+        const char * avail_env = getenv("LLAMA_MLOCK_AVAILABLE_MIB");
+        const uint64_t avail = avail_env ? uint64_t(strtoull(avail_env, nullptr, 10))*1024*1024 : llama_mlock::available_memory();
         uint64_t need = 0;
         for (auto & [key, ctx] : ml.ctx_map) {
             if (key.lazy) {
