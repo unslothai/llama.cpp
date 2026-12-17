@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// the mlock budget (src/llama-mlock-budget.h): a lock larger than the memory left loads pageable instead of locking into
+// an OOM kill; each platform reader's arithmetic with injected values
+#include "../src/llama-mlock-budget.h"
+
+#include <cstdio>
+#include <cstdlib>
+
+static int fails = 0;
+
+static void check(bool ok, const char * what) {
+    if (!ok) {
+        fprintf(stderr, "FAIL: %s\n", what);
+        fails++;
+    }
+}
+
+int main() {
+    const uint64_t MiB = UINT64_C(1) << 20;
+    const uint64_t GiB = UINT64_C(1) << 30;
+
+    // a DGX Spark (128 GB, 113 GB available) locking the 157 GB of non-lazy weights of a 280 GB GGUF
+    check(!llama_mlock_budget_allows(157 * GiB, 113 * GiB, false), "a lock larger than the memory left is refused");
+    check(llama_mlock_budget_allows(157 * GiB, 113 * GiB, true), "LLAMA_MLOCK_OVERCOMMIT=1 locks anyway");
+    check(llama_mlock_budget_allows(60 * GiB, 113 * GiB, false), "a lock that fits is kept");
+    check(llama_mlock_budget_allows(113 * GiB, 113 * GiB, false), "exactly the memory left is kept");
+    check(llama_mlock_budget_allows(157 * GiB, 0, false), "unknown memory keeps the lock, as before");
+
+    check(!llama_mlock_overcommit_env(nullptr), "unset: no overcommit");
+    check(!llama_mlock_overcommit_env("0"), "0: no overcommit");
+    check(llama_mlock_overcommit_env("1"), "1: overcommit");
+
+    // cgroup v2: 400 MiB limit, 100 MiB charged of which 60 MiB is page cache (10 MiB shmem, 20 MiB already locked)
+    check(llama_mlock_cgroup_left(400 * MiB, 100 * MiB, 60 * MiB, 10 * MiB, 20 * MiB) == 400 * MiB - 70 * MiB,
+          "cgroup: reclaimable page cache counts as free, shmem and locked pages do not");
+    check(llama_mlock_cgroup_left(UINT64_MAX, 100 * MiB, 0, 0, 0) == UINT64_MAX, "cgroup: no limit (max)");
+    check(llama_mlock_cgroup_left(400 * MiB, 500 * MiB, 0, 0, 0) == 0, "cgroup: over the limit, never below zero");
+    check(llama_mlock_cgroup_left(400 * MiB, 10 * MiB, 50 * MiB, 0, 0) == 400 * MiB, "cgroup: cache larger than the charge");
+
+    // Windows: an RTX Spark with 64 GB visible, 50 GB available, 30 GB of commit charge left
+    check(llama_mlock_avail_windows(50 * GiB, 30 * GiB) == 30 * GiB, "windows: the commit charge left bounds the lock");
+    check(llama_mlock_avail_windows(50 * GiB, 80 * GiB) == 50 * GiB, "windows: the physical memory available bounds the lock");
+
+    // macOS: 16 KiB pages, 1 M free + 2 M inactive + 0.5 M purgeable pages = 56 GiB
+    check(llama_mlock_avail_apple(1 << 20, 2 << 20, 1 << 19, 16384) == 56 * GiB, "macOS: free + inactive + purgeable pages");
+    check(!llama_mlock_budget_allows(100 * GiB, llama_mlock_avail_apple(1 << 20, 2 << 20, 1 << 19, 16384), false),
+          "macOS: a 100 GiB wire on 56 GiB available is refused");
+
+    if (fails == 0) {
+        printf("test-mlock-budget: OK\n");
+    }
+    return fails == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

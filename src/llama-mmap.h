@@ -73,6 +73,9 @@ struct llama_mlock {
     void init(void * ptr);
     void grow_to(size_t target_size);
 
+    // memory a lock can still take in bytes, 0 if unknown (see llama-mlock-budget.h)
+    static uint64_t available_memory();
+
     static const bool SUPPORTED;
 
 private:

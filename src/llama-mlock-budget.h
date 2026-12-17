@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// whether a page-lock of the model fits in the memory left: locking more cannot succeed, and with an unlimited
+// RLIMIT_MEMLOCK (root, DGX OS) mlock pins pages until the OOM killer ends the process. Pure helpers, so the platform
+// arithmetic is testable with injected values (tests/test-mlock-budget.cpp); the readers live in llama-mmap.cpp
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+
+// lock unless the bytes to lock are more than the memory available; avail == 0 means unknown (keep the lock, as before)
+// overcommit: LLAMA_MLOCK_OVERCOMMIT set to a non-zero value, which locks anyway
+static inline bool llama_mlock_budget_allows(uint64_t need, uint64_t avail, bool overcommit) {
+    return overcommit || avail == 0 || need <= avail;
+}
+
+static inline bool llama_mlock_overcommit_env(const char * value) {
+    return value != nullptr && atoi(value) != 0;
+}
+
+// Linux, one cgroup v2 level: memory.max - memory.current, with the reclaimable page cache (file - shmem, less what is
+// already locked: unevictable) counted as free; UINT64_MAX when the level has no limit
+static inline uint64_t llama_mlock_cgroup_left(uint64_t max, uint64_t current, uint64_t file, uint64_t shmem, uint64_t unevictable) {
+    if (max >= (UINT64_C(1) << 60)) {
+        return UINT64_MAX;
+    }
+    const uint64_t cache = file > shmem ? file - shmem : 0;
+    const uint64_t reclaim = cache > unevictable ? cache - unevictable : 0;
+    const uint64_t used = current - std::min(current, reclaim);
+    return max > used ? max - used : 0;
+}
+
+// Windows: the physical memory available, no more than the commit charge left (VirtualLock needs both: the pages must
+// be committed and resident in the working set)
+static inline uint64_t llama_mlock_avail_windows(uint64_t avail_phys, uint64_t avail_page_file) {
+    return std::min(avail_phys, avail_page_file);
+}
+
+// macOS: free, inactive and purgeable pages, which the kernel can hand to a wiring request
+static inline uint64_t llama_mlock_avail_apple(uint64_t free_pages, uint64_t inactive_pages, uint64_t purgeable_pages, uint64_t page_size) {
+    return (free_pages + inactive_pages + purgeable_pages) * page_size;
+}

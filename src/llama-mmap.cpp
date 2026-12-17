@@ -36,7 +36,12 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <mach/mach.h>
 #endif
+
+#include "llama-mlock-budget.h"
+
+#include <string>
 
 #ifdef _WIN32
 #    define llama_mmap_ftell _ftelli64
@@ -1061,6 +1066,102 @@ const bool llama_mlock::SUPPORTED = true;
 #else
 const bool llama_mlock::SUPPORTED = false;
 #endif
+
+uint64_t llama_mlock::available_memory() {
+#if defined(__linux__)
+    // MemAvailable, capped by the cgroup v2 limits of this process and its ancestors
+    auto read_u64 = [](const std::string & path, uint64_t & out) {
+        FILE * f = fopen(path.c_str(), "r");
+        if (f == nullptr) {
+            return false;
+        }
+        unsigned long long v = 0;
+        const bool ok = fscanf(f, "%llu", &v) == 1;
+        fclose(f);
+        out = v;
+        return ok;
+    };
+    auto stat_key = [](const std::string & path, const char * key) {
+        uint64_t res = 0;
+        FILE * f = fopen(path.c_str(), "r");
+        if (f == nullptr) {
+            return res;
+        }
+        char name[128];
+        unsigned long long v = 0;
+        while (fscanf(f, "%127s %llu", name, &v) == 2) {
+            if (strcmp(name, key) == 0) {
+                res = v;
+                break;
+            }
+        }
+        fclose(f);
+        return res;
+    };
+    uint64_t res   = UINT64_MAX;
+    bool     known = false;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long kb = 0;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                res   = uint64_t(kb)*1024;
+                known = true;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
+        char line[4096];
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (strncmp(line, "0::", 3) != 0) {
+                continue;
+            }
+            std::string path(line + 3);
+            while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) {
+                path.pop_back();
+            }
+            while (true) {
+                const std::string dir = "/sys/fs/cgroup" + (path == "/" ? std::string() : path);
+                uint64_t lim = 0;
+                uint64_t cur = 0;
+                if (read_u64(dir + "/memory.max", lim) && read_u64(dir + "/memory.current", cur)) {
+                    const uint64_t left = llama_mlock_cgroup_left(lim, cur, stat_key(dir + "/memory.stat", "file"),
+                        stat_key(dir + "/memory.stat", "shmem"), stat_key(dir + "/memory.stat", "unevictable"));
+                    if (left != UINT64_MAX) {
+                        res   = std::min(res, left);
+                        known = true;
+                    }
+                }
+                if (path.empty() || path == "/") {
+                    break;
+                }
+                const size_t p = path.find_last_of('/');
+                path = p == 0 || p == std::string::npos ? "/" : path.substr(0, p);
+            }
+        }
+        fclose(f);
+    }
+    return known ? std::max<uint64_t>(1, res) : 0;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
+        return 0;
+    }
+    return std::max<uint64_t>(1, llama_mlock_avail_windows(status.ullAvailPhys, status.ullAvailPageFile));
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return 0;
+    }
+    return std::max<uint64_t>(1, llama_mlock_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size));
+#else
+    return 0;
+#endif
+}
 
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)

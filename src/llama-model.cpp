@@ -7,6 +7,7 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
+#include "llama-mlock-budget.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1857,90 +1858,6 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     prec_policy.load(ml, *this);
 }
 
-// memory that can still be locked in bytes, 0 if unknown (Linux only): MemAvailable, capped by the cgroup v2 limits of this
-// process and its ancestors (their reclaimable page cache counted as free)
-static size_t llama_mlock_available_memory() {
-#if defined(__linux__)
-    auto read_u64 = [](const std::string & path, uint64_t & out) {
-        FILE * f = fopen(path.c_str(), "r");
-        if (f == nullptr) {
-            return false;
-        }
-        unsigned long long v = 0;
-        const bool ok = fscanf(f, "%llu", &v) == 1;
-        fclose(f);
-        out = v;
-        return ok;
-    };
-    auto stat_key = [](const std::string & path, const char * key) {
-        uint64_t res = 0;
-        FILE * f = fopen(path.c_str(), "r");
-        if (f == nullptr) {
-            return res;
-        }
-        char name[128];
-        unsigned long long v = 0;
-        while (fscanf(f, "%127s %llu", name, &v) == 2) {
-            if (strcmp(name, key) == 0) {
-                res = v;
-                break;
-            }
-        }
-        fclose(f);
-        return res;
-    };
-    uint64_t res   = UINT64_MAX;
-    bool     known = false;
-    if (FILE * f = fopen("/proc/meminfo", "r")) {
-        char line[256];
-        unsigned long long kb = 0;
-        while (fgets(line, sizeof(line), f) != nullptr) {
-            if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-                res   = uint64_t(kb)*1024;
-                known = true;
-                break;
-            }
-        }
-        fclose(f);
-    }
-    if (FILE * f = fopen("/proc/self/cgroup", "r")) {
-        char line[4096];
-        while (fgets(line, sizeof(line), f) != nullptr) {
-            if (strncmp(line, "0::", 3) != 0) {
-                continue;
-            }
-            std::string path(line + 3);
-            while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) {
-                path.pop_back();
-            }
-            while (true) {
-                const std::string dir = "/sys/fs/cgroup" + (path == "/" ? std::string() : path);
-                uint64_t lim = 0;
-                uint64_t cur = 0;
-                if (read_u64(dir + "/memory.max", lim) && read_u64(dir + "/memory.current", cur)) {
-                    const uint64_t file   = stat_key(dir + "/memory.stat", "file");
-                    const uint64_t shmem  = stat_key(dir + "/memory.stat", "shmem");
-                    const uint64_t locked = stat_key(dir + "/memory.stat", "unevictable");
-                    const uint64_t cache  = file > shmem ? file - shmem : 0;
-                    cur  -= std::min(cur, cache > locked ? cache - locked : 0);
-                    res   = std::min(res, lim > cur ? lim - cur : 0);
-                    known = true;
-                }
-                if (path.empty() || path == "/") {
-                    break;
-                }
-                const size_t p = path.find_last_of('/');
-                path = p == 0 || p == std::string::npos ? "/" : path.substr(0, p);
-            }
-        }
-        fclose(f);
-    }
-    return known ? size_t(std::max<uint64_t>(1, res)) : 0;
-#else
-    return 0;
-#endif
-}
-
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     bool use_mlock            = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2113,9 +2030,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // buffers (lazy ones are never locked) and, on an integrated GPU, its weights, which come from the same memory.
     // LLAMA_MLOCK_OVERCOMMIT=1 locks anyway, as before
     if (use_mlock && !ml.no_alloc) {
-        const char * overcommit = getenv("LLAMA_MLOCK_OVERCOMMIT");
-        const size_t avail = llama_mlock_available_memory();
-        size_t need = 0;
+        const uint64_t avail = llama_mlock::available_memory();
+        uint64_t need = 0;
         for (auto & [key, ctx] : ml.ctx_map) {
             if (key.lazy) {
                 continue;
@@ -2130,10 +2046,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 need += ggml_nbytes(t);
             }
         }
-        if (avail > 0 && need > avail && !(overcommit && atoi(overcommit) != 0)) {
+        if (!llama_mlock_budget_allows(need, avail, llama_mlock_overcommit_env(getenv("LLAMA_MLOCK_OVERCOMMIT")))) {
             LLAMA_LOG_WARN("%s: not locking the model: %zu MiB of weights would be locked in memory, but only %zu MiB is "
                 "available; loading it pageable (set LLAMA_MLOCK_OVERCOMMIT=1 to lock anyway)\n",
-                __func__, need/(1024*1024), avail/(1024*1024));
+                __func__, size_t(need/(1024*1024)), size_t(avail/(1024*1024)));
             use_mlock = false;
         }
     }
