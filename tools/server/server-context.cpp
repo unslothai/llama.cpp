@@ -3894,7 +3894,17 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        // avoid an O(n_ctx) copy per step when no drafter reads the prompt
+                        // LLAMA_SERVER_SPEC_PROMPT_COPY=1: always copy (previous behavior)
+                        static const bool spec_prompt_force_copy = [] {
+                            const char * env = getenv("LLAMA_SERVER_SPEC_PROMPT_COPY");
+                            return env != nullptr && atoi(env) != 0;
+                        }();
+                        if (spec_prompt_force_copy || common_speculative_need_prompt(spec.get())) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
