@@ -4,6 +4,7 @@
 #include "llama-vocab.h"
 #include "llama-sampler.h"
 
+#include <cstdlib>
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -1677,11 +1678,64 @@ struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & gra
     return new llama_grammar(grammar);
 }
 
+// A complete ASCII lead must match at least one live character terminal. A token
+// rule can accept by ID regardless of that byte, so keep the full matcher then.
+// On by default, LLAMA_GRAMMAR_ASCII_MASK=0 disables it.
+static bool llama_grammar_ascii_mask(const llama_grammar & grammar, bool (&allowed)[128]) {
+    static const bool enabled = [] {
+        const char * v = std::getenv("LLAMA_GRAMMAR_ASCII_MASK");
+        return !(v && v[0] == '0' && v[1] == '\0');
+    }();
+    if (!enabled || grammar.partial_utf8.n_remain != 0) {
+        return false;
+    }
+    for (const auto & stack : grammar.stacks) {
+        if (!stack.empty() && stack.back()->type != LLAMA_GRETYPE_CHAR &&
+                              stack.back()->type != LLAMA_GRETYPE_CHAR_NOT) {
+            return false;
+        }
+    }
+    for (uint32_t c = 0; c < 128; ++c) {
+        allowed[c] = false;
+        for (const auto & stack : grammar.stacks) {
+            if (!stack.empty() && llama_grammar_match_char(stack.back(), c).first) {
+                allowed[c] = true;
+                break;
+            }
+        }
+    }
+    // A broad class (for example a negated one) leaves almost every lead allowed. The
+    // filter would then reject little and only add a lookup per candidate, so skip it.
+    int rejected = 0;
+    for (uint32_t c = 0x20; c < 0x7F; ++c) {
+        rejected += !allowed[c];
+    }
+    return rejected >= 16;
+}
+
 void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
     if (grammar.awaiting_trigger) {
         return;
+    }
+
+    // The matcher only changes logits. Each slice sees the same parser state
+    // and owns its decoded strings and rejection indices until it returns.
+    constexpr size_t slice = 16384;
+    if (cur_p->size > slice) {
+        // On by default, LLAMA_GRAMMAR_SLICES=0 disables it.
+        static const bool enabled = [] {
+            const char * v = std::getenv("LLAMA_GRAMMAR_SLICES");
+            return !(v && v[0] == '0' && v[1] == '\0');
+        }();
+        if (enabled) {
+            for (size_t i = 0; i < cur_p->size; i += slice) {
+                llama_token_data_array part = { cur_p->data + i, std::min(slice, cur_p->size - i), -1, false };
+                llama_grammar_apply_impl(grammar, &part);
+            }
+            return;
+        }
     }
 
     bool allow_eog = false;
@@ -1691,6 +1745,9 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             break;
         }
     }
+
+    bool allowed[128];
+    const bool filter = cur_p->size >= 1024 && llama_grammar_ascii_mask(grammar, allowed);
 
     std::vector<std::pair<std::vector<uint32_t>, llama_partial_utf8>> candidates_decoded;
     candidates_decoded.reserve(cur_p->size);
@@ -1706,7 +1763,8 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
             if (!allow_eog) {
                 cur_p->data[i].logit = -INFINITY;
             }
-        } else if (piece.empty() || piece[0] == 0) {
+        } else if (piece.empty() || piece[0] == 0 ||
+                   (filter && uint8_t(piece[0]) < 128 && !allowed[uint8_t(piece[0])])) {
             cur_p->data[i].logit = -INFINITY;
         } else {
             candidates_decoded.push_back(llama_grammar_decode_utf8(piece, grammar.partial_utf8));
