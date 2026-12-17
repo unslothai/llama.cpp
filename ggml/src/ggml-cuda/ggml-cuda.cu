@@ -675,6 +675,18 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
     }
 
+    size_t flush_cached() override {
+        const size_t cached = pool_size;
+        if (cached == 0) {
+            return 0;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        clear_pool();
+        invalidate_cuda_graphs();
+        return cached - pool_size;
+    }
+
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
@@ -1000,6 +1012,144 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+}
+
+// GGML_CUDA_BLAS_FALLBACK=0: abort when the cuBLAS handle or workspace can not be allocated, as before
+static bool ggml_cuda_blas_fallback_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_BLAS_FALLBACK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_BLAS_PREINIT: create the cuBLAS handle and workspace at backend init (1) or on the first cuBLAS call (0, as before).
+// Default on for HIP, where the first hipBLAS call takes about 230 MiB (handle, 32 MiB workspace, hipBLASLt state; ROCm 10.2,
+// gfx1201) that a memory fit never saw. Default off for CUDA: a device that never runs a cuBLAS GEMM would pay for it
+static bool ggml_cuda_blas_preinit_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_BLAS_PREINIT");
+        if (env != nullptr) {
+            return atoi(env) != 0;
+        }
+#if defined(GGML_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
+
+cublasHandle_t ggml_backend_cuda_context::cublas_handle_try() {
+    cublasHandle_t & handle = cublas_handles[device][curr_stream_no];
+    if (handle != nullptr) {
+        return handle;
+    }
+
+    const bool fallback = ggml_cuda_blas_fallback_enabled();
+    int64_t & fail_us = cublas_fail_us[device][curr_stream_no];
+    // an out-of-memory device is tried again at most once per second, not on every matmul
+    if (fallback && fail_us != 0 && ggml_time_us() - fail_us < 1000000) {
+        return nullptr;
+    }
+
+    ggml_cuda_set_device(device);
+
+    // the cached pool buffers of the device are the only memory this context can give back
+    auto flush_pools = [&]() {
+        size_t freed = 0;
+        for (int is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+            if (pools[device][is] != nullptr) {
+                freed += pools[device][is]->flush_cached();
+            }
+        }
+        return freed;
+    };
+
+    cublasStatus_t st = cublasCreate(&handle);
+    if (st != CUBLAS_STATUS_SUCCESS && fallback) {
+        handle = nullptr;
+        (void) cudaGetLastError();
+        if (flush_pools() > 0) {
+            st = cublasCreate(&handle);
+        }
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        if (!fallback) {
+            CUBLAS_CHECK(st);
+        }
+        handle = nullptr;
+        (void) cudaGetLastError();
+        if (fail_us == 0) {
+            GGML_LOG_WARN("%s: device %d: creating the cuBLAS handle failed (%s), using the non-BLAS matmul kernels where possible\n",
+                __func__, device, cublas_get_error_str(st));
+        }
+        fail_us = std::max<int64_t>(ggml_time_us(), 1);
+        return nullptr;
+    }
+    CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
+    CUBLAS_CHECK(cublasSetStream(handle, stream()));
+
+#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
+    if (cublas_workspace_sizes[device] == 0) {
+#if defined(GGML_USE_HIP)
+        cublas_workspace_sizes[device] = 32 * 1024 * 1024;
+#else
+        const int cc = ggml_cuda_info().devices[device].cc;
+        cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+#endif
+    }
+    void *& workspace = cublas_workspaces[device][curr_stream_no];
+    cudaError_t err = cudaMalloc(&workspace, cublas_workspace_sizes[device]);
+    if (err != cudaSuccess && fallback) {
+        workspace = nullptr;
+        (void) cudaGetLastError();
+        if (flush_pools() > 0) {
+            err = cudaMalloc(&workspace, cublas_workspace_sizes[device]);
+        }
+    }
+    if (err != cudaSuccess) {
+        if (!fallback) {
+            CUDA_CHECK(err);
+        }
+        workspace = nullptr;
+        (void) cudaGetLastError();
+        // without its workspace the library would allocate on its own and fail inside the GEMM, so give the handle up
+        CUBLAS_CHECK(cublasDestroy(handle));
+        handle = nullptr;
+        if (fail_us == 0) {
+            GGML_LOG_WARN("%s: device %d: allocating the %zu MiB cuBLAS workspace failed (out of memory), "
+                "using the non-BLAS matmul kernels where possible\n", __func__, device, cublas_workspace_sizes[device] / (1024*1024));
+        }
+        fail_us = std::max<int64_t>(ggml_time_us(), 1);
+        return nullptr;
+    }
+    CUBLAS_CHECK(cublasSetWorkspace(handle, workspace, cublas_workspace_sizes[device]));
+#endif
+    if (fail_us != 0) {
+        GGML_LOG_INFO("%s: device %d: cuBLAS handle created after an earlier out-of-memory failure\n", __func__, device);
+        fail_us = 0;
+    }
+    return handle;
+}
+
+bool ggml_backend_cuda_context::cublas_preinit() {
+    const int stream_no_prev = curr_stream_no;
+    curr_stream_no = 0;
+    size_t free_before = 0;
+    size_t free_after  = 0;
+    size_t total       = 0;
+    ggml_cuda_set_device(device);
+    const bool log_mem = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
+    const bool ok = cublas_handle_try() != nullptr;
+    if (log_mem && cudaMemGetInfo(&free_after, &total) == cudaSuccess) {
+        GGML_LOG_DEBUG("%s: device %d: cuBLAS handle and workspace %s at init, %.2f MiB of device memory (GGML_CUDA_BLAS_PREINIT=0 to defer)\n",
+            __func__, device, ok ? "created" : "NOT created", (double) ((int64_t) free_before - (int64_t) free_after) / (1024.0*1024.0));
+    }
+    (void) cudaGetLastError();
+    curr_stream_no = stream_no_prev;
+    return ok;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -2285,7 +2435,55 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     }
 }
 
+// without a cuBLAS handle (its creation ran out of device memory): the float matmul as MMVF launches over chunks of at most
+// MMVF_MAX_BATCH_SIZE src1 columns, slower than a GEMM but no allocation; false if MMVF can not read these tensors
+static bool ggml_cuda_mul_mat_no_blas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    if (ne00 % 2 != 0 || nb00 != ts0 || !ggml_cuda_is_aligned(src0, 2*ts0) || nb01 % (2*ts0) != 0 ||
+            (ne02 > 1 && nb02 % (2*ts0) != 0) || (ne03 > 1 && nb03 % (2*ts0) != 0)) {
+        return false;
+    }
+    // MMVF reads src1 in pairs
+    const size_t pair1 = 2*sizeof(float);
+    if (nb10 != sizeof(float) || (uintptr_t) src1->data % pair1 != 0 || nb11 % pair1 != 0 ||
+            (ne12 > 1 && nb12 % pair1 != 0) || (ne13 > 1 && nb13 % pair1 != 0) || nb0 != sizeof(float)) {
+        return false;
+    }
+    if (ne12 % ne02 != 0 || ne13 % ne03 != 0) {
+        return false;
+    }
+
+    for (int64_t i11 = 0; i11 < ne11; i11 += MMVF_MAX_BATCH_SIZE) {
+        const int64_t n = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - i11);
+        ggml_tensor src1_chunk = *src1;
+        ggml_tensor dst_chunk  = *dst;
+        src1_chunk.ne[1] = n;
+        src1_chunk.data  = (char *) src1->data + i11*nb11;
+        dst_chunk.ne[1]  = n;
+        dst_chunk.data   = (char *) dst->data + i11*nb1;
+        dst_chunk.src[1] = &src1_chunk;
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_chunk, nullptr, &dst_chunk);
+    }
+    return true;
+}
+
 static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ctx.cublas_handle_try() == nullptr) {
+        if (ggml_cuda_mul_mat_no_blas(ctx, src0, src1, dst)) {
+            return;
+        }
+        GGML_ABORT("%s: no cuBLAS handle on device %d (out of device memory) and no non-BLAS kernel for %s (%s x %s, %" PRId64 " columns)",
+            __func__, ctx.device, dst->name, ggml_type_name(src0->type), ggml_type_name(src1->type), src1->ne[1]);
+    }
+
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;
@@ -6629,6 +6827,13 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
+    }
+
+    // the cuBLAS handle and workspace (32 MiB per stream on ROCm 7, 4-32 MiB on CUDA) are created on the first cuBLAS call,
+    // e.g. the first F32 matmul of a prompt, after --fit measured free memory and packed the device to its margin, where
+    // their allocation could fail and abort the decode. Creating them here puts them in the measured memory (default on HIP)
+    if (ggml_cuda_blas_preinit_enabled()) {
+        ctx->cublas_preinit();
     }
 
     ggml_backend_t cuda_backend = new ggml_backend {
