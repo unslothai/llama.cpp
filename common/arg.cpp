@@ -2838,6 +2838,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--kv-resident"}, "N",
+        "resident KV window: keep only the N most recently written KV cells per sequence of the sparse-attention layers\n"
+        "(Qwen4 QSA) in device memory and the rest of the context in pinned host memory, so the freed device memory\n"
+        "can hold MoE experts; CUDA on Linux, one GPU, flash attention (default: 0, the whole cache in device memory)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident = value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",

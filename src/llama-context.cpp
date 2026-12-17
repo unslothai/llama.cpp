@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -416,6 +417,12 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    // resident KV window, LLAMA_KV_RESIDENT=N overrides the parameter, 0 turns it off
+    cparams.kv_resident = params.kv_resident;
+    if (const char * env = getenv("LLAMA_KV_RESIDENT")) {
+        cparams.kv_resident = (uint32_t) std::max(0, atoi(env));
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -643,6 +650,30 @@ llama_context::llama_context(
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
         };
+
+        // resident KV window: the QSA layers of qwen4exp read only the cells their selection picks during decode,
+        // so the cells outside the window can stay in host memory
+        llama_kv_resident_params kvres_params;
+        if (cparams.kv_resident > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            if (!cparams.flash_attn) {
+                LLAMA_LOG_WARN("%s: resident KV window off: it needs flash attention\n", __func__);
+            } else if (getenv("LLAMA_KV_RESIDENT_ALL_LAYERS") && atoi(getenv("LLAMA_KV_RESIDENT_ALL_LAYERS")) > 0) {
+                // testing aid: window every attention layer of any model; dense layers then read host memory over the bus
+                LLAMA_LOG_WARN("%s: resident KV window on every attention layer (LLAMA_KV_RESIDENT_ALL_LAYERS)\n", __func__);
+                kvres_params.n_cells = cparams.kv_resident;
+                kvres_params.layer   = [&hparams = model.hparams](int32_t il) {
+                    return il >= 0 && (uint32_t) il < hparams.n_layer() && !hparams.is_recr(il);
+                };
+            } else if (model.arch == LLM_ARCH_QWEN4EXP && hparams.indexer_head_size > 0 && hparams.indexer_kpool > 0) {
+                kvres_params.n_cells = cparams.kv_resident;
+                kvres_params.layer   = [&hparams = model.hparams](int32_t il) {
+                    return il >= 0 && (uint32_t) il < hparams.n_layer() && !hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0;
+                };
+            } else {
+                LLAMA_LOG_WARN("%s: resident KV window off: %s has no sparse-attention layers\n", __func__, llm_arch_name(model.arch));
+            }
+        }
+        llama_kv_resident_scope kvres_scope(kvres_params.n_cells > 0 ? &kvres_params : nullptr);
 
         memory.reset(model.create_memory(params_mem, cparams));
     }
@@ -6369,6 +6400,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_resident                 =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
