@@ -179,6 +179,9 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 // the routed prompt up staging of the MoE cache (struct llama_context::prompt_up)
 #include "llama-context-prompt-up.inc"
 
+// the prompt ring of uncached experts (struct llama_context::prompt_ring)
+#include "llama-context-prompt-ring.inc"
+
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -519,6 +522,10 @@ llama_context::llama_context(
         }
         if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_MARGIN_MIB")) {
             lm_prompt_lend_margin = (size_t) std::max(0, atoi(e)) << 20;
+        }
+        lm_prompt_ring = lm_prompt_lend && getenv("LLAMA_MOE_PROMPT_RING") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_RING")) != 0;
+        if (const char * e = getenv("LLAMA_MOE_PROMPT_RING_DEPTH")) {
+            lm_ring_depth = std::clamp(atoi(e), 2, 16);
         }
         {
             std::lock_guard<std::mutex> lk(lm_ctx_mtx);
@@ -917,6 +924,9 @@ llama_context::~llama_context() {
     synchronize();
 
     sched_slots_free();
+
+    // the ring lives in memory lent by the MoE cache
+    lm_ring.reset();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -2587,8 +2597,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first
+    // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first,
+    // after the prompt rings that live in it were freed
     if (moe_cache && ubatch.n_tokens <= llama_moe_cache::n_small_max && moe_cache->prompt_loaned()) {
+        lm_ring_free_all();
         moe_cache->prompt_return();
     }
 
@@ -3688,6 +3700,45 @@ double llama_context::lm_cached_frac() const {
 std::mutex                   llama_context::lm_ctx_mtx;
 std::vector<llama_context *> llama_context::lm_ctxs;
 
+size_t llama_context::lm_ring_need(ggml_backend_t backend) const {
+    // the ring holds lm_ring_depth of the largest uncached sets (runs with their padding) of the cache's expert tensors
+    std::vector<bool> cached;
+    std::vector<ggml_backend_copy_region> tmp;
+    std::vector<llama_moe_ring_run> runs;
+    size_t mx = 0;
+    for (const auto & layer : model.layers) {
+        for (const ggml_tensor * w : { layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps, layer.ffn_gate_up_exps }) {
+            if (w != nullptr && moe_cache->get_experts(w) != nullptr) {
+                // the ring stream uploads asynchronously only from pinned host memory
+                if (!w->buffer || strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)), "CUDA_Host") != 0) {
+                    return 0;
+                }
+                mx = std::max(mx, prompt_ring::runs_of(moe_cache.get(), backend, w, cached, tmp, runs));
+            }
+        }
+    }
+    // the loan itself evicts some experts: 10% more
+    return mx*(size_t) lm_ring_depth*11/10;
+}
+
+void llama_context::lm_ring_free_all() {
+    // the rings of every context reading this MoE cache live in its loan
+    std::lock_guard<std::mutex> lk(lm_ctx_mtx);
+    for (llama_context * o : lm_ctxs) {
+        if (!o->lm_ring || !o->lm_ring->allocated() || o->moe_cache.get() != moe_cache.get()) {
+            continue;
+        }
+        if (o == this) {
+            o->lm_ring->free();
+            continue;
+        }
+        std::unique_lock<std::mutex> ol(o->compute_mtx, std::try_to_lock);
+        if (ol.owns_lock()) {
+            o->lm_ring->free();
+        }
+    }
+}
+
 size_t llama_context::lm_lend_idle() {
     std::vector<ggml_backend_dev_t> devs;
     for (auto & bk : backend_ptrs) {
@@ -3892,14 +3943,34 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_prompt_lend && moe_cache && moe_cache->prompt_lendable()) {
             const int64_t n_left = (n_tokens_all - n_tokens_prev + (int64_t) cparams.n_ubatch - 1)/(int64_t) cparams.n_ubatch;
             const int k_t = (int) std::min<int64_t>(ub_max, n_left);
-            if (k_t >= 2 && std::max(k_pf, k_sync) < k_t && free_min != SIZE_MAX) {
-                const bool sync_first = lm_sync_ok && lm_union_ok && lm_cached_frac() >= lm_whole_max;
+            const bool sync_first = lm_sync_ok && lm_union_ok && lm_cached_frac() >= lm_whole_max;
+            // LLAMA_MOE_PROMPT_RING: a sync-mode group on one CUDA device also borrows the ring, once per prompt
+            ggml_backend_t ring_dev = nullptr;
+            size_t ring_bytes = 0;
+            if (lm_prompt_ring && sync_first && k_t >= 2 && free_min != SIZE_MAX && !(lm_ring && lm_ring->allocated()) && !moe_cache->direct_io()) {
+                int n_dev = 0;
+                for (auto & bk : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        n_dev++;
+                        ring_dev = bk;
+                    }
+                }
+                const auto reg = ring_dev ? ggml_backend_dev_backend_reg(ggml_backend_get_device(ring_dev)) : nullptr;
+                if (n_dev != 1 || !reg || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+                    ring_dev = nullptr;
+                } else {
+                    ring_bytes = lm_ring_need(ring_dev);
+                }
+            }
+            if (k_t >= 2 && (std::max(k_pf, k_sync) < k_t || ring_bytes > 0) && free_min != SIZE_MAX) {
                 const size_t need_s = lm_sync_ok ? need(k_t, false) : SIZE_MAX;
                 const size_t need_p = need(k_t, true);
                 // prefetch mode (staging slots, the uploads overlap the previous layer) where the choice below prefers it
                 const size_t target = sync_first ? need_s : need_p;
-                if (target != SIZE_MAX && target > free_min) {
-                    const size_t ask = target - free_min + lm_prompt_lend_margin;
+                const size_t short_by = target != SIZE_MAX && target > free_min && std::max(k_pf, k_sync) < k_t ? target - free_min : 0;
+                if (short_by > 0 || ring_bytes > 0) {
+                    const size_t ask = short_by + ring_bytes + lm_prompt_lend_margin;
                     size_t lent = 0;
                     for (auto & bk : backend_ptrs) {
                         ggml_backend_dev_t dev = ggml_backend_get_device(bk);
@@ -3910,6 +3981,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                     if (lent > 0) {
                         lm_n_prompt_lend++;
                         lm_prompt_lent_bytes += lent;
+                        if (ring_bytes > 0 && lent >= ring_bytes) {
+                            if (!lm_ring) {
+                                lm_ring = std::make_unique<prompt_ring>();
+                                lm_ring->ahead = 2*lm_ring_depth;
+                            }
+                            const bool ok = lm_ring->alloc(ring_dev, ring_bytes);
+                            if (lm_verbose || !ok) {
+                                LLAMA_LOG_INFO("%s: prompt ring of %.2f MiB (%d x the largest uncached set) %s (LLAMA_MOE_PROMPT_RING)\n", __func__,
+                                    ring_bytes/1048576.0, lm_ring_depth, ok ? "allocated in the loan" : "could not be allocated");
+                            }
+                        }
                         const size_t free_before = free_min;
                         free_min = measure_free();
                         fit_both();
@@ -4494,7 +4576,15 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return GGML_STATUS_ALLOC_FAILED;
         }
         moe_cache->prepare(n_tokens_max);
-        return graph_compute(g, true);
+        // LLAMA_MOE_PROMPT_RING: a merged sync-mode graph starts the ring uploads of its first expert tensors now
+        lm_ring_active = lm_merged_active && !lm_ring_seq.empty() && lm_ring && lm_ring->allocated();
+        if (lm_ring_active) {
+            lm_ring->begin(lm_ring_seq);
+            lm_ring->advance(moe_cache.get());
+        }
+        const ggml_status st = graph_compute(g, true);
+        lm_ring_active = false;
+        return st;
     };
 
     size_t buf_before = 0, buf_after = 0;
@@ -4591,6 +4681,23 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
                 if (std::find(v.begin(), v.end(), ids) == v.end()) {
                     v.push_back(ids);
+                }
+            }
+        }
+        // the expert tensors of the cache in the order their splits start (LLAMA_MOE_PROMPT_RING)
+        lm_ring_seq.clear();
+        if (lm_sync_mode && lm_ring && lm_ring->allocated()) {
+            std::unordered_set<const ggml_tensor *> seen;
+            for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
+                const ggml_tensor * node = ggml_graph_node(g, i);
+                if (node->op != GGML_OP_MUL_MAT_ID) {
+                    continue;
+                }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    const ggml_tensor * w = node->src[j] ? host_weight(node->src[j]) : nullptr;
+                    if (w != nullptr && moe_cache->get_experts(w) != nullptr && seen.insert(w).second) {
+                        lm_ring_seq.push_back(w);
+                    }
                 }
             }
         }
@@ -5905,7 +6012,63 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     };
 
     bool done = false;
-    if (batch) {
+    // LLAMA_MOE_PROMPT_RING: the uncached experts of this tensor were uploaded ahead into the ring; the routed ones are copied from
+    // it on the device (the same bytes the uploads below would copy), what the ring does not hold is uploaded as before
+    if (lctx->lm_ring_active && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+            ggml_backend_tensor_copy_regions_async(backend, nullptr, 0)) {
+        auto * ring = lctx->lm_ring.get();
+        const auto * en = ring->acquire(lctx->moe_cache.get(), backend, src);
+        if (en != nullptr) {
+            plan(true);
+            const size_t n_cache = st.regions.size();
+            size_t used = 0, n_used = 0;
+            std::vector<std::pair<size_t, size_t>> host;
+            for (const auto & [offset, size] : st.uploads) {
+                const size_t ro = llama_moe_ring_find(en->runs, offset, size);
+                if (ro != SIZE_MAX) {
+                    st.regions.push_back({ ring->ring, en->start + ro, dst, offset, size });
+                    used   += size;
+                    n_used += size/expert_size;
+                } else {
+                    host.push_back({ offset, size });
+                }
+            }
+            const size_t n_dev = st.regions.size();
+            for (const auto & [offset, size] : host) {
+                st.regions.push_back({ src, offset, dst, offset, size });
+            }
+            size_t host_bytes = 0, host_n = 0;
+            for (const auto & [offset, size] : host) {
+                host_bytes += size;
+                host_n     += size/expert_size;
+            }
+            bool ok = ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size());
+            if (!ok) {
+                // pageable host experts: the device copies in one batch, the rest one by one
+                st.regions.resize(n_dev);
+                ok = n_dev == 0 || ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), n_dev);
+                if (ok) {
+                    for (const auto & [offset, size] : host) {
+                        ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                    }
+                }
+            }
+            ring->release(lctx->moe_cache.get(), backend, src, ok && n_dev > n_cache, ok ? used : 0, ok ? host_bytes : 0);
+            if (ok) {
+                if (n_cache > 0) {
+                    lctx->moe_cache->count_batch(src, std::vector<ggml_backend_copy_region>(st.regions.begin(), st.regions.begin() + n_cache));
+                }
+                if (n_used > 0) {
+                    lctx->moe_cache->count_upload(src, n_used, used);
+                }
+                if (host_n > 0) {
+                    lctx->moe_cache->count_upload(src, host_n, host_bytes);
+                }
+                done = true;
+            }
+        }
+    }
+    if (!done && batch) {
         plan(true);
         for (const auto & [offset, size] : st.uploads) {
             st.regions.push_back({ src, offset, dst, offset, size });
@@ -7173,6 +7336,7 @@ void llama_context::opt_epoch_iter(
 
             moe_cache_ids.clear();
             if (moe_cache && moe_cache->prompt_loaned()) {
+                lm_ring_free_all();
                 moe_cache->prompt_return();
             }
             auto * gf = model.build_graph(gparams);

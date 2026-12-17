@@ -174,7 +174,7 @@ struct llama_context::prompt_up {
                src->ne[0] == 2048 && src->ne[1] == 512 &&
                src->ne[2] == 256 && src->ne[3] == 1 &&
                (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K));
-        if (!active || !n || !ctx.moe_cache || !ctx.lm_merged_active || !ctx.lm_sync_mode ||
+        if (!active || !n || !ctx.moe_cache || !ctx.lm_merged_active || !ctx.lm_sync_mode || ctx.lm_ring_active ||
                 !shape_ok || ctx.model.n_devices() != 1 ||
                 ctx.backends.size() != 2 || ctx.backends.front().get() != b ||
                 !src->buffer || strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)), "CUDA_Host") != 0 ||

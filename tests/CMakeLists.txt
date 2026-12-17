@@ -515,6 +515,7 @@ endif() # test-dflash2-conv-fuse
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-moe-cache-lend.cpp)
+llama_build_and_test(test-moe-prompt-ring.cpp)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
 llama_build_and_test(test-fit-moe-cache-backoff.cpp)
 

@@ -512,6 +512,18 @@ private:
     struct prompt_up;
     std::unique_ptr<prompt_up> up_dma;
 
+    // LLAMA_MOE_PROMPT_RING=1 (default off, needs LLAMA_MOE_PROMPT_LEND=1): layer-major groups in sync mode upload the uncached
+    // experts one layer ahead into a ring paid for by the prompt loan (llama-context-prompt-ring.inc); _DEPTH: expert tensors the
+    // ring holds (3)
+    struct prompt_ring;
+    std::unique_ptr<prompt_ring> lm_ring;
+    bool lm_prompt_ring = false;
+    int  lm_ring_depth  = 3;
+    bool lm_ring_active = false; // the graph computing now reads the ring
+    std::vector<const ggml_tensor *> lm_ring_seq;
+    size_t lm_ring_need(ggml_backend_t backend) const;
+    void   lm_ring_free_all();
+
     size_t n_prompt_down = 0;
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
