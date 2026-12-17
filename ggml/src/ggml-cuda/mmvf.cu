@@ -5,6 +5,45 @@
 #include "mmf.cuh"
 #include "convert.cuh"
 
+#if defined(GGML_USE_HIP)
+// Flash-Next BF16 HC up, K=320. Each wave replays five 32-lane reductions
+// and the reduction of their lane-zero results in the original lane order.
+static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y, float * dst) {
+    const int lane = threadIdx.x;
+    const float2 * y2 = (const float2 *) y;
+    float2 a[5];
+#pragma unroll
+    for (int w = 0; w < 5; ++w) {
+        a[w] = y2[32*w + lane];
+    }
+    for (int row = 4*blockIdx.x + threadIdx.y; row < 10240; row += 4*gridDim.x) {
+        const int * x2 = (const int *) (x + row*320);
+        float partial[5];
+#pragma unroll
+        for (int w = 0; w < 5; ++w) {
+            const int pair = x2[32*w + lane];
+            const auto * b = reinterpret_cast<const nv_bfloat16 *>(&pair);
+            partial[w] = 0.0f;
+            ggml_cuda_mad(partial[w], ggml_cuda_cast<float>(b[0]), a[w].x);
+            ggml_cuda_mad(partial[w], ggml_cuda_cast<float>(b[1]), a[w].y);
+        }
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 5; ++w) {
+            const float sum = warp_reduce_sum<32>(partial[w]);
+            const float first = ggml_cuda_shfl(sum, 0, 32);
+            if (lane == w) {
+                v = first;
+            }
+        }
+        v = warp_reduce_sum<32>(v);
+        if (lane == 0) {
+            dst[row] = v;
+        }
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return ggml_cuda_cast<float2>(reinterpret_cast<const __nv_fp8x2_e4m3 *>(x)[col2]);
@@ -635,6 +674,28 @@ void launch_mul_mat_vec_f_cuda(
 
     const int device = ggml_cuda_get_device();
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
+
+#if defined(GGML_USE_HIP)
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> &&
+                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float>) {
+        if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_RDNA4 + 1 && warp_size == 32 &&
+                ncols == 320 && nrows == 10240 && stride_row == 320 && !ids &&
+                nchannels_dst == 1 && nsamples_or_ntokens == 1 && !fusion.gate && !fusion.x_bias &&
+                !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
+                !fusion.shared_gate && !fusion.shared_dst) {
+            static const bool enabled = [] {
+                const char * v = getenv("GGML_HIP_HC_UP_320");
+                return v && v[0] == '1' && v[1] == '\0';
+            }();
+            if (enabled) {
+                // Cap the grid at 1792 waves and walk the remaining rows in each wave.
+                const ggml_cuda_kernel_launch_params p = {dim3(448), dim3(32, 4), 0, stream};
+                ggml_cuda_kernel_launch(mmvf_hc_up_gfx1201, p, x, y, dst);
+                return;
+            }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
 
     int64_t block_size_best = warp_size;
     int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
