@@ -960,6 +960,28 @@ static __global__ void flash_attn_tile(
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            // A split can contain both live and empty tiles. Vote over all
+            // real verify rows before the first load from K, V or bias_idxs.
+            if constexpr (!use_logit_softcap && DKQ == 128 && DV == 128 && ncols2 == 1 && ncols1 <= 4) {
+                if (n_head_log2 == 0) {
+                    bool live = false;
+                    const int lane = threadIdx.y*warp_size + threadIdx.x;
+#pragma unroll
+                    for (int i = lane; i < ncols1*nbatch_fa; i += nwarps*warp_size) {
+                        const int q = col_Q_0 + i/nbatch_fa;
+                        if (q < int(ne01.z)) {
+                            const int k = k_VKQ_0 + i%nbatch_fa;
+                            live |= __half2float(maskh[int64_t(q)*stride_mask + k]) != -INFINITY;
+                        }
+                    }
+                    if (!__syncthreads_or(live)) {
+                        k_VKQ_0 += gridDim.y*nbatch_fa;
+                        continue;
+                    }
+                }
+            }
+#endif
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
