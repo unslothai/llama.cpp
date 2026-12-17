@@ -859,7 +859,12 @@ static void common_params_fit_impl(
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
                 host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
             }
-            common_fit_check_shortfall(mparams, host_free, host_need); // throws (and refuses the load) if nothing more can be done
+            // an integrated GPU's buffers are system RAM too
+            int64_t uma_used = 0;
+            for (size_t jd = 0; jd < nd; jd++) {
+                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
+            }
+            common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
         }
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
@@ -1263,6 +1268,17 @@ void common_fit_print(
     printf("\n");
 }
 
+#include "fit-host-budget.h"
+
+#if defined(_WIN32)
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__APPLE__)
+#    include <mach/mach.h>
+#endif
+
 static std::vector<common_fit_shortfall> g_fit_shortfalls;
 static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_sidecars; // per device: bytes of the target the server can move to the CPU
 
@@ -1331,19 +1347,49 @@ uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
 
 int64_t common_fit_host_free() {
 #if defined(__linux__)
-    FILE * f = fopen("/proc/meminfo", "r");
-    if (f == nullptr) {
+    // MemAvailable, capped by this process's cgroup v2 limit (containers)
+    int64_t res = -1;
+    if (FILE * f = fopen("/proc/meminfo", "r")) {
+        char line[256];
+        long long kib = -1;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
+                res = int64_t(kib) * 1024;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    auto read_i64 = [](const char * path) -> int64_t {
+        long long v = -1;
+        if (FILE * f = fopen(path, "r")) {
+            if (fscanf(f, "%lld", &v) != 1) {
+                v = -1; // "max": no limit
+            }
+            fclose(f);
+        }
+        return v;
+    };
+    const int64_t cg_max = read_i64("/sys/fs/cgroup/memory.max");
+    const int64_t cg_cur = read_i64("/sys/fs/cgroup/memory.current");
+    if (res >= 0 && cg_max > 0 && cg_cur >= 0) {
+        res = std::min(res, std::max<int64_t>(0, cg_max - cg_cur));
+    }
+    return res;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
         return -1;
     }
-    char line[256];
-    long long kib = -1;
-    while (fgets(line, sizeof(line), f) != nullptr) {
-        if (sscanf(line, "MemAvailable: %lld kB", &kib) == 1) {
-            break;
-        }
+    return common_fit_host_avail_windows(status.ullAvailPhys, status.ullAvailPageFile);
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return -1;
     }
-    fclose(f);
-    return kib < 0 ? -1 : int64_t(kib) * 1024;
+    return common_fit_host_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size);
 #else
     return -1; // unknown: no host check
 #endif
@@ -1362,9 +1408,8 @@ bool common_fit_refuses_load() {
     return true;
 }
 
-void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need) {
+void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used) {
     constexpr int64_t MiB = 1024*1024;
-    constexpr int64_t host_margin = 1024*MiB;
     std::string reason;
     for (const common_fit_shortfall & sf : g_fit_shortfalls) {
         // the projector and the draft model the server can still move to the CPU count as free
@@ -1378,10 +1423,11 @@ void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free,
                 sf.dev ? ggml_backend_dev_name(sf.dev) : "?", (sf.deficit - movable)/MiB, "the smallest allowed");
         }
     }
-    if (host_free >= 0 && host_need >= 0 && host_free - host_need < host_margin) {
-        reason += string_format("%ssystem memory: this placement needs %" PRId64 " MiB (KV cache, compute buffers%s) of %" PRId64
-            " MiB available, keeping %" PRId64 " MiB free", reason.empty() ? "" : "; ", host_need/MiB,
-            common_fit_weights_mapped(mparams) ? "" : ", weights", host_free/MiB, host_margin/MiB);
+    if (host_need >= 0 && !common_fit_host_fits(host_free, host_need, uma_used)) {
+        reason += string_format("%ssystem memory: this placement needs %" PRId64 " MiB (KV cache, compute buffers%s%s) of %" PRId64
+            " MiB available, keeping %" PRId64 " MiB free", reason.empty() ? "" : "; ", (host_need + uma_used)/MiB,
+            common_fit_weights_mapped(mparams) ? "" : ", weights", uma_used > 0 ? ", integrated GPU buffers" : "",
+            host_free/MiB, COMMON_FIT_HOST_FLOOR/MiB);
     }
     if (reason.empty()) {
         return;
