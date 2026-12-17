@@ -11123,7 +11123,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 // mask fills most lists to that capacity, the causal tail (highest cells, written last) carries most of the softmax mass: a
 // compaction that lists masked cells as visible overflows the list and drops the tail. Cells masked for every query hold
 // large K/V values, so a kernel that reads one without its -inf mask changes the output.
-// misaligned: the mask is a view 2 bytes past a 16 byte boundary, which takes the scalar (non-int4) compaction kernels.
+// misaligned: the mask is a view whose sequence stride (nb[2], nb[3]) is not a multiple of 16 bytes, which takes the scalar
+// (non-int4) compaction kernels. The data and the row stride stay 16-byte aligned (with ne[2] = ne[3] = 1 that stride is
+// never stepped), so the flash attention kernels, which load the mask rows with vector loads, see a valid layout.
 struct test_flash_attn_ext_sparse_compact : public test_case {
     const int64_t hs;
     const int64_t gqa;
@@ -11163,11 +11165,11 @@ struct test_flash_attn_ext_sparse_compact : public test_case {
 
         ggml_tensor * m = nullptr;
         if (misaligned) {
-            // contiguous rows (nb[1] = kv*2 bytes, a multiple of 16), data 2 bytes past the buffer start
+            // aligned data and rows (nb[1] = kv*2 bytes, a multiple of 16), sequence stride one half past the rows
             ggml_tensor * m0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, kv*nb + 8);
             ggml_set_name(m0, "m0");
-            m = ggml_view_4d(ctx, m0, kv, nb, 1, 1, kv*sizeof(ggml_fp16_t), kv*nb*sizeof(ggml_fp16_t), kv*nb*sizeof(ggml_fp16_t),
-                             sizeof(ggml_fp16_t));
+            m = ggml_view_4d(ctx, m0, kv, nb, 1, 1, kv*sizeof(ggml_fp16_t), (kv*nb + 1)*sizeof(ggml_fp16_t),
+                             (kv*nb + 1)*sizeof(ggml_fp16_t), 0);
         } else {
             m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
         }
@@ -16168,7 +16170,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             { 4096,   1,  2048}, {33280,   1, 16384}, {33280,   3,  4096}, {65792,   2,  8192}}) {
         test_cases.emplace_back(new test_flash_attn_ext_sparse_compact(256, 8, kv, nb, n_kv_max, false));
     }
-    // scalar kernels: the mask data is not 16 byte aligned
+    // scalar kernels: the mask sequence stride is not a multiple of 16 bytes (data and rows stay aligned)
     for (auto [kv, nb, n_kv_max] : std::initializer_list<std::array<int64_t, 3>>{
             {33280,  64,  2080}, {33280,  61,  2048}, { 4352,   2,  1024}, { 4352,   1,  2048}}) {
         test_cases.emplace_back(new test_flash_attn_ext_sparse_compact(256, 8, kv, nb, n_kv_max, true));
