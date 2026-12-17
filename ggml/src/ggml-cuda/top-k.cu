@@ -24,6 +24,11 @@
 #    endif
 #endif // GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS
 
+// one launch per row up to this many columns (GGML_CUDA_TOPK_ONEBLOCK_MAX_NCOLS=0: off)
+#ifndef GGML_CUDA_TOP_K_ONE_BLOCK_MAX_NCOLS
+#    define GGML_CUDA_TOP_K_ONE_BLOCK_MAX_NCOLS 32768
+#endif // GGML_CUDA_TOP_K_ONE_BLOCK_MAX_NCOLS
+
 #ifdef GGML_CUDA_USE_CUB
 #    include <cub/cub.cuh>
 // DeviceTopK has a race condition before CCCL 3.4.3.
@@ -289,6 +294,195 @@ static void top_k_radix_cuda(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// one block per row: the same histograms, threshold and kept ties as top_k_radix_cuda, so the same index set
+template<int BLOCK_SIZE, int IPT>
+static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_one_block(
+        const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int RADIX_BITS = 8;
+    constexpr int NBINS      = 1 << RADIX_BITS;
+    constexpr int NWARPS     = BLOCK_SIZE / WARP_SIZE;
+    constexpr int CHUNK      = BLOCK_SIZE * IPT;
+    static_assert(BLOCK_SIZE >= NBINS && BLOCK_SIZE % WARP_SIZE == 0, "one thread per bin");
+    static_assert(CHUNK < (1 << 15), "two 16 bit counters per int");
+    static_assert(IPT % 4 == 0, "float4 loads");
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const float * row_src = src + (size_t) blockIdx.x * ncols;
+    int *         row_dst = dst + (size_t) blockIdx.x * k;
+    const bool    vec     = ((uintptr_t) row_src % 16) == 0;
+
+    __shared__ int      histogram[NBINS];
+    __shared__ int      warp_counts[NWARPS];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rank;
+
+    const auto load = [&](const int c, float (&v)[IPT]) {
+        if (vec && c + IPT <= ncols) {
+#pragma unroll
+            for (int j = 0; j < IPT; j += 4) {
+                const float4 t = *(const float4 *) (row_src + c + j);
+                v[j + 0] = t.x; v[j + 1] = t.y; v[j + 2] = t.z; v[j + 3] = t.w;
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < IPT; ++j) {
+                v[j] = c + j < ncols ? row_src[c + j] : 0.0f;
+            }
+        }
+    };
+
+    uint32_t prefix      = 0;
+    uint32_t prefix_mask = 0;
+    int      rank        = k;
+    for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
+        if (tid < NBINS) {
+            histogram[tid] = 0;
+        }
+        __syncthreads();
+        for (int col0 = 0; col0 < ncols; col0 += CHUNK) {
+            const int c = col0 + tid*IPT;
+            float v[IPT];
+            load(c, v);
+#pragma unroll
+            for (int j = 0; j < IPT; ++j) {
+                const uint32_t key   = top_k_float_to_ordered(v[j]);
+                const bool     match = c + j < ncols && (key & prefix_mask) == prefix;
+                const int      bin   = (key >> shift) & (NBINS - 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+                // most keys share their top byte: one atomic per distinct bin of the warp
+                const unsigned active = __ballot_sync(0xffffffff, match);
+                if (match) {
+                    const unsigned peers = __match_any_sync(active, bin);
+                    if (lane == __ffs(peers) - 1) {
+                        atomicAdd(&histogram[bin], __popc(peers));
+                    }
+                }
+#else
+                if (match) {
+                    atomicAdd(&histogram[bin], 1);
+                }
+#endif
+            }
+        }
+        __syncthreads();
+
+        // the bin top_k_radix_select picks: the highest b whose count of keys in bins >= b reaches rank (else bin 0)
+        const int bin = NBINS - 1 - tid;
+        const int h   = tid < NBINS ? histogram[bin] : 0;
+        int incl = warp_prefix_inclusive_sum<int>(h);
+        if (lane == WARP_SIZE - 1) {
+            warp_counts[warp] = incl;
+        }
+        __syncthreads();
+        if (tid < NBINS) {
+            for (int w = 0; w < warp; ++w) {
+                incl += warp_counts[w];
+            }
+            const int excl = incl - h;
+            if (excl < rank && (incl >= rank || bin == 0)) {
+                s_prefix = prefix | ((uint32_t) bin << shift);
+                s_rank   = rank - excl;
+            }
+        }
+        __syncthreads();
+        prefix       = s_prefix;
+        rank         = s_rank;
+        prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+    }
+
+    // keys above the threshold in column order, then the first rank ties in column order, as top_k_radix_gather keeps them
+    const int n_equal   = rank;
+    const int n_greater = k - n_equal;
+    int pos_greater = 0;
+    int pos_equal   = 0;
+    for (int col0 = 0; col0 < ncols; col0 += CHUNK) {
+        if (pos_greater >= n_greater && pos_equal >= n_equal) {
+            break;
+        }
+        const int c = col0 + tid*IPT;
+        float v[IPT];
+        load(c, v);
+        int n_g = 0;
+        int n_e = 0;
+#pragma unroll
+        for (int j = 0; j < IPT; ++j) {
+            const uint32_t key = top_k_float_to_ordered(v[j]);
+            n_g += c + j < ncols && key >  prefix;
+            n_e += c + j < ncols && key == prefix;
+        }
+
+        const int flags     = n_g | (n_e << 16);
+        const int inclusive = warp_prefix_inclusive_sum<int>(flags);
+        if (lane == WARP_SIZE - 1) {
+            warp_counts[warp] = inclusive;
+        }
+        __syncthreads();
+
+        int before = 0;
+        int total  = 0;
+#pragma unroll
+        for (int w = 0; w < NWARPS; ++w) {
+            const int cw = warp_counts[w];
+            before += w < warp ? cw : 0;
+            total  += cw;
+        }
+        const int exclusive = before + inclusive - flags;
+
+        if (n_g | n_e) {
+            int og = pos_greater + (exclusive & 0xFFFF);
+            int oe = pos_equal   + (exclusive >> 16);
+#pragma unroll
+            for (int j = 0; j < IPT; ++j) {
+                const uint32_t key = top_k_float_to_ordered(v[j]);
+                if (c + j < ncols && key > prefix) {
+                    row_dst[og++] = c + j;
+                } else if (c + j < ncols && key == prefix) {
+                    if (oe < n_equal) {
+                        row_dst[n_greater + oe] = c + j;
+                    }
+                    oe++;
+                }
+            }
+        }
+        pos_greater += total & 0xFFFF;
+        pos_equal   += total >> 16;
+        __syncthreads();
+    }
+}
+
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+// rows a one-block launch takes instead of the multi-kernel radix select: one wave of rows of at most max_ncols columns
+static bool top_k_use_one_block(const int ncols, const int64_t nrows, const int device) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ncols, nrows, device);
+    return false;
+#else
+    static const int max_ncols = [] {
+        const char * e = getenv("GGML_CUDA_TOPK_ONEBLOCK_MAX_NCOLS");
+        return e != nullptr ? atoi(e) : GGML_CUDA_TOP_K_ONE_BLOCK_MAX_NCOLS;
+    }();
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA && ncols <= max_ncols &&
+           nrows <= ggml_cuda_info().devices[device].nsm;
+#endif
+}
+
+static void top_k_radix_or_one_block_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, int device, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (top_k_use_one_block(ncols, nrows, device)) {
+        top_k_radix_one_block<1024, 8><<<(unsigned int) nrows, 1024, 0, stream>>>(src, dst, ncols, k);
+        return;
+    }
+#endif
+    top_k_radix_cuda(pool, src, dst, ncols, nrows, k, stream);
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -355,7 +549,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
-        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        top_k_radix_or_one_block_cuda(pool, src0_d, dst_d, ncols, nrows, k, device, stream);
         return;
     }
 
@@ -368,9 +562,9 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT) {
         top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, true, stream);
     } else {
-        top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        top_k_radix_or_one_block_cuda(pool, src0_d, dst_d, ncols, nrows, k, device, stream);
     }
 #else                             // GGML_CUDA_USE_CUB
-    top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+    top_k_radix_or_one_block_cuda(pool, src0_d, dst_d, ncols, nrows, k, device, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
 }
