@@ -103,6 +103,11 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
     }
 
+#ifdef GDN_BETA_GATE
+#include "utils.glsl"
+layout (binding = 5) writeonly buffer Gate { float data_gate[]; };
+#endif
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -110,6 +115,29 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
             temp[j][n] = subgroupAdd(temp[j][n]);
         }
     }
+#ifdef GDN_BETA_GATE
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                const uint row = first_row + n;
+                const uint h = row % 32;
+                if (row < 32) {
+                    data_d[j * 32 + h] = 1.0f / (1.0f + exp(-temp[j][n]));
+                } else {
+                    const float x = temp[j][n] + data_fuse0[h];
+#if GDN_LOG1P
+                    const float sp = x > 20.0f ? x : log1p(exp(x));
+#else
+                    const float sp = x > 20.0f ? x : log(1.0f + exp(x));
+#endif
+                    data_gate[j * 32 + h] = sp * data_fuse1[h];
+                }
+            }
+        }
+    }
+    return;
+#endif
+
 
 #ifdef HC_DOWN_SILU
     if (tid == 0) {
