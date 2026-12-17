@@ -153,6 +153,74 @@ int main() {
     check("studio 448: reserve",      llama_lm_reserve_mode_from_env("448", nullptr),     LLAMA_LM_RESERVE_EXPLICIT);
     check("studio 448: floor",        llama_lm_floor_adaptive_from_env(nullptr, nullptr), 1);
 
+    // headroom cap (LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP): with memory to spare the adaptive headroom is capped near the
+    // group's need, mult x (growth + pool reserve); the guard's need is unchanged
+    check("cap env unset",            (size_t) llama_lm_headroom_cap_from_env(nullptr), 1);
+    check("cap env 1",                (size_t) llama_lm_headroom_cap_from_env("1"),     1);
+    check("cap env 2",                (size_t) llama_lm_headroom_cap_from_env("2"),     2);
+    check("cap env 0 (off)",          (size_t) llama_lm_headroom_cap_from_env("0"),     0);
+    check("cap env -1 (off)",         (size_t) llama_lm_headroom_cap_from_env("-1"),    0);
+    // (d) Qwen4-35B-A3B UD-Q4_K_XL DFlash, RTX 4090, Studio's plan without the 448 MiB reserve (r13h gate arm D): after load
+    // "need 208 MiB, free 1275 MiB, reserved 0 MiB"; groups formed with 347-475 MiB free and kept 339-467 MiB free (8 MiB growth)
+    {
+        const llama_lm_reserve_out r = llama_lm_reserve_auto(load(1275, 80, 512, true, 4));
+        check("qwen4 4090 d need of 2", r.need_min, 208*MiB);
+        check("qwen4 4090 d reserve", r.reserve, 0);
+        // v2 (cap off): what stays free after the growth, under the 512 MiB floor
+        const size_t h347 = llama_lm_grow_headroom(347*MiB, 8*MiB, 512*MiB, 128*MiB, true);
+        const size_t h475 = llama_lm_grow_headroom(475*MiB, 8*MiB, 512*MiB, 128*MiB, true);
+        check("qwen4 4090 d headroom v2 at 347", h347, 339*MiB);
+        check("qwen4 4090 d headroom v2 at 475", h475, 467*MiB);
+        check("qwen4 4090 d headroom cap off",   llama_lm_grow_headroom_capped(h475, 8*MiB, 128*MiB, true, 0), 467*MiB);
+        // capped at the group's need: 8 + 128 = 136 MiB, about the release's lm_pool_reserve; 2x: 272 MiB
+        check("qwen4 4090 d headroom capped at 347", llama_lm_grow_headroom_capped(h347, 8*MiB, 128*MiB, true, 1), 136*MiB);
+        check("qwen4 4090 d headroom capped at 475", llama_lm_grow_headroom_capped(h475, 8*MiB, 128*MiB, true, 1), 136*MiB);
+        check("qwen4 4090 d headroom capped 2x",     llama_lm_grow_headroom_capped(h475, 8*MiB, 128*MiB, true, 2), 272*MiB);
+        // a prefetch group of 2 at its load-time need (80 MiB growth): capped at 208 MiB
+        check("qwen4 4090 d headroom capped pf 2", llama_lm_grow_headroom_capped(llama_lm_grow_headroom(1275*MiB, 80*MiB, 512*MiB, 128*MiB, true),
+            80*MiB, 128*MiB, true, 1), 208*MiB);
+        // the group may now grow by 475 - 136 = 339 MiB past what it had, instead of its 8 MiB plan
+        check("qwen4 4090 d allowed growth", 475*MiB - llama_lm_grow_headroom_capped(h475, 8*MiB, 128*MiB, true, 1), 339*MiB);
+    }
+    // (e) DeepSeek-V4.1-Flash UD-IQ1_S, RTX 5090: 310 MiB free, a group of 2 needs 153 MiB. The cap never changes the guard, so
+    // the group still forms; the headroom only gets smaller (more room for the group's allocations)
+    {
+        const llama_lm_reserve_out r = llama_lm_reserve_auto(load(310, 25, 512, true, 4));
+        check("dsv4 5090 cap need of 2", r.need_min, 153*MiB);
+        check("dsv4 5090 cap reserve", r.reserve, 0);
+        check("dsv4 5090 cap group of 2 forms", r.need_min <= 310*MiB, 1);
+        check("dsv4 5090 cap group of 4 forms", r.need_want <= 310*MiB, 1);
+        // group of 2: v2 kept 310 - 25 = 285 MiB, capped 153; group of 4: v2 235 MiB, capped 203
+        const size_t h2 = llama_lm_grow_headroom(310*MiB, 25*MiB, 512*MiB, 128*MiB, true);
+        const size_t h4 = llama_lm_grow_headroom(310*MiB, 75*MiB, 512*MiB, 128*MiB, true);
+        check("dsv4 5090 headroom v2 of 2", h2, 285*MiB);
+        check("dsv4 5090 headroom v2 of 4", h4, 235*MiB);
+        check("dsv4 5090 headroom capped of 2", llama_lm_grow_headroom_capped(h2, 25*MiB, 128*MiB, true, 1), 153*MiB);
+        check("dsv4 5090 headroom capped of 4", llama_lm_grow_headroom_capped(h4, 75*MiB, 128*MiB, true, 1), 203*MiB);
+        // the planned growth still fits under the capped headroom: free - headroom >= growth
+        check("dsv4 5090 capped of 4 fits growth", 310*MiB - llama_lm_grow_headroom_capped(h4, 75*MiB, 128*MiB, true, 1) >= 75*MiB, 1);
+        // tight: less than need left after the growth, the v2 headroom is already below the cap and stays
+        const size_t ht = llama_lm_grow_headroom(200*MiB, 75*MiB, 512*MiB, 128*MiB, true);
+        check("tight headroom unchanged", llama_lm_grow_headroom_capped(ht, 75*MiB, 128*MiB, true, 1), ht);
+    }
+    // the kill switch and a forced floor: a fixed floor is never capped (LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO=0 restores v1)
+    check("cap fixed floor", llama_lm_grow_headroom_capped(llama_lm_grow_headroom(475*MiB, 8*MiB, 512*MiB, 128*MiB, false), 8*MiB, 128*MiB, false, 1),
+        512*MiB);
+    check("cap kill switch floor adaptive", llama_lm_floor_adaptive_from_env(nullptr, "0"), 0);
+    // invariants over a sweep: pool reserve <= capped <= v2, and capped >= the planned growth's need whenever v2 was
+    for (size_t fr = 0; fr <= 2048; fr += 37) {
+        for (size_t gr = 0; gr <= 600; gr += 23) {
+            for (int mult = 1; mult <= 3; mult++) {
+                const size_t v2 = llama_lm_grow_headroom(fr*MiB, gr*MiB, 512*MiB, 128*MiB, true);
+                const size_t hc = llama_lm_grow_headroom_capped(v2, gr*MiB, 128*MiB, true, mult);
+                if (hc < 128*MiB || hc > v2 || (v2 >= (gr + 128)*MiB && hc < (gr + 128)*MiB)) {
+                    fprintf(stderr, "FAIL cap invariant: free %zu growth %zu mult %d: v2 %zu capped %zu MiB\n", fr, gr, mult, v2/MiB, hc/MiB);
+                    fails++;
+                }
+            }
+        }
+    }
+
     if (fails == 0) {
         printf("test-lm-reserve: OK (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n");
     }

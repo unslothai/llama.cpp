@@ -530,6 +530,9 @@ private:
     // when not even a group of 2 fits; =0: the fixed floor and no reserve (the previous behaviour)
     bool   lm_floor_adaptive = false;
     size_t lm_grow_headroom  = 0;
+    // LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP (default 1): the adaptive headroom is at most this many times the group's need
+    // (its growth and lm_pool_reserve); 0: up to lm_grow_floor
+    int    lm_headroom_cap   = 1;
     int lm_reserve_mode = 0; // llama_lm_reserve_mode
     // LLAMA_MOE_LAYER_MAJOR_LEND: a group that does not fit frees the compute buffers of idle contexts on its devices (e.g. the
     // MTP or DFlash draft context, idle while the target computes); they allocate them again at their next graph

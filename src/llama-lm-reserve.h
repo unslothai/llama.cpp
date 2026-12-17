@@ -137,3 +137,31 @@ static inline llama_lm_reserve_out llama_lm_reserve_auto(const llama_lm_reserve_
     out.reserve = r;
     return out;
 }
+
+// Headroom cap. With memory to spare, the adaptive headroom above kept everything left after the planned growth free, up to
+// the floor, while a group runs, so the group's allocations could not grow past its plan without splitting the group. On a
+// 24 GB Qwen4-35B-A3B DFlash plan (no Studio reserve) the measured need of a group of 2 was 208 MiB with 1275 MiB free after
+// load, and the groups kept 339-467 MiB free (pp8k 0.989x, d16k 0.987x against the release, which kept lm_pool_reserve).
+// The headroom is now capped near what the group needs: mult x (growth + lm_pool_reserve), so never below the pools'
+// reserve and never above the adaptive headroom. The guard's need is unchanged, so a group that formed before still forms
+// (a 32 GB DeepSeek-V4-Flash plan with 310 MiB free and a group of 2 needing 153 MiB keeps grouping).
+// LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP=<mult>: unset 1, 0 the adaptive headroom above (up to the floor). It applies only
+// to the adaptive floor, so LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO=0 and a forced LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB keep their
+// behaviour exactly.
+static inline int llama_lm_headroom_cap_from_env(const char * cap) {
+    if (cap == nullptr) {
+        return 1;
+    }
+    const int mult = atoi(cap);
+    return mult > 0 ? mult : 0;
+}
+
+// the adaptive headroom of a group whose planned growth is `growth`, capped at mult x (growth + pool_reserve); mult 0 or a
+// fixed floor: as is
+static inline size_t llama_lm_grow_headroom_capped(size_t headroom, size_t growth, size_t pool_reserve, bool floor_adaptive, int mult) {
+    if (!floor_adaptive || mult <= 0) {
+        return headroom;
+    }
+    const size_t cap = (size_t) mult*(growth + pool_reserve);
+    return headroom > cap ? cap : headroom;
+}

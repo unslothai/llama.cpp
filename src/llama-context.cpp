@@ -429,6 +429,8 @@ llama_context::llama_context(
         lm_release_to_reserve = getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE")) != 0;
         lm_reserve_mode = llama_lm_reserve_mode_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB"), getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO"));
         lm_floor_adaptive = llama_lm_floor_adaptive_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"), getenv("LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO"));
+        // LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP (llama-lm-reserve.h): the adaptive headroom is capped near what a group needs
+        lm_headroom_cap = llama_lm_headroom_cap_from_env(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP"));
         if (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB") != nullptr) {
             lm_grow_floor = (size_t) std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB"))) << 20;
             if (lm_server) {
@@ -3353,6 +3355,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // the group's allocation headroom: the fixed floor, or what stays free after its planned growth (need = growth + pool)
         lm_grow_headroom = llama_lm_grow_headroom(free_min, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_grow_floor, lm_pool_reserve,
             lm_floor_adaptive);
+        // with memory to spare, keep free only about what the group needs (mult x its growth and the pools' reserve)
+        if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
+            lm_grow_headroom = llama_lm_grow_headroom_capped(lm_grow_headroom, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_pool_reserve,
+                lm_floor_adaptive, lm_headroom_cap);
+        }
         if (lm_verbose && lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
             LLAMA_LOG_INFO("%s: grow floor adaptive: %.2f MiB kept free while the group grows (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n", __func__,
                 lm_grow_headroom/1048576.0);
