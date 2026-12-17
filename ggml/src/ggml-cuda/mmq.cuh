@@ -6,6 +6,8 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #define MMQ_DP4A_MAX_BATCH_SIZE 64 // Max. batch size to use for dp4a MMQ kernels when FP16 tensor cores are available.
 #define MMQ_ITER_K             256
@@ -1604,6 +1606,215 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// GGML_CUDA_MMQ_FIXUP_FAST=1: opt-in stream-K fixup with the same FP32 summation order as mul_mat_q_stream_k_fixup.
+// Differences: out-of-range rows/columns exit before tmp_last_tile is read, one block per tile when there are fewer
+// tiles than stream-K blocks, J split into chunks over blockIdx.z (fewer registers, more blocks), PDL launch.
+inline bool ggml_cuda_mmq_fixup_fast_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_MMQ_FIXUP_FAST");
+        const bool on = v != nullptr && std::strcmp(v, "1") == 0;
+        if (on) {
+            GGML_LOG_INFO("%s: GGML_CUDA_MMQ_FIXUP_FAST=1, per-tile J-chunked stream-K MMQ fixup enabled\n", __func__);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+static constexpr __host__ __device__ int mul_mat_q_stream_k_fixup_j_chunk(const int J, const int nwarps_fixup, const bool is_gcn) {
+    if (is_gcn) {
+        return J;
+    }
+    if (J >= 32 && J % 16 == 0 && 16 % nwarps_fixup == 0) {
+        return 16;
+    }
+    if (J >= 16 && J % 8 == 0 && 8 % nwarps_fixup == 0) {
+        return 8;
+    }
+    return J;
+}
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+__launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 2)
+static __global__ void mul_mat_q_stream_k_fixup_fast(
+        const int32_t * ids_dst_ptr, const ggml_cuda_mm_id_tile_spec * tile_spec_ptr, float * dst_ptr,
+        const float * tmp_last_tile_ptr, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
+        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
+        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw, const int nblocks_sk) {
+    const int32_t * GGML_CUDA_RESTRICT                   ids_dst       = ids_dst_ptr;
+    const ggml_cuda_mm_id_tile_spec * GGML_CUDA_RESTRICT tile_spec     = tile_spec_ptr;
+    float * GGML_CUDA_RESTRICT                           dst           = dst_ptr;
+    const float * GGML_CUDA_RESTRICT                     tmp_last_tile = tmp_last_tile_ptr;
+
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
+    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
+    constexpr int blocks_per_iter = ITER_K / qk;
+#ifdef GCN
+    constexpr bool is_gcn_device = true;
+#else
+    constexpr bool is_gcn_device = false;
+#endif // GCN
+    constexpr int J_CHUNK = mul_mat_q_stream_k_fixup_j_chunk(J, nwarps, is_gcn_device);
+
+    const int i           = blockIdx.y*warp_size + threadIdx.x;
+    const int j_chunk_beg = blockIdx.z*J_CHUNK;
+    const int nti         = (nrows_x + I - 1) / I;
+    const int64_t total_kbc = int64_t(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z);
+
+    const bool per_tile = gridDim.x < (unsigned) nblocks_sk;
+    int bidx0;
+    int kbc0;
+    int tile_idx;
+
+    if (per_tile) {
+        // gridDim.x == number of tiles < nblocks_sk: block bidx0 is the last stream-K block that worked on the tile.
+        // The tile needs a fixup if and only if that block did not start at the beginning of the tile.
+        tile_idx = blockIdx.x;
+        bidx0    = (int) ((int64_t(tile_idx + 1)*nblocks_sk - 1) / gridDim.x);
+        kbc0     = (int) (int64_t(bidx0)*total_kbc / nblocks_sk);
+        kbc0    -= fastmodulo(kbc0, blocks_per_ne00) % blocks_per_iter;
+        if (kbc0 <= tile_idx*(int) blocks_per_ne00.z) {
+            return;
+        }
+    } else {
+        bidx0 = blockIdx.x;
+        kbc0  = (int) (int64_t(bidx0)*total_kbc / nblocks_sk);
+        int kbc0_stop = (int) (int64_t(bidx0 + 1)*total_kbc / nblocks_sk);
+
+        kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
+        kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
+
+        const bool did_not_have_any_data   = kbc0 == kbc0_stop;
+        const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
+        const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) && fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
+        if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
+            return;
+        }
+        tile_idx = fastdiv(kbc0, blocks_per_ne00);
+    }
+
+    // Only GB10 with J == 128 selects the tile order at runtime.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = J == 128;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
+    int it, wt, zt, jt;
+    if (jiwz_available && ntizw.z != 0) {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(tile_idx, ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    } else {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(tile_idx, ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    }
+
+    // Out-of-range rows and columns exit before tmp_last_tile is read.
+    // With ids_dst only block-uniform exits may come before the __syncthreads() below.
+    const int i_max = nrows_x - it*I - 1;
+    if (fallback && (ids_dst ? (int) (blockIdx.y*warp_size) > i_max : i > i_max)) {
+        return;
+    }
+
+    int j_sup = 0;
+    if (!ids_dst) {
+        j_sup = ncols_dst - jt*J;
+        if (j_chunk_beg >= j_sup) {
+            return;
+        }
+    }
+
+    __shared__ int ids_dst_shared[J_CHUNK];
+
+    ggml_cuda_pdl_sync();
+
+    if (ids_dst) {
+        const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+        zt                 = tsj.expert;
+        const int col_low  = tsj.col_low;
+        const int col_high = tsj.col_high;
+        j_sup              = col_high - col_low;
+        if (j_chunk_beg >= j_sup) {
+            return;
+        }
+        for (int jj = threadIdx.y*warp_size + threadIdx.x; jj < J_CHUNK; jj += nwarps*warp_size) {
+            ids_dst_shared[jj] = ids_dst[col_low + j_chunk_beg + jj];
+        }
+        __syncthreads();
+        if (fallback && i > i_max) {
+            return;
+        }
+    }
+
+    float sum[J_CHUNK / nwarps] = {0.0f};
+    bool any_fixup = false;
+
+    // Same downward block order as mul_mat_q_stream_k_fixup, so the FP32 sums are bit-identical.
+    int bidx     = bidx0 - 1;
+    int kbc_stop = kbc0;
+    while (true) {
+        int kbc = (int) (int64_t(bidx)*total_kbc / nblocks_sk);
+        kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
+
+        if (kbc == kbc_stop) { // Did not have any data.
+            bidx--;
+            kbc_stop = kbc;
+            continue;
+        }
+
+        any_fixup = true;
+
+#pragma unroll
+        for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+            const int j = j_chunk_beg + jj0 + threadIdx.y;
+
+            sum[jj0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
+        }
+
+        // If this block started in a previous tile we are done and don't need to combine additional partial results.
+        if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < (uint32_t) tile_idx) {
+            break;
+        }
+        bidx--;
+        kbc_stop = kbc;
+    }
+
+    if (!any_fixup) {
+        return;
+    }
+
+    if (!ids_dst) {
+        const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
+        dst += offset_dst;
+
+#pragma unroll
+        for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+            const int j = j_chunk_beg + jj0 + threadIdx.y;
+
+            if (j >= j_sup) {
+                return;
+            }
+
+            dst[j*stride_col_dst + i] += sum[jj0/nwarps];
+        }
+        return;
+    }
+
+    dst += it*I;
+
+#pragma unroll
+    for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+        const int jj = jj0 + threadIdx.y;
+
+        if (j_chunk_beg + jj >= j_sup) {
+            return;
+        }
+
+        dst[ids_dst_shared[jj]*stride_col_dst + i] += sum[jj0/nwarps];
+    }
+}
+
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
     const ggml_cuda_mm_id_tile_spec * tile_spec; float * dst; const float * y_scale;
@@ -1821,6 +2032,17 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 
     CUDA_CHECK(cudaGetLastError());
+    if (ggml_cuda_mmq_fixup_fast_enabled()) {
+        const int j_chunk    = mul_mat_q_stream_k_fixup_j_chunk(J, nwarps_fixup, GGML_CUDA_CC_IS_GCN(cc));
+        const int n_i_strips = nti == 1 ? (int) ((args.nrows_x + warp_size - 1) / warp_size) : config.I / warp_size;
+        const int grid_x     = std::min(ntiles_dst, (int) block_nums_stream_k.x);
+        const ggml_cuda_kernel_launch_params fixup_launch(dim3(grid_x, n_i_strips, J / j_chunk), block_dims_fixup, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_q_stream_k_fixup_fast<type, J, fallback, prec_src1>, fixup_launch,
+            args.ids_dst, args.tile_spec, args.dst, (const float *) tmp_fixup.ptr, blocks_per_ne00_fd, (int) args.nrows_x,
+            (int) args.ncols_dst, (int) args.nrows_dst, nchannels_y_fd, (int) args.stride_channel_dst, nsamples_y_fd,
+            (int) args.stride_sample_dst, ntj_fd, ntizw_fd, (int) block_nums_stream_k.x);
+        return;
+    }
     mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>
         (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
          args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
