@@ -11,6 +11,7 @@
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -264,6 +265,59 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+// device memory each further context takes on dev beyond its buffers: its own backend, which on CUDA/HIP with the cuBLAS
+// handle created at init (GGML_CUDA_BLAS_PREINIT) holds a handle and workspace. A first backend loads what the process shares
+// (BLAS libraries), a second one shows the per-context part. Measured once per device; LLAMA_FIT_CTX_OVERHEAD=0: not counted
+int64_t common_fit_backend_overhead(ggml_backend_dev_t dev) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_FIT_CTX_OVERHEAD");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (!enabled || dev == nullptr ||
+            (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        return 0;
+    }
+    static std::map<ggml_backend_dev_t, int64_t> measured;
+    const auto it = measured.find(dev);
+    if (it != measured.end()) {
+        return it->second;
+    }
+    int64_t overhead = 0;
+    ggml_backend_t first = ggml_backend_dev_init(dev, nullptr);
+    if (first != nullptr) {
+        size_t free0 = 0;
+        size_t free1 = 0;
+        size_t total = 0;
+        ggml_backend_dev_memory(dev, &free0, &total);
+        ggml_backend_t second = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_dev_memory(dev, &free1, &total);
+        if (second != nullptr) {
+            overhead = std::max<int64_t>(0, int64_t(free0) - int64_t(free1));
+            ggml_backend_free(second);
+        }
+        ggml_backend_free(first);
+    }
+    measured[dev] = overhead;
+    if (overhead > 0) {
+        LOG_INF("%s: each further context on %s takes %" PRId64 " MiB of device memory (LLAMA_FIT_CTX_OVERHEAD=0 to not count it)\n",
+            __func__, ggml_backend_dev_name(dev), overhead/(1024*1024));
+    }
+    return overhead;
+}
+
+// the extra model runs in a context of its own: one backend overhead on each device of the extra model
+static void common_fit_add_extra_ctx_overhead(const std::vector<ggml_backend_dev_t> & devs, const std::vector<ggml_backend_dev_t> & devs_extra,
+        std::vector<llama_device_memory_data> & dmds_extra) {
+    for (ggml_backend_dev_t dev : devs_extra) {
+        for (size_t id = 0; id < devs.size(); id++) {
+            if (devs[id] == dev) {
+                dmds_extra[id].mb.context += common_fit_backend_overhead(dev);
+                break;
+            }
+        }
+    }
+}
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
@@ -348,6 +402,7 @@ static void common_params_fit_impl(
                     }
                 }
             }
+            common_fit_add_extra_ctx_overhead(devs, devs_extra, dmds_extra);
             if (extra->shares_model) {
                 for (llama_device_memory_data & dmd : dmds_extra) {
                     dmd.mb.model = 0;
