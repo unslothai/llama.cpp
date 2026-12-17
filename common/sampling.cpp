@@ -752,33 +752,45 @@ uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
     return gsmpl ? gsmpl->greedy.n_sampled : 0;
 }
 
+// LLAMA_SERVER_NONFINITE_GUARD=0 (the switch of llama-server's non-finite logits guard): the greedy argmax does not mark NaN rows
+static bool common_sampler_nonfinite_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_NONFINITE_GUARD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// set by common_sampler_max when its range holds a NaN, which its comparisons skip (noted in the same pass: one compare
+// per element); cleared and read by common_sampler_sample_argmax
+static thread_local bool g_common_sampler_max_nan = false;
+
 // the largest of x[i0, i1), kept in 16 independent lanes (a single running max is one dependency chain as long as the range)
-// a NaN is never the maximum; has_nan is set if the range holds one (in the same pass: one compare per element)
-static float common_sampler_max(const float * x, int32_t i0, int32_t i1, bool & has_nan) {
+static float common_sampler_max(const float * x, int32_t i0, int32_t i1) {
     float lane[16];
     int   nan_lane[16];
     for (int j = 0; j < 16; ++j) {
-        lane[j]     = -INFINITY;
+        lane[j] = -INFINITY;
         nan_lane[j] = 0;
     }
     int32_t i = i0;
     for (; i + 16 <= i1; i += 16) {
         for (int j = 0; j < 16; ++j) {
-            lane[j]      = x[i + j] > lane[j] ? x[i + j] : lane[j];
+            lane[j] = x[i + j] > lane[j] ? x[i + j] : lane[j];
             nan_lane[j] |= x[i + j] != x[i + j];
         }
     }
     float res = -INFINITY;
     int   nan = 0;
     for (int j = 0; j < 16; ++j) {
-        res  = lane[j] > res ? lane[j] : res;
+        res = lane[j] > res ? lane[j] : res;
         nan |= nan_lane[j];
     }
     for (; i < i1; ++i) {
-        res  = x[i] > res ? x[i] : res;
+        res = x[i] > res ? x[i] : res;
         nan |= x[i] != x[i];
     }
-    has_nan = has_nan || nan != 0;
+    g_common_sampler_max_nan = g_common_sampler_max_nan || nan != 0;
     return res;
 }
 
@@ -843,9 +855,10 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
         });
     }
 
-    llama_token best    = 0;
-    float       best_v  = -INFINITY;
-    bool        has_nan = false;
+    llama_token best   = 0;
+    float       best_v = -INFINITY;
+    g_common_sampler_max_nan = false;
+    bool        has_nan = false; // a NaN among the biased and penalized tokens
     int32_t     r0 = -1;
     int32_t     r1 = -1;
     int32_t     i0 = 0;
@@ -854,7 +867,7 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
         // in blocks, so that only the block holding the maximum is searched again for its id
         for (int32_t c0 = i0; c0 < i1; c0 += 2048) {
             const int32_t c1 = std::min(c0 + 2048, i1);
-            const float   m  = common_sampler_max(logits, c0, c1, has_nan);
+            const float   m  = common_sampler_max(logits, c0, c1);
             if (m > best_v) {
                 best_v = m;
                 r0     = c0;
@@ -880,10 +893,13 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
         }
     }
 
+    gsmpl->cur.resize(1);
+    gsmpl->cur[0] = llama_token_data{best, best_v, 1.0f};
     // a healthy model gives no NaN logit: one means a broken forward pass. The argmax skips it, so the chosen token
     // carries a NaN logit for the caller to see (llama-server ends such a task, as for a NaN row on the sampler chain)
-    gsmpl->cur.resize(1);
-    gsmpl->cur[0] = llama_token_data{best, has_nan ? NAN : best_v, 1.0f};
+    if ((has_nan || g_common_sampler_max_nan) && common_sampler_nonfinite_enabled()) {
+        gsmpl->cur[0].logit = NAN;
+    }
     gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
     gsmpl->greedy.n_sampled++;
 

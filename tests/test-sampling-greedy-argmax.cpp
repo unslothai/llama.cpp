@@ -22,6 +22,7 @@ static int             g_fail    = 0;
 static int             g_n_fast  = 0;
 
 static bool g_env_fast = true;
+static bool g_env_guard = true; // LLAMA_SERVER_NONFINITE_GUARD: the greedy argmax marks NaN rows
 static bool g_env_pen  = true;
 
 static bool env_on(const char * name) {
@@ -110,7 +111,9 @@ int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     g_env_fast = env_on("LLAMA_SAMPLE_GREEDY_FAST");
     g_env_pen  = env_on("LLAMA_SAMPLE_GREEDY_PENALTY");
+    g_env_guard = env_on("LLAMA_SERVER_NONFINITE_GUARD");
     printf("LLAMA_SAMPLE_GREEDY_FAST=%d LLAMA_SAMPLE_GREEDY_PENALTY=%d\n", g_env_fast, g_env_pen);
+    printf("LLAMA_SERVER_NONFINITE_GUARD=%d\n", g_env_guard);
 
     llama_backend_init();
     llama_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -428,6 +431,8 @@ int main(int argc, char ** argv) {
     // chosen candidate carries a NaN logit so that the caller (llama-server) can tell; a huge but finite logit is valid
     // (LLAMA_SAMPLE_GREEDY_FAST=0: the chain runs, and its truncating stages may drop the NaN from the candidates)
     {
+        // the argmax path marks the row unless LLAMA_SERVER_NONFINITE_GUARD=0; the chain (LLAMA_SAMPLE_GREEDY_FAST=0) may drop the NaN
+        const auto marked_ok = [](bool has) { return !g_env_fast || has == g_env_guard; };
         const auto cand_has_nan = [](common_sampler * s) {
             const llama_token_data_array * c = common_sampler_get_candidates(s, false);
             for (size_t i = 0; c && i < c->size; ++i) {
@@ -446,13 +451,13 @@ int main(int argc, char ** argv) {
         lg[g_n_vocab - 1] = NAN;   // in the scalar tail of the last block
         llama_token t = common_sampler_sample(s, g_ctx, -1);
         check("greedy over a row with NaN logits picks the finite maximum", t == B);
-        check("greedy over a row with NaN logits marks the chosen candidate", !g_env_fast || cand_has_nan(s));
+        check("greedy over a row with NaN logits marks the chosen candidate", marked_ok(cand_has_nan(s)));
 
         lg = decode_row();
         fill(lg, {{A, 3.0f}, {B, 8.0f}});
         lg[g_n_vocab/2 + 3] = NAN; // only one NaN, in the middle
         t = common_sampler_sample(s, g_ctx, -1);
-        check("one NaN logit is seen", t == B && (!g_env_fast || cand_has_nan(s)));
+        check("one NaN logit is seen", t == B && marked_ok(cand_has_nan(s)));
 
         lg = decode_row();
         fill(lg, {{A, 3e38f}, {B, 8.0f}});
@@ -469,7 +474,7 @@ int main(int argc, char ** argv) {
         fill(lg, {{B, 8.0f}});
         lg[A] = NAN;
         t = common_sampler_sample(s, g_ctx, -1);
-        check("a NaN logit on a biased token is seen", t == B && (!g_env_fast || cand_has_nan(s)));
+        check("a NaN logit on a biased token is seen", t == B && marked_ok(cand_has_nan(s)));
         common_sampler_free(s);
     }
 
