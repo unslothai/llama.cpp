@@ -1641,7 +1641,7 @@ uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
 
 int64_t common_fit_host_free() {
 #if defined(__linux__)
-    // MemAvailable, capped by this process's cgroup v2 limit (containers)
+    // MemAvailable, capped by this process's cgroup limit (containers)
     int64_t res = -1;
     if (FILE * f = fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -1654,20 +1654,11 @@ int64_t common_fit_host_free() {
         }
         fclose(f);
     }
-    auto read_i64 = [](const char * path) -> int64_t {
-        long long v = -1;
-        if (FILE * f = fopen(path, "r")) {
-            if (fscanf(f, "%lld", &v) != 1) {
-                v = -1; // "max": no limit
-            }
-            fclose(f);
-        }
-        return v;
-    };
-    const int64_t cg_max = read_i64("/sys/fs/cgroup/memory.max");
-    const int64_t cg_cur = read_i64("/sys/fs/cgroup/memory.current");
-    if (res >= 0 && cg_max > 0 && cg_cur >= 0) {
-        res = std::min(res, std::max<int64_t>(0, cg_max - cg_cur));
+    // LLAMA_FIT_HOST_RECLAIMABLE=0: limit - usage without the reclaimable page cache, cgroup v2 only
+    const char *  reclaim_env = getenv("LLAMA_FIT_HOST_RECLAIMABLE");
+    const int64_t cg_left     = common_fit_cgroup_headroom("/sys/fs/cgroup", reclaim_env == nullptr || atoi(reclaim_env) != 0);
+    if (res >= 0 && cg_left >= 0) {
+        res = std::min(res, cg_left);
     }
     return res;
 #elif defined(_WIN32)
