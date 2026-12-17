@@ -3,7 +3,10 @@
 #include "topk-moe.cuh"
 
 #include <cmath>
+#include <climits>
 #include <initializer_list>
+#include <mutex>
+#include <unordered_map>
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -152,32 +155,20 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
-__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
-__global__ void topk_moe_cuda(const float *         logits,
-                              float *               weights,
-                              int32_t *             ids,
-                              float *               bias,
-                              const int             n_rows,
-                              const int             n_expert_used,
-                              const float           clamp_val,
-                              const float           scale_val,
-                              const topk_moe_config config) {
+// One warp selects the experts of one row. Shared by topk_moe_cuda and router_topk_moe_cuda so both run the same code.
+// block_sync: the whole block waits after reading the logits (rows of one block can alias); otherwise only this warp.
+// T_logits is const volatile float when the logits were written by other blocks of the same grid.
+template <int n_experts, bool has_bias, bool block_sync, typename T_logits>
+static __device__ __forceinline__ void topk_moe_row(T_logits *            logits,
+                                                    float *               weights,
+                                                    int32_t *             ids,
+                                                    const float *         bias,
+                                                    const int             n_expert_used,
+                                                    const float           clamp_val,
+                                                    const float           scale_val,
+                                                    const topk_moe_config config,
+                                                    const int             lane) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-
-#if defined(GGML_USE_MUSA)
-    // MUSA: every warp of a partially filled block must reach the barrier below.
-    const int row = MIN(blockIdx.x * blockDim.y + threadIdx.y, n_rows - 1);
-#else
-    const int row = blockIdx.x * blockDim.y + threadIdx.y;
-#endif // defined(GGML_USE_MUSA)
-    if (row >= n_rows) {
-        return;
-    }
-
-    logits += n_experts * row;
-    weights += n_expert_used * row;
-    ids += n_experts * row;
 
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
 
@@ -192,20 +183,24 @@ __global__ void topk_moe_cuda(const float *         logits,
     ggml_cuda_pdl_sync();
 #pragma unroll
     for (int i = 0; i < n_experts; i += warp_size) {
-        const int expert  = i + threadIdx.x;
+        const int expert  = i + lane;
         wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
-    __syncthreads();
+    if constexpr (block_sync) {
+        __syncthreads();
+    } else {
+        ggml_cuda_syncwarp();
+    }
 
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {
-           sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+           sigmoid_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
         } else if (config.use_sqrt_softplus) {
-           sqrt_softplus_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+           sqrt_softplus_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
         } else {
-           softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, threadIdx.x);
+           softmax_warp_inplace<experts_per_thread, false>(wt, n_experts, lane);
         }
     }
 
@@ -232,7 +227,7 @@ __global__ void topk_moe_cuda(const float *         logits,
         }
 #pragma unroll
         for (int i = 0; i < n_experts; i += warp_size) {
-            const int expert = i + threadIdx.x;
+            const int expert = i + lane;
             selection_wt[i / warp_size] =
                 (n_experts % warp_size == 0 || expert < n_experts) ? wt[i / warp_size] + bias[expert] : -INFINITY;
             if (__isnanf(selection_wt[i / warp_size])) {
@@ -244,9 +239,9 @@ __global__ void topk_moe_cuda(const float *         logits,
     // without bias, masking wt is safe: the matcher ensures the kept groups hold all used experts
     if (config.n_groups > 0) {
         if constexpr (has_bias) {
-            group_mask_warp_inplace<n_experts>(selection_wt, config.n_groups, config.n_group_used, threadIdx.x);
+            group_mask_warp_inplace<n_experts>(selection_wt, config.n_groups, config.n_group_used, lane);
         } else {
-            group_mask_warp_inplace<n_experts>(wt, config.n_groups, config.n_group_used, threadIdx.x);
+            group_mask_warp_inplace<n_experts>(wt, config.n_groups, config.n_group_used, lane);
         }
     }
 
@@ -266,14 +261,14 @@ __global__ void topk_moe_cuda(const float *         logits,
     ggml_cuda_pdl_lc();
     for (int k = 0; k < n_expert_used; k++) {
         float max_val    = wt[0];
-        int   max_expert = threadIdx.x;
+        int   max_expert = lane;
 
         if constexpr (has_bias) {
             float max_val_s = selection_wt[0];
 
 #pragma unroll
             for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = threadIdx.x + i * warp_size;
+                const int expert = lane + i * warp_size;
                 if ((n_experts % warp_size == 0 || expert < n_experts) && selection_wt[i] > max_val_s) {
                     max_val    = wt[i];
                     max_val_s  = selection_wt[i];
@@ -293,13 +288,13 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+            if ((max_expert & (warp_size - 1)) == lane) {
                 selection_wt[max_expert / warp_size] = -INFINITY;
             }
         } else {
 #pragma unroll
             for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = threadIdx.x + i * warp_size;
+                const int expert = lane + i * warp_size;
                 if ((n_experts % warp_size == 0 || expert < n_experts) && wt[i] > max_val) {
                     max_val    = wt[i];
                     max_expert = expert;
@@ -316,16 +311,16 @@ __global__ void topk_moe_cuda(const float *         logits,
                 }
             }
 
-            if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+            if ((max_expert & (warp_size - 1)) == lane) {
                 wt[max_expert / warp_size] = -INFINITY;
             }
         }
 
-        if ((k & (warp_size - 1)) == threadIdx.x) {
+        if ((k & (warp_size - 1)) == lane) {
             output_weights[k / warp_size] = max_val;
         }
 
-        if ((max_expert & (warp_size - 1)) == threadIdx.x) {
+        if ((max_expert & (warp_size - 1)) == lane) {
             ids[k] = max_expert;
             if (config.with_norm) {
                 wt_sum += max_val;
@@ -344,16 +339,41 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     if (config.delayed_softmax) {
-        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
+        softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, lane);
     }
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
-        const int idx = i * warp_size + threadIdx.x;
+        const int idx = i * warp_size + lane;
         if (idx < n_expert_used) {
             weights[idx] = output_weights[i] * scale_val;
         }
     }
+}
+
+template <int n_experts, bool has_bias>
+__launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
+__global__ void topk_moe_cuda(const float *         logits,
+                              float *               weights,
+                              int32_t *             ids,
+                              float *               bias,
+                              const int             n_rows,
+                              const int             n_expert_used,
+                              const float           clamp_val,
+                              const float           scale_val,
+                              const topk_moe_config config) {
+#if defined(GGML_USE_MUSA)
+    // MUSA: every warp of a partially filled block must reach the barrier below.
+    const int row = MIN(blockIdx.x * blockDim.y + threadIdx.y, n_rows - 1);
+#else
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+#endif // defined(GGML_USE_MUSA)
+    if (row >= n_rows) {
+        return;
+    }
+
+    topk_moe_row<n_experts, has_bias, true>(logits + n_experts * row, weights + n_expert_used * row, ids + n_experts * row,
+                                            bias, n_expert_used, clamp_val, scale_val, config, threadIdx.x);
 }
 
 template<bool has_bias>
@@ -539,4 +559,274 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
     }
 
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Router MUL_MAT (F32 weight, one token) + topk-moe in one launch.
+//
+// Block r computes logit r exactly as mul_mat_vec_f<float, float, 1, block_size> does for this shape (same loads, same
+// per-thread FMA chain, same warp + shared memory reduction), writes it to the MUL_MAT dst, and takes a ticket. The last
+// block to finish runs topk_moe_row on all logits, so the result is the same as the MMVF launch + topk_moe_cuda launch.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// Ticket counters, one per (context slot, stream). __device__ globals start at zero on every device, and the last block
+// resets its counter, so the counters are zero between launches (CUDA graph replays included).
+#define ROUTER_TOPK_MOE_N_SLOTS 64
+static __device__ unsigned int router_topk_moe_tickets[ROUTER_TOPK_MOE_N_SLOTS * GGML_CUDA_MAX_STREAMS];
+
+template <int n_experts, bool has_bias, int block_size>
+__launch_bounds__(block_size, 1)
+__global__ void router_topk_moe_cuda(const float *         x,
+                                     const float *         y,
+                                     float *               logits,
+                                     float *               weights,
+                                     int32_t *             ids,
+                                     const float *         bias,
+                                     const int             ticket_idx,
+                                     const int             ncols2,
+                                     const int             stride_row,
+                                     const int             n_expert_used,
+                                     const float           clamp_val,
+                                     const float           scale_val,
+                                     const topk_moe_config config) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(block_size % warp_size == 0, "block_size must be a multiple of the warp size");
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    __shared__ float buf_iw[warp_size];
+    __shared__ int   is_last;
+
+    ggml_cuda_pdl_sync();
+
+    // --- logits[row]: the mul_mat_vec_f<float, float, ncols_dst = 1> arithmetic ---
+    if (block_size > warp_size) {
+        if (tid < warp_size) {
+            buf_iw[tid] = 0.0f;
+        }
+        __syncthreads();
+    }
+
+    float sumf = 0.0f;
+    {
+        const float2 * x2 = (const float2 *) (x + int64_t(row)*stride_row);
+        const float2 * y2 = (const float2 *) y;
+        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+            const float2 tmpx = x2[col2];
+            const float2 tmpy = y2[col2];
+            ggml_cuda_mad(sumf, tmpx.x, tmpy.x);
+            ggml_cuda_mad(sumf, tmpx.y, tmpy.y);
+        }
+    }
+
+    sumf = warp_reduce_sum<warp_size, true>(sumf);
+
+    if (block_size > warp_size) {
+        if (tid % warp_size == 0) {
+            buf_iw[tid/warp_size] = sumf;
+        }
+        __syncthreads();
+        if (tid < warp_size) {
+            sumf = buf_iw[tid];
+            sumf = warp_reduce_sum<warp_size, true>(sumf);
+        }
+        __syncthreads();
+    }
+
+    // --- publish the logit, the last block runs the top-k ---
+    if (tid == 0) {
+        logits[row] = sumf;
+        __threadfence(); // the logit is visible to every block before the ticket is
+        const unsigned int ticket = atomicAdd(&router_topk_moe_tickets[ticket_idx], 1u);
+        is_last = ticket == gridDim.x - 1;
+    }
+    __syncthreads();
+
+    if (!is_last || tid >= warp_size) {
+        return;
+    }
+
+    __threadfence(); // order the logit reads below after the ticket
+    if (tid == 0) {
+        atomicExch(&router_topk_moe_tickets[ticket_idx], 0u); // ready for the next launch / graph replay
+    }
+
+    // volatile: the logits come from other blocks of this grid, bypass any stale L1 line
+    topk_moe_row<n_experts, has_bias, false>((const volatile float *) logits, weights, ids, bias, n_expert_used,
+                                             clamp_val, scale_val, config, tid);
+}
+
+// MMVF block size for an ncols-wide F32 row: the same choice as launch_mul_mat_vec_f_cuda (mmvf.cu)
+static int router_topk_moe_mmvf_block_size(const int64_t ncols, const int device) {
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int cc        = ggml_cuda_info().devices[device].cc;
+
+    int64_t block_size_best = warp_size;
+    int64_t niter_best      = (ncols + 2*warp_size - 1) / (2*warp_size);
+    int64_t max_block_size  = 256;
+    if (cc > GGML_CUDA_CC_OFFSET_AMD && cc < GGML_CUDA_CC_RDNA1) {
+        max_block_size = 128;
+    }
+    for (int64_t block_size = 2*warp_size; block_size <= max_block_size; block_size += warp_size) {
+        const int64_t niter = (ncols + 2*block_size - 1) / (2*block_size);
+        if (niter < niter_best) {
+            niter_best      = niter;
+            block_size_best = block_size;
+        }
+    }
+    return (int) block_size_best;
+}
+
+static bool router_topk_moe_n_expert_ok(const int64_t n_expert) {
+    return n_expert == 64 || n_expert == 128 || n_expert == 256 || n_expert == 512;
+}
+
+bool ggml_cuda_router_topk_moe_supported(const ggml_tensor * mm, const int device) {
+    if (mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+
+    // first version: F32 router weight, one token, one matrix
+    if (src0 == nullptr || src1 == nullptr || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    if (!router_topk_moe_n_expert_ok(src0->ne[1]) || mm->ne[0] != src0->ne[1] || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+    if (src0->ne[0] % 2 != 0 || src0->nb[0] != sizeof(float) || (src0->nb[1] / sizeof(float)) % 2 != 0 ||
+            src0->nb[1] % sizeof(float) != 0 || src0->nb[1] / sizeof(float) > INT_MAX || src0->ne[0] / 2 > INT_MAX ||
+            !ggml_is_contiguous(src1) || (uintptr_t) src0->data % (2*sizeof(float)) != 0 ||
+            (uintptr_t) src1->data % (2*sizeof(float)) != 0) {
+        return false;
+    }
+
+    // the weight must live whole on this device (no row split across GPUs), the activations and the logits too
+    const ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    if (src0->view_src != nullptr || src0->buffer == nullptr || ggml_backend_buffer_get_type(src0->buffer) != buft ||
+            src1->buffer == nullptr || ggml_backend_buffer_get_type(src1->buffer) != buft ||
+            mm->buffer == nullptr || ggml_backend_buffer_get_type(mm->buffer) != buft) {
+        return false;
+    }
+
+    const int bs = router_topk_moe_mmvf_block_size(src0->ne[0], device);
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    return (bs == 128 || bs == 256) && bs % warp_size == 0;
+}
+
+template <bool has_bias, int block_size>
+static void launch_router_topk_moe_cuda(const ggml_cuda_kernel_launch_params & launch_params, const int n_expert,
+                                        const float * x, const float * y, float * logits, float * weights, int32_t * ids,
+                                        const float * bias, const int ticket_idx, const int ncols2, const int stride_row,
+                                        const int n_expert_used, const float clamp_val, const float scale_val,
+                                        const topk_moe_config config) {
+    switch (n_expert) {
+        case 64:
+            ggml_cuda_kernel_launch(router_topk_moe_cuda<64, has_bias, block_size>, launch_params,
+                x, y, logits, weights, ids, bias, ticket_idx, ncols2, stride_row, n_expert_used, clamp_val, scale_val, config);
+            break;
+        case 128:
+            ggml_cuda_kernel_launch(router_topk_moe_cuda<128, has_bias, block_size>, launch_params,
+                x, y, logits, weights, ids, bias, ticket_idx, ncols2, stride_row, n_expert_used, clamp_val, scale_val, config);
+            break;
+        case 256:
+            ggml_cuda_kernel_launch(router_topk_moe_cuda<256, has_bias, block_size>, launch_params,
+                x, y, logits, weights, ids, bias, ticket_idx, ncols2, stride_row, n_expert_used, clamp_val, scale_val, config);
+            break;
+        case 512:
+            ggml_cuda_kernel_launch(router_topk_moe_cuda<512, has_bias, block_size>, launch_params,
+                x, y, logits, weights, ids, bias, ticket_idx, ncols2, stride_row, n_expert_used, clamp_val, scale_val, config);
+            break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
+// one ticket slot per backend context; a context runs one router launch per stream at a time
+static int router_topk_moe_ctx_slot(const ggml_backend_cuda_context * ctx) {
+    static std::mutex                                                mutex;
+    static std::unordered_map<const ggml_backend_cuda_context *, int> slots;
+    static int                                                       next_slot = 0;
+
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = slots.find(ctx);
+    if (it != slots.end()) {
+        return it->second;
+    }
+    const int slot = next_slot++ % ROUTER_TOPK_MOE_N_SLOTS;
+    slots.emplace(ctx, slot);
+    return slot;
+}
+
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context &     ctx,
+                                  const ggml_tensor *             mm,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
+                                  const ggml_tensor *             denom,
+                                  const ggml_tensor *             scale,
+                                  const ggml_tensor *             bias,
+                                  const ggml_cuda_topk_moe_args & args) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(!args.delayed_softmax);
+
+    const int n_expert      = src0->ne[1];
+    const int n_expert_used = weights->ne[1];
+    GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_expert);
+
+    const int device     = ctx.device;
+    const int block_size = router_topk_moe_mmvf_block_size(src0->ne[0], device);
+    GGML_ASSERT(ctx.curr_stream_no >= 0 && ctx.curr_stream_no < GGML_CUDA_MAX_STREAMS);
+    const int ticket_idx = router_topk_moe_ctx_slot(&ctx) * GGML_CUDA_MAX_STREAMS + ctx.curr_stream_no;
+
+    float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
+
+    float clamp_val = -INFINITY;
+    float norm_bias = 0.0f;
+    if (denom && denom->op == GGML_OP_SCALE) {
+        norm_bias = ggml_get_op_params_f32(denom, 1);
+    } else if (denom) {
+        clamp_val = ggml_get_op_params_f32(denom, 0);
+    }
+
+    topk_moe_config config;
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = denom != nullptr;
+    config.delayed_softmax   = false;
+    config.n_groups          = args.n_groups;
+    config.n_group_used      = args.n_group_used;
+    config.norm_bias         = norm_bias;
+
+    const float * x_d      = (const float *) src0->data;
+    const float * y_d      = (const float *) src1->data;
+    float *       logits_d = (float *) mm->data;
+    float *       w_d      = (float *) weights->data;
+    int32_t *     ids_d    = (int32_t *) ids->data;
+    const float * bias_d   = bias ? (const float *) bias->data : nullptr;
+
+    const int ncols2     = src0->ne[0] / 2;
+    const int stride_row = src0->nb[1] / sizeof(float);
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_expert, 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+
+#define ROUTER_TOPK_MOE_LAUNCH(HB, BS) \
+    launch_router_topk_moe_cuda<HB, BS>(launch_params, n_expert, x_d, y_d, logits_d, w_d, ids_d, bias_d, ticket_idx, ncols2, \
+                                        stride_row, n_expert_used, clamp_val, scale_val, config)
+    if (block_size == 256) {
+        if (bias) { ROUTER_TOPK_MOE_LAUNCH(true, 256); } else { ROUTER_TOPK_MOE_LAUNCH(false, 256); }
+    } else if (block_size == 128) {
+        if (bias) { ROUTER_TOPK_MOE_LAUNCH(true, 128); } else { ROUTER_TOPK_MOE_LAUNCH(false, 128); }
+    } else {
+        GGML_ABORT("fatal error");
+    }
+#undef ROUTER_TOPK_MOE_LAUNCH
 }
