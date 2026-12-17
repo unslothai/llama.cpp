@@ -29,6 +29,7 @@ enum common_layer_fraction_t {
 };
 
 static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
+static std::vector<float> g_fit_extra_split; // free MiB of each device of the extra model when it was measured (its default split)
 
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -453,6 +454,7 @@ static void common_params_fit_impl(
     constexpr int64_t MiB = 1024*1024;
     common_fit_reset_shortfalls();
     g_fit_refusal.clear();
+    g_fit_extra_split.clear();
     typedef std::vector<llama_device_memory_data> dmds_t;
     const llama_model_params default_mparams = llama_model_default_params();
 
@@ -515,6 +517,19 @@ static void common_params_fit_impl(
 
             dmds_extra = dmds_t(devs.size() + 1);
             dmds_extra.back().mb = measured.back().mb;
+
+            // with no tensor split the loader splits a model by the free memory of its devices at load time; for a draft that is
+            // after the target model took its share, so it lands elsewhere than measured here. Keep the split it was measured with.
+            g_fit_extra_split.clear();
+            bool split_default = true;
+            for (size_t je = 0; extra->mparams->tensor_split != nullptr && je < devs_extra.size(); je++) {
+                split_default = split_default && extra->mparams->tensor_split[je] == 0.0f;
+            }
+            if (!extra->shares_model && split_default && devs_extra.size() > 1) {
+                for (size_t je = 0; je < devs_extra.size(); je++) {
+                    g_fit_extra_split.push_back(float(std::max<int64_t>(measured[je].free, 0) / MiB));
+                }
+            }
             for (size_t je = 0; je < devs_extra.size(); je++) {
                 for (size_t id = 0; id < devs.size(); id++) {
                     if (devs_extra[je] == devs[id]) {
@@ -1685,4 +1700,22 @@ void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & 
                 mapped_cpu/MiB, reserve/MiB);
         }
     }
+}
+
+bool common_fit_extra_split(float * tensor_split, size_t n) {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_FIT_DRAFT_SPLIT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    float sum = 0.0f;
+    for (float x : g_fit_extra_split) {
+        sum += x;
+    }
+    if (!enabled || sum <= 0.0f || g_fit_extra_split.size() > n) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        tensor_split[i] = i < g_fit_extra_split.size() ? g_fit_extra_split[i] : 0.0f;
+    }
+    return true;
 }
