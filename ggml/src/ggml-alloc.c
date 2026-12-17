@@ -713,8 +713,22 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
 
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     // clear hash tables
-    ggml_hash_set_reset(&galloc->hash_set);
-    memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+    // the table only grows: once a large graph sized it, clear only the used entries (unused values stay zero)
+    if (galloc->hash_set.size > (1u << 15)) {
+        const size_t n_words = ggml_bitset_size(galloc->hash_set.size);
+        for (size_t w = 0; w < n_words; ++w) {
+            ggml_bitset_t bits = galloc->hash_set.used[w];
+            while (bits) {
+                const size_t i = (w << BITSET_SHR) + (size_t) ggml_bitset_ctz(bits);
+                bits &= bits - 1;
+                memset(&galloc->hash_values[i], 0, sizeof(struct hash_node));
+            }
+        }
+        ggml_hash_set_reset(&galloc->hash_set);
+    } else {
+        ggml_hash_set_reset(&galloc->hash_set);
+        memset(galloc->hash_values, 0, sizeof(struct hash_node) * galloc->hash_set.size);
+    }
 
     // allocate leafs
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
@@ -831,7 +845,7 @@ static bool ggml_gallocr_reserve_n_impl(
         GGML_ASSERT(galloc->hash_set.keys != NULL);
 
         free(galloc->hash_values);
-        galloc->hash_values = malloc(sizeof(struct hash_node) * galloc->hash_set.size);
+        galloc->hash_values = calloc(galloc->hash_set.size, sizeof(struct hash_node));
         GGML_ASSERT(galloc->hash_values != NULL);
     }
 
@@ -945,6 +959,34 @@ static bool ggml_gallocr_reserve_n_impl(
     }
 
     return true;
+}
+
+// the plan is dropped afterwards: the buffers may be smaller than it
+void ggml_gallocr_measure_n(
+        ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, size_t * sizes) {
+    size_t min_hash_size = graph->n_nodes + graph->n_leafs;
+    min_hash_size += min_hash_size / 4;
+    if (galloc->hash_set.size < min_hash_size) {
+        ggml_hash_set_free(&galloc->hash_set);
+        galloc->hash_set = ggml_hash_set_new(min_hash_size);
+        GGML_ASSERT(galloc->hash_set.keys != NULL);
+
+        free(galloc->hash_values);
+        galloc->hash_values = calloc(galloc->hash_set.size, sizeof(struct hash_node));
+        GGML_ASSERT(galloc->hash_values != NULL);
+    }
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
+    }
+    ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        sizes[i] = 0;
+        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+            sizes[i] += galloc->buf_tallocs[i]->chunks[c]->max_size;
+        }
+    }
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
 }
 
 void ggml_gallocr_reserve_n_size(
