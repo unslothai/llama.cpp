@@ -1728,8 +1728,15 @@ void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & 
     if (!weights_mapped) {
         return;
     }
-    const char *  env          = getenv("LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB");
-    const int64_t override_mib = env != nullptr ? std::max(0, atoi(env)) : -1;
+    // off unless asked for: on a shared-memory GPU the weights are in system RAM either way, so moving them from GPU buffers to
+    // mapped pages frees no memory, it only makes them pageable and runs them on the CPU. A 222 GB model on a 128 GB Radeon 8060S
+    // decoded 7-16% slower with the 13 GiB reserve and still ran with ~0 GiB available at 32K (the page cache takes what is freed).
+    // LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB=auto: min(25% of the mapped weights, max(4 GiB, 10% of RAM)); =N: N MiB
+    const char * env = getenv("LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB");
+    if (env == nullptr) {
+        return;
+    }
+    const int64_t override_mib = strcmp(env, "auto") == 0 ? -1 : std::max(0, atoi(env));
     int64_t host_total = 0;
     if (ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
         size_t free = 0;
@@ -1753,7 +1760,7 @@ void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & 
         if (!logged) {
             logged = true;
             LOG_INF("%s: %s shares system memory with %" PRId64 " MiB of mapped weights: keeping %" PRId64 " MiB more free for "
-                "their working set (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB sets it, 0 = off)\n", __func__, ggml_backend_dev_name(devs[id]),
+                "their working set (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB is set)\n", __func__, ggml_backend_dev_name(devs[id]),
                 mapped_cpu/MiB, reserve/MiB);
         }
     }
