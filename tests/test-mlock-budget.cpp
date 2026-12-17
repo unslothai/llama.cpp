@@ -46,6 +46,25 @@ int main() {
     check(!llama_mlock_budget_allows(100 * GiB, llama_mlock_avail_apple(1 << 20, 2 << 20, 1 << 19, 16384), false),
           "macOS: a 100 GiB wire on 56 GiB available is refused");
 
+    // RLIMIT_MEMLOCK: the AMD Strix Halo runner (16 GiB soft limit, no CAP_IPC_LOCK) locking 100 GiB of host weights
+    const uint64_t left16 = llama_mlock_rlimit_left(16 * GiB, false, false, 0);
+    check(left16 == 16 * GiB, "rlimit: the soft limit, nothing locked yet");
+    check(llama_mlock_rlimit_left(16 * GiB, false, false, 6 * GiB) == 10 * GiB, "rlimit: less what the process locked already");
+    check(llama_mlock_rlimit_left(16 * GiB, false, false, 20 * GiB) == 0, "rlimit: past the limit, never below zero");
+    check(llama_mlock_rlimit_left(16 * GiB, true, false, 0) == UINT64_MAX, "rlimit: RLIM_INFINITY does not limit");
+    check(llama_mlock_rlimit_left(16 * GiB, false, true, 0) == UINT64_MAX, "rlimit: CAP_IPC_LOCK does not limit");
+    check(!llama_mlock_rlimit_allows(100 * GiB, left16, false), "rlimit: a lock larger than the limit is refused");
+    check(llama_mlock_rlimit_allows(100 * GiB, left16, true), "rlimit: LLAMA_MLOCK_OVERCOMMIT=1 locks up to the limit anyway");
+    check(llama_mlock_rlimit_allows(8 * GiB, left16, false), "rlimit: a lock under the limit is kept");
+    check(llama_mlock_rlimit_allows(16 * GiB, left16, false), "rlimit: exactly the limit is kept");
+    check(llama_mlock_rlimit_allows(100 * GiB, UINT64_MAX, false), "rlimit: no limit keeps the lock");
+    check(!llama_mlock_rlimit_allows(1, 0, false), "rlimit: a zero limit (ulimit -l 0) refuses any lock");
+
+    // CapEff of root (all 41 capabilities) and of root in a default docker container (no CAP_IPC_LOCK)
+    check(llama_mlock_capeff_ipc_lock(UINT64_C(0x000001ffffffffff)), "capeff: root holds CAP_IPC_LOCK");
+    check(!llama_mlock_capeff_ipc_lock(UINT64_C(0x00000000a80425fb)), "capeff: docker's default set has no CAP_IPC_LOCK");
+    check(llama_mlock_capeff_ipc_lock(UINT64_C(0x00000000a80465fb)), "capeff: docker --cap-add IPC_LOCK");
+
     if (fails == 0) {
         printf("test-mlock-budget: OK\n");
     }

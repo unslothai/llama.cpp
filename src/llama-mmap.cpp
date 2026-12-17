@@ -1163,6 +1163,42 @@ uint64_t llama_mlock::available_memory() {
 #endif
 }
 
+uint64_t llama_mlock::lock_limit_left() {
+#if defined(_POSIX_MEMLOCK_RANGE) && (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX))
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+        return UINT64_MAX;
+    }
+    bool     exempt = false;
+    uint64_t locked = 0;
+#if defined(__linux__)
+    // the kernel skips the limit for CAP_IPC_LOCK and counts it against VmLck
+    bool caps_known = false;
+    if (FILE * f = fopen("/proc/self/status", "r")) {
+        char line[256];
+        unsigned long long v = 0;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "CapEff: %llx", &v) == 1) {
+                exempt     = llama_mlock_capeff_ipc_lock(v);
+                caps_known = true;
+            } else if (sscanf(line, "VmLck: %llu kB", &v) == 1) {
+                locked = uint64_t(v)*1024;
+            }
+        }
+        fclose(f);
+    }
+    if (!caps_known) {
+        exempt = geteuid() == 0;
+    }
+#endif
+    // macOS: the per-task wire limit is a copy of RLIMIT_MEMLOCK and applies to root too (xnu vm_map.c, vm_map_wire_nested)
+    return llama_mlock_rlimit_left(uint64_t(rl.rlim_cur), rl.rlim_cur == RLIM_INFINITY, exempt, locked);
+#else
+    // Windows has no lock limit of this kind (llama_mlock raises the working set itself); elsewhere unverified
+    return UINT64_MAX;
+#endif
+}
+
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)
     if (mr.empty()) {

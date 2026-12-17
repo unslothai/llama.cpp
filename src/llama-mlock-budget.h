@@ -40,3 +40,24 @@ static inline uint64_t llama_mlock_avail_windows(uint64_t avail_phys, uint64_t a
 static inline uint64_t llama_mlock_avail_apple(uint64_t free_pages, uint64_t inactive_pages, uint64_t purgeable_pages, uint64_t page_size) {
     return (free_pages + inactive_pages + purgeable_pages) * page_size;
 }
+
+// RLIMIT_MEMLOCK: the bytes a lock can still take, the soft limit less what the process has locked already; UINT64_MAX
+// when nothing limits it: RLIM_INFINITY, or exempt (Linux: CAP_IPC_LOCK, which root normally holds, but not as root in a
+// container that drops it, where the kernel enforces the limit). Past it mlock fails part way and leaves an arbitrary
+// prefix of the model locked
+static inline uint64_t llama_mlock_rlimit_left(uint64_t soft, bool infinite, bool exempt, uint64_t locked) {
+    if (infinite || exempt) {
+        return UINT64_MAX;
+    }
+    return soft > locked ? soft - locked : 0;
+}
+
+// Linux /proc/self/status CapEff: CAP_IPC_LOCK is capability 14
+static inline bool llama_mlock_capeff_ipc_lock(uint64_t capeff) {
+    return ((capeff >> 14) & 1) != 0;
+}
+
+// lock unless this process would lock more than RLIMIT_MEMLOCK leaves; overcommit as in llama_mlock_budget_allows
+static inline bool llama_mlock_rlimit_allows(uint64_t lock, uint64_t left, bool overcommit) {
+    return overcommit || left == UINT64_MAX || lock <= left;
+}
