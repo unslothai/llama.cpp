@@ -389,9 +389,14 @@ private:
         uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
         uint64_t                 n_rows_full  = 0;
         uint64_t                 n_rows_topk  = 0;
+        ggml_context_ptr         ctx_save;
+        ggml_backend_buffer_ptr  buf_save;
+        ggml_tensor            * t_save       = nullptr;
     } logits_dev;
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_preserve();
+    void logits_dev_preserve_family();
 
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
