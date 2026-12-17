@@ -269,6 +269,7 @@ static void common_params_fit_impl(
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
     constexpr int64_t MiB = 1024*1024;
+    common_fit_reset_shortfalls();
     typedef std::vector<llama_device_memory_data> dmds_t;
     const llama_model_params default_mparams = llama_model_default_params();
 
@@ -827,6 +828,7 @@ static void common_params_fit_impl(
         LOG_TRC(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
+        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
@@ -964,6 +966,7 @@ static void common_params_fit_impl(
         LOG_TRC(
             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
+        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
     }
 
     // print info for devices that were not changed during the conversion from dense only to full layers:
@@ -972,6 +975,7 @@ static void common_params_fit_impl(
         LOG_TRC(
             "%s:   - %s: %2" PRIu32 " layers (%2" PRIu32 " overflowing), %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
+        common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
     }
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
@@ -1225,4 +1229,36 @@ void common_fit_print(
     printf("%zu ", dmd.back().mb.context/1024/1024);
     printf("%zu ", dmd.back().mb.compute/1024/1024);
     printf("\n");
+}
+
+static std::vector<common_fit_shortfall> g_fit_shortfalls;
+
+std::vector<common_fit_shortfall> common_fit_last_shortfalls() {
+    return g_fit_shortfalls;
+}
+
+void common_fit_reset_shortfalls() {
+    g_fit_shortfalls.clear();
+}
+
+void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra) {
+    // a later placement step reprints every device: its projection replaces the earlier one
+    auto it = g_fit_shortfalls.begin();
+    while (it != g_fit_shortfalls.end() && it->dev != dev) {
+        ++it;
+    }
+    const bool known = it != g_fit_shortfalls.end() && it->deficit == target - projected_free;
+    if (it != g_fit_shortfalls.end()) {
+        g_fit_shortfalls.erase(it);
+    }
+    if (projected_free >= target) {
+        return;
+    }
+    g_fit_shortfalls.push_back({ dev, target - projected_free, extra });
+    if (!known) {
+        constexpr int64_t MiB = 1024*1024;
+        LOG_WRN("%s: %s is projected to keep %" PRId64 " MiB free, %" PRId64 " MiB below its target of %" PRId64 " MiB: "
+            "nothing more can move to system memory with this context size\n", __func__,
+            dev ? ggml_backend_dev_name(dev) : "?", projected_free/MiB, (target - projected_free)/MiB, target/MiB);
+    }
 }
