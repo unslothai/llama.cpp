@@ -1122,6 +1122,56 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
+static __global__ void flash_attn_pos_mask_to_KV_max(
+        const int32_t * __restrict__ mask_pos, int * __restrict__ KV_max,
+        const int iter_k, const int n_kv, const int n_q) {
+    const int tid = threadIdx.x;
+    const int jt  = blockIdx.x;
+
+    const int q0 = jt * ncols1;
+    int32_t q_max = INT32_MIN;
+#pragma unroll
+    for (int j = 0; j < ncols1; ++j) {
+        const int qi = q0 + j;
+        const int qv = qi < n_q ? qi : (qi % n_q);
+        q_max = max(q_max, mask_pos[n_kv + qv]);
+    }
+
+    __shared__ int buf_iw[WARP_SIZE];
+    if (tid < WARP_SIZE) {
+        buf_iw[tid] = 1;
+    }
+    ggml_cuda_pdl_sync();
+    __syncthreads();
+
+    int KV_max_sj = (iter_k - 1) * FATTN_KQ_STRIDE;
+    for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
+        const int32_t kp0 = mask_pos[KV_max_sj + 2*tid + 0];
+        const int32_t kp1 = mask_pos[KV_max_sj + 2*tid + 1];
+        int all_masked = int(!(kp0 >= 0 && kp0 <= q_max)) && int(!(kp1 >= 0 && kp1 <= q_max));
+
+        all_masked = warp_reduce_all(all_masked);
+        if (tid % WARP_SIZE == 0) {
+            buf_iw[tid / WARP_SIZE] = all_masked;
+        }
+        __syncthreads();
+        all_masked = buf_iw[tid % WARP_SIZE];
+        __syncthreads();
+        all_masked = warp_reduce_all(all_masked);
+
+        if (!all_masked) {
+            break;
+        }
+    }
+
+    KV_max_sj += FATTN_KQ_STRIDE;
+    if (tid == 0) {
+        KV_max[jt] = KV_max_sj;
+    }
+}
+
+template <int ncols1>
+__launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
         const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
     const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
@@ -1476,7 +1526,8 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || pos_mask);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1617,7 +1668,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !pos_mask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1633,6 +1684,20 @@ void launch_fattn(
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const bool scan_mask_pos = pos_mask && !bias_indexed && !use_sparse && !kv_rows &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && Q->ne[1] >= 256;
+    if (scan_mask_pos) {
+        const dim3 blocks_num_KV_max(ntiles_x, 1, 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
+
+        KV_max.alloc(ntiles_x);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_pos_mask_to_KV_max<ncols1>, launch_params,
+            (const int32_t *) mask->data, KV_max.ptr, iter_k, int(n_kv_cols), int(Q->ne[1]));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1811,7 +1876,7 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask ? (pos_mask ? -int32_t(n_kv_cols) : int32_t(mask->nb[1] / sizeof(half))) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,

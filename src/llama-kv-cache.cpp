@@ -2546,6 +2546,38 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
+        if (dst->type == GGML_TYPE_I32) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+            GGML_ASSERT(rows == nullptr);
+            GGML_ASSERT(attn_mask.n_kv > 0);
+            GGML_ASSERT(dst->ne[0] >= (int64_t) attn_mask.n_kv + n_tokens);
+            GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
+            GGML_ASSERT(ubatch->n_seqs_unq == 1);
+
+            const int64_t      n_kv   = attn_mask.n_kv;
+            const llama_seq_id seq_id = ubatch->seq_id[0][0];
+            const auto &       cells  = v_cells.at(seq_to_stream[seq_id]);
+            const int64_t      n_cells = (int64_t) cells.size();
+
+            // logged at the first real use: fit and reserve passes build the graph but never set its inputs
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: compact 1D FA position mask in use (LLAMA_FA_POS_MASK=1)\n", __func__);
+            }
+
+            int32_t * out = (int32_t *) dst->data;
+            for (int64_t j = 0; j < n_kv; ++j) {
+                out[j] = (j < n_cells && !cells.is_empty(j) && cells.seq_has(j, seq_id)) ? cells.pos_get(j) : -1;
+            }
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                out[n_kv + i] = ubatch->pos[i];
+            }
+            for (int64_t j = n_kv + n_tokens; j < dst->ne[0]; ++j) {
+                out[j] = -1;
+            }
+            return;
+        }
+
         const int64_t n_kv     = dst->ne[0];
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
