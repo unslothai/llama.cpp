@@ -3572,9 +3572,16 @@ private:
     }
 
     void abort_all_slots(const std::string & reason) {
+        // the failed batch may have left none or only part of a slot's prompt in the memory while slot.prompt lists all of it, so
+        // the next task that reuses the prefix finds pos_min == -1 with n_past > 0 and aborts: clear the prompt of every aborted
+        // slot before it is released (LLAMA_SERVER_ABORT_KEEP_PROMPT=1 keeps it, the previous behaviour)
+        static const bool keep_prompt = getenv("LLAMA_SERVER_ABORT_KEEP_PROMPT") != nullptr && atoi(getenv("LLAMA_SERVER_ABORT_KEEP_PROMPT")) != 0;
         for (auto & slot : slots) {
             if (slot.is_processing()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
+                if (!keep_prompt) {
+                    slot.prompt_clear();
+                }
                 slot.release();
 
                 // the failed batch may not have reached the memory, so the cached prompt cannot be trusted
