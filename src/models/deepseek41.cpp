@@ -401,8 +401,10 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
             if (nv > 0) {
-                GGML_ASSERT((nv - 1)/bs < n_blk);
-                pin[i*n_blk + (nv - 1)/bs] = 1e30f;
+                // the block of the newest visible row: in a unified cache its row in the shared stream
+                const int64_t row = plan.phys_row((uint32_t) i, nv - 1);
+                GGML_ASSERT(row >= 0 && row/bs < n_blk);
+                pin[i*n_blk + row/bs] = 1e30f;
             }
         }
         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
