@@ -297,6 +297,9 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    llm_graph_result * gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);
+    void               gf_small_save(llm_graph_result * res);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -568,6 +571,37 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // small ubatch graphs kept per size so alternating sizes are re-allocated, not rebuilt (LLAMA_GRAPH_SMALL_CACHE=0 disables)
+    static constexpr uint32_t GF_SMALL_MAX  = 8;
+    static constexpr uint32_t GF_SMALL_WAYS = 2;
+
+    struct gf_small_tensor {
+        ggml_tensor *         t;
+        ggml_tensor *         src[GGML_MAX_SRC];
+        void *                data;
+        ggml_backend_buffer_t buffer;
+        void *                extra;
+        int32_t               flags;
+        ggml_backend_t        backend;
+    };
+
+    struct gf_small_entry {
+        llm_graph_result_ptr res;
+        ggml_backend_sched_t sched = nullptr;
+        uint64_t             epoch = 0;
+        uint64_t             used  = 0;
+        bool                 built = false;
+
+        // the tensors as built: allocating rewrites them
+        std::vector<gf_small_tensor> state;
+    };
+
+    std::array<gf_small_entry, (GF_SMALL_MAX + 1)*2*GF_SMALL_WAYS> gf_small;
+
+    gf_small_entry * gf_small_cur   = nullptr;
+    uint64_t         gf_small_epoch = 1;
+    uint64_t         gf_small_uses  = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
