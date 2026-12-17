@@ -338,6 +338,12 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_share_buffers
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and the other children, which share the compute buffers, are done with them
+    void sched_sync_family();
+
     static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
             ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
@@ -391,9 +397,14 @@ private:
         uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
         uint64_t                 n_rows_full  = 0;
         uint64_t                 n_rows_topk  = 0;
+        ggml_context_ptr         ctx_save;
+        ggml_backend_buffer_ptr  buf_save;
+        ggml_tensor            * t_save       = nullptr;
     } logits_dev;
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_preserve();
+    void logits_dev_preserve_family();
 
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
@@ -464,6 +475,15 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_parent = nullptr;
+
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 
