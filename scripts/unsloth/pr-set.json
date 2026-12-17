@@ -25,7 +25,7 @@
     "https://github.com/unslothai/llama.cpp/pull/396/commits/bccec3755da662c38ed6336db49439dd341933e1",
     "https://github.com/unslothai/llama.cpp/pull/397/commits/1895b6e1e8082267772b26432bf593b34e2d842f",
     "https://github.com/unslothai/llama.cpp/pull/385/commits/81d72fc723924a066fedd2e6c5daac97b7128c79",
-    "https://github.com/unslothai/llama.cpp/pull/386/commits/4addf288bcc14a23d6515d1013c26e6cd1e4dd75",
+    "https://github.com/unslothai/llama.cpp/pull/386/commits/4ada421e48657f3758e5b8091917712d2536c9cf",
     "https://github.com/unslothai/llama.cpp/pull/431/commits/c2d4bad8b68862b5e52d10860143eba6e065e675",
     "https://github.com/unslothai/llama.cpp/pull/70/commits/fbdc02fbed1a19954458ca3ceed0c60dbe47ca82",
     "https://github.com/unslothai/llama.cpp/pull/61/commits/ba22741a0cc82af915ec8c43680d57a5ef918c1c",
@@ -42,7 +42,7 @@
     "https://github.com/unslothai/llama.cpp/pull/264/commits/8c8e003e248227e2a0079bc749dd9a4983503c9f",
     "https://github.com/unslothai/llama.cpp/pull/266/commits/eeac86f056246577c81df8ca63c46e00c5a92670",
     "https://github.com/unslothai/llama.cpp/pull/283/commits/644ca7d817b8a591c61dee2e17778b43b1ecf3eb",
-    "https://github.com/unslothai/llama.cpp/pull/332/commits/46d7d8a230c4c496d594ff9afaf2eff5e27d9d3c",
+    "https://github.com/unslothai/llama.cpp/pull/332/commits/37cd55a83922ef8726b8f7deef68499a2f57c643",
     "https://github.com/unslothai/llama.cpp/pull/304/commits/bd5e00ded5b640f362f5472a9537f5e29bd4aac2",
     "https://github.com/unslothai/llama.cpp/pull/311/commits/819e95b316743cd2ed7bb54b68f52f5ca1ea820a",
     "https://github.com/unslothai/llama.cpp/pull/320/commits/43350ec0a7996e184e4e1811ca943ba52e27c027",
@@ -80,7 +80,7 @@
     "https://github.com/unslothai/llama.cpp/pull/497/commits/97ea3271c9bc8e0625097a81c220194ef8d503aa",
     "https://github.com/unslothai/llama.cpp/pull/498/commits/a45613338b385de7a7456a2ff59d55d66a8f7693",
     "https://github.com/unslothai/llama.cpp/pull/501/commits/d02b0552bbd8e90f152f30b7efc1ab6464369d87",
-    "https://github.com/unslothai/llama.cpp/pull/502/commits/7476a8f370bbe0bf29a9a2f22ce156218d693168",
+    "https://github.com/unslothai/llama.cpp/pull/502/commits/1193b9c148fd7b961d1fc703ce2adeff03899ce3",
     "https://github.com/unslothai/llama.cpp/pull/504/commits/51af4d82635ba6eaabbf9c6117ad4e161754426d",
     "https://github.com/unslothai/llama.cpp/pull/506/commits/8853f230bef9853bed3c268b62317e581138dbfd",
     "https://github.com/unslothai/llama.cpp/pull/509/commits/e9c430f6e69dd3ca5157151175a25ea7b9a94d09",
@@ -160,7 +160,7 @@
     "https://github.com/unslothai/llama.cpp/pull/612/commits/390e1d6e960dc431453bacdca4deb0508973514a",
     "https://github.com/unslothai/llama.cpp/pull/613/commits/0ca9db6d661bcc6dbb84df3acd1cd735f648f273",
     "https://github.com/unslothai/llama.cpp/pull/614/commits/4368366aa9171993b8b9975d7f03f5ab6ace0f0f",
-    "https://github.com/unslothai/llama.cpp/pull/615/commits/13679f7f6e83ba895d5a3ff560e08b801e3ac0b2",
+    "https://github.com/unslothai/llama.cpp/pull/615/commits/a42c5843686100053cec3d017f3a03db3957b3d9",
     "https://github.com/unslothai/llama.cpp/pull/616/commits/b2aedebf97473141d3017e290ce0b528d652f97d",
     "https://github.com/unslothai/llama.cpp/pull/617/commits/2f44fb13be5c1cb6548afa2c4d8bf58c977799f0",
     "https://github.com/unslothai/llama.cpp/pull/618/commits/d0ab1db2ee22941fe818ac87545c77168db54c90",
@@ -238,6 +238,8 @@
     "https://github.com/unslothai/llama.cpp/pull/706/commits/d9386c58c29ce4fc9ae3967c0b499019bab8d267",
     "https://github.com/unslothai/llama.cpp/pull/708/commits/73b4205ca043107ad52d309649f81543d6becc24",
     "https://github.com/unslothai/llama.cpp/pull/722/commits/4981f7a00c28b448b88b3807cf66d6d988554843",
-    "https://github.com/unslothai/llama.cpp/pull/723/commits/f619fa5b2718f6cf75822422f43cfa4cf2190d25"
+    "https://github.com/unslothai/llama.cpp/pull/723/commits/f619fa5b2718f6cf75822422f43cfa4cf2190d25",
+    "https://github.com/unslothai/llama.cpp/pull/726/commits/de74b643a17b57a0137c5e0738edfd560f4ec751",
+    "https://github.com/unslothai/llama.cpp/pull/727/commits/6c3ea92b9e21557b480d2ed20a7f849e2f20d7db"
   ]
 }
