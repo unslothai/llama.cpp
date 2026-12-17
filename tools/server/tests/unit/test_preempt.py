@@ -61,6 +61,8 @@ def create_server(request):
                  "LLAMA_BATCH_DEBUG", "LLAMA_ARG_CTX_CHECKPOINTS",
                  "LLAMA_MEDIA_MARKER", "LLAMA_ARG_PREEMPT_POLICY", "LLAMA_ARG_PREEMPT_RECOMPUTE"):
         os.environ.pop(name, None)
+    for name in ("LLAMA_DSV4_PREEMPT_POOL", "LLAMA_DSV4_UNIFIED_KV"):  # [TAG_PREEMPT_DSV4_POOL]
+        os.environ.pop(name, None)
     if _policy is not None:
         os.environ["LLAMA_ARG_PREEMPT_POLICY"] = _policy
 
@@ -899,6 +901,9 @@ def test_only_a_cache_whose_sequences_share_cells_is_parked(arch, name, shared):
     server.model_file = _generated_model(arch, name)
     server.model_hf_repo = server.model_hf_file = None
     os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+    if not shared:
+        # [TAG_PREEMPT_DSV4_POOL] the per-sequence DeepSeek V4 layout this case is about; the row-pool layout parks (next test)
+        os.environ["LLAMA_DSV4_UNIFIED_KV"] = "0"
     _start(n_ctx=256, n_batch=128, n_ubatch=64, fa="on", n_gpu_layer=0)
     assert server.make_request("GET", "/props").body["preempt"]["enabled"] is shared
 
@@ -914,6 +919,41 @@ def test_only_a_cache_whose_sequences_share_cells_is_parked(arch, name, shared):
     else:
         assert parks == [0, 0], parks
         _assert_nothing_parked(text)
+
+
+# [TAG_PREEMPT_DSV4_POOL] DeepSeek V4 / V4.1 with --kv-unified and several slots share one row pool (LLAMA_DSV4_UNIFIED_KV, on by
+# default). Two requests that each fit the context but not together must both finish: the server parks one on the pool.
+# LLAMA_DSV4_PREEMPT_POOL=0 is the kill switch: the cache reports no shared pool and nothing is parked, as before. A tree
+# without the row pools reports no shared pool either, so this test skips there.
+@pytest.mark.parametrize("arch,name,switch", [
+    ("deepseek4", "deepseek4-moe", None),
+    ("deepseek41", "deepseek41-moe", None),
+    ("deepseek41", "deepseek41-moe", "0"),
+])
+def test_dsv4_row_pool_is_parked(arch, name, switch):
+    server.model_file = _generated_model(arch, name)
+    server.model_hf_repo = server.model_hf_file = None
+    os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+    if switch is not None:
+        os.environ["LLAMA_DSV4_PREEMPT_POOL"] = switch
+    _start(n_ctx=256, n_batch=128, n_ubatch=64, fa="on", n_gpu_layer=0)
+    enabled = server.make_request("GET", "/props").body["preempt"]["enabled"]
+    if switch == "0":
+        assert enabled is False
+        assert "preemption: off, this cache keeps its own cells per sequence" in _startup_log()
+        return
+    if not enabled and "(unified, shared by all sequences)" not in _startup_log():
+        pytest.skip("this tree has no unified DeepSeek V4 row pools")  # ty: ignore[too-many-positional-arguments]
+    assert enabled is True
+
+    results = parallel_function_calls([(_raw_completion, (80, [1] * 140)) for _ in range(2)])
+    _assert_completed(results, 80)
+    parks = [(res.body.get("preempt") or {}).get("parks", 0) for res in results]
+
+    text = _log()
+    assert "Context size has been exceeded" not in text
+    assert sum(parks) >= 1, parks
+    _assert_recovered(text)
 
 
 
