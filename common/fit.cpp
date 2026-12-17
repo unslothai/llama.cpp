@@ -829,6 +829,21 @@ static void common_params_fit_impl(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
         common_fit_note_device(devs[id], projected_margin, margins[id], dmds_extra.empty() ? 0 : int64_t(dmds_extra[id].mb.total()));
+        // last device of the back-to-front fill: a device still below its target holds as few layers as it can and the context is
+        // fixed, so shrink the prompt ubatch (the compute buffer scales with context x ubatch) until the projector and the draft
+        // model, which the server can still move to the CPU, cover what is missing
+        for (uint32_t n_ubatch_min = common_fit_ubatch_min(cparams->n_ubatch);
+                id == 0 && cparams->n_ubatch > n_ubatch_min && !common_fit_shortfalls_covered(); ) {
+            const uint32_t n_ubatch_prev = cparams->n_ubatch;
+            cparams->n_ubatch = std::max(n_ubatch_min, n_ubatch_prev / 2);
+            LOG_WRN("%s: n_ubatch %u -> %u: with this context size the compute buffer does not fit the free memory target "
+                "(LLAMA_FIT_UBATCH_MIN sets the floor, LLAMA_FIT_UBATCH_STEPDOWN=0 keeps n_ubatch)\n", __func__, n_ubatch_prev, cparams->n_ubatch);
+            mem = get_memory_for_layers(__func__, ngl_per_device, overflow_bufts);
+            common_fit_reset_shortfalls();
+            for (size_t jd = 0; jd < nd; jd++) {
+                common_fit_note_device(devs[jd], dmds_full[jd].free - mem[jd], margins[jd], dmds_extra.empty() ? 0 : int64_t(dmds_extra[jd].mb.total()));
+            }
+        }
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
@@ -1232,6 +1247,7 @@ void common_fit_print(
 }
 
 static std::vector<common_fit_shortfall> g_fit_shortfalls;
+static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_sidecars; // per device: bytes of the target the server can move to the CPU
 
 std::vector<common_fit_shortfall> common_fit_last_shortfalls() {
     return g_fit_shortfalls;
@@ -1261,4 +1277,37 @@ void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int6
             "nothing more can move to system memory with this context size\n", __func__,
             dev ? ggml_backend_dev_name(dev) : "?", projected_free/MiB, (target - projected_free)/MiB, target/MiB);
     }
+}
+
+void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes) {
+    for (auto & sc : g_fit_sidecars) {
+        if (sc.first == dev) {
+            sc.second += bytes;
+            return;
+        }
+    }
+    g_fit_sidecars.push_back({ dev, bytes });
+}
+
+bool common_fit_shortfalls_covered() {
+    for (const common_fit_shortfall & sf : g_fit_shortfalls) {
+        int64_t movable = sf.extra;
+        for (const auto & sc : g_fit_sidecars) {
+            movable += sc.first == sf.dev ? sc.second : 0;
+        }
+        if (sf.deficit > movable) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t common_fit_ubatch_min(uint32_t n_ubatch) {
+    const char * stepdown = getenv("LLAMA_FIT_UBATCH_STEPDOWN");
+    if ((stepdown != nullptr && atoi(stepdown) == 0) || n_ubatch != llama_context_default_params().n_ubatch) {
+        return n_ubatch; // switched off, or the ubatch was chosen (-ub other than the default)
+    }
+    const char * min_env = getenv("LLAMA_FIT_UBATCH_MIN");
+    const int    n_min   = min_env != nullptr ? atoi(min_env) : 64;
+    return uint32_t(std::min<int>(std::max(n_min, 1), int(n_ubatch)));
 }
