@@ -284,6 +284,16 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# the greedy argmax of common_sampler_sample selects what the sampler chain selects, also with its kill switches set
+llama_build_and_test(test-sampling-greedy-argmax.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-sampling-greedy-argmax PROPERTIES FIXTURES_REQUIRED speculative-model)
+foreach(GA_ENV "LLAMA_SAMPLE_GREEDY_FAST=0" "LLAMA_SAMPLE_GREEDY_PENALTY=0")
+    string(REGEX REPLACE "^LLAMA_SAMPLE_([A-Z_]+)=([0-9])$" "\\1_\\2" GA_SUFFIX "${GA_ENV}")
+    string(TOLOWER "${GA_SUFFIX}" GA_SUFFIX)
+    llama_test(test-sampling-greedy-argmax NAME test-sampling-greedy-argmax-${GA_SUFFIX} ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-sampling-greedy-argmax-${GA_SUFFIX} PROPERTIES FIXTURES_REQUIRED speculative-model ENVIRONMENT "${GA_ENV}")
+endforeach()
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
