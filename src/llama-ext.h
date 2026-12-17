@@ -160,6 +160,13 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Run a pending scheduler reserve now instead of on the next decode, e.g. so that the memory breakdown of an
+// allocation-free context reflects flags that change the graph shape
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
+// device holding the output layer of the model (where the speculative decoder keeps its layer-input buffer), nullptr for the CPU
+LLAMA_API ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model);
+
 //
 // model/context data extraction
 //
