@@ -69,13 +69,14 @@ void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
 bool common_fit_shortfalls_covered();
 // smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
 uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
-// available system memory in bytes (MemAvailable), -1 if unknown
+// available system memory in bytes, -1 if unknown (Linux: MemAvailable capped by the cgroup v2 limit; Windows: min(available
+// physical, commit left); macOS: free + inactive + purgeable pages)
 int64_t common_fit_host_free();
 // the weights in system memory are mapped from the file (page cache), not allocated
 bool common_fit_weights_mapped(const llama_model_params * mparams);
 // last rung of the fit: a device still below its target after the sidecars move and n_ubatch reached its floor, or system memory
-// below host_need + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
-void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need);
+// below host_need + uma_used (integrated GPU buffers) + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
+void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used);
 // true (and logs why) if the last fit refused the load: the caller must not load the model
 bool common_fit_refuses_load();
 
