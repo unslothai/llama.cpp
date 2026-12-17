@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-inkling.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -2895,6 +2896,15 @@ struct llama_moe_cache::impl {
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            if (ip == 1 && src == l.slot_map && !fills.empty() &&
+                    llama_inkling_dma::defer(0, *this, l, g, backend, graph, ggml_backend_tensor_set_async, bytes)) {
+                static const bool announced = [] {
+                    LLAMA_LOG_INFO("Inkling MoE down DMA using the shared Gemma copy queue\n");
+                    return true;
+                }();
+                (void) announced;
+                continue;
+            }
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const bool defer = dma.enabled && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
