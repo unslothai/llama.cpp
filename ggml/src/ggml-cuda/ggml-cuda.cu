@@ -3610,6 +3610,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             } else {
                 stream_ctx.concurrent_events.clear();
             }
+            cuda_ctx->li_gather.clear();
 
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
@@ -3659,6 +3660,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {
+                    continue;
+                }
+
+                if (node->op == GGML_OP_GET_ROWS && (node->flags & GGML_TENSOR_FLAG_COMPUTE) && !ggml_cuda_fusion_disabled() &&
+                    stream_ctx.concurrent_events.empty() && ggml_cuda_lightning_indexer_gather_skip(*cuda_ctx, cgraph, i)) {
                     continue;
                 }
 
