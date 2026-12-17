@@ -3792,6 +3792,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
     bool lm_lent_group = false;
+    bool lm_topup_done = false; // one prompt-loan top-up per group (run_range)
     static const bool lm_lend_retry = []() {
         const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_LEND_RETRY");
         return e != nullptr && strcmp(e, "1") == 0;
@@ -4638,6 +4639,52 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                         __func__, lent/1048576.0, a, b);
                 }
                 return run_range(a, b);
+            }
+        }
+        // the scheduler measured the real growth of this graph: with prompt loans on, borrow what is missing once per group and
+        // compute the range in one graph (the guard's estimate is low before the first group has grown the compute buffers,
+        // and splitting copies the routed union once per piece); the growth is learned as on a split
+        if (lm_prompt_lend && !lm_topup_done && over <= lm_grow_max && moe_cache && moe_cache->prompt_lendable()) {
+            lm_topup_done = true;
+            size_t fm = SIZE_MAX;
+            for (auto & bk : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    fm = std::min(fm, fr);
+                }
+            }
+            const size_t headroom = lm_guarded ? std::max(lm_pool_reserve, lm_grow_floor) : (size_t) 512 << 20;
+            if (fm != SIZE_MAX && over + headroom > fm) {
+                const size_t ask = over + headroom - fm + lm_prompt_lend_margin;
+                size_t lent = 0;
+                for (auto & bk : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        lent += moe_cache->prompt_lend(bk, ask, lm_prompt_lend_frac);
+                    }
+                }
+                if (lent > 0) {
+                    lm_n_prompt_lend++;
+                    lm_prompt_lent_bytes += lent;
+                }
+                if (lent >= ask - lm_prompt_lend_margin) {
+                    if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen && lm_lend) {
+                        const llama_ubatch & ub_last = *group[b - 1].ub;
+                        const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
+                        if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
+                            lm_learned_pos = pos_end;
+                        }
+                        lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
+                    }
+                    if (lm_verbose) {
+                        LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB (%.2f MiB free): "
+                            "MoE cache lent %.2f MiB more (asked %.2f), not split (LLAMA_MOE_PROMPT_LEND)\n",
+                            a, b, over/1048576.0, fm/1048576.0, lent/1048576.0, ask/1048576.0);
+                    }
+                    return run_range(a, b);
+                }
             }
         }
         lm_n_split++;
