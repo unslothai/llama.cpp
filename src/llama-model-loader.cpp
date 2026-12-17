@@ -1343,6 +1343,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         const ggml_tensor * scale_meta = nullptr;
         ggml_tensor user_scale_meta = {};
+        ggml_tensor default_scale_meta = {};
         if (is_matmul_weight && (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID)) {
             const std::string scale_name = LLM_TN_IMPL(tn.arch, tn.tensor, "scale", tn.bid, tn.xid).str();
             scale_meta = get_tensor_meta(scale_name.c_str());
@@ -1355,8 +1356,17 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 }
             }
             if (!scale_meta && ggml_needs_scale(t_meta->type)) {
-                throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
-                    tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
+                if (files.empty()) {
+                    throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing; re-convert the model",
+                        tn.str().c_str(), ggml_type_name(t_meta->type), scale_name.c_str()));
+                }
+                // a file converted before the scale was required: the weight gets a scalar scale of 1.0 (see load_tensors)
+                default_scale_meta.type = GGML_TYPE_F32;
+                for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+                    default_scale_meta.ne[i] = 1;
+                }
+                scale_meta = &default_scale_meta;
+                default_scale_weights.insert(tn.str());
             }
             if (scale_meta && op == GGML_OP_MUL_MAT && !ggml_is_scalar(scale_meta) &&
                     !(ggml_is_vector(scale_meta) && scale_meta->ne[0] == t_meta->ne[1])) {
@@ -1583,10 +1593,21 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
             }
             scale_name += ".scale";
             if (!created.count(scale_name)) {
+                // no scale in the file at all: converted before the scale was required, load_tensors gives it 1.0
+                if (!files.empty() && get_weight(scale_name.c_str()) == nullptr) {
+                    default_scale_weights.insert(ggml_get_name(t));
+                    continue;
+                }
                 throw std::runtime_error(format("tensor '%s' of type %s requires a weight scale, but '%s' is missing or not used by this architecture; re-convert the model",
                     ggml_get_name(t), ggml_type_name(t->type), scale_name.c_str()));
             }
         }
+    }
+
+    if (!default_scale_weights.empty()) {
+        LLAMA_LOG_WARN("%s: %zu tensors of a type that needs a weight scale have no '.scale' tensor (e.g. '%s'), as in files "
+            "converted before the scale was required; using a scale of 1.0, re-convert the model to include the scales\n",
+            __func__, default_scale_weights.size(), default_scale_weights.begin()->c_str());
     }
 
     if (n_created > n_tensors) {
