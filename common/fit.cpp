@@ -329,6 +329,8 @@ static void common_params_fit_impl(
     common_fit_reset_shortfalls();
     g_fit_refusal.clear();
     g_fit_extra_split.clear();
+    // stable marker for callers that need to know this build prices sidecars and refuses before loading: bump on behavior changes
+    LOG_INF("%s: fit ladder v1 (projector/draft spill, ubatch step-down, refusal before load, host budget, iGPU reserve, draft split, context overhead)\n", __func__);
     typedef std::vector<llama_device_memory_data> dmds_t;
     const llama_model_params default_mparams = llama_model_default_params();
 
