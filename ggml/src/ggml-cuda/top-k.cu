@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "top-k-indexer.cuh"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -512,6 +513,10 @@ static void top_k_argsort_cuda(
 }
 
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_cuda_top_k_indexer(ctx, dst)) {
+        return;
+    }
+
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
     int *               dst_d  = (int *) dst->data;
