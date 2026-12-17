@@ -1078,12 +1078,14 @@ static void common_params_fit_impl(
     };
 
     // largest MoE cache keeping device 0 <= target with all routed experts in host RAM; mem_base = usage without a cache
-    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
+    // host_base: host buffers of the same no-cache measurement, counted against the target on unified memory
+    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const int64_t host_base, const size_t min_size) {
         // a cache with the slots for the experts of only one token thrashes and is slower than no cache
         const int64_t cache_min = 2*int64_t(min_size);
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
-        int64_t cache_tested = cache;
+        int64_t cache_tested = 0;
+        int     n_measured   = 0;
         // host experts and the cache share RAM on an iGPU and on Apple Silicon Metal (which reports a GPU)
         bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -1093,6 +1095,7 @@ static void common_params_fit_impl(
             for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
                 cparams->moe_cache_size = cache;
                 cache_tested = cache;
+                n_measured++;
                 LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
                 dmds_t dmds;
                 try {
@@ -1141,13 +1144,12 @@ static void common_params_fit_impl(
                 }
                 return used - target;
             };
-            int n_tried = 0;
             const int64_t cache_fit = common_fit_moe_cache_search(
-                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_tried);
+                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_measured);
             if (cache_fit > 0) {
-                if (n_tried > common_fit_moe_cache_plain_tries()) {
+                if (n_measured > common_fit_moe_cache_plain_tries()) {
                     LOG_INF("%s: moe cache auto: %" PRId64 " MiB did not fit, backed off to %" PRId64 " MiB after %d tries\n",
-                        __func__, cache/MiB, cache_fit/MiB, n_tried);
+                        __func__, cache/MiB, cache_fit/MiB, n_measured);
                 }
                 // the cache caps itself at the host expert size, so this is a budget
                 LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
@@ -1156,8 +1158,19 @@ static void common_params_fit_impl(
             }
         }
         cparams->moe_cache_size = 0;
-        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
-            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
+        // what the smallest useful cache would need against the budget
+        const int64_t host_used = unified ? host_base : 0;
+        const int64_t need      = mem_base + host_used + cache_min;
+        if (cache_min <= 0) {
+            LOG_INF("%s: moe cache auto: no layer of this placement can use a MoE cache, not using a MoE cache\n", __func__);
+        } else if (need > target) {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, needed %" PRId64 " MiB (%" PRId64 " without a cache%s, minimum cache %" PRId64 "), "
+                "short by %" PRId64 " MiB, not using a MoE cache\n", __func__, target/MiB, need/MiB, (mem_base + host_used)/MiB,
+                host_used > 0 ? " incl. host experts in shared memory" : "", cache_min/MiB, (need - target)/MiB);
+        } else {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, a cache of %" PRId64 " MiB still did not fit after %d measurements, not using a MoE cache\n",
+                __func__, target/MiB, cache_tested/MiB, n_measured);
+        }
         return false;
     };
 
@@ -1463,7 +1476,7 @@ static void common_params_fit_impl(
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
                 if (user_cpu_moe) {
-                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
+                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), dmds_full.back().mb.total(), moe_cache_min_size_user);
                 }
                 return;
             }
@@ -1548,7 +1561,7 @@ static void common_params_fit_impl(
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                             if (user_cpu_moe && nd == 1) {
-                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
+                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, dmds_full.back().mb.total(), moe_cache_min_size_user);
                             }
                             return;
                         }
@@ -1773,6 +1786,7 @@ static void common_params_fit_impl(
     std::vector<float> ts_cpu_moe_vals;
 
     int64_t mem_cpu_moe            = 0; // memory use of device 0 with all MoE tensors in system memory
+    int64_t mem_cpu_moe_host       = 0; // host buffers of that measurement
     int64_t mem_cpu_moe_model      = 0; // model memory of device 0 with all MoE tensors in system memory
     size_t  moe_cache_min_size     = 0;
     if (hp_nex > 0) {
@@ -1798,6 +1812,7 @@ static void common_params_fit_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level, moe_cache_auto ? &moe_cache_min_size : nullptr);
         add_extra_memory(dmds_cpu_moe, mparams);
         mem_cpu_moe       = dmds_cpu_moe[0].mb.total();
+        mem_cpu_moe_host  = dmds_cpu_moe.back().mb.total();
         mem_cpu_moe_model = dmds_cpu_moe[0].mb.model;
 
         if (fit_moe_cache) {
@@ -1918,7 +1933,7 @@ static void common_params_fit_impl(
         tensor_buft_overrides[1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
-        if (fit_moe_cache_auto(target, mem_cpu_moe, moe_cache_min_size)) {
+        if (fit_moe_cache_auto(target, mem_cpu_moe, mem_cpu_moe_host, moe_cache_min_size)) {
             rollback.active = false;
             return;
         }
