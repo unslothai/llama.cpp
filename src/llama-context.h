@@ -89,6 +89,10 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // device top-k of small decodes, see llama_set_logits_topk()
+    bool    set_logits_topk(int32_t k);
+    int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -293,6 +297,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -324,6 +329,12 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_share_buffers
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and the other children, which share the compute buffers, are done with them
+    void sched_sync_family();
 
     static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
             ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
@@ -366,6 +377,32 @@ private:
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
+    // llama_set_logits_topk: the rows of the last decode are still in logits_dev_t; a row is copied on first access
+    struct {
+        bool                     on      = false;
+        ggml_tensor            * t       = nullptr;
+        int32_t                  k       = 0;
+        std::vector<uint8_t>     have;    // per output row: copied to logits
+        std::vector<llama_token> ids;     // [n_outputs][k]
+        std::vector<float>       vals;    // [n_outputs][k]
+        std::vector<float>       rowsum;  // [n_outputs]
+        uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
+        uint64_t                 n_rows_full  = 0;
+        uint64_t                 n_rows_topk  = 0;
+        ggml_context_ptr         ctx_save;
+        ggml_backend_buffer_ptr  buf_save;
+        ggml_tensor            * t_save       = nullptr;
+    } logits_dev;
+
+    void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_preserve();
+    void logits_dev_preserve_family();
+
+    // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
+    uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
+    bool     logits_topk_reserving = false;
+    void logits_dev_drop() { logits_dev.on = false; logits_dev.t = nullptr; }
+
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
@@ -384,6 +421,13 @@ private:
         bool outputs_ready = false;
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+
+        // the backend graph nodes of each sequence's sampler at the last scheduler reserve: a later sampler of
+        // that sequence with no more nodes fits the reserve, and attaching it does not need a new one
+        std::map<llama_seq_id, uint32_t> reserved_nodes;
+
+        // sequences whose sampler stays in the graph while their outputs are read on the host (llama_set_sampler_parked)
+        std::map<llama_seq_id, bool> parked;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -423,6 +467,15 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_parent = nullptr;
+
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 

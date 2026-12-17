@@ -1487,11 +1487,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         cparams_dft.n_ubatch = n_ubatch_dft;
     }
 
+    static const bool share_compute_env = []() {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    const bool shares_compute = share_compute_env && params.speculative.draft.devices.empty();
+
     const common_fit_extra_model extra = {
         /*.paths_model  =*/ params_dft.model.get_paths(),
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*.backend_sampling =*/ true,
+        /*.shares_compute   =*/ shares_compute,
     };
 
     const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -1730,7 +1738,8 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
 
 void common_init_result::reset_samplers() {
     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
-        llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
+        // the history too: the greedy argmax of common_sampler_sample reads its penalties window from it
+        common_sampler_reset(pimpl->samplers[i].get());
     }
 }
 

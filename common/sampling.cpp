@@ -11,6 +11,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -125,13 +126,133 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // set when the chain only picks the highest logit after the biases (and penalties): then sampled from the logits row, not the candidates
+    struct greedy_argmax_state {
+        bool     on        = false;
+        bool     penalties = false;
+        uint64_t n_sampled = 0;
+
+        std::vector<llama_logit_bias> bias; // in-vocabulary biases sorted by token id (stable: each token's biases keep chain order)
+
+        std::vector<std::pair<llama_token, float>> special;
+        std::vector<llama_token>                   window;
+    } greedy;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
+    // llama_set_logits_topk: the k for a chain that may start from the device top-k candidates instead of the full row:
+    // no mirostat, top_k in [1, 128], every sampler before top_k a no-op for these params, only -INFINITY logit biases
+    static int32_t dev_topk_k(const common_params_sampling & p) {
+        if (p.mirostat != 0 || p.top_k < 1 || p.top_k > 128) {
+            return 0;
+        }
+        for (const auto & b : p.logit_bias) {
+            if (b.bias != -INFINITY) {
+                return 0;
+            }
+        }
+        for (const auto t : p.samplers) {
+            switch (t) {
+                case COMMON_SAMPLER_TYPE_TOP_K:
+                    return p.top_k;
+                case COMMON_SAMPLER_TYPE_PENALTIES:
+                    if (p.penalty_last_n == 0 || (p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f)) {
+                        break;
+                    }
+                    return 0;
+                case COMMON_SAMPLER_TYPE_DRY:
+                    if (p.dry_multiplier == 0.0f || p.dry_base < 1.0f || p.dry_penalty_last_n == 0) {
+                        break;
+                    }
+                    return 0;
+                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    if (p.top_n_sigma <= 0.0f) {
+                        break;
+                    }
+                    return 0;
+                default:
+                    return 0;
+            }
+        }
+        return 0;
+    }
+
+    // llama_set_logits_topk: when the decode kept the row on the device, fill cur with the k best candidates from the
+    // device top-k, the same array top_k leaves after the full row, as long as that array is unambiguous: k + 1 unmasked
+    // candidates strictly decreasing (the device top-k is the K largest of the row, so nothing outside it can be larger,
+    // and a finite row sum rules out NaNs). No grammar and no forced reasoning-budget token either.
+    bool set_logits_dev_topk(struct llama_context * ctx, int idx) {
+        // any grammar keeps the full row (its resampling path needs it)
+        const int32_t k = dev_topk_k(params);
+        if (k == 0 || grmr != nullptr) {
+            return false;
+        }
+
+        const llama_token * ids  = nullptr;
+        const float       * vals = nullptr;
+        const int32_t n = llama_get_logits_topk_ith(ctx, idx, &ids, &vals);
+        if (n < k + 1) {
+            return false;
+        }
+
+        if (rbudget) {
+            // a forcing budget sets every candidate but the forced token to -inf: probe it with two tokens
+            llama_token_data probe[2] = { { 0, 0.0f, 0.0f }, { 1, 0.0f, 0.0f } };
+            llama_token_data_array probe_p = { probe, 2, -1, false };
+            llama_sampler_apply(rbudget, &probe_p);
+            if (probe[0].logit != 0.0f || probe[1].logit != 0.0f) {
+                return false;
+            }
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+        int32_t n_sup = 0;
+        const llama_token * sup = llama_vocab_get_suppress_tokens(vocab, &n_sup);
+        auto masked = [&](llama_token id) {
+            for (const auto & b : params.logit_bias) {
+                if (b.token == id) {
+                    return true;
+                }
+            }
+            for (int32_t i = 0; i < n_sup; ++i) {
+                if (sup[i] == id) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        cur.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            if (!masked(ids[i])) {
+                cur.push_back(llama_token_data{ids[i], vals[i], 0.0f});
+            }
+        }
+        if ((int32_t) cur.size() < k + 1) {
+            return false;
+        }
+        std::partial_sort(cur.begin(), cur.begin() + k + 1, cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit;
+        });
+        for (int32_t i = 1; i <= k; ++i) {
+            if (!(cur[i - 1].logit > cur[i].logit)) {
+                return false;
+            }
+        }
+        cur.resize(k);
+        cur_p = { cur.data(), cur.size(), -1, true };
+        return true;
+    }
+
     void set_logits(struct llama_context * ctx, int idx) {
+        if (set_logits_dev_topk(ctx, idx)) {
+            return;
+        }
+
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -170,6 +291,11 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // greedy chains without biases or penalties may read the token from a device argmax (common_gpu_argmax_init)
+    bool     gpu_argmax_eligible = false;
+    bool     gpu_argmax_on       = false; // the device argmax of this sampler's sequence is attached and live
+    uint64_t n_gpu_argmax        = 0;
 };
 
 std::string common_params_sampling::print() const {
@@ -186,6 +312,211 @@ std::string common_params_sampling::print() const {
             mirostat, mirostat_eta, mirostat_tau, adaptive_target, adaptive_decay);
 
     return std::string(result);
+}
+
+// LLAMA_SAMPLE_GREEDY_FAST=0: greedy chains run the full candidate array as before
+static bool common_sampler_greedy_fast_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SAMPLE_GREEDY_FAST");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_SAMPLE_GREEDY_PENALTY=0: greedy chains with active penalties run the full candidate array as before
+static bool common_sampler_greedy_penalty_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SAMPLE_GREEDY_PENALTY");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// penalties on the argmax only if no earlier stage truncates or rescales the logits
+static bool common_sampler_penalties_argmax(const common_params_sampling & params) {
+    if (!common_sampler_greedy_penalty_enabled()) {
+        return false;
+    }
+    if (params.penalty_last_n <= 0 || params.penalty_last_n > std::max(32, params.n_prev)) {
+        return false;
+    }
+    if (std::count(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_PENALTIES) != 1) {
+        return false;
+    }
+    for (const auto & t : params.samplers) {
+        switch (t) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                return true;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (params.temp != 1.0f || params.dynatemp_range != 0.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+            case COMMON_SAMPLER_TYPE_XTC:
+                break; // inactive, checked by the caller
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
+static bool common_sampler_can_argmax(const common_params_sampling & params, const llama_sampler * grmr, const llama_sampler * rbudget, bool & penalties) {
+    penalties = false;
+    if (!common_sampler_greedy_fast_enabled()) {
+        return false;
+    }
+    if (grmr != nullptr || rbudget != nullptr || params.mirostat != 0 || params.n_probs != 0 || params.samplers.empty()) {
+        return false;
+    }
+    const bool greedy =
+        (params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+        (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1);
+    if (!greedy) {
+        return false;
+    }
+    for (const auto & t : params.samplers) {
+        switch (t) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                break;
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                // a fixed temperature keeps the order of the logits (0 keeps only the highest)
+                if (params.dynatemp_range != 0.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    if (!common_sampler_penalties_argmax(params)) {
+                        return false;
+                    }
+                    penalties = true;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_base >= 1.0f && params.dry_penalty_last_n != 0) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (params.typ_p < 1.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+// GGML_DISABLE_AUTO_GPU_SAMPLE=1: greedy chains copy the logits row to the host and take the argmax there
+static bool common_sampler_gpu_argmax_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_DISABLE_AUTO_GPU_SAMPLE");
+        return e == nullptr || atoi(e) == 0;
+    }();
+    return on;
+}
+
+bool common_gpu_argmax_enabled() {
+    return common_sampler_gpu_argmax_enabled();
+}
+
+// the greedy sampler on the backend, minus the logits row it would otherwise return with the token
+struct common_gpu_argmax_ctx {
+    llama_sampler * greedy;
+    bool            ok; // the backend runs it (set by its backend_init)
+};
+
+static const char * common_gpu_argmax_name(const struct llama_sampler * /*smpl*/) {
+    return "gpu-argmax";
+}
+
+static void common_gpu_argmax_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    llama_sampler_apply(((common_gpu_argmax_ctx *) smpl->ctx)->greedy, cur_p);
+}
+
+static struct llama_sampler * common_gpu_argmax_clone(const struct llama_sampler * /*smpl*/) {
+    return common_gpu_argmax_init();
+}
+
+static void common_gpu_argmax_free(struct llama_sampler * smpl) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    llama_sampler_free(sctx->greedy);
+    delete sctx;
+}
+
+// the CUDA argmax (also built for HIP and MUSA) gives an exact tie to the lowest token id, as common_sampler_sample_argmax does;
+// other backends break ties their own way (the CPU takes the highest id), and gain no copy on a host buffer
+static bool common_gpu_argmax_backend_ok(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg == nullptr || ggml_backend_buft_is_host(buft)) {
+        return false;
+    }
+    const char * name = ggml_backend_reg_name(reg);
+    return strcmp(name, "CUDA") == 0 || strcmp(name, "ROCm") == 0 || strcmp(name, "MUSA") == 0;
+}
+
+static bool common_gpu_argmax_backend_init(struct llama_sampler * smpl, ggml_backend_buffer_type_t buft, uint32_t n_outputs_max_per_seq) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    sctx->ok = common_gpu_argmax_backend_ok(buft) && sctx->greedy->iface->backend_init(sctx->greedy, buft, n_outputs_max_per_seq);
+    return sctx->ok;
+}
+
+static void common_gpu_argmax_backend_apply(struct llama_sampler * smpl, struct ggml_context * ctx, struct ggml_cgraph * gf, struct llama_sampler_data * data) {
+    auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
+    sctx->greedy->iface->backend_apply(sctx->greedy, ctx, gf, data);
+    // only the token goes back to the host
+    data->logits = nullptr;
+}
+
+static struct llama_sampler_i common_gpu_argmax_i = {
+    /* .name              = */ common_gpu_argmax_name,
+    /* .accept            = */ nullptr,
+    /* .apply             = */ common_gpu_argmax_apply,
+    /* .reset             = */ nullptr,
+    /* .clone             = */ common_gpu_argmax_clone,
+    /* .free              = */ common_gpu_argmax_free,
+    /* .backend_init      = */ common_gpu_argmax_backend_init,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ common_gpu_argmax_backend_apply,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ nullptr,
+};
+
+// a chain, as llama_set_sampler takes only chains
+struct llama_sampler * common_gpu_argmax_init() {
+    llama_sampler * greedy = llama_sampler_init_greedy();
+    if (greedy == nullptr || greedy->iface->backend_init == nullptr || greedy->iface->backend_apply == nullptr) {
+        llama_sampler_free(greedy);
+        return nullptr;
+    }
+
+    auto sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+
+    llama_sampler * chain = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(chain, llama_sampler_init(&common_gpu_argmax_i, new common_gpu_argmax_ctx { greedy, false }));
+
+    return chain;
+}
+
+bool common_gpu_argmax_ok(const struct llama_sampler * chain) {
+    const llama_sampler * smpl = chain && llama_sampler_chain_n(chain) > 0 ? llama_sampler_chain_get(const_cast<llama_sampler *>(chain), 0) : nullptr;
+    return smpl && smpl->iface == &common_gpu_argmax_i && ((const common_gpu_argmax_ctx *) smpl->ctx)->ok;
 }
 
 struct common_sampler * common_sampler_init(
@@ -219,6 +550,7 @@ struct common_sampler * common_sampler_init(
     llama_sampler * chain = llama_sampler_chain_init(lparams);
 
     std::vector<llama_sampler *> samplers;
+    std::vector<llama_logit_bias> merged_bias;
 
     const std::string & grammar_str = common_grammar_value(params.grammar);
     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
@@ -347,6 +679,7 @@ struct common_sampler * common_sampler_init(
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
+        merged_bias = std::move(merged);
     }
 
     if (params.mirostat == 0) {
@@ -449,7 +782,24 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .greedy  = */ {},
     };
+
+    result->greedy.on = common_sampler_can_argmax(params, grmr, rbudget, result->greedy.penalties);
+    if (result->greedy.on) {
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+        for (const auto & lb : merged_bias) {
+            if (lb.token >= 0 && lb.token < n_vocab) {
+                result->greedy.bias.push_back(lb);
+            }
+        }
+        std::stable_sort(result->greedy.bias.begin(), result->greedy.bias.end(), [](const llama_logit_bias & a, const llama_logit_bias & b) {
+            return a.token < b.token;
+        });
+    }
+
+    // the argmax of the raw logits is the token: no bias or penalty changes a logit first
+    result->gpu_argmax_eligible = result->greedy.on && !result->greedy.penalties && result->greedy.bias.empty() && common_sampler_gpu_argmax_enabled();
 
     return result;
 }
@@ -524,7 +874,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * result = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -533,7 +883,11 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .greedy  = */ gsmpl->greedy,
     };
+    result->gpu_argmax_eligible = gsmpl->gpu_argmax_eligible;
+    result->gpu_argmax_on       = gsmpl->gpu_argmax_on;
+    return result;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -555,6 +909,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->greedy     = src->greedy;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -611,6 +966,150 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->greedy.n_sampled : 0;
+}
+
+bool common_sampler_gpu_argmax_eligible(const struct common_sampler * gsmpl) {
+    return gsmpl && gsmpl->gpu_argmax_eligible;
+}
+
+void common_sampler_set_gpu_argmax(struct common_sampler * gsmpl, bool on) {
+    if (gsmpl) {
+        gsmpl->gpu_argmax_on = on && gsmpl->gpu_argmax_eligible;
+    }
+}
+
+uint64_t common_sampler_n_gpu_argmax(const struct common_sampler * gsmpl) {
+    return gsmpl ? gsmpl->n_gpu_argmax : 0;
+}
+
+// the largest of x[i0, i1), kept in 16 independent lanes (a single running max is one dependency chain as long as the range)
+static float common_sampler_max(const float * x, int32_t i0, int32_t i1) {
+    float lane[16];
+    for (int j = 0; j < 16; ++j) {
+        lane[j] = -INFINITY;
+    }
+    int32_t i = i0;
+    for (; i + 16 <= i1; i += 16) {
+        for (int j = 0; j < 16; ++j) {
+            lane[j] = x[i + j] > lane[j] ? x[i + j] : lane[j];
+        }
+    }
+    float res = -INFINITY;
+    for (int j = 0; j < 16; ++j) {
+        res = lane[j] > res ? lane[j] : res;
+    }
+    for (; i < i1; ++i) {
+        res = x[i] > res ? x[i] : res;
+    }
+    return res;
+}
+
+// the argmax of the biased and penalized logits; an exact tie goes to the lowest id (a sorting stage such as top-k may order ties differently)
+static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab) {
+    auto & special = gsmpl->greedy.special;
+    special.clear();
+
+    const auto & bias = gsmpl->greedy.bias;
+    for (size_t k = 0; k < bias.size();) {
+        const llama_token t = bias[k].token;
+        float v = logits[t];
+        for (; k < bias.size() && bias[k].token == t; ++k) {
+            v += bias[k].bias;
+        }
+        special.emplace_back(t, v);
+    }
+
+    if (gsmpl->greedy.penalties) {
+        const auto & params = gsmpl->params;
+        auto & window = gsmpl->greedy.window;
+        window.clear();
+        const size_t n_win = std::min<size_t>(params.penalty_last_n, gsmpl->prev.size());
+        for (size_t i = 0; i < n_win; ++i) {
+            const llama_token t = gsmpl->prev.rat(i);
+            if (t >= 0 && t < n_vocab) {
+                window.push_back(t);
+            }
+        }
+        std::sort(window.begin(), window.end());
+
+        const size_t n_bias = special.size();
+        size_t       ib     = 0;
+        for (size_t k = 0; k < window.size();) {
+            const llama_token t = window[k];
+            int count = 0;
+            for (; k < window.size() && window[k] == t; ++k) {
+                count++;
+            }
+            while (ib < n_bias && special[ib].first < t) {
+                ib++;
+            }
+            const bool biased = ib < n_bias && special[ib].first == t;
+            float v = biased ? special[ib].second : logits[t];
+
+            // as llama_sampler_penalties_apply
+            if (v <= 0) {
+                v *= params.penalty_repeat;
+            } else {
+                v /= params.penalty_repeat;
+            }
+            v -= float(count) * params.penalty_freq + float(count > 0) * params.penalty_present;
+
+            if (biased) {
+                special[ib].second = v;
+            } else {
+                special.emplace_back(t, v);
+            }
+        }
+        std::sort(special.begin(), special.end(), [](const std::pair<llama_token, float> & a, const std::pair<llama_token, float> & b) {
+            return a.first < b.first;
+        });
+    }
+
+    llama_token best   = 0;
+    float       best_v = -INFINITY;
+    int32_t     r0 = -1;
+    int32_t     r1 = -1;
+    int32_t     i0 = 0;
+    for (size_t k = 0; k <= special.size(); ++k) {
+        const int32_t i1 = k < special.size() ? special[k].first : n_vocab;
+        // in blocks, so that only the block holding the maximum is searched again for its id
+        for (int32_t c0 = i0; c0 < i1; c0 += 2048) {
+            const int32_t c1 = std::min(c0 + 2048, i1);
+            const float   m  = common_sampler_max(logits, c0, c1);
+            if (m > best_v) {
+                best_v = m;
+                r0     = c0;
+                r1     = c1;
+            }
+        }
+        if (k < special.size()) {
+            if (special[k].second > best_v) {
+                best_v = special[k].second;
+                best   = special[k].first;
+                r0     = -1;
+            }
+            i0 = i1 + 1;
+        }
+    }
+    if (r0 >= 0) {
+        for (int32_t i = r0; i < r1; ++i) {
+            if (logits[i] == best_v) {
+                best = i;
+                break;
+            }
+        }
+    }
+
+    gsmpl->cur.resize(1);
+    gsmpl->cur[0] = llama_token_data{best, best_v, 1.0f};
+    gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+    gsmpl->greedy.n_sampled++;
+
+    return best;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -623,6 +1122,26 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // the argmax ran on the backend and returned only the token
+    if (gsmpl->greedy.on && gsmpl->gpu_argmax_on && llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        const llama_token id_dev = llama_get_sampled_token_ith(ctx, idx);
+        if (id_dev != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{id_dev, 0.0f, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            gsmpl->n_gpu_argmax++;
+
+            return id_dev;
+        }
+    }
+
+    if (gsmpl->greedy.on && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+            llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        return common_sampler_sample_argmax(gsmpl, logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+    }
 
     gsmpl->set_logits(ctx, idx);
 
