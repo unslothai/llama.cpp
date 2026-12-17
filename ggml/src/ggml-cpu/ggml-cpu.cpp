@@ -6,7 +6,10 @@
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -167,10 +170,87 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+// Waking the thread pool costs more than a small graph of row-wise ops (e.g. the input gathers of a GPU decode step).
+// Each op below computes an output row whole on one thread, so running on the calling thread gives the same bytes.
+// GGML_CPU_SMALL_GRAPH_ELEMS: max total output elements (default 262144), 0 disables.
+static int64_t ggml_cpu_small_graph_elems(void) {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_SMALL_GRAPH_ELEMS");
+        return e != nullptr ? std::max<int64_t>(0, atoll(e)) : (int64_t) 262144;
+    }();
+    return v;
+}
+
+// GGML_CPU_SMALL_GRAPH_LOG=1: log the first 32 graphs that stay on the pool and why
+static void ggml_cpu_small_graph_log(struct ggml_cgraph * cgraph, const struct ggml_tensor * t, const char * why, int64_t n) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CPU_SMALL_GRAPH_LOG");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    static std::atomic<int> n_log { 0 };
+    if (on && n_log++ < 32) {
+        GGML_LOG_INFO("%s: %d nodes on the pool (%s: %s %s, %lld total elements)\n", __func__, ggml_graph_n_nodes(cgraph), why,
+                ggml_op_desc(t), t->name, (long long) n);
+    }
+}
+
+static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems) {
+    int64_t n = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(cgraph); i++) {
+        const struct ggml_tensor * t = ggml_graph_node(cgraph, i);
+        switch (t->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                continue;
+            case GGML_OP_CPY:
+            case GGML_OP_DUP:
+            case GGML_OP_CONT:
+            case GGML_OP_GET_ROWS:
+            case GGML_OP_ADD:
+            case GGML_OP_SUB:
+            case GGML_OP_MUL:
+            case GGML_OP_DIV:
+            case GGML_OP_SCALE:
+            case GGML_OP_CONCAT:
+            case GGML_OP_REPEAT:
+            case GGML_OP_UNARY:
+            case GGML_OP_GLU:
+            case GGML_OP_NORM:
+            case GGML_OP_RMS_NORM:
+                break;
+            default:
+                ggml_cpu_small_graph_log(cgraph, t, "op", n);
+                return false;
+        }
+        // quantizing a row (CPY, ADD into a quantized tensor) costs far more than writing it
+        if (ggml_is_quantized(t->type)) {
+            ggml_cpu_small_graph_log(cgraph, t, "quant", n);
+            return false;
+        }
+        n += ggml_nelements(t);
+        if (n > max_elems) {
+            ggml_cpu_small_graph_log(cgraph, t, "size", n);
+            return false;
+        }
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    int n_threads = cpu_ctx->n_threads;
+    if (n_threads > 1) {
+        const int64_t max_elems = ggml_cpu_small_graph_elems();
+        if (max_elems > 0 && ggml_cpu_graph_small(cgraph, max_elems)) {
+            n_threads = 1;
+        }
+    }
+
+    struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, cpu_ctx->threadpool);
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
