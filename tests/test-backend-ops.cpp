@@ -3221,6 +3221,83 @@ struct test_argmax : public test_case {
 // mode 0: few distinct values, the maximum tied several times in each row; mode 1: every value -INFINITY; mode 2: unique values
 // the CUDA argmax gives an exact tie to the lowest column, like the host argmax of common_sampler; the CPU reference
 // gives it to the highest, so a tie is checked against the lowest column of the row the CPU answer identifies
+// GGML_OP_ARGMAX with ggml_argmax_set_nan_null on one multi-row node: a row that holds a NaN gives -1
+struct test_argmax_nan : public test_case {
+    const std::array<int64_t, 4> ne;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ARGMAX_NAN";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_argmax_nan(std::array<int64_t, 4> ne = {248320, 4, 1, 1}) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_argmax(ctx, a);
+        ggml_argmax_set_nan_null(out, true);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(4321 + (unsigned) (ne[0] + 131*ne[1]));
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_F32) {
+                init_tensor_uniform(t);
+                continue;
+            }
+            std::uniform_int_distribution<int64_t> col(0, t->ne[0] - 1);
+            for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                // unique values (no ties), then one NaN at a random column, all NaN, a NaN in the last column, or none
+                std::vector<float> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; i++) {
+                    data[i] = (float) i;
+                }
+                std::shuffle(data.begin(), data.end(), rng);
+                switch (r % 4) {
+                    case 0: data[col(rng)] = NAN; break;
+                    case 1: std::fill(data.begin(), data.end(), NAN); break;
+                    case 2: data[t->ne[0] - 1] = NAN; break;
+                    default: break;
+                }
+                ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
+            }
+        }
+    }
+
+    // only the output is compared: the generic check flags any NaN, and the input holds NaN by design
+    bool run_whole_graph() override { return true; }
+
+    // a: the backend under test, b: the CPU reference
+    double err(const float * a, const float * b, size_t n) override {
+        for (size_t i = 0; i < n; ++i) {
+            if (a[i] != b[i]) {
+                return 1.0;
+            }
+        }
+        return 0.0;
+    }
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    // ggml_argmax_set_nan_null is implemented by the CPU and CUDA (also HIP, MUSA) only
+    double max_nmse_err(ggml_backend_t backend) override {
+        const std::string name = ggml_backend_name(backend);
+        const bool cuda = name.rfind("CUDA", 0) == 0 || name.rfind("ROCm", 0) == 0 || name.rfind("MUSA", 0) == 0;
+        return cuda ? 0.0 : INFINITY;
+    }
+};
+
 struct test_argmax_rows : public test_case {
     const int64_t ne0;
     const int     n_rows;
@@ -3254,6 +3331,9 @@ struct test_argmax_rows : public test_case {
         for (int r = 0; r < n_rows; ++r) {
             ggml_tensor * row = ggml_reshape_1d(ctx, ggml_view_1d(ctx, a, ne0, r*a->nb[1]), ne0);
             out = ggml_argmax(ctx, row);
+            if (mode == 3) {
+                ggml_argmax_set_nan_null(out, true);
+            }
             if (gf) {
                 ggml_build_forward_expand(gf, out);
             }
@@ -3300,6 +3380,15 @@ struct test_argmax_rows : public test_case {
                         data[i] = (float) i;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
+                    if (mode == 3) {
+                        // nan_null rows: one NaN at a random column, all NaN, a NaN in the last column, or none
+                        switch (r % 4) {
+                            case 0: data[col(rng)] = NAN; break;
+                            case 1: std::fill(data.begin(), data.end(), NAN); break;
+                            case 2: data[t->ne[0] - 1] = NAN; break;
+                            default: break;
+                        }
+                    }
                 }
                 ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
             }
@@ -13121,7 +13210,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             for (int mode : {0, 1, 2}) {
                 test_cases.emplace_back(new test_argmax_rows(ne0, n_rows, mode));
             }
+            test_cases.emplace_back(new test_argmax_rows(ne0, n_rows, 3)); // NaN rows with ggml_argmax_set_nan_null (CPU and CUDA only)
         }
+    }
+    // single-block kernel (short rows or many rows) and two-stage kernel (up to 16 long rows)
+    for (const auto & ne : std::vector<std::array<int64_t, 4>>{{512, 8, 1, 1}, {4095, 4, 1, 1}, {4096, 4, 1, 1}, {248320, 4, 1, 1}, {248320, 16, 1, 1}, {248320, 17, 1, 1}}) {
+        test_cases.emplace_back(new test_argmax_nan(ne));
     }
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));

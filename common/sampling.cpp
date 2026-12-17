@@ -367,9 +367,24 @@ static bool common_gpu_argmax_backend_init(struct llama_sampler * smpl, ggml_bac
     return sctx->ok;
 }
 
+// LLAMA_SERVER_NONFINITE_GUARD=0 (the switch of llama-server's non-finite logits guard): the device argmax and its
+// LLAMA_TOKEN_NULL result are as before
+static bool common_gpu_argmax_nonfinite_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_NONFINITE_GUARD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 static void common_gpu_argmax_backend_apply(struct llama_sampler * smpl, struct ggml_context * ctx, struct ggml_cgraph * gf, struct llama_sampler_data * data) {
     auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
     sctx->greedy->iface->backend_apply(sctx->greedy, ctx, gf, data);
+    // a row with a NaN logit gives LLAMA_TOKEN_NULL instead of a token, and common_sampler_sample reports the row as
+    // non-finite (the argmax comparisons skip NaN, so a partly NaN row would otherwise give a normal looking token)
+    if (common_gpu_argmax_nonfinite_enabled() && data->sampled != nullptr && data->sampled->op == GGML_OP_ARGMAX) {
+        ggml_argmax_set_nan_null(data->sampled, true);
+    }
     // only the token goes back to the host
     data->logits = nullptr;
 }
@@ -1025,6 +1040,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             gsmpl->n_gpu_argmax++;
 
             return id_dev;
+        }
+        // no token: the row holds a NaN logit (or has no finite maximum). Its logits stay on the device when every output
+        // of the batch is sampled there, so the host cannot take the argmax: report the row with a NaN logit, which
+        // llama-server ends the task on
+        if (common_gpu_argmax_nonfinite_enabled()) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{0, NAN, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            gsmpl->n_gpu_argmax++;
+
+            return 0;
         }
     }
 
