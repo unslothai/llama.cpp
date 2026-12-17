@@ -424,6 +424,55 @@ int main(int argc, char ** argv) {
         check("random rows, biases and penalty windows", ok);
     }
 
+    // a NaN logit among finite ones (a broken forward pass): the argmax skips it and returns the finite maximum, and the
+    // chosen candidate carries a NaN logit so that the caller (llama-server) can tell; a huge but finite logit is valid
+    // (LLAMA_SAMPLE_GREEDY_FAST=0: the chain runs, and its truncating stages may drop the NaN from the candidates)
+    {
+        const auto cand_has_nan = [](common_sampler * s) {
+            const llama_token_data_array * c = common_sampler_get_candidates(s, false);
+            for (size_t i = 0; c && i < c->size; ++i) {
+                if (std::isnan(c->data[i].logit)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        common_params_sampling sp;
+        sp.temp = 0.0f;
+        common_sampler * s = common_sampler_init(g_model, sp);
+        float * lg = decode_row();
+        fill(lg, {{A, 3.0f}, {B, 8.0f}});
+        lg[7] = NAN;               // in the first 16-lane block
+        lg[g_n_vocab - 1] = NAN;   // in the scalar tail of the last block
+        llama_token t = common_sampler_sample(s, g_ctx, -1);
+        check("greedy over a row with NaN logits picks the finite maximum", t == B);
+        check("greedy over a row with NaN logits marks the chosen candidate", !g_env_fast || cand_has_nan(s));
+
+        lg = decode_row();
+        fill(lg, {{A, 3.0f}, {B, 8.0f}});
+        lg[g_n_vocab/2 + 3] = NAN; // only one NaN, in the middle
+        t = common_sampler_sample(s, g_ctx, -1);
+        check("one NaN logit is seen", t == B && (!g_env_fast || cand_has_nan(s)));
+
+        lg = decode_row();
+        fill(lg, {{A, 3e38f}, {B, 8.0f}});
+        t = common_sampler_sample(s, g_ctx, -1);
+        check("a huge finite logit is a valid maximum", t == A && !cand_has_nan(s));
+        common_sampler_free(s);
+
+        // the penalties / biases path: a NaN on a penalized token is seen as well
+        common_params_sampling sb;
+        sb.temp = 0.0f;
+        sb.logit_bias.push_back({A, 1.0f});
+        s = common_sampler_init(g_model, sb);
+        lg = decode_row();
+        fill(lg, {{B, 8.0f}});
+        lg[A] = NAN;
+        t = common_sampler_sample(s, g_ctx, -1);
+        check("a NaN logit on a biased token is seen", t == B && (!g_env_fast || cand_has_nan(s)));
+        common_sampler_free(s);
+    }
+
     // engagement: the argmax path ran (and did not with LLAMA_SAMPLE_GREEDY_FAST=0)
     printf("argmax path taken for %d samples\n", g_n_fast);
     check("argmax path engagement", g_env_fast ? g_n_fast > 0 : g_n_fast == 0);
