@@ -3,6 +3,7 @@
 // an OOM kill; each platform reader's arithmetic with injected values
 #include "../src/llama-mlock-budget.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -45,6 +46,25 @@ int main() {
     check(llama_mlock_avail_apple(1 << 20, 2 << 20, 1 << 19, 16384) == 56 * GiB, "macOS: free + inactive + purgeable pages");
     check(!llama_mlock_budget_allows(100 * GiB, llama_mlock_avail_apple(1 << 20, 2 << 20, 1 << 19, 16384), false),
           "macOS: a 100 GiB wire on 56 GiB available is refused");
+
+    // macOS wire limits, from a 128 GB M5 Max: vm.global_user_wire_limit = vm.user_wire_limit = 116823110451, 197251
+    // wired 16 KiB pages, free + inactive + purgeable = 120222 MiB
+    {
+        const uint64_t lim   = UINT64_C(116823110451);
+        const uint64_t wired = UINT64_C(197251) * 16384;
+        const uint64_t avail = 120222 * MiB;
+        const uint64_t left  = llama_mlock_wire_left_apple(lim, lim, wired);
+        check(left == lim - wired, "macOS wire: the global limit less every wired page");
+        check(std::min(left, avail) == left, "macOS wire: the wire limit is below the free-page reading on this Mac");
+        check(llama_mlock_budget_allows(UINT64_C(117000000000), avail, false) &&
+              !llama_mlock_budget_allows(UINT64_C(117000000000), std::min(left, avail), false),
+              "macOS wire: a 117 GB lock passed the free-page reading alone and is refused under the wire limit");
+        check(llama_mlock_budget_allows(100 * GiB, std::min(left, avail), false), "macOS wire: a 100 GiB lock is kept");
+        check(llama_mlock_wire_left_apple(lim, 64 * GiB, wired) == 64 * GiB, "macOS wire: a lower per-task limit wins");
+        check(llama_mlock_wire_left_apple(lim, 0, lim + 1) == 0, "macOS wire: past the global limit, never below zero");
+        check(llama_mlock_wire_left_apple(0, 0, wired) == UINT64_MAX, "macOS wire: unknown limits leave the reading alone");
+        check(llama_mlock_wire_left_apple(0, lim, wired) == lim, "macOS wire: only the per-task limit known");
+    }
 
     // RLIMIT_MEMLOCK: the AMD Strix Halo runner (16 GiB soft limit, no CAP_IPC_LOCK) locking 100 GiB of host weights
     const uint64_t left16 = llama_mlock_rlimit_left(16 * GiB, false, false, 0);

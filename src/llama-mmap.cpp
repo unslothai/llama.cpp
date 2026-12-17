@@ -37,6 +37,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #endif
 
 #include "llama-mlock-budget.h"
@@ -1157,7 +1158,19 @@ uint64_t llama_mlock::available_memory() {
     if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
         return 0;
     }
-    return std::max<uint64_t>(1, llama_mlock_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size));
+    // no more than the wire limits leave: the global one less every wired page, the per-task one
+    auto read_limit = [](const char * name) {
+        uint64_t v   = 0;
+        size_t   len = sizeof(v);
+        if (sysctlbyname(name, &v, &len, nullptr, 0) != 0) {
+            return uint64_t(0);
+        }
+        return len == sizeof(uint32_t) ? uint64_t(uint32_t(v)) : v;
+    };
+    const uint64_t wire_left = llama_mlock_wire_left_apple(read_limit("vm.global_user_wire_limit"),
+        read_limit("vm.user_wire_limit"), uint64_t(vm.wire_count)*vm_page_size);
+    return std::max<uint64_t>(1, std::min(wire_left,
+        llama_mlock_avail_apple(vm.free_count, vm.inactive_count, vm.purgeable_count, vm_page_size)));
 #else
     return 0;
 #endif

@@ -41,6 +41,22 @@ static inline uint64_t llama_mlock_avail_apple(uint64_t free_pages, uint64_t ina
     return (free_pages + inactive_pages + purgeable_pages) * page_size;
 }
 
+// macOS: what the wire limits still let mlock take. XNU refuses a wire (vm_map_wire_nested) once it would pass
+// vm.global_user_wire_limit counting every wired page in the system, or vm.user_wire_limit counting this task's wires
+// (also capped by RLIMIT_MEMLOCK, see llama_mlock_rlimit_left). On a 128 GB Mac both are 116.8 GB, below the free +
+// inactive + purgeable reading (about 120 GB), so a lock between them would pass the budget and fail in the kernel.
+// A limit of 0 is unknown; UINT64_MAX when both are
+static inline uint64_t llama_mlock_wire_left_apple(uint64_t global_limit, uint64_t task_limit, uint64_t wired_bytes) {
+    uint64_t left = UINT64_MAX;
+    if (global_limit != 0) {
+        left = global_limit > wired_bytes ? global_limit - wired_bytes : 0;
+    }
+    if (task_limit != 0) {
+        left = std::min(left, task_limit);
+    }
+    return left;
+}
+
 // RLIMIT_MEMLOCK: the bytes a lock can still take, the soft limit less what the process has locked already; UINT64_MAX
 // when nothing limits it: RLIM_INFINITY, or exempt (Linux: CAP_IPC_LOCK, which root normally holds, but not as root in a
 // container that drops it, where the kernel enforces the limit). Past it mlock fails part way and leaves an arbitrary
