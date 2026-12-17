@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <iterator>
 #include <stdexcept>
@@ -479,6 +480,31 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
     return lay;
 }
 
+namespace {
+
+// Graph reserve sizes the QSA pool list of a unified cache (one stream shared by every sequence) for the pools the
+// cache can hold, kv_size / kpool, instead of kv_size / kpool for every sequence. While no cell is shared between
+// sequences this bounds the pools of any ubatch: the sequences hold disjoint cells, so floor(c_s / kpool) summed
+// stays <= kv_size / kpool and the reserved buffer covers every graph. A seq_cp share (n > 1 completions, a copied
+// prompt) can exceed it in a ubatch spanning several sharing sequences; the scheduler then grows the compute buffer
+// for that graph, up to the old reserve, and kpool_build_state logs it once. Only buffer sizes change, never a value.
+// A non-unified cache (one stream per sequence) already reserves the exact bound and is left alone.
+// On by default, LLAMA_QSA_POOL_RESERVE_UNSHARED=0 restores the per-sequence reserve. Read once.
+bool kpool_reserve_unshared_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_QSA_POOL_RESERVE_UNSHARED");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    return enabled;
+}
+
+// Sequences whose pools the graph reserve covers: 1 for a unified cache unless LLAMA_QSA_POOL_RESERVE_UNSHARED=0.
+uint32_t kpool_reserve_seqs(uint32_t n_stream, uint32_t n_seq_max) {
+    return kpool_reserve_unshared_enabled() && n_stream == 1 ? 1u : n_seq_max;
+}
+
+}
+
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_status status) :
     llama_memory_hybrid_context(status) {}
 
@@ -495,8 +521,15 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         mem->kpool_layout_update();
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
-        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_seq_max();
+        const uint32_t n_seq_res  = kpool_reserve_seqs(idx->get_n_stream(), idx->get_n_seq_max());
+        const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * n_seq_res;
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+        if (n_seq_res != idx->get_n_seq_max() && !mem->kpool_reserve_logged) {
+            mem->kpool_reserve_logged = true;
+            LLAMA_LOG_INFO("%s: QSA pool reserve: %llu pools (unified cache, unshared bound) instead of %llu "
+                    "(%u seqs), LLAMA_QSA_POOL_RESERVE_UNSHARED=0 restores it\n", __func__, (unsigned long long) n_pool_max,
+                    (unsigned long long) n_pool_max * idx->get_n_seq_max(), idx->get_n_seq_max());
+        }
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;
@@ -731,6 +764,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = kv_size / kpool * idx->get_n_seq_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+
+    if (kpool_reserve_unshared_enabled() && idx->get_n_stream() == 1 && st.n_pool_ub > kv_size / kpool &&
+            !mem->kpool_overflow_logged) {
+        mem->kpool_overflow_logged = true;
+        LLAMA_LOG_WARN("%s: QSA pool list %u > unshared reserve %u (cells shared between sequences): "
+                "the scheduler grows the compute buffer for this graph\n", __func__, st.n_pool_ub, kv_size / kpool);
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
