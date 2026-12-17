@@ -109,6 +109,19 @@ static __device__ __forceinline__ bool fattn_half_bits_is_finite(const uint16_t 
     return (bits & 0x7C00u) != 0x7C00u;
 }
 
+// bit k is set if the k-th of the eight halfs in v is finite. The halfs are taken from the 32-bit words of v with 32-bit
+// compares: with per-half 16-bit compares (a uint16_t view of the int4) ptxas 12.8 packs the bits of the second and later
+// mask rows into bits 8-9 instead of 0-1 (P2R.B1) on sm_75 to sm_90, so the count and compact kernels listed wrong cells.
+static __device__ __forceinline__ uint32_t fattn_int4_finite_bits(const int4 v) {
+    const uint32_t w[4] = {(uint32_t) v.x, (uint32_t) v.y, (uint32_t) v.z, (uint32_t) v.w};
+    uint32_t bits = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        bits |= uint32_t(fattn_half_bits_is_finite(uint16_t(w[k/2] >> (16*(k%2))))) << k;
+    }
+    return bits;
+}
+
 // The multi-block compaction for long masks: the single-block kernel above walks the whole row in one block, which at 64k
 // cells and 8 queries per list costs over 100 us per layer. Pass 1 counts the selected cells of each chunk, pass 2 prefix sums
 // the chunk counts and writes the indices of its chunk. The lists, counts and -1 padding are the ones the single-block kernel
@@ -162,11 +175,7 @@ static __global__ void flash_attn_mask_count_chunks(
             uint32_t selected = 0;
 #pragma unroll
             for (int q = 0; q < ncols1; ++q) {
-                const uint16_t * h = (const uint16_t *) &v[q];
-#pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    selected |= uint32_t(fattn_half_bits_is_finite(h[k])) << k;
-                }
+                selected |= fattn_int4_finite_bits(v[q]);
             }
             thread_count += __popc(selected);
         }
@@ -298,11 +307,7 @@ static __global__ void flash_attn_mask_compact_chunks(
                 }
 #pragma unroll
                 for (int q = 0; q < ncols1; ++q) {
-                    const uint16_t * h = (const uint16_t *) &v[q];
-#pragma unroll
-                    for (int k = 0; k < 8; ++k) {
-                        sel_bits |= uint32_t(fattn_half_bits_is_finite(h[k])) << k;
-                    }
+                    sel_bits |= fattn_int4_finite_bits(v[q]);
                 }
             } else if (col0 < c_end) {
                 for (int k = 0; k < c_end - col0; ++k) {
