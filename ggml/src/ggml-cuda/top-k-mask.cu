@@ -229,6 +229,142 @@ static __global__ void top_k_rows_kernel(
     }
 }
 
+// one block per row, the same list as top_k_rows_kernel without its loop over all picks for every list entry: a counting sort of
+// the picks over the n_pick cells in shared memory. A list entry depends only on the cell of its pick, so picks of the same cell
+// need no order among them; the picks below 0 come first and the picks at or past n_pick last, as in the sorted CPU list
+template <typename T, int block_size>
+static __global__ void top_k_rows_count_kernel(
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
+        const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
+        const int n_top, const int n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int64_t sd1, const int64_t sd2, const int64_t sd3,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    ggml_cuda_pdl_lc();
+
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    T             * dst_row   = dst   + i1*sd1 + i2*sd2 + i3*sd3;
+    const int32_t * top_k_row = top_k + i1*sk1 + i2*sk2 + i3*sk3;
+
+    // count[n_pick]: picks per cell, then the list position of the cell's first pick; cells[n_top]: the cell of each list
+    // position in sorted order, -1 where the pick is not live
+    extern __shared__ int32_t smem_count[];
+    int32_t * count = smem_count;
+    int32_t * cells = smem_count + n_pick;
+    __shared__ int32_t part[block_size/32];
+    __shared__ int32_t n_lo;
+    __shared__ int32_t n_hi;
+
+    for (int v = threadIdx.x; v < n_pick; v += block_size) {
+        count[v] = 0;
+    }
+    if (threadIdx.x == 0) {
+        n_lo = 0;
+        n_hi = 0;
+    }
+    __syncthreads();
+
+    ggml_cuda_pdl_sync();
+
+    for (int j = threadIdx.x; j < n_top; j += block_size) {
+        const int32_t p = top_k_row[j*sk0];
+        if (p < 0) {
+            atomicAdd(&n_lo, 1);
+        } else if (p >= n_pick) {
+            atomicAdd(&n_hi, 1);
+        } else {
+            atomicAdd(count + p, 1);
+        }
+    }
+    __syncthreads();
+
+    // exclusive scan of the counts: each thread owns a contiguous range of cells
+    const int chunk = (n_pick + block_size - 1)/block_size;
+    const int v0    = min(n_pick, (int) threadIdx.x*chunk);
+    const int v1    = min(n_pick, v0 + chunk);
+    int sum = 0;
+    for (int v = v0; v < v1; ++v) {
+        sum += count[v];
+    }
+    // inclusive scan of the range sums within each warp, then over the warp totals
+    constexpr int warp_size = 32;
+    constexpr int n_warps   = block_size/warp_size;
+    static_assert(n_warps <= warp_size, "one warp scans the warp totals");
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+    int incl = sum;
+#pragma unroll
+    for (int off = 1; off < warp_size; off <<= 1) {
+        const int add = ggml_cuda_shfl_up(incl, off, warp_size);
+        incl += lane >= off ? add : 0;
+    }
+    if (lane == warp_size - 1) {
+        part[warp] = incl;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        int t = lane < n_warps ? part[lane] : 0;
+#pragma unroll
+        for (int off = 1; off < warp_size; off <<= 1) {
+            const int add = ggml_cuda_shfl_up(t, off, warp_size);
+            t += lane >= off ? add : 0;
+        }
+        if (lane < n_warps) {
+            part[lane] = t;
+        }
+    }
+    __syncthreads();
+
+    int pos = n_lo + (warp > 0 ? part[warp - 1] : 0) + incl - sum;
+    for (int v = v0; v < v1; ++v) {
+        const int c = count[v];
+        if (c == 0) {
+            continue;
+        }
+        const bool live = !score || score[v*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
+        for (int i = 0; i < c; ++i) {
+            cells[pos + i] = live ? v : -1;
+        }
+        pos += c;
+    }
+    for (int r = threadIdx.x; r < n_lo; r += block_size) {
+        cells[r] = -1;
+    }
+    for (int r = n_top - n_hi + threadIdx.x; r < n_top; r += block_size) {
+        cells[r] = -1;
+    }
+    __syncthreads();
+
+    // list entry d = r*n_blk + b holds block b of the pick of rank r, then come the extra cells and the padding
+    const int64_t n_list = (int64_t) n_top*n_blk;
+    for (int64_t d = threadIdx.x; d < n_res; d += block_size) {
+        int32_t c = -1;
+        if (d < n_list) {
+            const int32_t v = cells[d / n_blk];
+            if (v >= 0) {
+                c = blocks ? blocks[(d % n_blk)*sb0 + v*sb1] : v;
+            }
+        } else if (d < n_list + n_extra) {
+            c = extra[(d - n_list)*se0 + i1*se1 + i2*se2 + i3*se3];
+        }
+        if (c < 0 || c >= n_kv) {
+            c = -1;
+        }
+
+        if constexpr (std::is_same_v<T, int32_t>) {
+            dst_row[d] = c;
+        } else {
+            dst_row[d] = ggml_cuda_cast<T>(c >= 0 ? 0.0f : -INFINITY);
+        }
+    }
+}
+
 // one block per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in pick order
 // the rows past ne1 that complete the last group have no picks and no extra cells
 template <typename T, int block_size>
@@ -394,6 +530,45 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
+
+    // one block per row with a counting sort of the picks while the counts fit in shared memory, before Ada Lovelace: there the
+    // rank loop takes about twice as long (Ampere, 512 picks: 14.6 -> 7.9 us per row list), on Blackwell both take about 9 us
+    // (GGML_CUDA_TOP_K_ROWS_COUNT=0: always the loop, 1: the counting sort on every device; HIP and MUSA keep the loop, the
+    // counting sort was not run there)
+    static const int count_env = [] {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROWS_COUNT");
+        return e == nullptr ? -1 : atoi(e);
+    }();
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const bool count_sort = false;
+    GGML_UNUSED(count_env);
+#else
+    const bool count_sort = count_env < 0 ? ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_ADA_LOVELACE : count_env != 0;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    constexpr int count_block_size = 512;
+    constexpr int count_max        = 8192; // n_pick + n_top ints, 32 KiB
+    const int64_t n_top = top_k->ne[0];
+    if (count_sort && n_top >= 1 && n_pick >= 1 && n_pick + n_top <= count_max && ggml_nrows(dst) <= INT_MAX) {
+        const dim3 block_dims(count_block_size, 1, 1);
+        const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+        const size_t smem = (n_pick + n_top)*sizeof(int32_t);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, smem, ctx.stream());
+
+        ggml_cuda_kernel_launch(top_k_rows_count_kernel<T, count_block_size>, launch_params,
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (T *) dst->data,
+                n_res, dst->ne[1], dst->ne[2], n_kv,
+                (int) n_top, (int) n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        return;
+    }
 
     const int block_size = 256;
 
