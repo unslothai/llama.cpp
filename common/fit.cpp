@@ -30,6 +30,21 @@ enum common_layer_fraction_t {
 };
 
 static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
+
+// a measurement that throws ends the fit with an error and leaves the params unfitted; common_fit_refuses_load() then stops the
+// load, which would otherwise put the whole model on the device. A measurement error the fit handles (the draft model fits
+// without it) is followed by more measurements, so only the last one counts
+static thread_local bool g_fit_measure_failed = false; // the last measurement threw
+static thread_local bool g_fit_error          = false; // the last fit ended with an exception out of a failed measurement
+struct common_fit_measure_guard {
+    int n_uncaught = std::uncaught_exceptions();
+    ~common_fit_measure_guard() { g_fit_measure_failed = std::uncaught_exceptions() > n_uncaught; }
+};
+struct common_fit_impl_guard {
+    int n_uncaught = std::uncaught_exceptions();
+    common_fit_impl_guard() { g_fit_error = false; g_fit_measure_failed = false; }
+    ~common_fit_impl_guard() { g_fit_error = std::uncaught_exceptions() > n_uncaught && g_fit_measure_failed; }
+};
 static std::vector<float> g_fit_extra_split; // free MiB of each device of the extra model when it was measured (its default split)
 
 class common_params_fit_exception : public std::runtime_error {
@@ -73,6 +88,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_n_expert,
         ggml_log_level log_level) {
     common_fit_log_scope log_scope(log_level);
+    common_fit_measure_guard measure_guard;
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
@@ -509,6 +525,7 @@ static void common_params_fit_impl(
     common_fit_reset_shortfalls();
     g_fit_refusal.clear();
     g_fit_extra_split.clear();
+    common_fit_impl_guard impl_guard;
     // stable marker for callers that need to know this build prices sidecars and refuses before loading: bump on behavior changes
     LOG_INF("%s: fit ladder v1 (projector/draft spill, ubatch step-down, refusal before load, host budget, iGPU reserve, draft split, context overhead)\n", __func__);
     typedef std::vector<llama_device_memory_data> dmds_t;
@@ -1678,6 +1695,9 @@ bool common_fit_weights_mapped(const llama_model_params * mparams) {
 }
 
 bool common_fit_refuses_load() {
+    if (g_fit_refusal.empty() && g_fit_error) {
+        g_fit_refusal = common_fit_error_refusal("a measurement failed, see the error above", getenv("LLAMA_FIT_ERROR_REFUSE"));
+    }
     if (g_fit_refusal.empty()) {
         return false;
     }

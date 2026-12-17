@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 // the fit keeps at least this much system memory free
 static constexpr int64_t COMMON_FIT_HOST_FLOOR = int64_t(1024) * 1024 * 1024;
@@ -43,4 +45,16 @@ static inline int64_t common_fit_igpu_mapped_reserve(int64_t mapped_cpu, int64_t
     }
     const int64_t cap = std::max<int64_t>(int64_t(4) * 1024 * 1024 * 1024, host_total / 10);
     return std::min(mapped_cpu / 4, cap);
+}
+
+// a fit that throws while measuring (a context the device cannot create, e.g. a KV cache write it cannot run) leaves the params
+// unfitted: loading with them puts every layer on the device and can exhaust it. The reason to refuse that load, or "" to load
+// anyway; env = LLAMA_FIT_ERROR_REFUSE (0 restores loading unfitted)
+static inline std::string common_fit_error_refusal(const char * what, const char * env) {
+    if (env != nullptr && atoi(env) == 0) {
+        return "";
+    }
+    return std::string("the fit could not measure the model with these settings (") + (what ? what : "unknown error") +
+        "), and loading it unfitted could exhaust device or system memory. Lower the context size (-c), use fewer parallel "
+        "slots, or set the placement by hand with --fit off (LLAMA_FIT_ERROR_REFUSE=0 loads unfitted)";
 }

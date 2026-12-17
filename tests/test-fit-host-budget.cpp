@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 static int n_fail = 0;
 
@@ -62,10 +63,22 @@ int main() {
         check(common_fit_host_left(117156*MiB, 113*MiB, placement)/MiB == 48301, "b_amdci: 48301 MiB left for the mapped working set instead of 35405");
     }
 
+    // a fit that throws (e.g. a KV cache write the device cannot run) refuses the unfitted load unless LLAMA_FIT_ERROR_REFUSE=0
+    {
+        const char * what = "layer 20 K cache (5082.50 MiB, 4 streams) cannot be written on Vulkan0";
+        const std::string r = common_fit_error_refusal(what, nullptr);
+        check(!r.empty(), "fit error: the load is refused by default");
+        check(r.find(what) != std::string::npos, "fit error: the refusal names the error");
+        check(r.find("LLAMA_FIT_ERROR_REFUSE=0") != std::string::npos, "fit error: the refusal names its kill switch");
+        check(!common_fit_error_refusal(what, "1").empty(), "LLAMA_FIT_ERROR_REFUSE=1: refused");
+        check(common_fit_error_refusal(what, "0").empty(), "LLAMA_FIT_ERROR_REFUSE=0: loads unfitted as before");
+    }
+
     if (n_fail) {
         printf("%d check(s) failed\n", n_fail);
         return 1;
     }
     printf("all checks passed\n");
+
     return 0;
 }
