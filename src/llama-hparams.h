@@ -311,6 +311,7 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    uint32_t dspark_context_rank = 0;
     // output vocabulary size (0 = use the tokenizer vocabulary size)
     uint32_t n_vocab_out_impl = 0;
 
