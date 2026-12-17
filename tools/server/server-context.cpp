@@ -63,6 +63,11 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     auto result = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    if (common_speculative_n_max_verify(&params.speculative) != common_speculative_n_max(&params.speculative)) {
+        // LLAMA_SPEC_EXTEND: size the output rows for the longest verified draft (model rows + lookup rows)
+        result = common_speculative_get_output_limits(
+                params.n_batch, params.n_parallel, common_speculative_n_max_verify(&params.speculative));
+    }
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
