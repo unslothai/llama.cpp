@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+import os
+import shutil
+import sys
+
+import numpy as np
+import pytest
+
+from utils import *
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "gguf-py"))
+from gguf import GGUFReader  # noqa: E402
+
+# A request whose hidden state turns non-finite samples from NaN logits: without the guard the server streams one
+# garbage token per step until n_predict, and the slot keeps the poisoned state for the next request of the
+# conversation. Here one token embedding of stories260K is NaN, so any prompt holding that token poisons the slot.
+
+MODEL_URL = "https://huggingface.co/ggml-org-dev/stories260K/resolve/main/stories260K.gguf"
+POISON_TOKEN = 300
+PREFIX = "Once upon a time, there was a little girl"
+N_PREDICT = 64
+ERROR_TEXT = "non-finite logits"
+
+server: ServerProcess
+
+
+def clean_model() -> str:
+    os.makedirs("./tmp", exist_ok=True)
+    return download_file(MODEL_URL, "./tmp/stories260K.gguf")
+
+
+def poisoned_model(token: int = POISON_TOKEN) -> str:
+    src = clean_model()
+    dst = f"./tmp/stories260K-nan-token-{token}.gguf"
+    if not os.path.exists(dst):
+        shutil.copyfile(src, dst + ".part")
+        reader = GGUFReader(dst + ".part", "r+")
+        embd = next(t for t in reader.tensors if t.name == "token_embd.weight")
+        assert embd.tensor_type.name == "F32"
+        embd.data[token, :] = np.nan
+        reader.data.flush()
+        del reader
+        os.replace(dst + ".part", dst)
+    return dst
+
+
+@pytest.fixture(autouse=True)
+def create_server():
+    global server
+    server = ServerPreset.tinyllama2()
+    server.model_hf_repo = None
+    server.model_hf_file = None
+    server.model_file = poisoned_model()
+    server.n_ctx = 512
+    server.n_slots = 1
+    server.n_predict = N_PREDICT
+    server.cache_ram = 100
+    yield
+    server.stop()
+
+
+def tokens(text: str) -> list[int]:
+    return server.make_request("POST", "/tokenize", data={"content": text}).body["tokens"]
+
+
+def poisoned_prompt() -> list[int]:
+    return tokens(PREFIX) + [POISON_TOKEN] + tokens(" who liked to play")
+
+
+def complete(prompt, temperature: float):
+    return server.make_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": N_PREDICT,
+        "temperature": temperature,
+        "seed": 42,
+        "cache_prompt": True,
+    })
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_nonfinite_logits_end_the_task(temperature):
+    server.start()
+    res = complete(poisoned_prompt(), temperature)
+    assert res.status_code == 500
+    assert ERROR_TEXT in res.body["error"]["message"]
+
+    # streamed: an error event right away instead of N_PREDICT garbage tokens
+    content = ""
+    error = None
+    for data in server.make_stream_request("POST", "/completion", data={
+        "prompt": poisoned_prompt(),
+        "n_predict": N_PREDICT,
+        "temperature": temperature,
+        "seed": 42,
+        "stream": True,
+    }):
+        if "error" in data:
+            error = data["error"]
+            break
+        content += data.get("content", "")
+    assert error is not None and ERROR_TEXT in error["message"]
+    assert content == ""
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_nonfinite_slot_state_is_dropped(temperature):
+    server.start()
+    assert complete(poisoned_prompt(), temperature).status_code == 500
+
+    # the next request of the conversation shares PREFIX with the poisoned one, but the slot state was dropped
+    # (and not saved to the prompt cache): nothing is reused and the text is that of a clean evaluation
+    res = complete(tokens(PREFIX), temperature)
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == 0
+    assert len(res.body["content"]) > 0
+
+    ref = server.make_request("POST", "/completion", data={
+        "prompt": tokens(PREFIX),
+        "n_predict": N_PREDICT,
+        "temperature": temperature,
+        "seed": 42,
+        "cache_prompt": False,
+    })
+    assert ref.status_code == 200
+    assert res.body["content"] == ref.body["content"]
+
+
+def test_nonfinite_guard_off(monkeypatch):
+    monkeypatch.setenv("LLAMA_SERVER_NONFINITE_GUARD", "0")
+    server.start()
+    res = complete(poisoned_prompt(), 0.0)
+    assert res.status_code == 200
+    assert res.body["tokens_predicted"] == N_PREDICT
+
+    # the slot kept the state of the request and reuses its prefix
+    res = complete(tokens(PREFIX), 0.0)
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] > 0
+
+
+def test_nonfinite_logits_during_speculative_decoding():
+    # the NaN row belongs to a token the model generates, so the hidden state turns NaN in the middle of the
+    # generation, where the draft tokens are verified (the first sampled token never goes through that path)
+    global server
+    server.model_file = clean_model()
+    server.start()
+    prompt = tokens(PREFIX)
+    ref = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "n_predict": 8, "temperature": 0.0, "return_tokens": True,
+    })
+    generated = ref.body["tokens"]
+    server.stop()
+    token = next(t for t in generated[2:] if t not in prompt and t not in generated[:2])
+
+    server.model_file = poisoned_model(token)
+    server.model_draft = clean_model()
+    server.spec_type = "draft-simple"
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 8
+    server.start()
+    content = ""
+    error = None
+    for data in server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt,
+        "n_predict": N_PREDICT,
+        "temperature": 0.0,
+        "stream": True,
+    }):
+        if "error" in data:
+            error = data["error"]
+            break
+        content += data.get("content", "")
+    assert error is not None and ERROR_TEXT in error["message"]
+    assert len(content) < len(ref.body["content"]) + 32
