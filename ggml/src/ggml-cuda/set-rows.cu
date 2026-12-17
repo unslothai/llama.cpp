@@ -120,7 +120,7 @@ static void set_rows_cuda_quant(
     }
 }
 
-template <typename src_t, typename idx_t, typename dst_t>
+template <typename src_t, typename idx_t, typename dst_t, bool has_clamp = false>
 static __global__ void k_set_rows(const src_t * src0_ptr,
                                   const idx_t * src1_ptr,
                                   dst_t * dst_ptr,
@@ -179,14 +179,13 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
     const src_t * src0_row = src0 + i01*s01 + i02*s02 + i03*s03;
     dst_t * dst_row_ptr    = dst + dst_row*s1 + i02*s2 + i03*s3;
 
-    if constexpr (std::is_same_v<src_t, float>) {
+    if constexpr (has_clamp) {
         // fused CLAMP -> VIEW -> SET_ROWS: NaN maps to -clamp_lim, as in the CLAMP kernel
-        if (clamp_lim > 0.0f) {
-            dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(fminf(fmaxf(src0_row[i00], -clamp_lim), clamp_lim));
-            return;
-        }
+        static_assert(std::is_same_v<src_t, float>, "the clamped set_rows takes an F32 src0");
+        dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(fminf(fmaxf(src0_row[i00], -clamp_lim), clamp_lim));
+    } else {
+        dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
     }
-    dst_row_ptr[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
 
     GGML_UNUSED(ne10);
     GGML_UNUSED(ne11);
@@ -194,7 +193,7 @@ static __global__ void k_set_rows(const src_t * src0_ptr,
     GGML_UNUSED(ne13);
 }
 
-template<typename src_t, typename idx_t, typename dst_t>
+template<typename src_t, typename idx_t, typename dst_t, bool has_clamp = false>
 static void set_rows_cuda(
         const src_t * src0_d, const idx_t * src1_d, dst_t * dst_d,
         const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
@@ -228,7 +227,7 @@ static void set_rows_cuda(
         const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_size, block_size, 0, stream);
-        ggml_cuda_kernel_launch(k_set_rows<src_t, idx_t, dst_t>, launch_params,
+        ggml_cuda_kernel_launch(k_set_rows<src_t, idx_t, dst_t, has_clamp>, launch_params,
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01,
             s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd, ne01_fd, ne02_fd,
             ne11_fd, ne12_fd, clamp_lim);
@@ -435,7 +434,7 @@ static void set_rows_cuda_clamp(ggml_backend_cuda_context & ctx, const ggml_tens
                                 const float clamp_lim) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    set_rows_cuda((const float *) src0->data, (const idx_t *) src1->data, (dst_t *) dst->data,
+    set_rows_cuda<float, idx_t, dst_t, true>((const float *) src0->data, (const idx_t *) src1->data, (dst_t *) dst->data,
         ne00, ne01, ne02, ne03,
         ne10, ne11, ne12, ne13,
         nb01, nb02, nb03,
