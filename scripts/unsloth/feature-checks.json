@@ -577,8 +577,9 @@
     "unslothai#700": "KV cache packs indexed KV rows and the causal mask in one pass, off by default (LLAMA_KV_ROW_PACK=1 opt-in); identical text, no feature surface of its own to probe",
     "unslothai#701": "CUDA shares one Q8_0 weight load across the paired DSpark hidden and conditioning mat-vecs, off by default (opt-in env); byte-identical Inkling output, GPU only",
     "unslothai#702": "CUDA stages the selected kv-resident rows in VRAM before sparse flash attention, off by default (GGML_CUDA_KV_RESIDENT_GATHER=1 opt-in), on the kv-resident pin; GPU only",
-    "unslothai#705": "layer-major MoE groups release back to the first-reserve compute buffer size and grow only while 512 MiB stays free (LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE=0 / LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB=0 off); memory planning only, layer-major path, no feature surface of its own to probe",
+    "unslothai#705": "layer-major MoE groups release back to the first-reserve compute buffer size and grow only while the grow floor stays free (512 MiB default on GPUs of 15 GiB and more, 0 below) (LLAMA_MOE_LAYER_MAJOR_RELEASE_TO_RESERVE=0 / LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB=0 off); memory planning only, layer-major path, no feature surface of its own to probe",
     "unslothai#706": "a draft context shares its compute buffers with the target, off by default (LLAMA_SHARE_COMPUTE_BUFFERS=1 opt-in), and revalidates shared chunks after a release; additive rework of unslothai#703; memory only, no feature surface of its own to probe",
-    "unslothai#708": "CUDA Gemma q8_0 KV decode window in the MMA flash attention kernel, off by default (GGML_CUDA_FA_Q8_INLINE=1 opt-in); identical greedy text on a 3090, GPU only"
+    "unslothai#708": "CUDA Gemma q8_0 KV decode window in the MMA flash attention kernel, off by default (GGML_CUDA_FA_Q8_INLINE=1 opt-in); identical greedy text on a 3090, GPU only",
+    "unslothai#722": "MSVC branch of ggml-cpu sets GGML_AVX512_VBMI next to __AVX512VBMI__ (upstream ggml-org #34492), so GGML_CPU_ALL_VARIANTS scores VBMI and a Skylake-X CPU no longer loads the cannonlake variant; build-define change only, guarded by a static check of the MSVC define pairs, with no runtime feature surface of its own to probe"
   }
 }
