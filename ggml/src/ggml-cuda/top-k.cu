@@ -1,4 +1,5 @@
 #include "argsort.cuh"
+#include "cpy.cuh"
 #include "top-k.cuh"
 #include "top-k-indexer.cuh"
 
@@ -504,8 +505,7 @@ static void top_k_argsort_cuda(
         } else {
             argsort_f32_i32_cuda_bitonic(src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
         }
-        CUDA_CHECK(cudaMemcpy2DAsync(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows,
-                                     cudaMemcpyDeviceToDevice, stream));
+        ggml_cuda_memcpy_2d_d2d(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows, stream);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;

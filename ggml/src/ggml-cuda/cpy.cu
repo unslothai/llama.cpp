@@ -1,4 +1,6 @@
 #include "cpy.cuh"
+
+#include <atomic>
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
@@ -426,6 +428,90 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
     return spitch >= width && dpitch >= width;
 }
 
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_CPY_GRAPH_KERNEL_AVAILABLE
+// While a CUDA graph is being captured, cudaMemcpy2DAsync becomes a 2D memcpy node, and
+// cudaGraphExecUpdate cannot change the extent of a 2D memcpy node: a copy whose row length or
+// row count follows the KV length (n_kv) fails the update each time n_kv moves and the whole
+// graph chunk is re-instantiated. A kernel node updates in place.
+// GGML_CUDA_CPY_GRAPH_KERNEL=0 keeps the memcpy node.
+template <typename T>
+static __global__ void cpy_rows_bytes(const char * __restrict__ src, char * __restrict__ dst,
+        const int64_t row_units, const int64_t n_units, const int64_t spitch, const int64_t dpitch) {
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < n_units; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t r = i / row_units;
+        const int64_t c = i - r*row_units;
+        *((T *) (dst + r*dpitch) + c) = *((const T *) (src + r*spitch) + c);
+    }
+}
+
+template <typename T>
+static void cpy_rows_bytes_cuda(const char * src, char * dst, size_t width, size_t height,
+        size_t spitch, size_t dpitch, cudaStream_t stream) {
+    const int64_t row_units = width / sizeof(T);
+    const int64_t n_units   = row_units*(int64_t) height;
+    const int64_t n_blocks  = std::min<int64_t>((n_units + CUDA_CPY_BLOCK_SIZE - 1) / CUDA_CPY_BLOCK_SIZE, 4096);
+    cpy_rows_bytes<T><<<(int) n_blocks, CUDA_CPY_BLOCK_SIZE, 0, stream>>>(src, dst, row_units, n_units, (int64_t) spitch, (int64_t) dpitch);
+}
+
+static bool ggml_cuda_memcpy_2d_as_kernel(cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_CPY_GRAPH_KERNEL");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+    return status == cudaStreamCaptureStatusActive;
+}
+
+static void ggml_cuda_memcpy_2d_kernel(char * dst, size_t dpitch, const char * src, size_t spitch,
+        size_t width, size_t height, cudaStream_t stream) {
+    if (width > 0 && height > 0) {
+        const uintptr_t a = (uintptr_t) src | (uintptr_t) dst | width | spitch | dpitch;
+        if (a % 16 == 0) {
+            cpy_rows_bytes_cuda<int4>(src, dst, width, height, spitch, dpitch, stream);
+        } else if (a % 4 == 0) {
+            cpy_rows_bytes_cuda<int>(src, dst, width, height, spitch, dpitch, stream);
+        } else {
+            cpy_rows_bytes_cuda<char>(src, dst, width, height, spitch, dpitch, stream);
+        }
+    }
+
+    static std::atomic<uint64_t> n_used{0};
+    static const bool stats = getenv("GGML_CUDA_CPY_GRAPH_STATS") != nullptr;
+    const uint64_t n = ++n_used;
+    if (stats && (n & (n - 1)) == 0) {
+        GGML_LOG_INFO("%s: %llu captured 2D copies done as kernels\n", __func__, (unsigned long long) n);
+    }
+}
+
+static bool ggml_cuda_cpy_2d_as_kernel(const ggml_tensor * src0, ggml_tensor * src1, cudaStream_t stream) {
+    if (src0->type != src1->type || (ggml_is_contiguous(src0) && ggml_is_contiguous(src1))) {
+        return false;
+    }
+    size_t width = 0, height = 0, spitch = 0, dpitch = 0;
+    if (!ggml_cuda_cpy_as_memcpy_2d(src0, src1, width, height, spitch, dpitch) || !ggml_cuda_memcpy_2d_as_kernel(stream)) {
+        return false;
+    }
+    ggml_cuda_memcpy_2d_kernel((char *) src1->data, dpitch, (const char *) src0->data, spitch, width, height, stream);
+    return true;
+}
+#endif // defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+void ggml_cuda_memcpy_2d_d2d(void * dst, size_t dpitch, const void * src, size_t spitch,
+        size_t width, size_t height, cudaStream_t stream) {
+#ifdef GGML_CUDA_CPY_GRAPH_KERNEL_AVAILABLE
+    if (ggml_cuda_memcpy_2d_as_kernel(stream)) {
+        ggml_cuda_memcpy_2d_kernel((char *) dst, dpitch, (const char *) src, spitch, width, height, stream);
+        return;
+    }
+#endif // GGML_CUDA_CPY_GRAPH_KERNEL_AVAILABLE
+    CUDA_CHECK(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream));
+}
+
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
@@ -456,6 +542,12 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     char * src0_ddc = (char *) src0->data;
     char * src1_ddc = (char *) src1->data;
+
+#ifdef GGML_CUDA_CPY_GRAPH_KERNEL_AVAILABLE
+    if (ggml_cuda_cpy_2d_as_kernel(src0, src1, main_stream)) {
+        return;
+    }
+#endif // GGML_CUDA_CPY_GRAPH_KERNEL_AVAILABLE
 
     const bool contiguous_srcs = ggml_is_contiguous(src0) && ggml_is_contiguous(src1);
     const bool can_be_transposed = nb01 == (int64_t)ggml_element_size(src0) &&
