@@ -3,9 +3,104 @@
 #include "quantize.cuh"
 #include "mmid.cuh"
 
+#include <climits>
 #include <cstdint>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "mmq-pipe.cuh"
+
+// Pipelined Q8_0 product for prompt-sized dense MUL_MATs (mmq-pipe.cuh). GGML_CUDA_MMQ_PIPE=0 disables it,
+// GGML_CUDA_MMQ_PIPE_MIN_COLS=<n> sets the smallest token count it takes (default 128).
+static int ggml_cuda_mmq_pipe_min_cols() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE");
+        if (e != nullptr && atoi(e) == 0) {
+            return -1;
+        }
+        const char * m = getenv("GGML_CUDA_MMQ_PIPE_MIN_COLS");
+        return m != nullptr ? std::max(1, atoi(m)) : 128;
+    }();
+    return v;
+}
+
+template <typename C>
+static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaStream_t stream) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!attr_set[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(mmqp::mul_mat_q8_0_pipe<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        attr_set[id] = true;
+    }
+    const int ntiles = (p.nrows / C::BM) * ((p.ncols + C::BN - 1) / C::BN);
+    mmqp::mul_mat_q8_0_pipe<C><<<ntiles, C::NT, C::SMEM, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
+    if (args.type_x != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    const int min_cols = ggml_cuda_mmq_pipe_min_cols();
+    if (min_cols < 0 || args.ncols_dst < min_cols) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_info().devices[id].smpbo < (size_t) mmqp::cfg_128x64::SMEM) {
+        return false;
+    }
+    const ggml_cuda_mm_fusion_args_device & f = args.fusion;
+    if (args.ids_dst || args.tile_spec || f.gate || f.x_bias || f.gate_bias || f.x_scale || f.shared_up || f.shared_dst) {
+        return false;
+    }
+    if (args.nchannels_x != 1 || args.nchannels_y != 1 || args.nsamples_x != 1 || args.nsamples_y != 1) {
+        return false;
+    }
+    if (args.ncols_x % 256 != 0 || args.stride_row_x % 8 != 0 || args.nrows_x % 64 != 0 ||
+            (uintptr_t) args.x % 16 != 0 || (uintptr_t) args.y % 16 != 0 ||
+            args.nrows_x > INT_MAX/2 || args.ncols_dst > INT_MAX/2 || args.ncols_x > INT_MAX/2) {
+        return false;
+    }
+
+    mmqp::args p;
+    p.x              = args.x;
+    p.y              = (const char *) args.y;
+    p.dst            = args.dst;
+    p.stride_row_x   = args.stride_row_x;
+    p.stride_col_dst = args.nrows_dst;
+    p.nrows          = (int) args.nrows_x;
+    p.ncols          = (int) args.ncols_dst;
+    p.ncols_y        = (int) args.ncols_y;
+    p.K              = (int) args.ncols_x;
+
+    // pick the tile by estimated time (waves x work / relative throughput)
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const float c128x128 = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x128>(p.nrows, p.ncols, p.K, nsm, 1.00f) : 1e30f;
+    const float c128x64  = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x64> (p.nrows, p.ncols, p.K, nsm, 0.80f) : 1e30f;
+    const float c64x64   =                      mmqp::cost<mmqp::cfg_64x64>  (p.nrows, p.ncols, p.K, nsm, 0.62f);
+
+    static bool logged = false;
+    if (!logged) {
+        GGML_LOG_INFO("ggml_cuda: pipelined Q8_0 MMQ product on (GGML_CUDA_MMQ_PIPE=0 disables)\n");
+        logged = true;
+    }
+    if (c128x128 <= c128x64 && c128x128 <= c64x64) {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x128>(p, id, stream);
+    } else if (c128x64 <= c64x64) {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x64>(p, id, stream);
+    } else {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_64x64>(p, id, stream);
+    }
+    return true;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_try(args, stream)) {
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);

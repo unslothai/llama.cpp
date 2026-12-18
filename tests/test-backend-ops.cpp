@@ -14890,6 +14890,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 16, 8, false, 258, n, 512));
     }
 
+    // CUDA pipelined Q8_0 product (GGML_CUDA_MMQ_PIPE): every tile config, partial token tiles, K of 2 to 16 stages,
+    // and shapes it refuses (rows % 64, K % 256, batched)
+    for (int64_t m : {64, 128, 192, 256, 384}) {
+        for (int64_t n : {128, 129, 200, 256, 511}) {
+            for (int64_t k : {256, 768, 2048}) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 1024, 300, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4096, 640, 512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 96, 160, 256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 160, 384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 160, 512, {2, 1}, {1, 1}));
+
 #if 0
     {
         // Test paths in OpenCL
@@ -17312,6 +17327,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 128, 8, false, 768, bs, 2048));
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1));
             }
+        }
+    }
+
+    // prompt-sized dense Q8_0 projections (CUDA GGML_CUDA_MMQ_PIPE): Qwen4-35B-A3B (hidden 2048) and Qwen3.8-27B (hidden 5120)
+    for (int64_t n : {512, 1024, 2048}) {
+        for (auto mk : std::vector<std::array<int64_t, 2>>{{12288, 2048}, {2048, 4096}, {9216, 2048}, {2048, 512}, {4096, 2048},
+                                                            {16384, 5120}, {5120, 6144}, {17408, 5120}, {5120, 17408}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
         }
     }
 
