@@ -15518,9 +15518,10 @@ struct test_lightning_indexer : public test_case {
     const int64_t nm; // ne[3] of mask
 
     const ggml_type type_K;
+    const bool range_mask; // I32 [2, nb] [lo, hi) mask instead of the dense F16 [kv, nb] mask
 
     std::string vars() override {
-        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K);
+        return VARS_TO_STR7(hsk, nh, kv, nb, ns, nm, type_K) + (range_mask ? ",range_mask=1" : "");
     }
 
     double max_nmse_err() override {
@@ -15532,8 +15533,8 @@ struct test_lightning_indexer : public test_case {
         return ((2 * hsk + 2) * nh + 1) * kv * nb * ns;
     }
 
-    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16)
-        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K) {}
+    test_lightning_indexer(int64_t hsk = 128, int64_t nh = 64, int64_t kv = 256, int64_t nb = 128, int64_t ns = 1, int64_t nm = 1, ggml_type type_K = GGML_TYPE_F16, bool range_mask = false)
+        : hsk(hsk), nh(nh), kv(kv), nb(nb), ns(ns), nm(nm), type_K(type_K), range_mask(range_mask) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nh, nb, ns);
@@ -15548,7 +15549,9 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(w);
         ggml_set_name(w, "w");
 
-        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
+        ggml_tensor * m = range_mask
+            ? ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 2, nb, 1, nm)
+            : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, nm);
         ggml_set_param(m);
         ggml_set_name(m, "m");
 
@@ -15561,7 +15564,20 @@ struct test_lightning_indexer : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "m") == 0) {
-                init_tensor_kq_mask(t);
+                if (range_mask) {
+                    std::vector<int32_t> rng(2 * nb * nm);
+                    for (int64_t s = 0; s < nm; ++s) {
+                        for (int64_t b = 0; b < nb; ++b) {
+                            const int32_t lo = (int32_t) (((b * 7 + s * 13) % std::max<int64_t>(1, kv + 1)));
+                            const int32_t hi = (int32_t) std::min<int64_t>(kv, lo + ((b * 11 + s * 5) % std::max<int64_t>(1, kv + 1)));
+                            rng[2 * (s * nb + b) + 0] = lo;
+                            rng[2 * (s * nb + b) + 1] = hi;
+                        }
+                    }
+                    ggml_backend_tensor_set(t, rng.data(), 0, rng.size() * sizeof(int32_t));
+                } else {
+                    init_tensor_kq_mask(t);
+                }
             } else {
                 init_tensor_uniform(t);
             }
@@ -21823,6 +21839,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
+        }
+    }
+
+    // Compact I32 [2, nb] [lo, hi) range mask across tile (nh=4, nb>=8), vec (nb<8), and mma (nh=16/32/64) paths.
+    for (int nh : { 4, 16, 32, 64 }) {
+        for (int bs : { 1, 7, 8, 33 }) {
+            for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+                test_cases.emplace_back(new test_lightning_indexer(128, nh, 255, bs, 2, 1, type_K, true));
+            }
+        }
+    }
+    // compact range mask on the shape the CUDA lanes kernel takes (nh=4, kv >= 2048, nb below a token tile):
+    // it has to stay on the vector kernel, the lanes kernel reads a dense F16 mask
+    for (int bs : { 1, 3, 7 }) {
+        for (ggml_type type_K : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, 4096, bs, 2, 1, type_K, true));
         }
     }
 
