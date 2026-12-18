@@ -1037,6 +1037,23 @@ struct ggml_cuda_moe_tail_match {
     int                 node_count = 0;
 };
 
+// GGML_CUDA_MOE_REDUCE_INPLACE=1 (default off): the fused MoE expert reduction reads the expert outputs and the router
+// weights and writes only its output; the weighted product [n_embd, n_expert_used, n_tokens] that it skips is still
+// allocated, apart from the expert outputs, because the allocation dependency that keeps the expert outputs alive until
+// the output also stops the product from reusing their buffer (128 MiB each at 2048 tokens, 2048 x 8 experts). With the
+// switch the product is kept alive instead: the allocator then puts it in place over the expert outputs, which stay
+// allocated through it, so the output still cannot alias them. Either way the values are the same: the fused kernel
+// reads the expert outputs, which nothing has written; the unfused nodes (taken when the compute-time range check
+// declines the fusion) multiply in place, which the elementwise MUL supports. Only the plain form (experts * weights,
+// the product a same-layout MUL of the unviewed expert outputs) qualifies.
+static bool ggml_cuda_moe_reduce_inplace_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_MOE_REDUCE_INPLACE");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    return enabled;
+}
+
 static bool ggml_cuda_moe_tail_enabled() {
     // GGML_CUDA_MOE_TAIL_FUSION=0 restores the separate reduction, gate mat-vec and gate_mul_add launches
     static const bool enabled = [] {
@@ -1049,6 +1066,20 @@ static bool ggml_cuda_moe_tail_enabled() {
         return ggml_cuda_info().device_count == 1 || (m != nullptr && atoi(m) != 0);
     }();
     return enabled;
+}
+
+static bool ggml_cuda_moe_reduce_inplace(const ggml_tensor * mul, const ggml_cuda_moe_weighted_reduction_match & match) {
+    const ggml_tensor * experts = match.experts;
+    if (!ggml_cuda_moe_reduce_inplace_enabled() || match.expert_scale != nullptr || mul->op != GGML_OP_MUL ||
+            mul->src[0] != experts || experts->view_src != nullptr || experts->type != mul->type) {
+        return false;
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (experts->ne[d] != mul->ne[d] || experts->nb[d] != mul->nb[d]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // planning: graph_optimize time, before allocation (no data pointers, no memory checks)
@@ -2703,7 +2734,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+            // GGML_CUDA_MOE_REDUCE_INPLACE=1: keep the weighted product, not the expert outputs, until the output, so that
+            // the allocator may put the product in place over the expert outputs (see ggml_cuda_moe_reduce_inplace)
+            ggml_tensor * keep = const_cast<ggml_tensor *>(match.experts);
+            if (ggml_cuda_moe_reduce_inplace(cgraph->nodes[i], match)) {
+                keep = cgraph->nodes[i];
+            }
+            params->add_alloc_dep(params->user_data, keep, match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
             if (match.expert_scale != nullptr) {
                 params->add_alloc_dep(
