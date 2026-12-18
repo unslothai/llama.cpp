@@ -678,6 +678,29 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
     return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
 }
 
+void llama_batch_allocr::set_cuts(const std::vector<int32_t> & cuts) {
+    this->cuts = cuts;
+}
+
+uint32_t llama_batch_allocr::split_limit() const {
+    if (cuts.empty()) {
+        return get_n_tokens();
+    }
+
+    uint32_t first = 0;
+    while (first < used.size() && used[first]) {
+        ++first;
+    }
+
+    for (const int32_t c : cuts) {
+        if ((uint32_t) c > first) {
+            return (uint32_t) c;
+        }
+    }
+
+    return get_n_tokens();
+}
+
 void llama_batch_allocr::split_reset() {
     out_ids.clear();
 
@@ -699,6 +722,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         return {};
     }
 
+    const uint32_t lim = split_limit();
+
     std::vector<int32_t> idxs;
 
     while (true) {
@@ -710,6 +735,10 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
         ++cur_idx;
 
         if (cur_idx >= used.size()) {
+            break;
+        }
+
+        if (cur_idx >= lim) {
             break;
         }
 
@@ -732,10 +761,16 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 
     llama_seq_id last_seq_id = -1;
 
+    const uint32_t lim = split_limit();
+
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
         if (used[i]) {
             continue;
+        }
+
+        if ((uint32_t) i >= lim) {
+            break;
         }
 
         bool add = true;
@@ -794,6 +829,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
                 can_expand = false;
                 break;
             }
+
+            if ((uint32_t) seq_set_map[cur_seq_set[s]][cur_idx[s]] >= lim) {
+                can_expand = false;
+                break;
+            }
         }
 
         if (!can_expand) {
@@ -823,6 +863,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         GGML_ASSERT(n_ubatch > n_keep_tail);
 
         auto n_remaining = [&](uint32_t s) {
+            const auto & seq_idxs = seq_set_map[cur_seq_set[s]];
+            if (!cuts.empty()) {
+                // the tokens of the segment only: the batch ends at the next cut for this split
+                return (uint32_t) (std::lower_bound(seq_idxs.begin() + cur_idx[s], seq_idxs.end(), (int32_t) lim) - (seq_idxs.begin() + cur_idx[s]));
+            }
             return (uint32_t) (seq_set_map[cur_seq_set[s]].size() - cur_idx[s]);
         };
 
@@ -904,6 +949,8 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
         return {};
     }
 
+    const uint32_t lim = split_limit();
+
     // this is the starting sequence set
     // we allow adding tokens only if their sequence set is a subset of the current sequence set
     auto cur_seq_set = seq_set[cur_idx];
@@ -928,6 +975,10 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
             break;
         }
 
+        if (cur_idx >= lim) {
+            break;
+        }
+
         cur_seq_set = seq_set[cur_idx];
     }
 
@@ -936,6 +987,8 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
 void llama_batch_allocr::clear() {
     n_outputs = 0;
+
+    cuts.clear();
 
     batch = {};
 

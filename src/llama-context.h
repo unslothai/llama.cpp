@@ -438,6 +438,44 @@ private:
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
+public:
+    // in-call checkpoints (llama_set_batch_cuts): forced ubatch boundaries of the next decode, and the state of one sequence
+    // saved at each of them as llama_state_seq_get_data_ext would return it had the decode ended there
+    struct cut_region {
+        ggml_tensor * t;      // the tensor state_write read from
+        size_t        offset; // as passed to write_tensor
+        size_t        size;
+        size_t        dst;    // offset in cut_snap::data
+        bool          done;
+    };
+    struct cut_snap {
+        int32_t   idx;         // batch index of the cut
+        bool      ok = false;  // data holds the state at the cut
+        llama_pos pos_min = -1;
+        llama_pos pos_max = -1;
+        std::vector<uint8_t>    data;
+        std::vector<cut_region> regions; // tensor bytes copied by a graph callback (layer-major groups)
+    };
+    std::vector<int32_t>  cut_req;           // for the next decode
+    llama_seq_id          cut_req_seq   = -1;
+    llama_state_seq_flags cut_req_flags = 0;
+    llama_seq_id          cut_seq       = -1;
+    llama_state_seq_flags cut_flags     = 0;
+    std::vector<cut_snap> cut_snaps;         // of the current / last decode
+    size_t                cut_next      = 0; // the next snapshot to take
+    int32_t               cut_arm_snap  = -1; // process_ubatch arms this snapshot on its graph (LLAMA_CKPT_INCALL_GRAPH=1)
+    std::unordered_map<const ggml_tensor *, std::vector<std::pair<size_t, size_t>>> cut_ask; // ask node -> (snapshot, region)
+
+    // the state of cut_seq now (the decode synchronized): what llama_state_seq_get_data_ext would return
+    void cut_take(cut_snap & cs);
+    // the metadata now, with the tensor bytes left as regions to copy later
+    void cut_record(cut_snap & cs);
+    // asks for each region of snapshot si the last node of gf that writes it; false if a region has no writer in gf
+    bool cut_arm(size_t si, ggml_cgraph * gf);
+    // true when every region of cs was copied
+    static bool cut_filled(const cut_snap & cs);
+    static bool cut_eval_cb(ggml_tensor * t, bool ask, void * user_data);
+private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
