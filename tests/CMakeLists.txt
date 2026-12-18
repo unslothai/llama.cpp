@@ -388,6 +388,9 @@ endif()
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-draft-head-view calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-draft-head-view.cpp  LABEL "main" LINK ggml)
+endif() # test-draft-head-view
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 
 if (APPLE)
