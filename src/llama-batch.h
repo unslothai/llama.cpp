@@ -222,6 +222,11 @@ public:
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
 
+    // forced ubatch boundaries (llama_set_batch_cuts): batch indices, strictly increasing, in (0, n_tokens)
+    // every split sees the batch as ending at the next cut, so [0, c0), [c0, c1), ... split as separate batches would
+    // the cuts last until the next init()
+    void set_cuts(const std::vector<int32_t> & cuts);
+
 private:
     void clear();
 
@@ -290,6 +295,12 @@ private:
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;
+
+    // forced ubatch boundaries, see set_cuts()
+    std::vector<int32_t> cuts;
+
+    // the end of the segment the next ubatch is taken from: the first cut past the first unused token, else n_tokens
+    uint32_t split_limit() const;
 
     int debug;
 };

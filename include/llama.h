@@ -1050,6 +1050,35 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // In-call checkpoints: forced ubatch boundaries for the next llama_decode() / llama_process() on ctx only.
+    // cuts: batch indices, strictly increasing, in (0, n_tokens); the batch must hold the tokens of seq_id only.
+    // The batch is split into ubatches as the separate batches [0, cuts[0]), [cuts[0], cuts[1]), ... would be, and right
+    // after the ubatch that ends at each cut, the state of seq_id is saved as llama_state_seq_get_data_ext(ctx, .., seq_id,
+    // flags) would return it had the decode ended there (flags without LLAMA_STATE_SEQ_FLAGS_ON_DEVICE: host memory).
+    // n_cuts = 0 clears them. Returns false if the arguments are invalid.
+    LLAMA_API bool llama_set_batch_cuts(
+            struct llama_context * ctx,
+                   const int32_t * cuts,
+                         int32_t   n_cuts,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    // The state saved at cut i of the last decode, valid until the next decode on ctx, and the positions
+    // llama_memory_seq_pos_min() / llama_memory_seq_pos_max() returned at that point. false if it was not saved.
+    LLAMA_API bool llama_get_batch_cut_state(
+            struct llama_context * ctx,
+                         int32_t   i,
+                 const uint8_t ** data,
+                          size_t * size,
+                       llama_pos * pos_min,
+                       llama_pos * pos_max);
+
+    // Whether llama_set_batch_cuts() is exact on ctx. false when the model's graph depends on where a call ends: it prunes or
+    // skips the rows of layers before the last one by the output position of the whole call (DeepSeek-V4.1 drops the rows the
+    // call's output does not need after its last KV source layer), so the state saved at a cut would differ from a call that
+    // ends there. llama_set_batch_cuts() refuses cuts then; callers keep the separate calls.
+    LLAMA_API bool llama_supports_batch_cuts(const struct llama_context * ctx);
+
     //
     // Decoding
     //

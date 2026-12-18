@@ -539,6 +539,9 @@ llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
 llama_build_and_test(test-fit-moe-cache-backoff.cpp)
 
+# in-call checkpoints (llama_set_batch_cuts): needs a small hybrid model, run as test-ckpt-incall <model.gguf> [graph]
+llama_build(test-ckpt-incall.cpp)
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

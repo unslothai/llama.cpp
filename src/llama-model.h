@@ -1126,6 +1126,11 @@ struct llama_model {
     // the layer whose weights layer il uses (looped layers share the weights of their first visit)
     virtual int32_t layer_weights(int32_t il) const { return il; }
 
+    // llama_supports_batch_cuts(): one decode with forced ubatch cuts gives the graphs, outputs and memory state at each cut of
+    // separate calls that end at the cuts. An architecture whose graph reads where the call ends (rows pruned by the call's
+    // output position before the last layer, state written per call instead of per ubatch) returns false.
+    virtual bool batch_cuts_exact(const llama_cparams & cparams) const { (void) cparams; return true; }
+
     // layers that hold weights: the unit of n_gpu_layers and of the device splits
     uint32_t n_layer_weights() const;
 
