@@ -109,6 +109,7 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA1,
     MMVQ_PARAMETERS_RDNA2,
     MMVQ_PARAMETERS_RDNA3_0,
+    MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
     MMVQ_PARAMETERS_ORIN
@@ -121,8 +122,10 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_RDNA3_0;
 #elif defined(RDNA1)
     return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2) || defined(RDNA3_5) || defined(RDNA4_M)
+#elif defined(RDNA2)
     return MMVQ_PARAMETERS_RDNA2;
+#elif defined(RDNA3_5) || defined(RDNA4_M)
+    return MMVQ_PARAMETERS_RDNA3_5;
 #elif defined(GCN) || defined(CDNA)
     return MMVQ_PARAMETERS_GCN;
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
@@ -148,8 +151,11 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     if (GGML_CUDA_CC_IS_RDNA1(cc)) {
         return MMVQ_PARAMETERS_RDNA1;
     }
-    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+    if (GGML_CUDA_CC_IS_RDNA2(cc)) {
         return MMVQ_PARAMETERS_RDNA2;
+    }
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+        return MMVQ_PARAMETERS_RDNA3_5;
     }
     if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
         return MMVQ_PARAMETERS_GCN;
@@ -746,6 +752,23 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA2) {
+        if (small_k) {
+            return nwarps; // the small-K shape keeps one row per block (nwarps is 1 here), see GGML_HIP_MMVQ_RDNA2_LEGACY
+        }
+        switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+            case 7:
+            case 8:
+                return 2;
+            default:
+                return 1;
+        }
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -2068,6 +2091,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
             ncols_dst, ids_stride, warp_size, nchannels_dst, cc, stream);
         return;
     }
+
+#if defined(GGML_USE_HIP)
+    // GGML_HIP_MMVQ_RDNA2_LEGACY=1: one row per block at 2-8 columns on RDNA2 as before, through the small-K shape
+    // (RDNA never picks it otherwise); a row's sum does not depend on the rows per block
+    static const bool rdna2_legacy = [] {
+        const char * env = getenv("GGML_HIP_MMVQ_RDNA2_LEGACY");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (rdna2_legacy && table_id == MMVQ_PARAMETERS_RDNA2 && ncols_dst >= 2 && ncols_dst <= 8) {
+        const auto launch_one_row = [&](auto ncols_tag) {
+            constexpr int c_ncols_dst = decltype(ncols_tag)::value;
+            const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, true);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, true>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                 dims.first, dims.second, 0, ids_stride, stream);
+        };
+        switch (ncols_dst) {
+            case 2: launch_one_row(std::integral_constant<int, 2>{}); break;
+            case 3: launch_one_row(std::integral_constant<int, 3>{}); break;
+            case 4: launch_one_row(std::integral_constant<int, 4>{}); break;
+            case 5: launch_one_row(std::integral_constant<int, 5>{}); break;
+            case 6: launch_one_row(std::integral_constant<int, 6>{}); break;
+            case 7: launch_one_row(std::integral_constant<int, 7>{}); break;
+            default: launch_one_row(std::integral_constant<int, 8>{}); break;
+        }
+        return;
+    }
+#endif // defined(GGML_USE_HIP)
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const bool dense_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
