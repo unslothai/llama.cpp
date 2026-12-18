@@ -1393,7 +1393,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # First of two prunes (the second follows a publish), so this run's saves fit the repo limit.
+      # First of two prunes (the second follows the run's last job), so this run's saves fit the repo limit.
       - name: Prune superseded ccache generations
         if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
         continue-on-error: true
@@ -1592,15 +1592,25 @@ jobs:
       # Nothing above needed a checkout; read-only clone, no token left behind.
       # ── Keep the ccache budget inside the repo limit ──
       #
-      # Second prune (the first follows `resolve`). Published runs only: a cancelled run's
-      # children may not have saved yet, and pruning a half-written set could drop a live generation.
+      # Second prune (the first follows `resolve`), once every job of this run has finished
+      # (wait_rc 0), so this run's saves are in and the previous generation is superseded. Gated
+      # on `published` before, which skipped it on every publish:false dispatch: each such run
+      # left ~25 GB of the previous generation behind until the next run started (92 GB on 12-18).
+      # Keeping the newest per prefix never removes what an in-flight run restores, since the
+      # prefix restore only ever returns the newest. A run off master also drops its own saves:
+      # only that branch can restore them. Skipped while the failed legs may be rerun.
       - name: Prune superseded ccache generations
-        if: ${{ steps.wait.outputs.published == 'true' }}
-        # Never fail a published release over cache housekeeping.
+        if: ${{ always() && steps.wait.outputs.wait_rc == '0' }}
+        # Never fail a release over cache housekeeping.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/unsloth/prune_ccache.sh --keep 1 --limit-gb 100
+          DROP: ${{ github.ref != 'refs/heads/master' && steps.keep.outputs.rerun != 'true' }}
+        run: |
+          set -euo pipefail
+          args=(--keep 1 --limit-gb 100)
+          if [ "$DROP" = true ]; then args+=(--drop-run "$GITHUB_RUN_ID" --ref "$GITHUB_REF"); fi
+          bash scripts/unsloth/prune_ccache.sh "${args[@]}"
 
       # Health report, publish-intent runs only: GitHub emails only whoever last touched the cron.
       - name: Summarise run
