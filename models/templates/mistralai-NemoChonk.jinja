@@ -2,8 +2,24 @@
 {%- macro content(message, state, strip=false) -%}
     {%- set state.sep = '\n\n' if state.text else '' -%}
     {%- if message.content is string and message.content -%}
-        {{- state.sep + (message.content.rstrip(' ') if strip else message.content) -}}
-        {%- set state.text = true -%}
+        {%- set c = message.content -%}
+        {%- if message.role in ['user', 'tool'] and '<__media_' in c -%}
+            {#- upstream llama.cpp server: media markers inside a string, no separator before an image -#}
+            {%- if state.img_first and c.endswith('__>') -%}
+                {#- the moved image was emitted after [INST]; slicing keeps llama.cpp's media mark on the marker -#}
+                {%- set c = c[:(c.split('<__media_')[0] | length)] -%}
+            {%- endif -%}
+            {%- if c.startswith('<__media_') -%}
+                {%- set state.sep = '' -%}
+            {%- endif -%}
+            {%- if c -%}
+                {{- state.sep + c -}}
+                {%- set state.text = not c.endswith('__>') -%}
+            {%- endif -%}
+        {%- else -%}
+            {{- state.sep + (c.rstrip(' ') if strip else c) -}}
+            {%- set state.text = true -%}
+        {%- endif -%}
     {%- elif message.content -%}
         {%- set last = namespace(idx=-1) -%}
         {%- if strip -%}
@@ -59,14 +75,21 @@
                 {%- set run.open = false -%}
             {%- endif -%}
             {%- if run.open -%}
-                {%- if m.reasoning_content -%}
+                {%- if m.reasoning_content or m.reasoning -%}
                     {%- set run.think = true -%}
                 {%- endif -%}
                 {%- if m.content is string -%}
-                    {%- if m.content -%}
+                    {%- set pieces = m.content.split('<__media_') if m.role == 'user' else [m.content] -%}
+                    {%- if pieces[0] or (pieces | length > 1 and not m.content.endswith('__>')) -%}
                         {%- set run.n_text = run.n_text + 1 -%}
-                        {%- set run.last_img = false -%}
                         {%- set run.strip_idx = mi -%}
+                    {%- endif -%}
+                    {%- if pieces | length > 1 -%}
+                        {%- set run.n_img = run.n_img + pieces | length - 1 -%}
+                        {%- set run.img = m.content[(m.content | length) - (pieces[-1] | length) - 9:] -%}
+                        {%- set run.last_img = m.content.endswith('__>') -%}
+                    {%- elif m.content -%}
+                        {%- set run.last_img = false -%}
                     {%- endif -%}
                 {%- elif m.content -%}
                     {%- for part in m.content -%}
@@ -110,8 +133,16 @@
                 {{- raise_exception('reasoning_effort must be low, high or max') -}}
             {%- endif -%}
             {%- set settings = {'reasoning_effort': effort} -%}
-            {%- if json_schema is defined and json_schema is not none -%}
-                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+            {%- set schema = json_schema if json_schema is defined else none -%}
+            {%- if schema is none and response_format is defined and response_format is not none -%}
+                {%- if response_format.type == 'json_schema' -%}
+                    {%- set schema = (response_format.json_schema or {}).schema -%}
+                {%- elif response_format.type == 'json_object' -%}
+                    {%- set schema = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+                {%- endif -%}
+            {%- endif -%}
+            {%- if schema is not none -%}
+                {%- set settings = {'json_schema': schema, 'reasoning_effort': effort} -%}
             {%- endif -%}
             {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
         {%- endif -%}
@@ -119,8 +150,9 @@
         {{- content(message, ns) -}}
         {%- if last %}{{ '[/INST]' }}{% endif -%}
     {%- elif message.role == 'assistant' -%}
-        {%- if message.reasoning_content -%}
-            {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+        {%- set reasoning = message.reasoning_content or message.reasoning -%}
+        {%- if reasoning -%}
+            {{- '[THINK]' + reasoning + '[/THINK]' -}}
             {%- set ns.text = false -%}
         {%- endif -%}
         {{- content(message, ns, idx == ns.strip_idx) -}}
