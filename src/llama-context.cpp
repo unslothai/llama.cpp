@@ -7988,6 +7988,55 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+bool llama_memory_shares_cells(llama_memory_t mem) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->shares_cells();
+}
+
+int32_t llama_memory_n_cells_used(llama_memory_t mem, const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) {
+    if (!mem) {
+        return -1;
+    }
+
+    return mem->n_cells_used(seq_free, n_seq_free, n_reclaimable);
+}
+
+size_t llama_memory_size_bytes(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & [buft, size] : mem->memory_breakdown()) {
+        GGML_UNUSED(buft);
+        total += size;
+    }
+
+    return total;
+}
+
+int32_t llama_memory_update(llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+
+    const bool ran = ctx->memory_update(false);
+
+    // memory_update() logs a failed K-shift and returns, leaving the shift recorded; ask the memory whether one is still due
+    if (llama_memory_t mem = ctx->get_memory()) {
+        const auto mctx = mem->init_update(ctx, false);
+
+        if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_NO_UPDATE) {
+            return -1;
+        }
+    }
+
+    return ran ? 1 : 0;
+}
+
 // llama state API
 
 // Returns the *actual* size of the state.
