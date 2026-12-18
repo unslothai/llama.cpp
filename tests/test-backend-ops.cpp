@@ -14905,6 +14905,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 160, 384, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 160, 512, {2, 1}, {1, 1}));
 
+    // CUDA pipelined MUL_MAT_ID (GGML_CUDA_MMQ_PIPE_ID): 16 / 32 / 64-column tiles (16-64 routed rows per expert),
+    // 64 / 128-row tiles, partial expert tiles, broadcast activations, strided experts, skipped ids, and refused shapes
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
+        for (int64_t m : {64, 128, 192, 256}) {
+            for (int64_t k : {1024, 2048, 2560}) {
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, m, 128, k));
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, m, 100, k));
+                test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, m, 256, k));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 8, false, 256, 64, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, true,  256, 128, 1024));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 128, 128, 1024, 160));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 128, 160, 1024, 0, false, true));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 8, false, 256, 512, 512));
+    }
+
 #if 0
     {
         // Test paths in OpenCL
@@ -17340,7 +17357,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // prompt-sized MoE: gate/up (broadcast src1) and down, many experts with few tokens each
     for (int bs : {512, 2048}) {
-        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
+        for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256,  8, true,   512, bs, 2048)); // qwen3.6-35b-a3b
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256,  8, false, 2048, bs,  512));
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, true,   640, bs, 2560)); // 512 experts, 10 used
