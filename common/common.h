@@ -360,6 +360,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    bool adaptive = false; // DFlash2: pick the draft length per sequence in [2, n_max] from its recent acceptance
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
