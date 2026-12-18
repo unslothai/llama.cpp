@@ -857,6 +857,7 @@ struct llama_model {
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
+    mutable uint32_t draft_head_n_ubatch = 0; // n_ubatch of the MTP context that made the head, see init_draft_head()
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -1141,6 +1142,7 @@ struct llama_model {
     bool init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const;
     int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
+    const llama_draft_head * get_draft_head(const ggml_tensor * w, uint32_t n_ubatch) const;
 
     // model must define these
     virtual void load_arch_hparams(llama_model_loader & ml) = 0;
