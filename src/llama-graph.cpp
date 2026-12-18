@@ -2557,6 +2557,14 @@ ggml_tensor * llm_graph_context::build_mul_act(ggml_tensor * a, ggml_tensor * b)
     return ggml_mul(ctx0, a, b);
 }
 
+ggml_tensor * llm_graph_context::build_get_rows_scaled(ggml_tensor * w, ggml_tensor * ids) const {
+    ggml_tensor * cur = ggml_get_rows(ctx0, w, ids);
+    if (ggml_tensor * s = get_weight_scale(w)) {
+        cur = ggml_mul(ctx0, cur, s);
+    }
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur,

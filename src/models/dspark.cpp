@@ -216,7 +216,7 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
 
     if (block_drafts == 0 || n_tokens % n_blocks != 0 || block_drafts > (int64_t) g.hparams.dflash_block_size) {
         // not a draft block (e.g. graph reserve)
-        return ggml_get_rows(ctx0, tok_embd, inp_tokens);
+        return g.build_get_rows_scaled(tok_embd, inp_tokens);
     }
 
     // look up the whole block and view the anchor rows
@@ -845,7 +845,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_tensor * inpL = build_get_rows_scaled(tok_embd, inp->tokens);
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
@@ -992,7 +992,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
     ggml_tensor * inp_tokens = inp->tokens;
 
-    ggml_tensor * inpL = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+    ggml_tensor * inpL = build_get_rows_scaled(tok_embd, inp->tokens);
     cb(inpL, "inp_noise_embd", -1);
 
     res->add_input(std::move(inp));
