@@ -1689,6 +1689,16 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
     }
 }
 
+// GGML_METAL_FA_INDEXED_BIAS=0: FLASH_ATTN_EXT with an indexed bias is refused (it runs on the CPU, as before)
+static bool ggml_metal_fa_indexed_bias_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_METAL_FA_INDEXED_BIAS");
+        enabled = env == NULL || atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     // MXFP8 has no Metal kernels: report it unsupported so the scheduler keeps these ops on the
     // CPU instead of aborting in the pipeline lookup
@@ -1919,8 +1929,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
+            // indexed relative bias (Inkling 2): the bins are gathered in the score loop, the table stays F32.
+            // GGML_METAL_FA_INDEXED_BIAS=0 refuses it again (the op then runs on the CPU)
             if (ggml_flash_attn_ext_has_bias(op)) {
-                return false;
+                const bool ib_enabled = ggml_metal_fa_indexed_bias_enabled();
+                const struct ggml_tensor * bias      = op->src[6];
+                const struct ggml_tensor * bias_idxs = op->src[7];
+                float ib_max_bias = 0.0f;
+                float ib_softcap  = 0.0f;
+                memcpy(&ib_max_bias, ((const int32_t *) op->op_params) + 1, sizeof(float));
+                memcpy(&ib_softcap,  ((const int32_t *) op->op_params) + 2, sizeof(float));
+                if (!ib_enabled || !bias_idxs || op->src[5] != NULL || !op->src[3] ||
+                    ib_max_bias != 0.0f || ib_softcap != 0.0f ||
+                    bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                    bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) ||
+                    bias->ne[0] > INT32_MAX || bias_idxs->ne[0] != op->src[1]->ne[1]) {
+                    return false;
+                }
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
