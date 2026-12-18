@@ -13,9 +13,9 @@
 //          PARTIAL_ONLY, then llama_memory_seq_rm past it, as the server does) and decodes a different continuation. Compared byte
 //          for byte against the separate calls: the checkpoints, the turn 1 output, the turn 2 output and the full seq state.
 //          The in-call arm is what the server runs: one call with cuts if llama_supports_batch_cuts(), else the separate calls.
-//          On a model without it (DeepSeek-V4.1 prunes rows by the call's output position) the cuts are also forced
-//          (LLAMA_BATCH_CUTS_FORCE=1) to show what the check guards against: they must differ, unless the batch allocator has
-//          state_reads (then the cuts are supported and the in-call arm must be exact). strict: a forced difference fails the run.
+//          On a model without it (a graph that prunes rows by the call's output position and does not keep the rows before
+//          the cuts, DeepSeek-V4.1 before its state_reads fix) the cuts are also forced (LLAMA_BATCH_CUTS_FORCE=1) to show what
+//          the check guards against: they must differ. strict: a forced difference fails the run.
 #include "llama.h"
 
 #include <cstdio>

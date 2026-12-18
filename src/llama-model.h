@@ -1084,6 +1084,10 @@ struct llama_model {
     // output position before the last layer, state written per call instead of per ubatch) returns false.
     virtual bool batch_cuts_exact(const llama_cparams & cparams) const { (void) cparams; return true; }
 
+    // the graph depends on where the call ends, but it also reads llama_batch_allocr::state_reads (llama_set_batch_cuts fills
+    // them with the cuts) as call ends, so the cuts are exact as well: llama_supports_batch_cuts() is true
+    virtual bool batch_cuts_state_reads() const { return false; }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;
