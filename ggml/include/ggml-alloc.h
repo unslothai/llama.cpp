@@ -55,6 +55,13 @@ GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 // returns false if the buffer allocation failed
 // ggml_gallocr_resrve_n_size writes the buffer sizes per galloc buffer that would be allocated by ggml_gallocr_reserve_n to sizes
 GGML_API bool ggml_gallocr_reserve(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+// buffer sizes the graph needs, without touching the buffers (the next alloc plans again)
+GGML_API void ggml_gallocr_measure_n(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    size_t * sizes);
 GGML_API void ggml_gallocr_reserve_n_size(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,
@@ -72,6 +79,14 @@ GGML_API bool ggml_gallocr_reserve_n(
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+// changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
+GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
+// free the device buffers (the generation changes); the next ggml_gallocr_alloc_graph / reserve allocates them again at the size it needs.
+// CPU and pinned host buffers are kept for the next reserve (GGML_GALLOCR_RELEASE_HOST=1 frees them too)
+GGML_API void ggml_gallocr_release(ggml_gallocr_t galloc);
+// after ggml_gallocr_release: allocate buffer_id again as one chunk of size bytes (e.g. the size of the first reserve), so that
+// the next graphs that fit in it are planned without reallocating; false if the buffer is in use, chunked, or the allocation failed
+GGML_API bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t size);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context

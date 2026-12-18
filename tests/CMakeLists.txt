@@ -457,10 +457,13 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-lm-grow-floor.cpp)
+    llama_build_and_test(test-lm-reserve.cpp)
 endif()
 
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
+llama_build_and_test(test-fit-moe-cache-backoff.cpp)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
