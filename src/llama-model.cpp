@@ -3745,7 +3745,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                // an MTP block with no QSA layer (nextn compress ratio 0) never touches the indexer cache
+                                static const bool idx_dense = getenv("LLAMA_MTP_IDX_DENSE") != nullptr && atoi(getenv("LLAMA_MTP_IDX_DENSE")) != 0;
+                                bool mtp_qsa = false;
+                                for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all && il < LLAMA_MAX_LAYERS; ++il) {
+                                    mtp_qsa = mtp_qsa || hparams.dsv4_compress_ratios[il] > 0;
+                                }
+                                if (mtp_qsa || idx_dense) {
+                                    filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                } else {
+                                    filter_idx = nullptr;
+                                }
                             }
                         }
                     }
