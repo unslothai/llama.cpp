@@ -4420,6 +4420,19 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     }
 }
 
+// rows of the token table come back without its per-tensor weight scale, apply it here like build_get_rows_scaled
+static void llama_tok_embd_apply_scale(const llama_model * model, float * out, size_t n) {
+    const ggml_tensor * s = model->w_scales.get(model->tok_embd);
+    if (s == nullptr) {
+        return;
+    }
+    float v;
+    ggml_backend_tensor_get(s, &v, 0, sizeof(v));
+    for (size_t i = 0; i < n; i++) {
+        out[i] *= v;
+    }
+}
+
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
@@ -4434,6 +4447,7 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
     }
 
     llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
+    llama_tok_embd_apply_scale(model, out, nelements);
 
     return (uint32_t) nelements;
 }
@@ -4458,6 +4472,7 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
         }
         llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
     }
+    llama_tok_embd_apply_scale(model, out, (size_t) n_tokens * tensor->ne[0]);
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }
