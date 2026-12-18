@@ -778,6 +778,16 @@ static bool qsa_compact_indexer_enabled() {
     return enabled;
 }
 
+// LLAMA_QSA_COMPACT_ALLFIT=0 turns the all-fit graph off while LLAMA_QSA_COMPACT_INDEXER=1 is on (the behavior before the
+// all-fit mask could be filled from the compact range mask). Default on. Read once per process.
+static bool qsa_compact_allfit_env() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_QSA_COMPACT_ALLFIT");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 static int64_t qsa_score_chunk_tokens(int64_t n_pool, int64_t n_tokens, int64_t n_group, int64_t out_bytes) {
     // Chunking score replaces peak (S_full + O) with max(S_chunk + O, 2*O) due to the concat tree on outputs O.
     // Therefore chunking strictly reduces peak memory iff S_full > O, with S_chunk <= O matching the 2*O floor.
@@ -874,6 +884,11 @@ public:
     // plus the tail cells, both only below n_kv (padding and missing cells are the n_kv sentinel)
     void set_input_allfit_mask() {
         GGML_ASSERT(ggml_backend_buffer_is_host(allfit_mask->buffer));
+        // LLAMA_QSA_COMPACT_INDEXER=1: the pool mask holds one I32 [lo, hi) range of visible blocks per token
+        if (pool_mask->type == GGML_TYPE_I32) {
+            set_input_allfit_mask_range();
+            return;
+        }
         GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
 
         const int64_t n_pool   = pool_mask->ne[0];
@@ -905,6 +920,55 @@ public:
                     if (!(ggml_fp16_to_fp32(pm[i*n_pool + ip]) > -INFINITY)) {
                         continue;
                     }
+                    for (int64_t k = 0; k < (int64_t) kpool; ++k) {
+                        put(pi[ip*kpool + k]);
+                    }
+                }
+                for (int64_t k = 0; k < n_tail; ++k) {
+                    put(ti[i*n_tail + k]);
+                }
+            }
+        };
+        if (allfit_mask->type == GGML_TYPE_F16) {
+            fill((ggml_fp16_t *) allfit_mask->data);
+        } else {
+            GGML_ASSERT(allfit_mask->type == GGML_TYPE_F32);
+            fill((float *) allfit_mask->data);
+        }
+    }
+
+    // set_input_allfit_mask for the compact I32 [2, n_tokens] pool range mask: the same cells, only the visible
+    // blocks [lo, hi) of each token are walked
+    void set_input_allfit_mask_range() {
+        GGML_ASSERT(pool_mask->type == GGML_TYPE_I32 && pool_mask->ne[0] == 2);
+
+        const int64_t n_pool   = pool_idxs->ne[1];
+        const int64_t n_tokens = pool_mask->ne[1];
+        const int64_t n_tail   = tail_idxs->ne[0];
+        const int64_t n_cells  = allfit_mask->ne[0];
+        GGML_ASSERT(allfit_mask->ne[1] == n_tokens && n_cells == (int64_t) n_kv);
+        GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool);
+
+        const int32_t * pr = (const int32_t *) pool_mask->data;
+        const int32_t * pi = (const int32_t *) pool_idxs->data;
+        const int32_t * ti = (const int32_t *) tail_idxs->data;
+
+        auto fill = [&](auto * data) {
+            using T = std::remove_pointer_t<decltype(data)>;
+            const T keep = llama_cast<T>(0.0f);
+            const T drop = llama_cast<T>(-INFINITY);
+
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                T * row = data + i*n_cells;
+                std::fill(row, row + n_cells, drop);
+                auto put = [&](int32_t c) {
+                    if (c >= 0 && c < n_cells) {
+                        row[c] = keep;
+                    }
+                };
+                const int64_t lo = std::max<int64_t>(0, pr[2*i + 0]);
+                const int64_t hi = std::min<int64_t>(n_pool, pr[2*i + 1]);
+                for (int64_t ip = lo; ip < hi; ++ip) {
                     for (int64_t k = 0; k < (int64_t) kpool; ++k) {
                         put(pi[ip*kpool + k]);
                     }
@@ -1087,8 +1151,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // 2 GPUs and cost decode speed; -sm layer and a single device keep it
     const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
     inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows && n_tokens <= (int64_t) qsa_allfit_max_tokens(model);
-    // the host all-fit mask reads the dense F16 pool mask: LLAMA_QSA_COMPACT_INDEXER=1 keeps the scored path
-    inp->allfit_on     = inp->allfit_on && !compact_idx;
+    inp->allfit_on     = inp->allfit_on && (!compact_idx || qsa_compact_allfit_env());
     inp->allfit_budget = hparams.indexer_top_k / kpool;
     if (inp->all_fit()) {
         // flash attention requires an f16 mask, as in build_qsa_sel
