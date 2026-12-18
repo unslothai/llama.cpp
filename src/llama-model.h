@@ -858,6 +858,7 @@ struct llama_model {
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
+    mutable int64_t dsv41_rows_cut = 0; // DeepSeek-V4.1: rows the prompt prune stopped in the current decode call (logged by decode)
 
     // see llama_model_set_attn_rot
     bool attn_rot = true;
@@ -1133,6 +1134,10 @@ struct llama_model {
 
     // layers that hold weights: the unit of n_gpu_layers and of the device splits
     uint32_t n_layer_weights() const;
+
+    // the graph depends on where the call ends, but it also reads llama_batch_allocr::state_reads (llama_set_batch_cuts fills
+    // them with the cuts) as call ends, so the cuts are exact as well: llama_supports_batch_cuts() is true
+    virtual bool batch_cuts_state_reads() const { return false; }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 

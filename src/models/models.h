@@ -1607,6 +1607,8 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     // the layers after the last own-KV layer prune their rows by the output position of the whole call (pruning_helper)
     bool batch_cuts_exact(const llama_cparams & cparams) const override;
+    // ... but the prune keeps the rows before each state read (dsv41_read_near), as before the call's end
+    bool batch_cuts_state_reads() const override { return true; }
 
     // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host (ggml has no int64 mul/xor/mod)
     int engram_index(int il) const;
