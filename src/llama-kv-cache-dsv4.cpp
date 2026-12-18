@@ -1495,6 +1495,7 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
 
     const bool raw_per_seq  = kv_raw->get_base()->get_n_stream() != 1;
     const bool comp_per_seq = csa_state->get_n_stream() > 1;
+    const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
     // the positions at which a sequence's state is read inside this batch (in-call checkpoints), for the deepseek41 prompt prune
     state_reads.assign(n_seq_max, {});
@@ -1504,7 +1505,6 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
             state_reads[b.seq_id[i][0]].push_back(b.pos[i]);
         }
     }
-    const bool has_coupled = dsv4_batch_has_coupled(balloc.get_batch());
 
     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
         auto ubatches_raw = dsv4_build_raw_write_ubatches(ubatches);
