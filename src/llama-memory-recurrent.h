@@ -12,6 +12,14 @@
 // llama_memory_recurrent
 //
 
+// pin-kvu-fast-rsrows: the state rows a recurrent memory of mem_size cells for n_seq_max sequences allocates: the resident
+// sequence cap (llama_kv_seq_resident_cap(), set from llama_context_params.n_seq_resident) when it is smaller, else mem_size.
+// LLAMA_KVU_RSROWS=0 (or LLAMA_KVU_RESIDENT=0) keeps mem_size
+uint32_t llama_kvu_rs_rows(uint32_t mem_size, uint32_t n_seq_max);
+
+// the compute reserve's sequences: a ubatch never holds more sequences than a recurrent memory has rows
+uint32_t llama_kvu_rs_reserve_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
+
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
 class llama_memory_recurrent : public llama_memory_i {
@@ -60,6 +68,15 @@ public:
 
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
+
+    // pin-kvu-fast-rsrows (llama-memory-recurrent-rsrows.cpp): true when the state rows are fewer than the sequences
+    bool rsrows_limited() const;
+
+    // enough free rows for the sequences of the ubatch that do not own one yet (always true when the rows are not limited)
+    bool rsrows_room(const llama_ubatch & ubatch) const;
+
+    // rows no sequence holds
+    uint32_t rsrows_free() const;
 
     bool get_can_shift() const override;
 

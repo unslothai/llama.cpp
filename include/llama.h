@@ -936,6 +936,11 @@ extern "C" {
     // cache, else -1; n_window, if not NULL, receives the window (a sequence holds at most that many SWA cells between steps)
     LLAMA_API int32_t llama_swa_n_cells(const struct llama_context * ctx, int32_t * n_window);
 
+    // recurrent state rows of a hybrid memory sized for the resident sequences (n_seq_resident) instead of n_seq_max, else -1;
+    // n_free, if not NULL, receives the rows no sequence holds. A sequence holds one row while it has a state; a ubatch that
+    // needs more rows than are free fails with 1 (no memory slot), like a full KV cache. [EXPERIMENTAL]
+    LLAMA_API int32_t llama_rs_n_rows(const struct llama_context * ctx, int32_t * n_free);
+
     // [TAG_PREEMPT] cells held by at least one sequence, read from the cells themselves: a cell several sequences share counts once
     // n_reclaimable, if not NULL, receives how many of them are held only by sequences in seq_free (freed if those sequences were removed)
     // returns -1 when the memory cannot tell (a recurrent state, or a cache that keeps per-sequence streams of its own)
