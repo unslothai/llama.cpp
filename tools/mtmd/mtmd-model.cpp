@@ -4747,6 +4747,7 @@ int mtmd_model::image_max_tokens() const {
 }
 
 int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) const {
+    is_video = is_video || (img && img->is_video);
     const auto & params = hparams;
     const int n_total = n_output_tokens(img, is_video);
     const auto & proj = proj_type;
@@ -4790,6 +4791,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img, bool is_video) con
 }
 
 int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img, bool is_video) const {
+    is_video = is_video || (img && img->is_video);
     const auto & params = hparams;
     const auto & proj = proj_type;
     switch (proj) {
@@ -4839,6 +4841,7 @@ int64_t mtmd_graph_qwen3a::qwen3a_tokens_for_frames(int64_t n_frames) {
 }
 
 int mtmd_model::n_output_tokens(const mtmd_image_f32 * img, bool is_video) const {
+    is_video = is_video || (img && img->is_video);
     const auto & params = hparams;
 
     // for models with fixed size image, the input image is already pre-processed and resized to square

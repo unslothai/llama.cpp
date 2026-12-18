@@ -877,6 +877,8 @@ static inline const std::vector<int> & mtmd_suffix_rows(mtmd_suffix_type type) {
 // For audio, only one channel is used, buf.size() == nx*ny
 //     nx will be n_frames and ny will be n_mel
 struct mtmd_image_f32 {
+    // frame of a video (set at tokenize time); n_output_tokens* apply video pooling for it
+    bool is_video = false;
     // marks the global view in e.g., DeepSeek-OCR Models
     bool add_viewsep = false;
     // appends a learned newline (or EOI) token after the image
