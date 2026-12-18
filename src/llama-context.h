@@ -59,6 +59,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void synchronize_sampling();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -83,6 +84,10 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+
+    // device top-k of small decodes, see llama_set_logits_topk()
+    bool    set_logits_topk(int32_t k);
+    int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -133,6 +138,9 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool          has_h_nextn_async_read() const;
+    const float * queue_h_nextn_rows(int64_t row0, int64_t n_rows);
+    void          reset_h_nextn_stage();
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -248,7 +256,7 @@ private:
 
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
+    uint32_t output_reserve(int32_t n_outputs, bool sampled_ids = false, bool sampled_probs = false);
 
     void output_reorder();
 
@@ -288,6 +296,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -356,6 +365,27 @@ private:
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
+    // llama_set_logits_topk: the rows of the last decode are still in logits_dev_t; a row is copied on first access
+    struct {
+        bool                     on      = false;
+        ggml_tensor            * t       = nullptr;
+        int32_t                  k       = 0;
+        std::vector<uint8_t>     have;    // per output row: copied to logits
+        std::vector<llama_token> ids;     // [n_outputs][k]
+        std::vector<float>       vals;    // [n_outputs][k]
+        std::vector<float>       rowsum;  // [n_outputs]
+        uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
+        uint64_t                 n_rows_full  = 0;
+        uint64_t                 n_rows_topk  = 0;
+    } logits_dev;
+
+    void logits_dev_fetch(int64_t row0, int64_t n_rows);
+
+    // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
+    uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
+    bool     logits_topk_reserving = false;
+    void logits_dev_drop() { logits_dev.on = false; logits_dev.t = nullptr; }
+
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
@@ -371,8 +401,16 @@ private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
+        bool outputs_ready = false;
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
+
+        // the backend graph nodes of each sequence's sampler at the last scheduler reserve: a later sampler of
+        // that sequence with no more nodes fits the reserve, and attaching it does not need a new one
+        std::map<llama_seq_id, uint32_t> reserved_nodes;
+
+        // sequences whose sampler stays in the graph while their outputs are read on the host (llama_set_sampler_parked)
+        std::map<llama_seq_id, bool> parked;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -414,6 +452,27 @@ private:
     ggml_backend_sched_ptr sched;
 
     sched_params sched_params_cur;
+
+    // a draft context (an MTP context, or one that reads the target context, e.g. DFlash / DSpark) alternates between
+    // graphs of different kinds in every draft step, e.g. the injection of the target features (embd input) and the
+    // draft decode (token input)
+    // a graph can only be reused while the scheduler still holds its allocation, so each kind gets its own scheduler and
+    // graph results: sched, gf_res_prev and gf_res_prev_active belong to graph kind sched_kind, sched_slots[k] holds the
+    // ones of kind k while another kind is active
+    struct sched_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    std::array<sched_slot, 4> sched_slots; // kind = (embd input) | 2*(encoder graph)
+    int                       sched_kind = 0;
+
+    // make the scheduler and graph results of graph kind `kind` active, created on first use
+    void sched_select(int kind);
+
+    // make kind 0 active and free the other schedulers, before the scheduler is reserved or reset
+    void sched_slots_free();
 
     bool sched_need_reserve = true;
 
@@ -529,6 +588,13 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    // pinned host memory for set_h_nextn_rows(), n_seq_max rows, see h_nextn_dev_alloc()
+    ggml_backend_buffer_ptr buf_h_nextn_stage;
+    size_t                  h_nextn_stage_used = 0;
+    // pinned host memory for queued h_nextn readback (LLAMA_MTP_OVERLAP_TARGET=1)
+    ggml_backend_buffer_ptr buf_h_nextn_read;
+    size_t                  h_nextn_read_used  = 0;
+    bool                    h_nextn_async      = false;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
