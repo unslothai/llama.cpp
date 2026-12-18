@@ -7633,6 +7633,7 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                const common_sampler_ids_only_scope ids_only; // only the token is read below
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -7726,6 +7727,7 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
+                    const common_sampler_ids_only_scope ids_only; // only the tokens are read below
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 

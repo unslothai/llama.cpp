@@ -1,4 +1,5 @@
 #include "llama-sampler.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -1620,6 +1621,109 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .backend_reset     = */ llama_sampler_dist_backend_reset,
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
 };
+
+#ifdef LLAMA_SAMPLER_EXPF4
+// Use the very same probed expf implementation as dist, loading contiguous logits.
+__attribute__((target("avx2,fma")))
+static void llama_raw_weights4(const float * x, int n, float hi, float * p) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128 delta = _mm_sub_ps(_mm_loadu_ps(x + i), _mm_set1_ps(hi));
+        int special;
+        _mm_storeu_ps(p + i, llama_expf4(delta, special));
+        if (special) {
+            for (int j = 0; j < 4; ++j) {
+                if (special & (1 << j)) {
+                    p[i + j] = expf(x[i + j] - hi);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        p[i] = expf(x[i] - hi);
+    }
+}
+#endif
+
+// The caller needs only a token. Match dist's double cumulative sums in vocabulary
+// order, keeping one endpoint per block. Recompute just the block containing the draw.
+llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || !logits || n < 65536 || n > 262144) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return LLAMA_TOKEN_NULL;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+    float maxima[8] = {};
+    std::fill_n(maxima, 8, -INFINITY);
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            maxima[j] = std::max(maxima[j], logits[i + j]);
+        }
+    }
+    float hi = *std::max_element(maxima, maxima + 8);
+    for (; i < n; ++i) {
+        hi = std::max(hi, logits[i]);
+    }
+    if (!std::isfinite(hi)) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    constexpr int block = 64;
+    const int nb = (n + block - 1)/block;
+    double ends[262144/block];
+    float p[block];
+#ifdef LLAMA_SAMPLER_EXPF4
+    const bool use_expf4 = llama_sampler_expf4_ok();
+#endif
+    auto weights = [&](int begin, int count) {
+#ifdef LLAMA_SAMPLER_EXPF4
+        if (use_expf4) {
+            llama_raw_weights4(logits + begin, count, hi, p);
+            return;
+        }
+#endif
+        for (int j = 0; j < count; ++j) {
+            p[j] = expf(logits[begin + j] - hi);
+        }
+    };
+
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const int count = std::min(block, n - b*block);
+        weights(b*block, count);
+        for (int j = 0; j < count; ++j) {
+            sum += p[j];
+        }
+        ends[b] = sum;
+    }
+    // No decline after advancing the real distribution sampler's RNG.
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * dist = (llama_sampler_dist *) chain->samplers.back().ptr->ctx;
+    const double target = sum * std::uniform_real_distribution<double>(0.0, 1.0)(dist->rng);
+    const int b = int(std::lower_bound(ends, ends + nb, target) - ends);
+    double acc = b == 0 ? 0.0 : ends[b - 1];
+    const int count = std::min(block, n - b*block);
+    weights(b*block, count);
+    for (int j = 0; j < count; ++j) {
+        acc += p[j];
+        if (acc >= target) {
+            return b*block + j;
+        }
+    }
+    return n - 1;
+}
 
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     auto seed_cur = get_rng_seed(seed);
