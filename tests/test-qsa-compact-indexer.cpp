@@ -71,11 +71,11 @@ struct runner {
     }
 };
 
-static bool run_case(llama_model * model, int n_seq, int n_prompt, uint64_t & hash, int & n_decode) {
+static bool run_case(llama_model * model, int n_seq, int n_prompt, uint64_t & hash, int & n_decode, int n_ubatch = 2048) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 16384;
     cp.n_batch         = 2048;
-    cp.n_ubatch        = 2048;
+    cp.n_ubatch        = n_ubatch;
     cp.n_seq_max       = n_seq;
     cp.kv_unified      = true;
     cp.n_threads       = 4;
@@ -164,6 +164,21 @@ int main(int argc, char ** argv) {
     // one sequence with the whole prompt, then two sequences sharing every ubatch of a unified cache
     if (!run_case(model, 1, n_prompt, hash, n_decode) || !run_case(model, 2, n_prompt / 2, hash, n_decode)) {
         return 1;
+    }
+
+    // all-fit case: with the GGUF's own top-k every visible block fits, so a short prompt and its decode take the QSA all-fit
+    // bypass (LLAMA_QSA_ALLFIT_BYPASS, default on). LLAMA_QSA_COMPACT_INDEXER=1 must keep that graph: the scored graph rounds
+    // differently, which changed the greedy text on a 4090
+    {
+        llama_model_params mp_fit = llama_model_default_params();
+        // on a GPU build the whole model is offloaded, so the device all-fit graph runs; 16-token ubatches keep every
+        // prompt ubatch under LLAMA_QSA_ALLFIT_MAX_TOKENS (32), so the prompt takes all-fit too, not only the decode
+        mp_fit.n_gpu_layers = llama_supports_gpu_offload() ? 999 : 0;
+        llama_model * model_fit = llama_model_load_from_file(argv[1], mp_fit);
+        if (!model_fit || !run_case(model_fit, 1, 256, hash, n_decode, 16)) {
+            return 1;
+        }
+        llama_model_free(model_fit);
     }
 
     printf("qsa-compact-indexer-test: n_decode=%d hash=%016" PRIx64 "\n", n_decode, hash);
