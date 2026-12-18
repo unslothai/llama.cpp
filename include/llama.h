@@ -773,6 +773,9 @@ extern "C" {
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
 
+    // DFlash2 restricted draft head view: count tokens outside the active subset (-1 if no subset is active)
+    LLAMA_API int32_t llama_model_dflash2_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
+
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
     // returns the number of extracted layers from target model
@@ -1315,6 +1318,9 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // DFlash2: force full-vocabulary head projection for this context (fallback when prompt/generation leaves subset)
+    LLAMA_API void llama_set_dflash2_head_full(struct llama_context * ctx, bool value);
 
     //
     // backend sampling API [EXPERIMENTAL]
