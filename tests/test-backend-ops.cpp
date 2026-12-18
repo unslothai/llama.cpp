@@ -14883,6 +14883,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the same shapes with F16 then BF16 weights: the second F16 evaluation captures a CUDA graph, which must not be replayed
+    // for the BF16 weights that the allocator places at the same address
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 1, false, 512, 4, 256));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 512, 4, 256, {1, 1}, {1, 1}));
+    }
+
     // skipped slots (negative ids)
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4}) {
         for (int n_used : {1, 2, 4}) {

@@ -3371,6 +3371,13 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     // with kept captures a graph whose properties match is replayed after other graphs ran with the same key, so the properties
     // must hold everything the captured kernels depend on: also the src types
     const bool stable = ggml_cuda_graph_stable_enabled();
+    // The graph key is the shape, so without kept captures too a capture can be replayed after other graphs with the same key
+    // ran in between, and F16 and BF16 weights at the same address have the same ne and nb: compare the src types for every
+    // capture. GGML_CUDA_GRAPH_SRC_TYPE_CHECK=0 compares them only with kept captures.
+    static const bool src_type_check = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_SRC_TYPE_CHECK");
+        return env == nullptr || atoi(env) != 0;
+    }();
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_cuda_graph::node_properties prop = {};
@@ -3382,6 +3389,9 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
                 memcpy(prop.node_src_ne[j], cgraph->nodes[i]->src[j]->ne, sizeof(prop.node_src_ne[j]));
                 memcpy(prop.node_src_nb[j], cgraph->nodes[i]->src[j]->nb, sizeof(prop.node_src_nb[j]));
                 if (stable) {
+                    prop.node_src_type[j] = cgraph->nodes[i]->src[j]->type;
+                }
+                if (src_type_check) {
                     prop.node_src_type[j] = cgraph->nodes[i]->src[j]->type;
                 }
             }
