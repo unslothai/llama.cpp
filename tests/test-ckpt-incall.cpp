@@ -205,7 +205,7 @@ static void compare(const char * name, const arm_result & a, const arm_result & 
 struct mt_result {
     arm_result                        t1;        // turn 1: ubatches, the last output, the checkpoints
     std::vector<int64_t>              last_rows; // turn 1: rows of the last layer per ubatch
-    std::vector<std::vector<float>>   logits2;   // turn 2 after restoring checkpoint k: the last output
+    std::vector<std::vector<float>>   logits2;   // turn 2 after restoring checkpoint k: every output
     std::vector<std::vector<uint8_t>> full2;     // turn 2 after restoring checkpoint k: the full seq state
     bool                              cuts_set = false;
 };
@@ -280,13 +280,17 @@ static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t 
         // the server's order: load the checkpoint, then drop the positions past it
         bool ok = llama_state_seq_set_data_ext(ctx, st.data(), st.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == st.size();
         ok = ok && llama_memory_seq_rm(mem, 0, pm + 1, -1);
-        fill_server(b, toks2, 0, (int32_t) toks2.size(), pm + 1, true);
+        // every turn 2 token is an output: shorter than the attention window, so each one reads the restored window rows
+        fill(b, toks2, 0, (int32_t) toks2.size());
+        for (int32_t i = 0; i < (int32_t) toks2.size(); ++i) {
+            const llama_pos pos = pm + 1 + i;
+            llama_batch_ext_set_pos(b, i, &pos);
+        }
         ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
         std::vector<float> lg;
         std::vector<uint8_t> full;
         if (ok) {
-            const float * l = llama_get_logits_ith(ctx, -1);
-            lg.assign(l, l + n_vocab);
+            read_logits(ctx, (int32_t) toks2.size(), n_vocab, lg);
             full.resize(llama_state_seq_get_size_ext(ctx, 0, 0));
             ok = llama_state_seq_get_data_ext(ctx, full.data(), full.size(), 0, 0) == full.size();
         }
@@ -354,7 +358,7 @@ static int run_multiturn_mode(llama_model * model, int32_t n_vocab, bool strict)
 
     // a deterministic prompt and a different turn 2, the ids inside any vocab
     const int32_t n1 = 120;
-    const int32_t n2 = 40;
+    const int32_t n2 = 8;
     std::vector<llama_token> toks1(n1), toks2(n2);
     uint32_t x = 777;
     for (auto & t : toks1) {
