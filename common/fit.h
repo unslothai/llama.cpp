@@ -80,6 +80,48 @@ void common_fit_print(
 
 void common_memory_breakdown_print(const llama_context * ctx);
 
+// devices the last common_fit_params left below their free memory target, e.g. the context is fixed by --fit-ctx and nothing
+// more could move to system memory: the fit still loads, so a projector or draft model loaded next goes into the missing memory
+struct common_fit_shortfall {
+    ggml_backend_dev_t dev;
+    int64_t deficit; // bytes below the target
+    int64_t extra;   // bytes of the extra (draft) model the fit placed on the device
+    int64_t free;    // projected free bytes, negative if even this placement does not fit
+};
+
+std::vector<common_fit_shortfall> common_fit_last_shortfalls();
+
+// used by the fit: record the projection of a device, warn when it is below its target
+void common_fit_note_device(ggml_backend_dev_t dev, int64_t projected_free, int64_t target, int64_t extra);
+void common_fit_reset_shortfalls();
+
+// bytes of a device's free memory target the server can still move to the CPU (the projector); the fit shrinks n_ubatch only for
+// the part of a shortfall that these and the extra model on the device cannot cover
+void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
+bool common_fit_shortfalls_covered();
+// smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
+uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
+// available system memory in bytes, -1 if unknown (Linux: MemAvailable capped by the cgroup v2 limit; Windows: min(available
+// physical, commit left); macOS: free + inactive + purgeable pages)
+int64_t common_fit_host_free();
+// the weights in system memory are mapped from the file (page cache), not allocated
+bool common_fit_weights_mapped(const llama_model_params * mparams);
+// last rung of the fit: a device still below its target after the sidecars move and n_ubatch reached its floor, or system memory
+// below host_need + uma_used (integrated GPU buffers) + 1 GiB, fails the fit and refuses the load (no late out-of-memory abort); LLAMA_FIT_ALLOW_SHORTFALL=1 only warns
+void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free, int64_t host_need, int64_t uma_used);
+// true (and logs why) if the last fit refused the load: the caller must not load the model
+bool common_fit_refuses_load();
+// the split of the draft model over its devices when the last fit measured it (free memory, the loader default then) into
+// tensor_split[0..n); false if there is none (one device, an explicit split, no draft) or LLAMA_FIT_DRAFT_SPLIT=0
+bool common_fit_extra_split(float * tensor_split, size_t n);
+// device memory each further context (draft, projector) takes on dev beyond its buffers (backend, cuBLAS handle and workspace)
+int64_t common_fit_backend_overhead(ggml_backend_dev_t dev);
+// integrated GPUs with weights mapped in system memory: with LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB set (auto or MiB; off by default),
+// add common_fit_igpu_mapped_reserve to their target in margins (used by the fit)
+// dev_free: free memory per device, model_total: weight bytes of the whole model
+void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
+        int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins);
+
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {
     enum kind_t { DEVICE, HOST, BUFFER_TYPE };

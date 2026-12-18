@@ -380,6 +380,8 @@ struct common_params_speculative_draft {
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
+    float tensor_split[128] = {0}; // split of the draft model over its devices, all 0 = the target's (--fit sets the one it measured)
+
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 };
 
