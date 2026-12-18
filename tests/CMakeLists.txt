@@ -400,6 +400,10 @@ set_tests_properties(test-memory-cells-used PROPERTIES FIXTURES_REQUIRED test-do
 llama_build_and_test(test-memory-park.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-memory-park PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# [TAG_PREEMPT_DSV4_POOL] park / refused restore / byte-exact restore on the unified DeepSeek V4 row pools; needs a model made by
+# test-llama-archs -a deepseek41 (or deepseek4); run as is and with LLAMA_DSV4_PREEMPT_POOL=0
+llama_build(test-dsv4-preempt-pool.cpp)
+
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-mlock-budget.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
