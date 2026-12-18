@@ -1154,6 +1154,11 @@ private:
         int32_t idx;      // batch index
         int64_t n_tokens; // prompt position of the cut, the n_tokens of its checkpoint
         bool    create;   // a checkpoint is created at it
+
+        // the draft state at the cut, when the speculative decoding processed the batch in segments (MTP)
+        bool               have_dft = false;
+        common_state_data  data_dft;
+        std::vector<uint8_t> data_spec;
     };
     int32_t                      ckpt_incall_slot = -1; // the slot whose cuts the batch holds, alone in the batch
     std::vector<ckpt_incall_cut> ckpt_incall_cuts;
@@ -2732,7 +2737,8 @@ private:
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
-            const uint8_t * data_tgt = nullptr, size_t size_tgt = 0) {
+            const uint8_t * data_tgt = nullptr, size_t size_tgt = 0,
+            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -2801,9 +2807,15 @@ private:
         } else {
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         }
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (data_dft != nullptr) {
+            // the draft state saved after the draft processed the batch up to the cut (LLAMA_SERVER_CKPT_INCALL)
+            cur.data_dft  = *data_dft;
+            cur.data_spec = *data_spec;
+        } else {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4489,7 +4501,8 @@ private:
                     // without alora
                     std::vector<uint8_t> incall_spec;
                     const bool incall = ckpt_incall && do_checkpoint && n_tokens_prev == 0 && ckpt_incall_slot < 0 &&
-                        ctx_dft == nullptr && !common_speculative_get_state(spec.get(), slot.id, incall_spec) &&
+                        ((ctx_dft == nullptr && !common_speculative_get_state(spec.get(), slot.id, incall_spec)) ||
+                         (spec && common_speculative_can_process_segments(spec.get()))) &&
                         !lora_all_alora(slot.lora) && alora_scale <= 0.0f && !use_mixed_batch();
                     const int32_t incall_first = slot.prompt.n_tokens(); // the start of the batch
                     int32_t       incall_start = incall_first;           // the start of the current virtual call
@@ -4531,7 +4544,7 @@ private:
                         } else {
                             ckpt_incall_cuts.back().create = ck;
                         }
-                        ckpt_incall_cuts.push_back({ batch.size() - n_tokens_prev, e, false });
+                        ckpt_incall_cuts.push_back({ batch.size() - n_tokens_prev, e, false, false, {}, {} });
                         ckpt_incall_slot = slot.id;
                         incall_start = e;
                         SLT_TRC(slot, "in-call checkpoint cut at n_tokens = %d (batch index %d)\n", e, batch.size() - n_tokens_prev);
@@ -4781,6 +4794,38 @@ private:
         return true;
     }
 
+    // LLAMA_SERVER_CKPT_INCALL=1: the speculative decoding processes the view [off, off + n) in the segments between its cuts
+    // (view indices), as it processed the separate calls, and the draft state is saved at each cut that gets a checkpoint
+    bool incall_spec_segments(int32_t off, int32_t n, const std::vector<int32_t> & cuts) {
+        bool ok = true;
+        int32_t s0 = 0;
+        size_t  i_cut = ckpt_incall_done; // the first cut of this view
+        for (size_t j = 0; j <= cuts.size() && ok; ++j) {
+            const int32_t s1 = j < cuts.size() ? cuts[j] : n;
+            batch.render(off + s0, s1 - s0);
+            ok = common_speculative_process_segment(spec.get(), batch.view, s0);
+            if (ok && j < cuts.size()) {
+                while (i_cut < ckpt_incall_cuts.size() && ckpt_incall_cuts[i_cut].idx < off + s1) {
+                    i_cut++;
+                }
+                GGML_ASSERT(i_cut < ckpt_incall_cuts.size() && ckpt_incall_cuts[i_cut].idx == off + s1);
+                auto & cut = ckpt_incall_cuts[i_cut];
+                if (cut.create) {
+                    common_prompt_checkpoint tmp;
+                    tmp.update_dft(ctx_dft, ckpt_incall_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    cut.data_dft = std::move(tmp.data_dft);
+                    cut.data_spec.clear();
+                    common_speculative_get_state(spec.get(), ckpt_incall_slot, cut.data_spec);
+                    cut.have_dft = true;
+                }
+            }
+            s0 = s1;
+        }
+        // the whole view again, for post_decode()
+        batch.render(off, n);
+        return ok;
+    }
+
     // LLAMA_SERVER_CKPT_INCALL=1: after the view [off, off + n) is decoded, the checkpoints at the cuts it processed, from
     // the states libllama saved inside the call (a cut at the end of the view: the state now)
     void incall_create(int32_t off, int32_t n) {
@@ -4816,7 +4861,13 @@ private:
                 continue;
             }
 
-            create_checkpoint(*slot, slot->prompt.n_tokens() - cut.n_tokens, pos_min, pos_max, data, size);
+            if (in_call && spec && ctx_dft != nullptr && !cut.have_dft) {
+                SLT_ERR(*slot, "the draft state at the in-call cut n_tokens = %" PRId64 " was not saved, no checkpoint there\n", cut.n_tokens);
+                continue;
+            }
+
+            create_checkpoint(*slot, slot->prompt.n_tokens() - cut.n_tokens, pos_min, pos_max, data, size,
+                in_call && cut.have_dft ? &cut.data_dft : nullptr, in_call && cut.have_dft ? &cut.data_spec : nullptr);
         }
     }
 
@@ -4872,8 +4923,17 @@ private:
         }
 
         int ret = 0;
+        bool incall_spec    = false; // the speculative decoding processed the view in segments (incall_spec_segments)
+        bool incall_spec_ok = true;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && spec && !incall_cuts.empty() && common_speculative_can_process_segments(spec.get())) {
+                // the draft processes the batch in the segments of the separate calls, in their order (the target rows of
+                // every segment are in this call's outputs), and its state is saved at each cut as a call end left it
+                llama_synchronize(ctx_tgt);
+                incall_spec    = true;
+                incall_spec_ok = incall_spec_segments(off, batch.view.size(), incall_cuts);
+            } else
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4941,10 +5001,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = incall_spec_ok;
+            if (!incall_spec) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
