@@ -89,6 +89,11 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// in-call checkpoints (LLAMA_SERVER_CKPT_INCALL): true when every implementation can process the last target batch in
+// segments, each as if the target call had been that segment alone (row0: its first row in the target batch)
+bool common_speculative_can_process_segments(const common_speculative * spec);
+bool common_speculative_process_segment(common_speculative * spec, const common_batch & batch, int32_t row0);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

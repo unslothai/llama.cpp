@@ -1077,6 +1077,11 @@ struct llama_model {
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
+    // llama_supports_batch_cuts(): one decode with forced ubatch cuts gives the graphs, outputs and memory state at each cut of
+    // separate calls that end at the cuts. An architecture whose graph reads where the call ends (rows pruned by the call's
+    // output position before the last layer, state written per call instead of per ubatch) returns false.
+    virtual bool batch_cuts_exact(const llama_cparams & cparams) const { (void) cparams; return true; }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;

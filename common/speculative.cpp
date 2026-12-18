@@ -215,6 +215,11 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // in-call checkpoints (LLAMA_SERVER_CKPT_INCALL): process() takes a segment of the last target batch that starts at
+    // target row tgt_row_off, so the segments of one target call are processed as the separate target calls were
+    int32_t tgt_row_off = 0;
+    virtual bool supports_segments() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1997,6 +2002,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // the catch-up reads the target rows of its own segment (tgt_row_off); a shared KV is written by the target call itself
+    bool supports_segments() const override {
+        return !is_mem_shared;
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2188,13 +2198,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
 
                 if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : tgt_row_off + k - 1);
                     continue;
                 }
 
                 const float * h_row = k == i_batch_beg[seq_id]
                     ? pending_h[seq_id].data()
-                    : h_tgt + (size_t) (k - 1) * n_embd;
+                    : h_tgt + (size_t) (tgt_row_off + k - 1) * n_embd;
 
                 batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
             }
@@ -2247,7 +2257,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     batch_in.tokens.begin() + i_batch_end[seq_id] + 1,
                     [](const common_batch::token & token) { return token.output; });
             const int32_t h_rows = is_mem_shared && !all_rows_output ? 1 : n_rows;
-            const int32_t h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
+            const int32_t h_offset = tgt_row_off + (is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id]);
 
             verify_h_rows[seq_id] = h_rows;
 
@@ -2512,6 +2522,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         return true;
     }
 
+    // process() reads no target rows: any segment of a target batch is processed as the whole batch is
+    bool supports_segments() const override { return true; }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
 
@@ -2559,6 +2572,9 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
         // TODO: implement
         return true;
     }
+
+    // process() reads no target rows: any segment of a target batch is processed as the whole batch is
+    bool supports_segments() const override { return true; }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
@@ -2717,6 +2733,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // TODO: implement
         return true;
     }
+
+    // process() reads no target rows: any segment of a target batch is processed as the whole batch is
+    bool supports_segments() const override { return true; }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
@@ -2888,6 +2907,9 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         // TODO: implement
         return true;
     }
+
+    // process() reads no target rows: any segment of a target batch is processed as the whole batch is
+    bool supports_segments() const override { return true; }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
@@ -3586,6 +3608,36 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+    }
+
+    return result;
+}
+
+bool common_speculative_can_process_segments(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return true;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (!impl->supports_segments()) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool common_speculative_process_segment(common_speculative * spec, const common_batch & batch, int32_t row0) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->tgt_row_off = row0;
+        result = result && impl->process(batch);
+        impl->tgt_row_off = 0;
     }
 
     return result;

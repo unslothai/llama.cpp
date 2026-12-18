@@ -1545,6 +1545,9 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return false; }
 
+    // the layers after the last own-KV layer prune their rows by the output position of the whole call (pruning_helper)
+    bool batch_cuts_exact(const llama_cparams & cparams) const override;
+
     // Engram: the hash constants are hparams.ple_* (one module per Engram layer), hashed on the host (ggml has no int64 mul/xor/mod)
     int engram_index(int il) const;
 

@@ -449,6 +449,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
+# in-call checkpoints (llama_set_batch_cuts): needs a small hybrid model, run as test-ckpt-incall <model.gguf> [graph]
+llama_build(test-ckpt-incall.cpp)
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

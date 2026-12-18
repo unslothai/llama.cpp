@@ -1144,6 +1144,26 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
+    // env: LLAMA_SERVER_CKPT_INCALL (default 0 = off)
+    // the prompt tokens past a checkpoint break (the last user message start, 4 + n_ubatch and 4 tokens before the end) stay
+    // in the same llama_decode call: the break becomes a ubatch cut (llama_set_batch_cuts), so every ubatch boundary stays
+    // where the separate call put it, libllama saves the state at the cut inside the call, and the checkpoint is created
+    // from it after the decode with the n_tokens, positions and bytes the separate call would have given it
+    bool ckpt_incall = false;
+    struct ckpt_incall_cut {
+        int32_t idx;      // batch index
+        int64_t n_tokens; // prompt position of the cut, the n_tokens of its checkpoint
+        bool    create;   // a checkpoint is created at it
+
+        // the draft state at the cut, when the speculative decoding processed the batch in segments (MTP)
+        bool               have_dft = false;
+        common_state_data  data_dft;
+        std::vector<uint8_t> data_spec;
+    };
+    int32_t                      ckpt_incall_slot = -1; // the slot whose cuts the batch holds, alone in the batch
+    std::vector<ckpt_incall_cut> ckpt_incall_cuts;
+    size_t                       ckpt_incall_done = 0;  // cuts handled after a decode
+
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
@@ -1615,6 +1635,17 @@ private:
 
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+            }
+
+            const char * LLAMA_SERVER_CKPT_INCALL = getenv("LLAMA_SERVER_CKPT_INCALL");
+            if (LLAMA_SERVER_CKPT_INCALL && atoi(LLAMA_SERVER_CKPT_INCALL) != 0) {
+                ckpt_incall = true;
+                SRV_WRN("%s", "LLAMA_SERVER_CKPT_INCALL = 1: checkpoint breaks become ubatch cuts inside the call\n");
+            }
+            // the model's graph depends on where a call ends (llama_supports_batch_cuts): the checkpoints keep the separate calls
+            if (ckpt_incall && !llama_supports_batch_cuts(ctx_tgt)) {
+                ckpt_incall = false;
+                SRV_WRN("%s", "LLAMA_SERVER_CKPT_INCALL: off, the model's graph depends on where a call ends (llama_supports_batch_cuts)\n");
             }
         }
 
@@ -2709,7 +2740,10 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
+            const uint8_t * data_tgt = nullptr, size_t size_tgt = 0,
+            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -2773,10 +2807,20 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        // stash the draft's speculative state with the checkpoint
-        common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        if (data_tgt != nullptr) {
+            cur.data_tgt.assign(data_tgt, data_tgt + size_tgt);
+        } else {
+            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        }
+        if (data_dft != nullptr) {
+            // the draft state saved after the draft processed the batch up to the cut (LLAMA_SERVER_CKPT_INCALL)
+            cur.data_dft  = *data_dft;
+            cur.data_spec = *data_spec;
+        } else {
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // stash the draft's speculative state with the checkpoint
+            common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -3838,6 +3882,10 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
+        ckpt_incall_slot = -1;
+        ckpt_incall_cuts.clear();
+        ckpt_incall_done = 0;
+
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
@@ -3990,6 +4038,11 @@ private:
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
+                }
+
+                // the cuts of an in-call checkpoint are the call boundaries of the slot alone in the batch
+                if (ckpt_incall_slot >= 0) {
+                    return;
                 }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -4446,6 +4499,63 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // LLAMA_SERVER_CKPT_INCALL=1 (see ckpt_incall): each checkpoint break starts a virtual call inside this batch,
+                    // which the code below takes through the same steps as a call of its own (the breaks, the
+                    // checkpoint decision at its end). Only for the slot alone in the batch (the cuts are its call boundaries),
+                    // without a draft context or a speculative state stashed with the checkpoints (both follow the calls) and
+                    // without alora
+                    std::vector<uint8_t> incall_spec;
+                    const bool incall = ckpt_incall && do_checkpoint && n_tokens_prev == 0 && ckpt_incall_slot < 0 &&
+                        ((ctx_dft == nullptr && !common_speculative_get_state(spec.get(), slot.id, incall_spec)) ||
+                         (spec && common_speculative_can_process_segments(spec.get()))) &&
+                        !lora_all_alora(slot.lora) && alora_scale <= 0.0f && !use_mixed_batch();
+                    const int32_t incall_first = slot.prompt.n_tokens(); // the start of the batch
+                    int32_t       incall_start = incall_first;           // the start of the current virtual call
+                    bool          incall_final_decided = false;          // the last virtual call was decided at its break
+
+                    // the checkpoints of the slot as the separate calls would see them: the list, then those created at the cuts
+                    auto incall_ck_empty = [&]() {
+                        return slot.prompt.checkpoints.empty() && std::none_of(ckpt_incall_cuts.begin(), ckpt_incall_cuts.end(),
+                            [&](const ckpt_incall_cut & c) { return c.create && c.n_tokens < incall_start; });
+                    };
+                    auto incall_ck_back = [&]() -> int64_t {
+                        for (auto it = ckpt_incall_cuts.rbegin(); it != ckpt_incall_cuts.rend(); ++it) {
+                            if (it->create && it->n_tokens < incall_start) {
+                                return it->n_tokens;
+                            }
+                        }
+                        return slot.prompt.checkpoints.back()->n_tokens;
+                    };
+
+                    // a checkpoint break at the current position: the virtual call [incall_start, here) ends, its checkpoint is decided
+                    // as at the end of a call that does not finish the prompt, and the next one starts. false: end the batch here
+                    auto incall_cut = [&]() -> bool {
+                        const int32_t e = slot.prompt.n_tokens();
+                        if (!incall || e >= slot.task->n_tokens() || batch.size() >= n_batch || input_tokens[e] == LLAMA_TOKEN_NULL) {
+                            return false;
+                        }
+                        const bool near_end = slot.task->n_tokens() < e + n_ubatch;
+                        bool ck = do_checkpoint && (spans.is_user_start(incall_start) || near_end);
+                        ck = ck && !(incall_start == incall_first && has_mtmd);
+                        ck = ck && (incall_ck_empty() || incall_start == last_user_pos || near_end ||
+                                incall_start > incall_ck_back() + params_base.checkpoint_min_step);
+                        if (incall_start == incall_first) {
+                            // the first call: its checkpoint holds the state before the batch, as now
+                            const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                            const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                            if (ck && pos_min >= 0) {
+                                create_checkpoint(slot, e - incall_start, pos_min, pos_max);
+                            }
+                        } else {
+                            ckpt_incall_cuts.back().create = ck;
+                        }
+                        ckpt_incall_cuts.push_back({ batch.size() - n_tokens_prev, e, false, false, {}, {} });
+                        ckpt_incall_slot = slot.id;
+                        incall_start = e;
+                        SLT_TRC(slot, "in-call checkpoint cut at n_tokens = %d (batch index %d)\n", e, batch.size() - n_tokens_prev);
+                        return true;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4483,6 +4593,25 @@ private:
                         slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
+                        // LLAMA_SERVER_CKPT_INCALL=1: the breaks below, with the checkpoints the separate calls would have made
+                        if (incall) {
+                            bool brk = false;
+                            if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                                const auto pos = slot.prompt.n_tokens();
+                                brk = pos == last_user_pos || incall_ck_empty() || pos > incall_ck_back() + params_base.checkpoint_min_step;
+                            }
+                            if (!brk && do_checkpoint) {
+                                for (int offset : { 4 + n_ubatch, 4 }) {
+                                    const int n_last = std::min(n_batch, offset);
+                                    brk = brk || slot.task->n_tokens() == slot.prompt.n_tokens() + n_last;
+                                }
+                            }
+                            if (brk && !incall_cut()) {
+                                break;
+                            }
+                            continue;
+                        }
+
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
@@ -4515,8 +4644,28 @@ private:
                         }
                     }
 
+                    if (incall && ckpt_incall_slot == slot.id) {
+                        if (slot.prompt.n_tokens() == incall_start) {
+                            // the batch ended at the last cut: that call is not in this batch
+                            ckpt_incall_cuts.pop_back();
+                            incall_final_decided = true;
+                        } else if (batch.size() >= n_batch && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                            // a call of its own would take more tokens than the batch has room for: it starts the next batch instead
+                            batch.truncate(n_tokens_prev + ckpt_incall_cuts.back().idx);
+                            slot.prompt.tokens.keep_first(incall_start);
+                            ckpt_incall_cuts.pop_back();
+                            incall_final_decided = true;
+                        }
+                        if (incall_final_decided) {
+                            incall_start = ckpt_incall_cuts.empty() ? incall_first : (int32_t) ckpt_incall_cuts.back().n_tokens;
+                        }
+                        if (ckpt_incall_cuts.empty()) {
+                            ckpt_incall_slot = -1;
+                        }
+                    }
+
                     // the number of tokens added to the batch for the current slot
-                    const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    const auto n_tokens_cur = incall ? slot.prompt.n_tokens() - incall_start : batch.size() - n_tokens_prev;
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -4549,6 +4698,16 @@ private:
                         if (!is_user_start && !near_prompt_end) {
                             do_checkpoint = false;
                         }
+                    }
+
+                    if (incall && (incall_start != incall_first || incall_final_decided)) {
+                        // the last virtual call: its checkpoint is created after the decode from the state at its cut (the memory
+                        // checks are made then); a call that ends at its break was decided there
+                        if (!incall_final_decided) {
+                            ckpt_incall_cuts.back().create = do_checkpoint && (incall_ck_empty() || is_last_user_message ||
+                                near_prompt_end || n_tokens_start > incall_ck_back() + params_base.checkpoint_min_step);
+                        }
+                        do_checkpoint = false;
                     }
 
                     const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
@@ -4640,6 +4799,83 @@ private:
         return true;
     }
 
+    // LLAMA_SERVER_CKPT_INCALL=1: the speculative decoding processes the view [off, off + n) in the segments between its cuts
+    // (view indices), as it processed the separate calls, and the draft state is saved at each cut that gets a checkpoint
+    bool incall_spec_segments(int32_t off, int32_t n, const std::vector<int32_t> & cuts) {
+        bool ok = true;
+        int32_t s0 = 0;
+        size_t  i_cut = ckpt_incall_done; // the first cut of this view
+        for (size_t j = 0; j <= cuts.size() && ok; ++j) {
+            const int32_t s1 = j < cuts.size() ? cuts[j] : n;
+            batch.render(off + s0, s1 - s0);
+            ok = common_speculative_process_segment(spec.get(), batch.view, s0);
+            if (ok && j < cuts.size()) {
+                while (i_cut < ckpt_incall_cuts.size() && ckpt_incall_cuts[i_cut].idx < off + s1) {
+                    i_cut++;
+                }
+                GGML_ASSERT(i_cut < ckpt_incall_cuts.size() && ckpt_incall_cuts[i_cut].idx == off + s1);
+                auto & cut = ckpt_incall_cuts[i_cut];
+                if (cut.create) {
+                    common_prompt_checkpoint tmp;
+                    tmp.update_dft(ctx_dft, ckpt_incall_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    cut.data_dft = std::move(tmp.data_dft);
+                    cut.data_spec.clear();
+                    common_speculative_get_state(spec.get(), ckpt_incall_slot, cut.data_spec);
+                    cut.have_dft = true;
+                }
+            }
+            s0 = s1;
+        }
+        // the whole view again, for post_decode()
+        batch.render(off, n);
+        return ok;
+    }
+
+    // LLAMA_SERVER_CKPT_INCALL=1: after the view [off, off + n) is decoded, the checkpoints at the cuts it processed, from
+    // the states libllama saved inside the call (a cut at the end of the view: the state now)
+    void incall_create(int32_t off, int32_t n) {
+        server_slot * slot = nullptr;
+        for (auto & s : slots) {
+            if (s.id == ckpt_incall_slot) {
+                slot = &s;
+            }
+        }
+        GGML_ASSERT(slot != nullptr);
+
+        int32_t i_call = 0; // the index of the cut in the call
+        while (ckpt_incall_done < ckpt_incall_cuts.size() && ckpt_incall_cuts[ckpt_incall_done].idx <= off + n) {
+            const auto & cut = ckpt_incall_cuts[ckpt_incall_done++];
+            const bool in_call = cut.idx < off + n;
+
+            const uint8_t * data = nullptr;
+            size_t size = 0;
+            llama_pos pos_min = -1;
+            llama_pos pos_max = -1;
+            if (in_call) {
+                if (!llama_get_batch_cut_state(ctx_tgt, i_call++, &data, &size, &pos_min, &pos_max)) {
+                    SLT_ERR(*slot, "the state at the in-call cut n_tokens = %" PRId64 " was not saved, no checkpoint there\n", cut.n_tokens);
+                    continue;
+                }
+            } else {
+                pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot->id);
+                pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot->id);
+            }
+
+            // nothing to checkpoint yet, as at the start of a call
+            if (!cut.create || pos_min < 0) {
+                continue;
+            }
+
+            if (in_call && spec && ctx_dft != nullptr && !cut.have_dft) {
+                SLT_ERR(*slot, "the draft state at the in-call cut n_tokens = %" PRId64 " was not saved, no checkpoint there\n", cut.n_tokens);
+                continue;
+            }
+
+            create_checkpoint(*slot, slot->prompt.n_tokens() - cut.n_tokens, pos_min, pos_max, data, size,
+                in_call && cut.have_dft ? &cut.data_dft : nullptr, in_call && cut.have_dft ? &cut.data_spec : nullptr);
+        }
+    }
+
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
     bool decode(int32_t & n_batch, int32_t off) {
@@ -4675,9 +4911,34 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        // LLAMA_SERVER_CKPT_INCALL=1: the cuts inside this view (a retry with a smaller n_batch may end a view at one)
+        std::vector<int32_t> incall_cuts;
+        if (ckpt_incall_slot >= 0) {
+            for (size_t i = ckpt_incall_done; i < ckpt_incall_cuts.size(); ++i) {
+                const int32_t c = ckpt_incall_cuts[i].idx;
+                if (c > off && c < off + batch.view.size()) {
+                    incall_cuts.push_back(c - off);
+                }
+            }
+            if (!incall_cuts.empty() &&
+                    !llama_set_batch_cuts(ctx_tgt, incall_cuts.data(), (int32_t) incall_cuts.size(), ckpt_incall_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                SRV_ERR("%s", "failed to set the in-call checkpoint cuts\n");
+                incall_cuts.clear();
+            }
+        }
+
         int ret = 0;
+        bool incall_spec    = false; // the speculative decoding processed the view in segments (incall_spec_segments)
+        bool incall_spec_ok = true;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && spec && !incall_cuts.empty() && common_speculative_can_process_segments(spec.get())) {
+                // the draft processes the batch in the segments of the separate calls, in their order (the target rows of
+                // every segment are in this call's outputs), and its state is saved at each cut as a call end left it
+                llama_synchronize(ctx_tgt);
+                incall_spec    = true;
+                incall_spec_ok = incall_spec_segments(off, batch.view.size(), incall_cuts);
+            } else
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -4734,16 +4995,23 @@ private:
         } else {
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
+
+            // the checkpoints at the cuts this view processed, in their order
+            if (ckpt_incall_slot >= 0) {
+                incall_create(off, batch.view.size());
+            }
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = incall_spec_ok;
+            if (!incall_spec) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
