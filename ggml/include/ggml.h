@@ -2317,6 +2317,18 @@ extern "C" {
             struct ggml_tensor * a,
             bool                 causal);
 
+    // the positions of a cache of several sequences: row q_seq[q_idx] of k_pos holds the keys of the cells for the
+    //   sequence of query q_idx (the cell position, negative for empty cells and for the cells of other sequences), so
+    //   that the causal attention without a mask is the causal mask of each sequence
+    //   k_pos: [n_kv,    n_rows] I32
+    //   q_pos: [n_batch, 1     ] I32, position of each query
+    //   q_seq: [n_batch, 1     ] I32, row of k_pos of each query, in [0, n_rows); q has ne3 == 1
+    GGML_API void ggml_flash_attn_ext_banded_set_pos_seq(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_pos,
+            struct ggml_tensor * q_pos,
+            struct ggml_tensor * q_seq);
+
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]
     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices

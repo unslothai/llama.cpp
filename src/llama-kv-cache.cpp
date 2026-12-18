@@ -2246,6 +2246,29 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
 
 void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    // [n_kv, n_seq]: row s holds the keys of the cells for sequence s, the position of a cell of s, else -1 (empty, or
+    // the cell of other sequences only); a query of s sees cell j iff 0 <= key <= its position, the causal KQ mask
+    if (dst->ne[1] > 1) {
+        GGML_ASSERT(v_cells.size() == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
+        const int64_t n_kv  = dst->ne[0];
+        const int64_t n_seq = dst->ne[1];
+        const auto & cells = v_cells[0];
+        GGML_ASSERT(n_kv <= (int64_t) cells.size() && n_seq <= LLAMA_MAX_SEQ);
+        std::vector<int32_t> data(n_kv*n_seq, -1);
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                continue;
+            }
+            const llama_pos p = cells.pos_get(j);
+            for (int64_t s = 0; s < n_seq; ++s) {
+                if (cells.seq_has(j, s)) {
+                    data[s*n_kv + j] = p;
+                }
+            }
+        }
+        ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+        return;
+    }
     const int64_t n_kv = dst->ne[0];
     const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
     GGML_ASSERT(n_kv <= (int64_t) cells.size());

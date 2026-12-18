@@ -5658,6 +5658,26 @@ void ggml_flash_attn_ext_banded_set_causal(
     ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_BANDED_CAUSAL_PARAM, causal ? 1 : 0);
 }
 
+void ggml_flash_attn_ext_banded_set_pos_seq(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_pos,
+        struct ggml_tensor * q_pos,
+        struct ggml_tensor * q_seq) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+    GGML_ASSERT(q->ne[3] == 1);
+    GGML_ASSERT(k_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(k_pos));
+    GGML_ASSERT(q_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(q_seq->type == GGML_TYPE_I32 && ggml_is_contiguous(q_seq));
+    GGML_ASSERT(k_pos->ne[0] == k->ne[1] && k_pos->ne[2] == 1 && k_pos->ne[3] == 1);
+    GGML_ASSERT(q_pos->ne[0] == q->ne[1] && ggml_nrows(q_pos) == 1);
+    GGML_ASSERT(q_seq->ne[0] == q->ne[1] && ggml_nrows(q_seq) == 1);
+    a->src[7] = k_pos;
+    a->src[8] = q_pos;
+    a->src[9] = q_seq;
+}
+
 struct ggml_tensor * ggml_flash_attn_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

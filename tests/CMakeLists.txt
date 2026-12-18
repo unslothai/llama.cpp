@@ -392,6 +392,11 @@ llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
+# the llama internals (KV cache, graph inputs) are not exported from a Windows DLL
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-flash-attn-banded-causal-seqs.cpp LABEL behavior)
+    target_include_directories(test-flash-attn-banded-causal-seqs PRIVATE ${PROJECT_SOURCE_DIR}/src)
+endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)

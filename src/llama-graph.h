@@ -863,6 +863,12 @@ public:
     int banded_pos = 0;
     // the graph may take the causal attention without a mask (one sequence, causal, CUDA or CPU layers)
     bool banded_causal_ok = false;
+    // the causal attention without a mask over a unified cache of several sequences: the full-attention cache always
+    // takes the positions, self_k_pos[0] is I32 [n_kv, n_seq_max], the key of each cell for each sequence (its
+    // position, -1 for an empty cell or a cell of another sequence), and self_q_seq I32 [n_batch] the sequence of each
+    // query, the row of its keys
+    bool          banded_causal_seqs = false;
+    ggml_tensor * self_q_seq         = nullptr;
 
     // cells of the banded attention of one cache for this memory context and ubatch, and whether it takes the positions
     uint32_t get_n_kv_banded(const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const;
