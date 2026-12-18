@@ -3232,10 +3232,14 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
     bool lm_lent_group = false;
-    static const bool lm_lend_retry = []() {
+    // LLAMA_MOE_LAYER_MAJOR_LEND_RETRY: "1" on, any other value off, unset = on with the adaptive grow floor (#705 v2). That floor
+    // asks the pre-group fit for the growth only, so the up-front idle lend no longer fires and a group whose real growth
+    // exceeds the estimate was split ("split at 2", "0 lends so far" on 16 GB); the retry lends once before splitting
+    static const int lm_lend_retry_env = []() {
         const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_LEND_RETRY");
-        return e != nullptr && strcmp(e, "1") == 0;
+        return e == nullptr ? -1 : (strcmp(e, "1") == 0 ? 1 : 0);
     }();
+    const bool lm_lend_retry = lm_lend_retry_env >= 0 ? lm_lend_retry_env == 1 : lm_floor_adaptive;
     static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
     // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
     const bool lm_guarded = lm_guard && lm_largest_host > 0;
