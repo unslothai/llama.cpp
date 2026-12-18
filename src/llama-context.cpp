@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-lm-batch-cap.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1829,6 +1830,49 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+// A layer-major n_batch raise above the default window (LLAMA_MOE_LAYER_MAJOR_BATCH, a -b above 4096) grows the device buffers
+// that hold one row per batch token and are allocated after the fit placed the MoE cache: the DFlash target features
+// (n_layers x n_embd floats per token) and the MTP h_nextn rows (n_embd_out floats). The fit did not price them, so the cache
+// kept that memory: on an RTX 4090 (Qwen4-35B-A3B + DFlash2, n_batch 16384: 640 MiB of target features) the device ran out on
+// the first prompt (cudaGraphInstantiate out of memory). Before such a buffer is allocated, n_batch is capped to the largest
+// multiple of n_ubatch whose rows leave LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB (default 384) of the device free; never below the
+// 4096 window. Nothing comes out of the MoE cache. With n_ubatch dividing the old n_batch the ubatch boundaries stay, so the
+// outputs are those of the raised n_batch. Measured: 4090 DFlash, free when the features are allocated ~750 MiB, the default
+// window then leaves 248 MiB at the start of a group, n_batch 9216 (360 MiB of features) ran, 16384 (640 MiB) did not.
+// LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off (the old behaviour)
+void llama_context::lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what) {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_CAP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const size_t floor_bytes = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB");
+        return (size_t) std::max(0, e ? atoi(e) : 384) << 20;
+    }();
+    const uint32_t window = 4096;
+    if (!enabled || dev == nullptr || row_bytes == 0 || cparams.moe_cache_size == 0 || cparams.n_batch <= window ||
+            cparams.n_ubatch == 0 || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    const size_t   need    = (size_t) (cparams.n_batch + rows_extra)*row_bytes;
+    const uint32_t n_batch = llama_lm_batch_cap_rows(cparams.n_batch, cparams.n_ubatch, rows_extra, row_bytes, free, floor_bytes, window);
+    if (n_batch >= cparams.n_batch) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: %s of n_batch %u would take %.2f MiB of %.2f MiB free (floor %zu MiB): n_batch = %u for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off)\n",
+        __func__, what, cparams.n_batch, need/1048576.0, free/1048576.0, floor_bytes >> 20, n_batch);
+    cparams.n_batch = n_batch;
+    // the other per-token buffer follows the smaller n_batch
+    if (layer_inp_dev != nullptr && layer_inp_dev->ne[1] > (int64_t) cparams.n_batch) {
+        layer_inp_dev_alloc();
+    }
+    if (h_nextn_dev != nullptr && h_nextn_dev->ne[1] > (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+        h_nextn_dev_alloc();
+    }
+}
+
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
@@ -1855,6 +1899,8 @@ void llama_context::layer_inp_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) n_layer_inp*model.hparams.n_embd*sizeof(float), 0, model.dev_output(), "the DFlash target features");
+
     ctx_layer_inp_dev.reset(ggml_init(params));
 
     layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
@@ -1883,6 +1929,10 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+int64_t llama_context::get_h_nextn_tail_row() const {
+    return h_nextn_dev != nullptr ? h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max : -1;
 }
 
 bool llama_context::h_nextn_dev_alloc() {
@@ -1924,6 +1974,8 @@ bool llama_context::h_nextn_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) model.hparams.n_embd_out()*sizeof(float), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
+
     ctx_h_nextn_dev.reset(ggml_init(params));
 
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
@@ -3933,6 +3985,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
     // a merged graph that would grow the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB is split in halves
     static const size_t lm_grow_max = (size_t) (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB"))) : 1024) << 20;
+    // whole expert copies of this group (the auto off rule below)
+    const int64_t lm_whole0 = lm_n_whole;
     int n_sub = 0;
     size_t n_done = 0; // a fallback must not compute these again (recurrent states would advance twice)
     bool first_run = true;
@@ -4154,11 +4208,43 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    // A whole copy also follows a transient fallback (the scheduler dropped its prefetch for lack of device memory): the prefetch is
+    // re-armed and layer-major turns off only after LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS (default 2) such groups in a row, at once
+    // where there is nothing to re-arm (llama-lm-auto-off.h; 0 = never off). With LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS=1 the rule
+    // below decides exactly as before (cumulative, no re-arm); otherwise it is skipped for this group (lm_auto restored after it).
+    // LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM=0 keeps the scheduler state (every trip then turns it off at once)
+    const bool lm_auto_rule = lm_auto;
+    if (lm_auto) {
+        static const int32_t lm_off_trips = llama_lm_auto_off_trips_max(getenv("LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS"));
+        static const bool    lm_rearm_env = getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM") == nullptr ||
+            atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM")) != 0;
+        lm_off_state.trips_max = lm_off_trips;
+        if (lm_off_trips != 1) {
+            const int64_t n_whole_group = lm_n_whole - lm_whole0;
+            int n_rearm = 0;
+            if (n_whole_group > 0 && llama_lm_auto_off_rearm(lm_off_state, lm_rearm_env)) {
+                n_rearm = ggml_backend_sched_prefetch_rearm(sched.get());
+            }
+            const llama_lm_auto_off_verdict verdict = llama_lm_auto_off_update(lm_off_state, n_whole_group, lm_n_whole, n_rearm > 0);
+            if (n_whole_group > 0) {
+                LLAMA_LOG_INFO("%s: MoE cache: %" PRId64 " expert copies of a group of %zu not prefetched, uploaded whole; tripped group %d "
+                    "in a row (%" PRId64 " so far), off at %d (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS)%s\n", __func__, n_whole_group,
+                    group.size(), lm_off_state.streak, lm_off_state.n_trips, lm_off_state.trips_max,
+                    n_rearm > 0 ? "; scheduler prefetch re-armed" : "; no prefetch to re-arm");
+            }
+            if (verdict == LLAMA_LM_AUTO_OFF_OFF && lm_enabled) {
+                lm_enabled = false;
+                LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
+            }
+            lm_auto = false;
+        }
+    }
     // no scheduler prefetch (e.g. a backend it does not support): whole copies cost more than the cache-aware usual path
     if (lm_auto && lm_n_whole > 0) {
         lm_enabled = false;
         LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
     }
+    lm_auto = lm_auto_rule;
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %" PRId64 " routed-union copies so far\n", __func__, lm_n_union);
@@ -6919,6 +7005,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+int64_t llama_get_embeddings_nextn_tail_row(const llama_context * ctx) {
+    return ctx->get_h_nextn_tail_row();
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

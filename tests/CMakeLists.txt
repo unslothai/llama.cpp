@@ -415,6 +415,10 @@ llama_build_and_test(test-mtmd-impl.cpp  LABEL behavior  LINK mtmd llama-common)
 
 llama_build_and_test(test-mtmd-model.cpp  LABEL "behavior backend"  LINK mtmd)
 
+# layer-major batch cap and auto-off decisions (src/llama-lm-batch-cap.h, src/llama-lm-auto-off.h)
+llama_build_and_test(test-lm-batch-cap.cpp)
+llama_build_and_test(test-lm-auto-off.cpp)
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)

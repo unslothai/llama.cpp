@@ -2433,6 +2433,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
+            // the free rows follow the h_nextn device buffer, which holds fewer rows than the n_batch read at init when
+            // llama_context::lm_batch_cap capped n_batch at its allocation (or a buffer is sized per decode): read after each target decode
+            if (dev_rows) {
+                n_batch_tgt = (int32_t) llama_get_embeddings_nextn_tail_row(ctx_tgt);
+            }
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {

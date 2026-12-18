@@ -3848,6 +3848,20 @@ int ggml_backend_sched_get_n_backends(ggml_backend_sched_t sched) {
     return sched->n_backends;
 }
 
+int ggml_backend_sched_prefetch_rearm(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    int n = 0;
+    for (int b = 0; b < sched->n_backends; b++) {
+        struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
+        if (pf->checked && pf->eligible && pf->failed) {
+            // the copy queue, its events and the arena were released with the failure: the next graph creates them again
+            pf->failed = false;
+            n++;
+        }
+    }
+    return n;
+}
+
 ggml_backend_t ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i) {
     GGML_ASSERT(sched);
     GGML_ASSERT(i >= 0 && i < sched->n_backends);
