@@ -104,6 +104,15 @@ struct common_params;
 // measure min and max without allocating, params may be modified as with --fit; throws on failure
 common_memory_reports common_measure_memory(common_params & params);
 
+// after a successful --fit with the layer split on 2+ GPUs: load on the GPU with the most free memory alone (-sm none) if it
+// holds the whole model, context, compute and extra model within its margin (LLAMA_FIT_ONE_GPU=0 disables)
+void common_fit_one_gpu(
+                      common_params & params,
+                 llama_model_params & mparams,
+               llama_context_params & cparams,
+       const common_fit_extra_model * extra,
+                     ggml_log_level   log_level);
+
 struct common_device_memory_data {
     int64_t total;
     int64_t free;
