@@ -492,6 +492,7 @@ struct lm_result {
     std::vector<float>                logits; // the last output
     std::vector<uint8_t>              full;   // the full seq state after the prompt
     int                               groups = 0;
+    size_t                            cache_size = 0; // the MoE cache size the context was created with
 };
 
 static lm_result run_layer_major(llama_model * model, const std::vector<llama_token> & toks, const std::vector<int32_t> & cuts,
@@ -505,11 +506,17 @@ static lm_result run_layer_major(llama_model * model, const std::vector<llama_to
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
     cp.no_perf         = true;
-    cp.moe_cache_size  = 128*1024;
-    llama_context * ctx = llama_init_from_model(model, cp);
+    // the smallest power-of-two cache from 128 KiB up that holds the experts of one token: a partial cache, so the
+    // groups run with misses (the same size in both arms, it depends only on the model)
+    llama_context * ctx = nullptr;
+    for (size_t sz = 128*1024; ctx == nullptr && sz <= ((size_t) 1 << 32); sz *= 2) {
+        cp.moe_cache_size = sz;
+        ctx = llama_init_from_model(model, cp);
+    }
     if (ctx == nullptr) {
         return r;
     }
+    r.cache_size = cp.moe_cache_size;
     const int groups0 = n_lm_groups;
     llama_batch_ext * b = llama_batch_ext_init(ctx);
     llama_memory_t mem = llama_get_memory(ctx);
@@ -622,8 +629,9 @@ static int run_layer_major_mode(const char * path) {
         expect(a.logits.size() == b.logits.size() && !a.logits.empty() &&
             memcmp(a.logits.data(), b.logits.data(), a.logits.size()*sizeof(float)) == 0, nm + ": last output bit-identical");
         expect(a.full == b.full && !a.full.empty(), nm + ": full seq state bit-identical");
-        printf("%s: %zu checkpoints, layer-major groups %d (separate calls) / %d (in-call), graph copies so far %d\n", c.name,
-            b.states.size(), a.groups, b.groups, n_graph_copies);
+        expect(a.cache_size == b.cache_size && a.cache_size > 0, nm + ": both arms on the same MoE cache size");
+        printf("%s: %zu checkpoints, layer-major groups %d (separate calls) / %d (in-call), MoE cache %zu KiB, graph copies so far %d\n",
+            c.name, b.states.size(), a.groups, b.groups, b.cache_size/1024, n_graph_copies);
     }
     llama_model_free(model);
     return 0;
