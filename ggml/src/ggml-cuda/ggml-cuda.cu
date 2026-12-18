@@ -3984,6 +3984,12 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     }
 }
 
+// The device lookup and its side stream are supplied by the MoE cache pins.
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include("ggml-cuda/moe-cache.cuh") && __has_include("ggml-cuda/internal-ops.cuh")
+#define GGML_CUDA_HAS_MOE_DOWN
+#include "moe-down.cuh"
+#endif
+
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
@@ -4037,6 +4043,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
+#ifdef GGML_CUDA_HAS_MOE_DOWN
+    int down_join = -1;
+#endif
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
@@ -4160,6 +4169,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
+#ifdef GGML_CUDA_HAS_MOE_DOWN
+                // A fused gate/up/GLU can advance i directly to down.
+                if (down_join >= 0 && i >= down_join) {
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->internal_async->event, 0));
+                    down_join = -1;
+                }
+#endif
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 // the side ops of the MoE cache (copies, book keeping) join at the cut: the book op of a lookup within the graph stays
@@ -4253,6 +4269,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     i += nodes_to_skip;
                     continue;
                 }
+#ifdef GGML_CUDA_HAS_MOE_DOWN
+                if (use_cuda_graph && node->op == GGML_OP_MOE_CACHE_LOOKUP) {
+                    // Never look past a capture boundary, even in a concurrent region.
+                    const int end = chunk_size > 0 ? std::min(chunk_end, cgraph->n_nodes) : cgraph->n_nodes;
+                    const int join = ggml_cuda_moe_down_start(*cuda_ctx, cgraph->nodes + i, end - i,
+                                                               is_concurrent_event_active ? concurrent_event : nullptr);
+                    if (join >= 0) {
+                        down_join = join > 0 ? i + join : -1;
+                        continue;
+                    }
+                }
+#endif
                 if (ggml_cuda_mmvq_f32_multi(cuda_ctx, cgraph, i)) {
                     continue;
                 }
