@@ -881,6 +881,8 @@ public:
     int banded_pos = 0;
     // the graph may take the causal attention without a mask (one sequence, causal, CUDA or CPU layers)
     bool banded_causal_ok = false;
+    // pin-kvu-fast-seqgates: banded_causal_ok came from a lone sequence of a unified cache (n_seq_max > 1)
+    bool banded_causal_lone = false;
 
     // cells of the banded attention of one cache for this memory context and ubatch, and whether it takes the positions
     uint32_t get_n_kv_banded(const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const;

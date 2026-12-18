@@ -548,6 +548,9 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
+
+    // pin-kvu-fast-seqgates: the ubatch is the only sequence of this unified cache (llama_kv_cache::kvufast_lone)
+    bool kvufast_lone(const llama_ubatch & ubatch) const;
     uint32_t get_size() const;
 
     ggml_type type_k() const;
@@ -635,3 +638,7 @@ private:
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
 };
+
+// pin-kvu-fast-seqgates: LLAMA_KVU_FAST_SEQGATES=0 keeps the single-sequence graph gates on n_seq_max == 1
+bool llama_kvufast_seqgates_enabled();
+void llama_kvufast_seqgates_note(const char * gate);

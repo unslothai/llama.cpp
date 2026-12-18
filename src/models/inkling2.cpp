@@ -464,9 +464,16 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
         causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
     }
-    const bool causal_ok = inp->banded && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 &&
+    // pin-kvu-fast-seqgates: a lone sequence of a unified cache (-kvu -np N, one user) is a cache of one sequence too
+    const bool kvu_lone = cparams.n_seq_max > 1 && cparams.causal_attn && llama_kvufast_seqgates_enabled() &&
+        attn->mctx->get_base()->kvufast_lone(ubatch);
+    inp->banded_causal_lone = inp->banded && kvu_lone;
+    const bool causal_ok = inp->banded && (cparams.n_seq_max == 1 || kvu_lone) && cparams.causal_attn && n_tokens <= 65535 &&
         causal_devs && inkling2_banded_causal_enabled();
     inp->banded_causal_ok = causal_ok;
+    if (kvu_lone && causal_ok) {
+        llama_kvufast_seqgates_note("the Inkling-2 banded causal attention without a mask");
+    }
     // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
     bool use_pos[2];
     inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos);
