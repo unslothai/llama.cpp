@@ -2544,8 +2544,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    // GET_ROWS (token embeddings) takes a per-tensor weight scale too, applied after the row lookup
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && op != GGML_OP_GET_ROWS) {
+    // token tables take a scalar weight scale too, applied after the row lookup (build_get_rows_scaled)
+    const bool is_tok_table = tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_NEXTN_EMBED_TOKENS;
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && !is_tok_table) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -2580,6 +2581,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+            }
+            if (is_tok_table && !ggml_is_scalar(s)) {
+                throw std::runtime_error(format("weight scale tensor %s of a token embedding must be scalar", s->name));
             }
             if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
                     !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {

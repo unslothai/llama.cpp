@@ -247,7 +247,7 @@ llama_model_granite_switch::graph::graph(const llm_graph_params & params) : llm_
     res->add_input(std::move(inp_switch));
 
     // embed the substituted ids directly; build_inp_embd would embed the raw tokens
-    ggml_tensor * inpL = ggml_get_rows(ctx0, model.tok_embd, sub_tokens);
+    ggml_tensor * inpL = build_get_rows_scaled(model.tok_embd, sub_tokens);
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }

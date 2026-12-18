@@ -1219,6 +1219,9 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // GET_ROWS of an embedding table, times the table's per-tensor weight scale if it has one
+    ggml_tensor * build_get_rows_scaled(ggml_tensor * w, ggml_tensor * ids) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,
