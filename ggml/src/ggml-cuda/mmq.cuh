@@ -1158,8 +1158,10 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+// occ_mult > 1: the same kernel with a register budget for occ_mult times the configured occupancy, see ggml_cuda_mmq_moe_occ_on.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ,
+    int occ_mult = 1>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), occ_mult*ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -1187,12 +1189,18 @@ static __global__ void mul_mat_q(
 #else
     constexpr bool jiwz_available = false;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr bool occ_mult_available = true;
+#else
+    constexpr bool occ_mult_available = false;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 
     // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
     // and the JIWZ order on GB10):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
-            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
+            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available) ||
+            (occ_mult > 1 && !occ_mult_available)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -1631,6 +1639,29 @@ static bool ggml_cuda_mmq_exact_cvt_on(const int cc) {
     return on;
 }
 
+// MoE (MUL_MAT_ID) prefill: with the usual 8-48 tokens per expert the tiles are narrow (J <= 48), so each tile does
+// little MMA work per weight byte it loads. One 256-thread block per SM leaves the SM idle while a tile loads.
+// The kernel with twice the occupancy (register budget halved) overlaps the loads of one block with the MMA of another.
+// NVIDIA cc >= 8.0 only, if two blocks fit the shared memory of an SM. GGML_CUDA_MMQ_MOE_OCC=0 disables it.
+static bool ggml_cuda_mmq_moe_occ_on(const int cc, const ggml_cuda_mmq_config & config, const size_t nbytes_shared, const size_t smpbo) {
+    static const bool env_on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_MOE_OCC");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    // smpbo + 1 KiB is the shared memory of an SM on cc 8.6/8.9/12.x, each block also reserves 1 KiB.
+    const bool on = env_on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && config.occupancy == 1 &&
+        2*(nbytes_shared + 1024) <= smpbo + 1024;
+    if (on) {
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_cuda: MMQ MoE tiles at 2 blocks per SM (GGML_CUDA_MMQ_MOE_OCC=0 disables)\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+    }
+    return on;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -1722,8 +1753,17 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
+    // MoE tiles at twice the occupancy, see ggml_cuda_mmq_moe_occ_on. The tiles and the work split are unchanged, only the block count per SM.
+    constexpr bool moe_occ_compiled = !has_fusion && !fallback && J >= 16 && J <= 48;
+    const bool moe_occ = moe_occ_compiled && args.ids_dst &&
+        ggml_cuda_mmq_moe_occ_on(cc, config, nbytes_shared, ggml_cuda_info().devices[id].smpbo);
+    const int nsm_k = moe_occ ? 2*nsm : nsm;
+    const int64_t tiles_nwaves_k = (ntiles_sched + nsm_k - 1) / nsm_k;
+    const int64_t tiles_efficiency_percent_k = moe_occ ? 100 * ntiles_sched / (nsm_k*tiles_nwaves_k) : tiles_efficiency_percent;
+
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent >= 90 ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && tiles_efficiency_percent_k >= 90 ? ntiles_dst :
+        std::min(moe_occ ? nsm_k : stream_k_blocks, nwork);
     if (multi_block_cu && ntiles_sched < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
@@ -1754,6 +1794,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (moe_occ_compiled) {
+        if (moe_occ) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_IWZJ, 2>), nbytes_shared);
+            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_IWZJ, 2>;
+        }
+    }
     if constexpr (!has_fusion && J == 128) {
         if (iter_order == MMQ_ITER_ORDER_JIWZ) {
             CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_JIWZ>), nbytes_shared);
