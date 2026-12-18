@@ -1818,6 +1818,367 @@ static bool ggml_cpu_mmid_try_local(
     return true;
 }
 
+// GGML_CPU_MMID_LOCAL_WIDE=1 opts in (or "trace" to log dispatches from worker 0).
+// Generalized local-prep barrierless MUL_MAT_ID covering all quant types, F32/BF16 src1/dst,
+// optional src[3] scales (inline), sparse -1 masks (parallel zeroing, dead-slot quantize skip),
+// and multi-token batches n_tok = 1..4 (expert-grouped L1 weight reuse).
+static int ggml_cpu_mmid_local_wide = 0;
+
+struct mmid_local_entry {
+    int32_t expert;
+    int32_t slot;
+    int32_t tok;
+};
+
+static const void * ggml_cpu_mmid_local_prep_src1(
+        const struct ggml_tensor * src1,
+        enum ggml_type vec_dot_type,
+        ggml_from_float_t from_float,
+        int64_t i11,
+        int64_t i12,
+        void * buf) {
+    const char * src1_row = (const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2];
+    if (src1->type == vec_dot_type) {
+        return src1_row;
+    }
+    if (src1->type == GGML_TYPE_BF16) {
+        ggml_cpu_bf16_to_vec_dot_type((const ggml_bf16_t *) src1_row, buf, src1->ne[0], vec_dot_type);
+    } else {
+        from_float((const float *) src1_row, buf, src1->ne[0]);
+    }
+    return buf;
+}
+
+static void ggml_cpu_mmid_local_store(
+        struct ggml_tensor * dst,
+        ggml_from_float_t from_float_dst,
+        char * dst_col,
+        int64_t row0,
+        int64_t len,
+        float * tmp,
+        const struct ggml_tensor * scale,
+        int32_t expert,
+        bool per_ch_exp,
+        bool per_expert) {
+    if (!scale) {
+        from_float_dst(tmp, dst_col + row0 * dst->nb[0], len);
+        return;
+    }
+    const char * sd = (const char *) scale->data;
+    if (dst->type == GGML_TYPE_BF16) {
+        from_float_dst(tmp, dst_col + row0 * dst->nb[0], len);
+        ggml_bf16_t * dp = (ggml_bf16_t *) dst_col + row0;
+        if (per_ch_exp) {
+            const char * sp = sd + expert * scale->nb[1];
+            for (int64_t m = 0; m < len; ++m) {
+                const float s = *(const float *) (sp + (row0 + m) * scale->nb[0]);
+                dp[m] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[m]) * s);
+            }
+        } else {
+            const float s = *(const float *) (sd + (per_expert ? expert * scale->nb[0] : 0));
+            for (int64_t m = 0; m < len; ++m) {
+                dp[m] = GGML_FP32_TO_BF16(GGML_BF16_TO_FP32(dp[m]) * s);
+            }
+        }
+    } else {
+        float * dp = (float *) dst_col + row0;
+        if (per_ch_exp) {
+            const char * sp = sd + expert * scale->nb[1];
+            for (int64_t m = 0; m < len; ++m) {
+                dp[m] = tmp[m] * *(const float *) (sp + (row0 + m) * scale->nb[0]);
+            }
+        } else {
+            const float s = *(const float *) (sd + (per_expert ? expert * scale->nb[0] : 0));
+            for (int64_t m = 0; m < len; ++m) {
+                dp[m] = tmp[m] * s;
+            }
+        }
+    }
+}
+
+static bool ggml_cpu_mmid_try_local_wide(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0  = dst->src[0];
+    const struct ggml_tensor * src1  = dst->src[1];
+    const struct ggml_tensor * ids   = dst->src[2];
+    const struct ggml_tensor * scale = dst->src[3];
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (params->use_ref || ggml_is_numa() || dst->src[4] || src0->ne[3] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    if (scale && scale->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int64_t n_ids = ids->ne[0];
+    const int64_t n_tok = ids->ne[1];
+    if (n_ids < 1 || n_ids > 16 || n_tok < 1 || n_tok > 4 || n_ids * n_tok > 32) {
+        return false;
+    }
+
+    const enum ggml_type type         = src0->type;
+    const enum ggml_type vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    const ggml_vec_dot_t vec_dot      = type_traits_cpu[type].vec_dot;
+    const ggml_from_float_t from_float     = type_traits_cpu[vec_dot_type].from_float;
+    const ggml_from_float_t from_float_dst = type_traits_cpu[dst->type].from_float;
+
+    if (!vec_dot || !from_float_dst) {
+        return false;
+    }
+    if (src1->type != vec_dot_type && src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type == GGML_TYPE_F32 && vec_dot_type != GGML_TYPE_F32 && !from_float) {
+        return false;
+    }
+
+    const int64_t k    = src0->ne[0];
+    const int64_t rows = src0->ne[1];
+    const int64_t n_as = src0->ne[2];
+    const size_t  row_size = ggml_row_size(vec_dot_type, k);
+    const size_t  k_buf_cap = 16384;
+    if (row_size > k_buf_cap) {
+        return false;
+    }
+
+    struct mmid_local_entry live[32];
+    struct mmid_local_entry dead[32];
+    int n_live = 0;
+    int n_dead = 0;
+
+    for (int64_t tok = 0; tok < n_tok; ++tok) {
+        for (int64_t slot = 0; slot < n_ids; ++slot) {
+            int32_t e = -1;
+            memcpy(&e, (const char *) ids->data + slot * ids->nb[0] + tok * ids->nb[1], sizeof(int32_t));
+            if (e == -1) {
+                dead[n_dead++] = (struct mmid_local_entry) { -1, (int32_t) slot, (int32_t) tok };
+            } else if (e >= 0 && e < n_as) {
+                live[n_live++] = (struct mmid_local_entry) { e, (int32_t) slot, (int32_t) tok };
+            } else {
+                return false;
+            }
+        }
+    }
+
+    // Check whether all live experts are distinct (fast single-token path) or need grouping.
+    bool all_distinct = (n_tok == 1);
+    if (all_distinct) {
+        for (int i = 0; i < n_live; ++i) {
+            for (int j = 0; j < i; ++j) {
+                if (live[j].expert == live[i].expert) {
+                    all_distinct = false;
+                    break;
+                }
+            }
+            if (!all_distinct) {
+                break;
+            }
+        }
+    }
+
+    // Group by expert for n_tok > 1 or duplicate experts, and verify stack/tiled limits BEFORE any write.
+    int n_grp = 0;
+    int grp_off[32];
+    int grp_cnt[32];
+    int32_t grp_exp[32];
+    if (!all_distinct && n_live > 0) {
+        // Stable insertion sort by expert id
+        for (int i = 1; i < n_live; ++i) {
+            struct mmid_local_entry key = live[i];
+            int j = i - 1;
+            while (j >= 0 && live[j].expert > key.expert) {
+                live[j + 1] = live[j];
+                --j;
+            }
+            live[j + 1] = key;
+        }
+        int max_cnt = 0;
+        for (int i = 0; i < n_live; ) {
+            int j = i + 1;
+            while (j < n_live && live[j].expert == live[i].expert) {
+                ++j;
+            }
+            int cnt = j - i;
+            if (cnt > max_cnt) {
+                max_cnt = cnt;
+            }
+            grp_exp[n_grp] = live[i].expert;
+            grp_off[n_grp] = i;
+            grp_cnt[n_grp] = cnt;
+            ++n_grp;
+            i = j;
+        }
+        // Leave cne1 >= 8 to tiled; require local stack buffer to hold max_cnt rows when quantizing.
+        if (max_cnt >= 8) {
+            return false;
+        }
+        if (src1->type != vec_dot_type && (size_t) max_cnt * row_size > k_buf_cap) {
+            return false;
+        }
+    }
+
+    if (ggml_cpu_mmid_local_wide > 1 && ith == 0) {
+        GGML_LOG_INFO("mmid-local-wide %s %s k=%d rows=%d n_ids=%d n_tok=%d live=%d dead=%d scale=%d nth=%d\n",
+                src0->name, ggml_type_name(type), (int) k, (int) rows, (int) n_ids, (int) n_tok,
+                n_live, n_dead, scale ? 1 : 0, nth);
+    }
+
+    const size_t nb0  = dst->nb[0];
+    const size_t nb1  = dst->nb[1];
+    const size_t nb2  = dst->nb[2];
+    const size_t nb01 = src0->nb[1];
+    const size_t nb02 = src0->nb[2];
+
+    const bool per_ch_exp = scale && (scale->ne[0] == dst->ne[0] && scale->ne[1] == n_as);
+    const bool per_expert = scale && !per_ch_exp && (ggml_nelements(scale) == n_as);
+
+    // Zero dead (-1) output rows in parallel across workers (64-byte cache-line grain when possible).
+    if (n_dead > 0) {
+        const int64_t zstep = (rows >= 16 && (rows % 16) == 0) ? 16 : 1;
+        const int64_t n_zunits = ((int64_t) n_dead * rows) / zstep;
+        const int64_t zbegin = (n_zunits * ith       / nth) * zstep;
+        const int64_t zend   = (n_zunits * (ith + 1) / nth) * zstep;
+        for (int64_t pos = zbegin; pos < zend; ) {
+            const int di = (int) (pos / rows);
+            const int64_t r0 = pos - (int64_t) di * rows;
+            const int64_t stop = MIN(zend, (int64_t) (di + 1) * rows);
+            const int64_t len = stop - pos;
+            char * dst_col = (char *) dst->data + dead[di].slot * nb1 + dead[di].tok * nb2;
+            memset(dst_col + r0 * nb0, 0, (size_t) len * nb0);
+            pos = stop;
+        }
+    }
+
+    if (n_live == 0) {
+        return true;
+    }
+
+    GGML_CACHE_ALIGN uint8_t packed_buf[16384];
+    float tmp[16];
+
+    if (all_distinct) {
+        const int64_t step = (rows >= 16 && (rows % 16) == 0)
+            ? ((((rows + nth - 1) / nth) % 2 == 0) ? 16 : 8)
+            : 1;
+        const int64_t n_units = ((int64_t) n_live * rows) / step;
+        const int64_t begin   = (n_units * ith       / nth) * step;
+        const int64_t end     = (n_units * (ith + 1) / nth) * step;
+
+        if (begin >= end) {
+            return true;
+        }
+
+        const bool broadcast = (src1->ne[1] == 1);
+        const void * src1_col = NULL;
+        if (broadcast) {
+            src1_col = ggml_cpu_mmid_local_prep_src1(src1, vec_dot_type, from_float, 0, 0, packed_buf);
+        }
+
+        for (int64_t pos = begin; pos < end; ) {
+            const int li = (int) (pos / rows);
+            const int64_t stop = MIN(end, (int64_t) (li + 1) * rows);
+            const int32_t slot   = live[li].slot;
+            const int32_t expert = live[li].expert;
+
+            if (!broadcast) {
+                src1_col = ggml_cpu_mmid_local_prep_src1(src1, vec_dot_type, from_float, slot % src1->ne[1], 0, packed_buf);
+            }
+
+            const char * weight = (const char *) src0->data + expert * nb02;
+            char * dst_col = (char *) dst->data + slot * nb1;
+
+            int64_t row = pos - (int64_t) li * rows;
+            const int64_t row_end = stop - (int64_t) li * rows;
+            while (row < row_end) {
+                const int64_t blck = MIN(16, row_end - row);
+                for (int64_t m = 0; m < blck; ++m) {
+                    vec_dot(k, &tmp[m], 0, weight + (row + m) * nb01, 0, src1_col, 0, 1);
+                }
+                ggml_cpu_mmid_local_store(dst, from_float_dst, dst_col, row, blck, tmp, scale, expert, per_ch_exp, per_expert);
+                row += blck;
+            }
+            pos = stop;
+        }
+        return true;
+    }
+
+    // Multi-token / grouped-expert path: split (group, 16-row block) weighted by grp_cnt[g]
+    // so each worker computes equal dot products while sharing 16 weight rows in L1 across tokens.
+    const int64_t blck_0 = 16;
+    const int64_t n_rblk = (rows + blck_0 - 1) / blck_0;
+    int64_t cum_w[33];
+    cum_w[0] = 0;
+    for (int g = 0; g < n_grp; ++g) {
+        cum_w[g + 1] = cum_w[g] + n_rblk * grp_cnt[g];
+    }
+    const int64_t total_w = cum_w[n_grp];
+    const int64_t w_begin = (total_w * ith)       / nth;
+    const int64_t w_end   = (total_w * (ith + 1)) / nth;
+
+    if (w_begin >= w_end) {
+        return true;
+    }
+
+    // When src1 broadcasts across slots (src1->ne[1] == 1, e.g. gate/up/gate_up),
+    // quantize each distinct token row [0..n_tok-1] at most once per worker.
+    const bool broadcast = (src1->ne[1] == 1);
+    const void * bcast_cols[4] = { NULL, NULL, NULL, NULL };
+    if (broadcast && (src1->type == vec_dot_type || (size_t) n_tok * row_size <= k_buf_cap)) {
+        for (int64_t t = 0; t < n_tok; ++t) {
+            bcast_cols[t] = ggml_cpu_mmid_local_prep_src1(src1, vec_dot_type, from_float, 0, t,
+                                                          packed_buf + (size_t) t * row_size);
+        }
+    }
+
+    for (int g = 0; g < n_grp; ++g) {
+        const int64_t gw0 = cum_w[g];
+        const int64_t gw1 = cum_w[g + 1];
+        if (gw1 <= w_begin || gw0 >= w_end) {
+            continue;
+        }
+        const int cnt = grp_cnt[g];
+        // Map weighted interval back to disjoint 16-row blocks [rb0, rb1) for this group.
+        int64_t rb0 = (w_begin > gw0) ? ((w_begin - gw0 + cnt - 1) / cnt) : 0;
+        int64_t rb1 = (w_end   < gw1) ? ((w_end   - gw0 + cnt - 1) / cnt) : n_rblk;
+        if (rb0 >= rb1) {
+            continue;
+        }
+
+        const int32_t expert = grp_exp[g];
+        const int off = grp_off[g];
+        const void * src1_cols[8];
+        for (int c = 0; c < cnt; ++c) {
+            const int64_t i12 = live[off + c].tok;
+            if (broadcast && bcast_cols[i12] != NULL) {
+                src1_cols[c] = bcast_cols[i12];
+            } else {
+                const int64_t i11 = live[off + c].slot % src1->ne[1];
+                src1_cols[c] = ggml_cpu_mmid_local_prep_src1(src1, vec_dot_type, from_float, i11, i12,
+                                                             packed_buf + (size_t) c * row_size);
+            }
+        }
+
+        const char * weight = (const char *) src0->data + expert * nb02;
+        for (int64_t rb = rb0; rb < rb1; ++rb) {
+            const int64_t row0 = rb * blck_0;
+            const int64_t len  = MIN(blck_0, rows - row0);
+            for (int c = 0; c < cnt; ++c) {
+                for (int64_t m = 0; m < len; ++m) {
+                    vec_dot(k, &tmp[m], 0, weight + (row0 + m) * nb01, 0, src1_cols[c], 0, 1);
+                }
+                char * dst_col = (char *) dst->data + live[off + c].slot * nb1 + live[off + c].tok * nb2;
+                ggml_cpu_mmid_local_store(dst, from_float_dst, dst_col, row0, len, tmp, scale, expert, per_ch_exp, per_expert);
+            }
+        }
+    }
+
+    return true;
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1852,6 +2213,10 @@ static void ggml_compute_forward_mul_mat_id(
     GGML_ASSERT(nb2 <= nb3);
 
     if (ggml_cpu_mmid_local && ggml_cpu_mmid_try_local(params, dst)) {
+        return;
+    }
+
+    if (ggml_cpu_mmid_local_wide && ggml_cpu_mmid_try_local_wide(params, dst)) {
         return;
     }
 
@@ -4259,6 +4624,17 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_MMID_MULTI");
             ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
+        }
+
+        {
+            const char * env = getenv("GGML_CPU_MMID_LOCAL_WIDE");
+            if (env != NULL && getenv("GGML_CPU_TILED_MM_FORCE") == NULL) {
+                if (strcmp(env, "trace") == 0) {
+                    ggml_cpu_mmid_local_wide = 2;
+                } else if (strcmp(env, "1") == 0) {
+                    ggml_cpu_mmid_local_wide = 1;
+                }
+            }
         }
 
         is_first_call = false;
