@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 // the fit keeps at least this much system memory free
@@ -57,4 +59,60 @@ static inline std::string common_fit_error_refusal(const char * what, const char
     return std::string("the fit could not measure the model with these settings (") + (what ? what : "unknown error") +
         "), and loading it unfitted could exhaust device or system memory. Lower the context size (-c), use fewer parallel "
         "slots, or set the placement by hand with --fit off (LLAMA_FIT_ERROR_REFUSE=0 loads unfitted)";
+}
+
+// container (cgroup) memory left to this process, or -1 for no limit / no cgroup files. The kernel reclaims inactive file pages
+// (page cache, the model's own mapped pages read once) before it OOM-kills the cgroup, so they count as free the way the kubelet's
+// working set does: limit - (usage - inactive_file). reclaimable = false (LLAMA_FIT_HOST_RECLAIMABLE=0) is the plain
+// limit - usage of cgroup v2 only. Active file pages are not counted: the weights being used sit there
+static inline int64_t common_fit_cgroup_left(int64_t limit, int64_t usage, int64_t inactive_file) {
+    if (limit <= 0 || limit >= INT64_MAX/2 || usage < 0) {
+        return -1; // "max", the cgroup v1 unlimited value (~2^63 rounded to a page) or unreadable
+    }
+    const int64_t working_set = usage - std::min(std::max<int64_t>(inactive_file, 0), usage);
+    return std::max<int64_t>(0, limit - working_set);
+}
+
+// root = the cgroup mount (/sys/fs/cgroup; tests pass a directory of fake files). cgroup v2: memory.max, memory.current and
+// inactive_file of memory.stat; cgroup v1: memory/memory.limit_in_bytes, memory/memory.usage_in_bytes and total_inactive_file
+static inline int64_t common_fit_cgroup_headroom(const std::string & root, bool reclaimable) {
+    auto read_i64 = [](const std::string & path) -> int64_t {
+        long long v = -1;
+        if (FILE * f = fopen(path.c_str(), "r")) {
+            if (fscanf(f, "%lld", &v) != 1) {
+                v = -1; // "max": no limit
+            }
+            fclose(f);
+        }
+        return v;
+    };
+    auto read_stat = [](const std::string & path, const char * key) -> int64_t {
+        int64_t v = -1;
+        if (FILE * f = fopen(path.c_str(), "r")) {
+            char line[256];
+            const size_t n = strlen(key);
+            while (fgets(line, sizeof(line), f) != nullptr) {
+                if (strncmp(line, key, n) == 0 && line[n] == ' ') {
+                    v = int64_t(strtoll(line + n + 1, nullptr, 10));
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        return v;
+    };
+    const int64_t v2_max = read_i64(root + "/memory.max");
+    const int64_t v2_cur = read_i64(root + "/memory.current");
+    if (!reclaimable) {
+        return v2_max > 0 && v2_cur >= 0 ? std::max<int64_t>(0, v2_max - v2_cur) : -1;
+    }
+    if (v2_cur >= 0) {
+        return common_fit_cgroup_left(v2_max, v2_cur, read_stat(root + "/memory.stat", "inactive_file"));
+    }
+    const std::string v1 = root + "/memory";
+    int64_t inactive = read_stat(v1 + "/memory.stat", "total_inactive_file");
+    if (inactive < 0) {
+        inactive = read_stat(v1 + "/memory.stat", "inactive_file");
+    }
+    return common_fit_cgroup_left(read_i64(v1 + "/memory.limit_in_bytes"), read_i64(v1 + "/memory.usage_in_bytes"), inactive);
 }
