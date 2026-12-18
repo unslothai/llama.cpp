@@ -376,6 +376,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
+# CPU flash attention verify path (ggml-cpu/fattn-verify.h) against the reference path, bit for bit
+llama_build_and_test(test-cpu-fa-verify.cpp LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

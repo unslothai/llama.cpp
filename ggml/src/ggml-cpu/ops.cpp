@@ -12,6 +12,8 @@
 #include <cfloat>
 #include <cmath>
 
+#include "fattn-verify.h"
+
 // ggml_compute_forward_dup
 
 static void ggml_compute_forward_dup_same_cont(
@@ -9628,6 +9630,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     const int ith = params->ith;
     const int nth = params->nth;
+
+#if defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+    if (!params->use_ref && neq1 >= 2 && neq1 <= 4 && ggml_cpu_fa_verify(params, dst)) {
+        return;
+    }
+#endif
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
