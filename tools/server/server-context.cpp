@@ -4809,6 +4809,8 @@ private:
             }
         }
 
+        GGML_UNUSED(n_pmt); // counted for debugging only; clang -Wunused-but-set-variable under -Werror
+
         return res + res_mm + std::min(res_pmt, n_batch);
     }
 
