@@ -2549,7 +2549,10 @@ struct llama_moe_cache::impl {
     }
 
     bool use_device(const group & g, int64_t n_tokens) const {
-        return g.dev_lookup && g.n_slots > 0 && n_tokens > 0 && n_tokens <= max_batch && !lend_holds((int32_t) (&g - groups.data())) &&
+        if (lend_holds((int32_t) (&g - groups.data()))) {
+            return false; // lent slots: the device lookup would sweep them
+        }
+        return g.dev_lookup && g.n_slots > 0 && n_tokens > 0 && n_tokens <= max_batch &&
             std::min<int64_t>(n_tokens*n_expert_used, g.ref[0]->ne[2]) <= g.n_slots;
     }
 
