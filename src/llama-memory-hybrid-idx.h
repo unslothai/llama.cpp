@@ -255,3 +255,6 @@ private:
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
 };
+
+// pin-kvu-fast-qsapool: sequences the k-pool list is reserved for (n_seq_max, or the limited recurrent state rows)
+uint32_t llama_kvu_qsa_pool_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
