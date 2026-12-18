@@ -184,6 +184,8 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-grammar-radix.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-radix PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_INDEX=1;LLAMA_GRAMMAR_PAIR=0")
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-grammar-slices.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
     set_tests_properties(test-grammar-slices PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_SLICES=1")
