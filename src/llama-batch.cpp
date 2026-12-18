@@ -680,6 +680,12 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
 
 void llama_batch_allocr::set_cuts(const std::vector<int32_t> & cuts) {
     this->cuts = cuts;
+    cut_state_reads(*this, cuts, 0);
+}
+
+bool llama_batch_allocr::has_state_reads() {
+    using res = decltype(cut_state_reads(std::declval<llama_batch_allocr &>(), std::declval<const std::vector<int32_t> &>(), 0));
+    return res::value;
 }
 
 uint32_t llama_batch_allocr::split_limit() const {

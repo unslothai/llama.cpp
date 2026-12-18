@@ -12,6 +12,8 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <type_traits>
+#include <utility>
 
 // keep this struct lightweight
 struct llama_ubatch {
@@ -227,7 +229,22 @@ public:
     // the cuts last until the next init()
     void set_cuts(const std::vector<int32_t> & cuts);
 
+    // true when this allocator has state_reads (the batch indices where the memory state is read inside the call, so a graph
+    // that prunes rows by the call's output position keeps what those reads need): set_cuts() then also sets state_reads = cuts
+    static bool has_state_reads();
+
 private:
+    // the glue for set_cuts(): picked by overload resolution, so it compiles with and without the state_reads member
+    template <typename T>
+    static auto cut_state_reads(T & b, const std::vector<int32_t> & c, int) -> decltype(b.state_reads = c, std::true_type()) {
+        b.state_reads = c;
+        return {};
+    }
+    template <typename T>
+    static std::false_type cut_state_reads(T &, const std::vector<int32_t> &, long) {
+        return {};
+    }
+
     void clear();
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)

@@ -1642,6 +1642,11 @@ private:
                 ckpt_incall = true;
                 SRV_WRN("%s", "LLAMA_SERVER_CKPT_INCALL = 1: checkpoint breaks become ubatch cuts inside the call\n");
             }
+            // the model's graph depends on where a call ends (llama_supports_batch_cuts): the checkpoints keep the separate calls
+            if (ckpt_incall && !llama_supports_batch_cuts(ctx_tgt)) {
+                ckpt_incall = false;
+                SRV_WRN("%s", "LLAMA_SERVER_CKPT_INCALL: off, the model's graph depends on where a call ends (llama_supports_batch_cuts)\n");
+            }
         }
 
         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens

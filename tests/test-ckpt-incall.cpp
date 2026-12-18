@@ -5,9 +5,17 @@
 // - the same logits (memcmp, every token is an output),
 // - the same checkpoint bytes: llama_get_batch_cut_state() at each cut against llama_state_seq_get_data_ext(PARTIAL_ONLY) taken
 //   between the separate calls, and the same llama_memory_seq_pos_min / pos_max.
-// usage: test-ckpt-incall <model.gguf> [graph]
+// usage: test-ckpt-incall <model.gguf> [graph | multiturn [strict]]
 //   graph: LLAMA_CKPT_INCALL_GRAPH=1, the state at a cut is copied by an eval callback right after the last node of the ubatch
 //          graph that writes it (as a layer-major group does), instead of being read after the ubatch
+//   multiturn: two server turns. Turn 1 is a prompt with its output at the last token only (as the server decodes it), the
+//          checkpoints taken at the cuts. Turn 2 restores each checkpoint (llama_state_seq_set_data_ext
+//          PARTIAL_ONLY, then llama_memory_seq_rm past it, as the server does) and decodes a different continuation. Compared byte
+//          for byte against the separate calls: the checkpoints, the turn 1 output, the turn 2 output and the full seq state.
+//          The in-call arm is what the server runs: one call with cuts if llama_supports_batch_cuts(), else the separate calls.
+//          On a model without it (DeepSeek-V4.1 prunes rows by the call's output position) the cuts are also forced
+//          (LLAMA_BATCH_CUTS_FORCE=1) to show what the check guards against: they must differ, unless the batch allocator has
+//          state_reads (then the cuts are supported and the in-call arm must be exact). strict: a forced difference fails the run.
 #include "llama.h"
 
 #include <cstdio>
@@ -39,16 +47,27 @@ static void expect(bool ok, const std::string & what) {
 }
 
 // the token count of every ubatch graph: the first layer's input norm sees each ubatch once
+// last_rows: the rows the last layer's input norm sees in that ubatch (-1: the layer was not built), fewer when the graph prunes
 struct ub_log {
     std::vector<int64_t> n_tokens;
+    std::vector<int64_t> last_rows;
+    std::string          last_name;
 };
 
 static bool eval_cb(ggml_tensor * t, bool ask, void * user_data) {
-    if (strcmp(t->name, "attn_norm-0") != 0) {
+    auto * log = static_cast<ub_log *>(user_data);
+    const bool first = strcmp(t->name, "attn_norm-0") == 0;
+    const bool last  = !log->last_name.empty() && log->last_name != "attn_norm-0" && log->last_name == t->name;
+    if (!first && !last) {
         return !ask;
     }
     if (!ask) {
-        static_cast<ub_log *>(user_data)->n_tokens.push_back(t->ne[1]);
+        if (first) {
+            log->n_tokens.push_back(t->ne[1]);
+            log->last_rows.push_back(-1);
+        } else if (!log->last_rows.empty()) {
+            log->last_rows.back() = t->ne[1];
+        }
     }
     return true;
 }
@@ -62,10 +81,10 @@ struct arm_result {
     bool                              ok = true;
 };
 
-static llama_context * make_ctx(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, ub_log & log) {
+static llama_context * make_ctx(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, ub_log & log, uint32_t n_ctx = 512) {
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx             = 512;
-    cp.n_batch           = 512;
+    cp.n_ctx             = n_ctx;
+    cp.n_batch           = n_ctx;
     cp.n_ubatch          = n_ubatch;
     cp.n_seq_max         = 1;
     cp.n_threads         = 4;
@@ -182,12 +201,237 @@ static void compare(const char * name, const arm_result & a, const arm_result & 
         b.states.empty() ? (size_t) 0 : b.states[0].size());
 }
 
+// multiturn: see the usage above
+struct mt_result {
+    arm_result                        t1;        // turn 1: ubatches, the last output, the checkpoints
+    std::vector<int64_t>              last_rows; // turn 1: rows of the last layer per ubatch
+    std::vector<std::vector<float>>   logits2;   // turn 2 after restoring checkpoint k: the last output
+    std::vector<std::vector<uint8_t>> full2;     // turn 2 after restoring checkpoint k: the full seq state
+    bool                              cuts_set = false;
+};
+
+static void fill_server(llama_batch_ext * b, const std::vector<llama_token> & toks, int32_t i0, int32_t i1, llama_pos p0, bool out_last) {
+    llama_batch_ext_clear(b);
+    for (int32_t i = i0; i < i1; ++i) {
+        const int32_t idx = llama_batch_ext_add_token(b, 0, toks[i]);
+        const llama_pos pos = p0 + (i - i0);
+        llama_batch_ext_set_pos(b, idx, &pos);
+        llama_batch_ext_set_output_logits(b, idx, out_last && i == i1 - 1);
+    }
+}
+
+static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, uint32_t n_ctx, const std::vector<llama_token> & toks1,
+        const std::vector<int32_t> & cuts, const std::vector<llama_token> & toks2, int32_t n_vocab, const std::string & last_name, bool incall) {
+    mt_result r;
+    ub_log log;
+    log.last_name = last_name;
+    llama_context * ctx = make_ctx(model, n_ubatch, n_rs_seq, log, n_ctx);
+    if (ctx == nullptr) {
+        r.t1.ok = false;
+        return r;
+    }
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+    llama_memory_t mem = llama_get_memory(ctx);
+    const int32_t n1 = (int32_t) toks1.size();
+
+    if (incall) {
+        fill_server(b, toks1, 0, n1, 0, true);
+        r.cuts_set = llama_set_batch_cuts(ctx, cuts.data(), (int32_t) cuts.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        r.t1.ok = r.cuts_set && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+        for (size_t i = 0; r.t1.ok && i < cuts.size(); ++i) {
+            const uint8_t * data = nullptr;
+            size_t size = 0;
+            llama_pos p0 = -1, p1 = -1;
+            const bool got = llama_get_batch_cut_state(ctx, (int32_t) i, &data, &size, &p0, &p1);
+            r.t1.ok = r.t1.ok && got;
+            r.t1.states.emplace_back(got ? data : nullptr, got ? data + size : nullptr);
+            r.t1.pos_min.push_back(p0);
+            r.t1.pos_max.push_back(p1);
+        }
+    } else {
+        std::vector<int32_t> bounds = { 0 };
+        bounds.insert(bounds.end(), cuts.begin(), cuts.end());
+        bounds.push_back(n1);
+        for (size_t k = 0; k + 1 < bounds.size(); ++k) {
+            if (k > 0) {
+                r.t1.pos_min.push_back(llama_memory_seq_pos_min(mem, 0));
+                r.t1.pos_max.push_back(llama_memory_seq_pos_max(mem, 0));
+                const size_t n = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                std::vector<uint8_t> st(n);
+                r.t1.ok = r.t1.ok && llama_state_seq_get_data_ext(ctx, st.data(), n, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == n;
+                r.t1.states.push_back(std::move(st));
+            }
+            // the server asks for an output only at the end of the prompt
+            fill_server(b, toks1, bounds[k], bounds[k + 1], bounds[k], k + 2 == bounds.size());
+            r.t1.ok = r.t1.ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+        }
+    }
+    if (r.t1.ok) {
+        const float * l = llama_get_logits_ith(ctx, -1);
+        r.t1.logits.assign(l, l + n_vocab);
+    }
+    r.t1.ubatches = log.n_tokens;
+    r.last_rows   = log.last_rows;
+
+    // turn 2: restore each checkpoint, the latest first (each restore drops every position past it)
+    for (int32_t k = (int32_t) r.t1.states.size() - 1; r.t1.ok && k >= 0; --k) {
+        const auto & st = r.t1.states[k];
+        const llama_pos pm = r.t1.pos_max[k];
+        // the server's order: load the checkpoint, then drop the positions past it
+        bool ok = llama_state_seq_set_data_ext(ctx, st.data(), st.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == st.size();
+        ok = ok && llama_memory_seq_rm(mem, 0, pm + 1, -1);
+        fill_server(b, toks2, 0, (int32_t) toks2.size(), pm + 1, true);
+        ok = ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+        std::vector<float> lg;
+        std::vector<uint8_t> full;
+        if (ok) {
+            const float * l = llama_get_logits_ith(ctx, -1);
+            lg.assign(l, l + n_vocab);
+            full.resize(llama_state_seq_get_size_ext(ctx, 0, 0));
+            ok = llama_state_seq_get_data_ext(ctx, full.data(), full.size(), 0, 0) == full.size();
+        }
+        r.t1.ok = r.t1.ok && ok;
+        r.logits2.insert(r.logits2.begin(), std::move(lg));
+        r.full2.insert(r.full2.begin(), std::move(full));
+    }
+
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    return r;
+}
+
+// the differences of b against a, each one printed; expected: count them as failures
+static int compare_mt(const std::string & n, const mt_result & a, const mt_result & b, bool expected) {
+    int diffs = 0;
+    auto chk = [&](bool ok, const std::string & what) {
+        if (expected) {
+            expect(ok, n + ": " + what);
+        } else if (!ok) {
+            printf("  %s: differs: %s\n", n.c_str(), what.c_str());
+        }
+        diffs += ok ? 0 : 1;
+    };
+    auto same_f = [](const std::vector<float> & x, const std::vector<float> & y) {
+        return x.size() == y.size() && !x.empty() && memcmp(x.data(), y.data(), x.size()*sizeof(float)) == 0;
+    };
+    auto same_b = [](const std::vector<uint8_t> & x, const std::vector<uint8_t> & y) {
+        return x.size() == y.size() && !x.empty() && memcmp(x.data(), y.data(), x.size()) == 0;
+    };
+    chk(a.t1.ok, "separate calls ran");
+    chk(b.t1.ok, "the other arm ran");
+    chk(a.t1.ubatches == b.t1.ubatches && !a.t1.ubatches.empty(), "turn 1 ubatches " + list(a.t1.ubatches) + " vs " + list(b.t1.ubatches));
+    chk(same_f(a.t1.logits, b.t1.logits), "turn 1 output logits bit-identical");
+    chk(a.t1.states.size() == b.t1.states.size(), "number of checkpoints");
+    for (size_t i = 0; i < a.t1.states.size() && i < b.t1.states.size(); ++i) {
+        const std::string ck = "checkpoint " + std::to_string(i);
+        chk(same_b(a.t1.states[i], b.t1.states[i]), ck + " bytes (" + std::to_string(a.t1.states[i].size()) + " vs " +
+            std::to_string(b.t1.states[i].size()) + ")");
+        chk(a.t1.pos_min[i] == b.t1.pos_min[i] && a.t1.pos_max[i] == b.t1.pos_max[i], ck + " pos");
+        if (i < a.logits2.size() && i < b.logits2.size()) {
+            chk(same_f(a.logits2[i], b.logits2[i]), "turn 2 from " + ck + ": output logits bit-identical");
+            chk(same_b(a.full2[i], b.full2[i]), "turn 2 from " + ck + ": full seq state bytes (" +
+                std::to_string(a.full2[i].size()) + " vs " + std::to_string(b.full2[i].size()) + ")");
+        } else {
+            chk(false, "turn 2 from " + ck + " ran");
+        }
+    }
+    return diffs;
+}
+
+static int run_multiturn_mode(llama_model * model, int32_t n_vocab, bool strict) {
+    char arch[64] = {};
+    llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    const int32_t n_layer = llama_model_n_layer(model);
+    const std::string last_name = "attn_norm-" + std::to_string(n_layer - 1);
+    const bool supported = getenv("LLAMA_BATCH_CUTS_FORCE") == nullptr && [&] {
+        ub_log log;
+        llama_context * ctx = make_ctx(model, 16, 0, log, 256);
+        const bool sup = ctx && llama_supports_batch_cuts(ctx);
+        llama_free(ctx);
+        return sup;
+    }();
+    printf("multiturn: arch %s, %d layers, llama_supports_batch_cuts = %d\n", arch, n_layer, supported ? 1 : 0);
+
+    // a deterministic prompt and a different turn 2, the ids inside any vocab
+    const int32_t n1 = 120;
+    const int32_t n2 = 40;
+    std::vector<llama_token> toks1(n1), toks2(n2);
+    uint32_t x = 777;
+    for (auto & t : toks1) {
+        x = x*1664525u + 1013904223u;
+        t = (llama_token) (3 + (x >> 8) % (uint32_t) (n_vocab - 3));
+    }
+    for (auto & t : toks2) {
+        x = x*1664525u + 1013904223u;
+        t = (llama_token) (3 + (x >> 8) % (uint32_t) (n_vocab - 3));
+    }
+
+    struct cfg {
+        const char * name;
+        uint32_t n_ubatch;
+        uint32_t n_rs_seq;
+        std::vector<int32_t> cuts;
+    };
+    const std::vector<cfg> cfgs = {
+        { "mt-ub16",     16, 0, { 13, n1 - 4 - 16, n1 - 4 } },
+        { "mt-ub16-rs3", 16, 3, { 13, n1 - 4 - 16, n1 - 4 } },
+        { "mt-ub32",     32, 0, { 13, n1 - 4 - 32, n1 - 4 } },
+    };
+    const uint32_t n_ctx = 256;
+    for (const auto & c : cfgs) {
+        const mt_result a = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, false);
+
+        int pruned = 0;
+        for (size_t i = 0; i < a.last_rows.size(); ++i) {
+            pruned += (a.last_rows[i] < a.t1.ubatches[i]) ? 1 : 0;
+        }
+        printf("%s: turn 1 ubatches [%s], last layer rows [%s], %d pruned ubatches, %zu checkpoints of %zu bytes\n", c.name,
+            list(a.t1.ubatches).c_str(), list(a.last_rows).c_str(), pruned, a.t1.states.size(),
+            a.t1.states.empty() ? (size_t) 0 : a.t1.states[0].size());
+        if (strcmp(arch, "deepseek41") == 0) {
+            expect(pruned > 0, std::string(c.name) + ": the deepseek41 graph prunes rows in the separate calls");
+        }
+
+        // what the server runs: one call with cuts if the model supports them, else the separate calls
+        const mt_result b = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, supported);
+        expect(!supported || b.cuts_set, std::string(c.name) + ": the cuts were set");
+        compare_mt(std::string(c.name) + (supported ? " in-call" : " fallback"), a, b, true);
+        if (!supported) {
+            // the refusal itself
+            ub_log log;
+            llama_context * ctx = make_ctx(model, c.n_ubatch, c.n_rs_seq, log, n_ctx);
+            expect(ctx && !llama_set_batch_cuts(ctx, c.cuts.data(), (int32_t) c.cuts.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY),
+                std::string(c.name) + ": llama_set_batch_cuts refused");
+            llama_free(ctx);
+
+            // the cuts forced past the check: what INCALL would do without the guard
+            setenv("LLAMA_BATCH_CUTS_FORCE", "1", 1);
+            const mt_result f = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, true);
+            unsetenv("LLAMA_BATCH_CUTS_FORCE");
+            int pruned_f = 0;
+            for (size_t i = 0; i < f.last_rows.size(); ++i) {
+                pruned_f += (f.last_rows[i] < f.t1.ubatches[i]) ? 1 : 0;
+            }
+            printf("%s forced: last layer rows [%s], %d pruned ubatches\n", c.name, list(f.last_rows).c_str(), pruned_f);
+            const int diffs = compare_mt(std::string(c.name) + " forced", a, f, strict);
+            printf("%s forced: %d differences against the separate calls\n", c.name, diffs);
+            if (!strict) {
+                expect(f.cuts_set && f.t1.ok, std::string(c.name) + ": the forced cuts ran");
+                expect(diffs > 0, std::string(c.name) + ": forced cuts differ from the separate calls (the guard is needed)");
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <model.gguf> [graph]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model.gguf> [graph | multiturn [strict]]\n", argv[0]);
         return 1;
     }
     const bool graph = argc > 2 && strcmp(argv[2], "graph") == 0;
+    const bool multiturn = argc > 2 && strcmp(argv[2], "multiturn") == 0;
+    const bool strict    = argc > 3 && strcmp(argv[3], "strict") == 0;
     if (graph) {
         setenv("LLAMA_CKPT_INCALL_GRAPH", "1", 1);
     }
@@ -203,6 +447,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    if (multiturn) {
+        run_multiturn_mode(model, n_vocab, strict);
+        llama_model_free(model);
+        llama_backend_free();
+        printf("%s: %d/%d checks passed (multiturn%s)\n", fails ? "FAIL" : "OK", checks - fails, checks, strict ? ", strict" : "");
+        return fails ? 1 : 0;
+    }
 
     // a deterministic prompt
     const int32_t n_prompt = 100;

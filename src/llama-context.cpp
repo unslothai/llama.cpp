@@ -5333,6 +5333,10 @@ bool llama_set_batch_cuts(llama_context * ctx, const int32_t * cuts, int32_t n_c
             ctx->get_memory() == nullptr) {
         return false;
     }
+    if (!llama_supports_batch_cuts(ctx)) {
+        LLAMA_LOG_DEBUG("%s: the model's graph depends on where the call ends, no batch cuts\n", __func__);
+        return false;
+    }
     for (int32_t i = 0; i < n_cuts; ++i) {
         if (cuts[i] <= 0 || (i > 0 && cuts[i] <= cuts[i - 1])) {
             return false;
@@ -5342,6 +5346,15 @@ bool llama_set_batch_cuts(llama_context * ctx, const int32_t * cuts, int32_t n_c
     ctx->cut_req_seq   = seq_id;
     ctx->cut_req_flags = flags;
     return true;
+}
+
+bool llama_supports_batch_cuts(const llama_context * ctx) {
+    // LLAMA_BATCH_CUTS_FORCE=1: cuts on any model, only to show what the check guards against (test-ckpt-incall)
+    const char * e = getenv("LLAMA_BATCH_CUTS_FORCE");
+    const bool force = e != nullptr && atoi(e) != 0;
+    // a batch allocator with state_reads gets the cuts as state reads (llama_batch_allocr::set_cuts), and a graph that prunes rows
+    // by the call's output position then keeps the rows each read needs
+    return force || llama_batch_allocr::has_state_reads() || ctx->get_model().batch_cuts_exact(ctx->get_cparams());
 }
 
 bool llama_get_batch_cut_state(llama_context * ctx, int32_t i, const uint8_t ** data, size_t * size, llama_pos * pos_min, llama_pos * pos_max) {

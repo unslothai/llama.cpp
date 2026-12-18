@@ -980,6 +980,12 @@ extern "C" {
                        llama_pos * pos_min,
                        llama_pos * pos_max);
 
+    // Whether llama_set_batch_cuts() is exact on ctx. false when the model's graph depends on where a call ends: it prunes or
+    // skips the rows of layers before the last one by the output position of the whole call (DeepSeek-V4.1 drops the rows the
+    // call's output does not need after its last KV source layer), so the state saved at a cut would differ from a call that
+    // ends there. llama_set_batch_cuts() refuses cuts then; callers keep the separate calls.
+    LLAMA_API bool llama_supports_batch_cuts(const struct llama_context * ctx);
+
     //
     // Decoding
     //
