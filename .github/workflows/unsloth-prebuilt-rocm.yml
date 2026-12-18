@@ -351,6 +351,50 @@ jobs:
         # Extract the tarball
         tar -xzf rocm.tar.gz -C C:\opt\rocm --strip-components=1
 
+    - name: Install ccache (pinned)
+      # hendrikmuhs/ccache-action unpacks its Windows zip with Git Bash's `unzip`, which the
+      # windows images no longer ship ("unzip: command not found", exit 127), so the action
+      # never installed anything and the leg built uncached (the image's Strawberry Perl
+      # ccache is 4.9.1, below the 4.10 gate). Install the pinned release natively instead,
+      # checked against the release asset's sha256, and put it first on PATH; the action
+      # below runs with `install: no` and only restores + configures the cache.
+      # Best-effort: on any failure Configure ccache builds this leg uncached.
+      continue-on-error: true
+      timeout-minutes: 5
+      shell: pwsh
+      run: |
+        $ProgressPreference = 'SilentlyContinue'
+        $ver = '4.13.3'
+        $sha = @{ 'x86_64' = 'f445bf8a01d056461a8ce55972cf36d01d5ba009656d7e935d06c5a36927311e'; 'aarch64' = '2f1650f2921db31b981f73282e1bb209142f139c3aeebdc3e03ec7903ae77a04' }
+        $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+        $name = "ccache-$ver-windows-$arch"
+        $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+        $url = "https://github.com/ccache/ccache/releases/download/v$ver/$name.zip"
+        $ok = $false
+        foreach ($i in 1..3) {
+          try {
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
+            $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+            if ($got -eq $sha[$arch]) { $ok = $true; break }
+            Write-Output "::warning::$name.zip sha256 $got, expected $($sha[$arch]) (attempt $i of 3)"
+          } catch {
+            Write-Output "::warning::$name.zip download failed: $($_.Exception.Message) (attempt $i of 3)"
+          }
+          if ($i -lt 3) { Start-Sleep -Seconds (10 * $i) }
+        }
+        if (-not $ok) { Write-Output "::warning::pinned ccache not installed"; exit 0 }
+        try {
+          $dst = Join-Path $env:RUNNER_TEMP 'ccache-pinned'
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $exe = Get-ChildItem -Path $dst -Recurse -Filter ccache.exe | Select-Object -First 1
+          if (-not $exe) { throw "ccache.exe not found in $name.zip" }
+          & $exe.FullName --version | Select-Object -First 1
+          $exe.DirectoryName | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+        } catch {
+          Write-Output "::warning::pinned ccache not installed: $($_.Exception.Message)"
+        }
+        exit 0
+
     # Keyed per gfx target and OS: the seven targets compile different device
     # code from the same host sources, so a shared cache would mostly miss.
     # save: false -- the explicit actions/cache/save step at the end of the job
@@ -368,6 +412,9 @@ jobs:
           rocm-windows-${{ matrix.gfx_target }}-${{ env.DETECTED_ROCM_VERSION }}
         append-timestamp: false
         variant: ccache
+        # The pinned ccache from the step above is on PATH. `binary` would re-download it and
+        # unzip it with Git Bash's missing `unzip`; `no` only checks that a ccache is there.
+        install: 'no'
         max-size: 2G
         save: false
 
