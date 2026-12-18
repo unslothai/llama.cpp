@@ -25,6 +25,7 @@ set(LLAMA_CORE_SOURCES
     llama-kv-cache-kvufast.cpp
     llama-kv-cache-kvufast-ring.cpp
     llama-kv-cache-kvufast-seqgates.cpp
+    llama-kv-cache-kvufast-park.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp
     llama-kv-cache-dsa-iswa.cpp

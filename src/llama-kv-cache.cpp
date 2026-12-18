@@ -1846,6 +1846,9 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
     }
 
+    // pin-kvu-fast-parklayout: a restored lone sequence attends over the extent it had before the park
+    result = kvufast_n_kv(result);
+
     return result;
 }
 
@@ -3234,6 +3237,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    // pin-kvu-fast-parklayout: where a lone sequence's cells are, for its restore in this process
+    if (seq_id >= 0) {
+        kvufast_memo_save(seq_id);
+    }
+
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -3571,6 +3579,13 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             ubatch.seq_id[i]   = &dest_seq_id;
         }
 
+        // pin-kvu-fast-parklayout: a parked lone sequence comes back in the cells it left
+        slot_info kvufast_sinfo;
+        const bool kvufast_placed = sinfo_in == nullptr && kvufast_memo_layout(strm, dest_seq_id, ubatch, cell_count, kvufast_sinfo);
+        if (kvufast_placed) {
+            sinfo_in = &kvufast_sinfo;
+        }
+
         if (sinfo_in) {
             // this cache mirrors another one, so it takes that cache's layout instead of searching for its own cells
             if (sinfo_in->empty() || sinfo_in->n_stream() != 1 || sinfo_in->idxs[0].size() != cell_count) {
@@ -3616,6 +3631,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         for (uint32_t i = 0; i < (uint32_t) exts.size(); ++i) {
             cells.ext_set(sinfo.idxs[0][i], exts[i]);
         }
+
+        // pin-kvu-fast-parklayout: its head and the extent of the cells it held
+        kvufast_memo_finish(strm, dest_seq_id, kvufast_placed);
 
         LLAMA_LOG_DEBUG("%s: cell_count = %d, dest_seq_id = %d\n", __func__, cell_count, dest_seq_id);
 

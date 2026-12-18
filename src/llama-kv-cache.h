@@ -6,6 +6,7 @@
 #include "llama-memory.h"
 
 #include <cstdint>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -348,8 +349,26 @@ public:
 
     bool kvufast_ring_dense(const llama_ubatch & ubatch) const;
 
+    // pin-kvu-fast-parklayout: a parked lone sequence is restored in the cells it left (llama-kv-cache-kvufast-park.cpp)
+    void kvufast_memo_save(llama_seq_id seq_id) const;
+    bool kvufast_memo_layout(uint32_t strm, llama_seq_id seq_id, const llama_ubatch & ubatch, uint32_t cell_count, slot_info & sinfo) const;
+    void kvufast_memo_finish(uint32_t strm, llama_seq_id seq_id, bool placed);
+    uint32_t kvufast_n_kv(uint32_t n_kv) const;
+
 private:
     uint32_t kvufast_n_ring = 0;
+
+    struct kvufast_memo_t {
+        uint32_t head   = 0;
+        uint32_t extent = 0;
+        std::vector<uint32_t>  idxs;
+        std::vector<llama_pos> pos;
+    };
+
+    mutable std::map<llama_seq_id, kvufast_memo_t> kvufast_memo;
+
+    mutable llama_seq_id kvufast_extent_seq = -1;
+    uint32_t             kvufast_extent     = 0;
 
     std::bitset<LLAMA_MAX_SEQ> kvufast_shared;
 
