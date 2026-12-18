@@ -11,6 +11,11 @@ struct ggml_cuda_mm_id_tile_spec {
 };
 static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
 
+// With more experts than columns most of the n_experts extra tiles would be empty, tile_spec then has one element per column instead, see mm_ids_helper.
+static inline bool ggml_cuda_mm_ids_tiles_by_col(const int64_t n_experts, const int64_t ne_get_rows) {
+    return n_experts > ne_get_rows;
+}
+
 // whether the cuBLAS fallback of mul_mat_id should sort the ids on the device instead of on the host
 bool ggml_cuda_mm_ids_device_sort_supported(int n_experts, int n_tokens, int n_expert_used);
 
