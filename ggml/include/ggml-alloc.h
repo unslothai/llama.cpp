@@ -79,6 +79,8 @@ GGML_API bool ggml_gallocr_reserve_n(
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
+// changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
+GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
