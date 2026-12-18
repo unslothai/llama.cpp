@@ -985,6 +985,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.draft_head_full != other.cparams.draft_head_full) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1217,6 +1221,11 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // MTP draft logits from the restricted draft head (llama_model::get_draft_head), nullptr if it does not apply
+    ggml_tensor * build_draft_head(
+              ggml_tensor * w,
+              ggml_tensor * cur) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
