@@ -57,6 +57,8 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         extra_context = json{{"json_schema", inputs.json_schema}};
     }
 
+    // mistral_common tokenizes the whole prompt string, so "\n\n" between two user texts merges with the text
+    data.join_text_parts    = schema_in_settings;
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tags  = {"[/THINK]", "[TOOL_CALLS]"};

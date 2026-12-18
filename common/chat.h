@@ -345,6 +345,9 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
+    // tokenize plain template text together with the input around it, as the model's reference encoder
+    // tokenizes the whole rendered prompt (see common_chat_session); opt-in per template handler
+    bool                                join_text_parts      = false;
 };
 
 struct common_chat_input {

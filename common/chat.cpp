@@ -2136,6 +2136,49 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
+// Tokenizing each prompt part on its own splits BPE merges at every part boundary ("." + "\n\n" instead of
+// ".\n\n" where a template joins two user texts), unlike the reference encoders, which tokenize the whole
+// rendered prompt. Re-split the parts so that only special tokens produced by the template stay template parts;
+// the plain template text around them joins the neighbouring input text. Tokenizing the result part by part
+// (parse_special = !is_input) then equals tokenizing the whole prompt with special tokens parsed only where the
+// template wrote them. Media parts stay separate. Returns the parts unchanged if the split is not exact.
+static common_chat_prompt chat_prompt_join_text(const llama_vocab * vocab, const common_chat_prompt & prompt) {
+    common_chat_prompt out;
+    for (const auto & part : prompt.parts) {
+        if (part.mark == COMMON_CHAT_MARK_INPUT) {
+            out.append(part.text, COMMON_CHAT_MARK_INPUT);
+            continue;
+        }
+        if (part.mark != 0) {
+            out.parts.push_back(part);
+            continue;
+        }
+        size_t pos = 0;
+        for (const llama_token tok : common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ true)) {
+            const auto attr = llama_vocab_get_attr(vocab, tok);
+            if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                continue;
+            }
+            if (attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) {
+                return prompt; // the special token eats neighbouring spaces: keep the template's own split
+            }
+            const std::string piece = common_token_to_piece(vocab, tok, /* special */ true);
+            const size_t      at    = piece.empty() ? std::string::npos : part.text.find(piece, pos);
+            if (at == std::string::npos) {
+                return prompt;
+            }
+            out.append(part.text.substr(pos, at - pos), COMMON_CHAT_MARK_INPUT);
+            out.append(piece, 0);
+            pos = at + piece.size();
+        }
+        out.append(part.text.substr(pos), COMMON_CHAT_MARK_INPUT);
+    }
+    if (out.str() != prompt.str()) {
+        return prompt;
+    }
+    return out;
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
@@ -2143,7 +2186,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     auto applied = common_chat_templates_apply(tmpls, inputs);
 
     templated    = true;
-    prompt_parts = std::move(applied.prompt);
+    prompt_parts = vocab && applied.join_text_parts ? chat_prompt_join_text(vocab, applied.prompt) : std::move(applied.prompt);
     result.role  = "assistant";
 
     grammar_text           = std::move(applied.grammar);
