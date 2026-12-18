@@ -268,6 +268,16 @@ struct server_batch {
     }
 };
 
+// LLAMA_SERVER_ARGMAX_REATTACH=0: a slot re-attaches its already initialised device argmax chain after a request with
+// backend_sampling (or a TTS task) took its sampler, which aborts in llama_sampler_chain_backend_init; default: a new chain
+static bool server_argmax_reattach_new() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_ARGMAX_REATTACH");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 struct server_slot {
     int id;
 
@@ -415,6 +425,7 @@ struct server_slot {
     llama_sampler_ptr gpu_argmax;
     bool gpu_argmax_on     = false; // attached to ctx_tgt
     bool gpu_argmax_failed = false; // the backend refused it once (no CUDA/ROCm/MUSA output device): not retried
+    bool gpu_argmax_inited = false; // llama_set_sampler ran its backend init: the chain cannot be attached again
 
     // attach (or unpark) the device argmax; false: the logits are read on the host
     bool gpu_argmax_attach() {
@@ -427,9 +438,18 @@ struct server_slot {
         if (gpu_argmax_failed) {
             return false;
         }
+        // a sampler chain is initialised for the backend once (llama_sampler_chain_backend_init asserts on a second init):
+        // once the context dropped this one (a "backend_sampling" request or a TTS task took the slot's sampler, or the
+        // context lost it), attach a new argmax; the context no longer references the old one, so it is freed here.
+        // LLAMA_SERVER_ARGMAX_REATTACH=0: re-attach the same chain, as before (aborts the server)
+        if (gpu_argmax && gpu_argmax_inited && server_argmax_reattach_new()) {
+            gpu_argmax.reset();
+            gpu_argmax_inited = false;
+        }
         if (!gpu_argmax) {
             gpu_argmax.reset(common_gpu_argmax_init());
         }
+        gpu_argmax_inited = gpu_argmax != nullptr;
         gpu_argmax_on = gpu_argmax && llama_set_sampler(ctx_tgt, id, gpu_argmax.get()) && common_gpu_argmax_ok(gpu_argmax.get());
         if (!gpu_argmax_on) {
             llama_set_sampler(ctx_tgt, id, nullptr);
