@@ -1,6 +1,45 @@
 #include "common.cuh"
 #include "fattn-tile.cuh"
 
+#include <atomic>
+
+ggml_cuda_fattn_tile_quant_mode ggml_cuda_fattn_tile_quant_mode_env() {
+    static const ggml_cuda_fattn_tile_quant_mode mode = ggml_cuda_fattn_tile_quant_parse(getenv("GGML_CUDA_FA_TILE_QUANT"));
+    return mode;
+}
+
+bool ggml_cuda_fattn_tile_quant_nv_default_env() {
+    static const bool nv_default = ggml_cuda_fattn_tile_quant_nv_default_parse(getenv("GGML_CUDA_FA_TILE_QUANT_NV"));
+    return nv_default;
+}
+
+bool ggml_cuda_flash_attn_ext_tile_quant_exact_split(const int cc, const ggml_tensor * dst) {
+    return ggml_cuda_fattn_tile_quant_exact_split(ggml_cuda_fattn_tile_quant_mode_env(), GGML_CUDA_CC_IS_RDNA4(cc),
+        GGML_CUDA_CC_IS_NVIDIA(cc), ggml_flash_attn_ext_bias_is_indexed(dst), dst->src[0]->ne[1],
+        ggml_cuda_fattn_tile_quant_nv_default_env());
+}
+
+// Engagement log for the modes that add NVIDIA (2, 3 and the default): first direct quantized launch, then every power of
+// two from 1024.
+static void ggml_cuda_fattn_tile_quant_log(const int cc, const ggml_tensor * dst) {
+    const ggml_cuda_fattn_tile_quant_mode mode = ggml_cuda_fattn_tile_quant_mode_env();
+    const bool nv_mode = mode == GGML_CUDA_FATTN_TILE_QUANT_INDEXED || mode == GGML_CUDA_FATTN_TILE_QUANT_INDEXED_EXACT ||
+        (mode == GGML_CUDA_FATTN_TILE_QUANT_DEFAULT && ggml_cuda_fattn_tile_quant_nv_default_env());
+    if (!nv_mode) {
+        return;
+    }
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc)) {
+        return;
+    }
+    static std::atomic<uint64_t> n_launch{0};
+    const uint64_t n = n_launch.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1 || (n >= 1024 && (n & (n - 1)) == 0)) {
+        GGML_LOG_INFO("%s: GGML_CUDA_FA_TILE_QUANT=%d: %llu direct %s K/V tile launches (indexed bias, %s KV split)\n",
+            __func__, int(mode), (unsigned long long) n, ggml_type_name(dst->src[1]->type),
+            ggml_cuda_flash_attn_ext_tile_quant_exact_split(cc, dst) ? "FP16" : "own");
+    }
+}
+
 template <ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
@@ -83,10 +122,13 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    // Default: RDNA4 only (measured on gfx1200 and gfx1201). GGML_CUDA_FA_TILE_QUANT=0 always converts quantized K/V to FP16,
-    // GGML_CUDA_FA_TILE_QUANT=1 also reads them directly on other GPUs.
-    static const int mode = [] { const char * e = getenv("GGML_CUDA_FA_TILE_QUANT"); return e ? atoi(e) : -1; }();
-    if (mode == 0 || (mode < 0 && !GGML_CUDA_CC_IS_RDNA4(cc))) {
+    // Default: RDNA4 (measured on gfx1200 and gfx1201), plus NVIDIA for an indexed bias with the FP16 KV split (bitwise
+    // unchanged, GGML_CUDA_FA_TILE_QUANT_NV=0 turns that part off). GGML_CUDA_FA_TILE_QUANT=0 always converts quantized K/V to FP16,
+    // GGML_CUDA_FA_TILE_QUANT=1 also reads them directly on other GPUs, 2 / 3 also on NVIDIA for an indexed bias (Inkling 2,
+    // as mainline does on Turing and newer; 3 keeps the FP16 KV split so the output is bitwise unchanged), see fattn-tile-quant-mode.h.
+    const ggml_cuda_fattn_tile_quant_mode mode = ggml_cuda_fattn_tile_quant_mode_env();
+    if (!ggml_cuda_fattn_tile_quant_gpu_allowed(mode, GGML_CUDA_CC_IS_RDNA4(cc), GGML_CUDA_CC_IS_NVIDIA(cc),
+            ggml_flash_attn_ext_bias_is_indexed(dst), dst->src[0]->ne[1], ggml_cuda_fattn_tile_quant_nv_default_env())) {
         return false;
     }
 
@@ -146,15 +188,18 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
             if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_fattn_tile_quant_log(cc, dst);
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
                 return;
             }
         }
         if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
             if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+                ggml_cuda_fattn_tile_quant_log(cc, dst);
                 ggml_cuda_flash_attn_ext_tile_switch_head_size<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
                 return;
             }
