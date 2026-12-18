@@ -41,6 +41,10 @@ llama_memory_recurrent::llama_memory_recurrent(
     cells.clear();
     cells.resize(mem_size);
 
+    // pin-kvu-fast-rsrows: the state rows of the resident sequences only (cells keeps one entry per sequence for the tails)
+    mem_size = llama_kvu_rs_rows(mem_size, n_seq_max);
+    size     = mem_size;
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -177,7 +181,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 }
 
 void llama_memory_recurrent::clear(bool data) {
-    for (int32_t i = 0; i < (int32_t) size; ++i) {
+    for (int32_t i = 0; i < (int32_t) cells.size(); ++i) {
         cells[i].pos = -1;
         cells[i].seq_id.clear();
         cells[i].src = -1;
@@ -222,7 +226,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
 
     // models like Mamba or RWKV can't have a state partially erased at the end
     // of the sequence because their state isn't preserved for previous tokens
-    if (seq_id >= (int64_t) size) {
+    if (seq_id >= (int64_t) cells.size()) {
         // could be fatal
         return false;
     }
@@ -315,7 +319,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
-    if ((uint32_t) seq_id_dst < size && (uint32_t) seq_id_src < size) {
+    if ((uint32_t) seq_id_dst < cells.size() && (uint32_t) seq_id_src < cells.size()) {
         auto & tail_src = cells[seq_id_src];
         auto & tail_dst = cells[seq_id_dst];
         if (tail_dst.tail >= 0) {
@@ -342,7 +346,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
 void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
     uint32_t new_head = size;
 
-    for (uint32_t i = 0; i < size; ++i) {
+    for (uint32_t i = 0; i < cells.size(); ++i) {
         if ((llama_seq_id) i != seq_id) {
             cells[i].tail = -1;
         }
@@ -390,7 +394,7 @@ void llama_memory_recurrent::seq_add(llama_seq_id seq_id, llama_pos p0, llama_po
     }
 
     // for Mamba-like or RWKV models, only the pos needs to be shifted
-    if (0 <= seq_id && seq_id < (int64_t) size) {
+    if (0 <= seq_id && seq_id < (int64_t) cells.size()) {
         const int32_t tail_id = cells[seq_id].tail;
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
@@ -420,7 +424,7 @@ void llama_memory_recurrent::seq_div(llama_seq_id seq_id, llama_pos p0, llama_po
     }
 
     // for Mamba-like or RWKV models, only the pos needs to be changed
-    if (0 <= seq_id && seq_id < (int64_t) size) {
+    if (0 <= seq_id && seq_id < (int64_t) cells.size()) {
         const int32_t tail_id = cells[seq_id].tail;
         if (tail_id >= 0) {
             auto & cell = cells[tail_id];
@@ -582,7 +586,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         for (uint32_t j = 0; j < n_seq_id; ++j) {
             const llama_seq_id seq_id = ubatch.seq_id[i][j];
 
-            if (seq_id < 0 || (uint32_t) seq_id >= size) {
+            if (seq_id < 0 || (uint32_t) seq_id >= cells.size()) {
                 // too big seq_id
                 // TODO: would it be possible to resize the cache instead?
                 LLAMA_LOG_ERROR("%s: seq_id=%d >= n_seq_max=%u Try using a bigger --parallel value\n", __func__, seq_id, n_seq_max);
@@ -606,10 +610,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
     }
 
+    // pin-kvu-fast-rsrows: with fewer state rows than sequences, no slot when the ubatch needs more free rows than there are
+    if (!rsrows_room(ubatch)) {
+        return false;
+    }
+
 #ifndef NDEBUG
     {
         std::vector<int32_t> tails_verif;
-        tails_verif.assign(size, -1);
+        tails_verif.assign(cells.size(), -1);
         for (uint32_t i = 0; i < size; ++i) {
             auto & cell = cells[i];
             for (llama_seq_id seq_id : cell.seq_id) {
@@ -619,7 +628,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 tails_verif[seq_id] = i;
             }
         }
-        for (uint32_t i = 0; i < size; ++i) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
             if (tails_verif[i] != cells[i].tail) {
                 LLAMA_LOG_ERROR("%s: wrong tail for seq_id %d, (%d instead of %d)\n", __func__, i, cells[i].tail, tails_verif[i]);
             }
@@ -697,7 +706,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             }
 
             // swap tails
-            for (uint32_t j = 0; j < size; ++j) {
+            for (uint32_t j = 0; j < cells.size(); ++j) {
                 int32_t & tail = cells[j].tail;
                 if (tail == src_id) {
                     tail = dst_id;

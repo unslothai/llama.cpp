@@ -2287,9 +2287,16 @@ private:
                 if (preempt_swa_cells > 0) {
                     SRV_INF("preemption: SWA cache of %d cells holds the windows (%d tokens) of %d of %d slots (--kv-resident-seqs); more run while their windows fit, the others are parked in host RAM\n",
                             preempt_swa_cells, preempt_swa_window, preempt_n_seq_resident, (int) slots.size());
-                } else {
+                } else if (llama_rs_n_rows(ctx_tgt, nullptr) <= 0) {
                     SRV_INF("preemption: --kv-resident-seqs %d has no effect here (no sliding-window cache smaller than the pool)\n", preempt_n_seq_resident);
                 }
+            }
+
+            // [TAG_KVU_RSROWS] the recurrent state rows of a hybrid model are sized for the resident sequences too: a third pool, counted in rows
+            preempt_rs_rows = preempt_n_seq_resident > 0 ? std::max(0, llama_rs_n_rows(ctx_tgt, nullptr)) : 0;
+            if (preempt_rs_rows > 0) {
+                SRV_INF("preemption: %d recurrent state rows for %d slots (--kv-resident-seqs); a prompt waits for a free row, the others are parked in host RAM\n",
+                        preempt_rs_rows, (int) slots.size());
             }
 
             // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
@@ -4458,6 +4465,68 @@ private:
     int32_t preempt_swa_cells  = 0;
     int32_t preempt_swa_window = 0;
 
+    // [TAG_KVU_RSROWS] recurrent state rows when fewer than the slots (0 = one per slot): a slot in the cache holds one while it has
+    // tokens there; a slot that has none yet takes one with its first ubatch
+    int32_t preempt_rs_rows = 0;
+
+    static bool preempt_rs_holds(const server_slot & slot) {
+        return slot.state != SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() > 0;
+    }
+
+    static bool preempt_rs_wants(const server_slot & slot) {
+        return slot.is_processing() && slot.state != SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == 0 && slot.task;
+    }
+
+    // rows the processing slots hold, plus the rows of the slots that come before `slot` in fcfs order and still need one
+    // (parked ones included, so a prompt does not take the row a parked head waits for)
+    int32_t preempt_rs_ahead(const server_slot & slot) const {
+        int32_t res = 0;
+
+        for (const auto & other : slots) {
+            if (&other == &slot || !other.is_processing()) {
+                continue;
+            }
+
+            if (preempt_rs_holds(other)) {
+                res++;
+            } else if ((other.state == SLOT_STATE_PREEMPTED || preempt_rs_wants(other)) && other.task &&
+                       preempt_rank(other) < preempt_rank(slot)) {
+                res++;
+            }
+        }
+
+        return res;
+    }
+
+    // a prompt that has no row yet waits while the rows are taken, or promised to older requests
+    bool preempt_rs_held(const server_slot & slot) const {
+        return preempt_rs_rows > 0 && preempt_rs_wants(slot) && preempt_rs_ahead(slot) >= preempt_rs_rows;
+    }
+
+    // a parked slot comes back when a row is free for it, beside the rows promised to older requests; rows held by idle slots
+    // are not free yet (the caller purges them and asks again)
+    bool preempt_rs_room(const server_slot & slot) const {
+        if (preempt_rs_rows <= 0) {
+            return true;
+        }
+
+        if (preempt_rs_ahead(slot) >= preempt_rs_rows) {
+            return false;
+        }
+
+        int32_t n_free = 0;
+        llama_rs_n_rows(ctx_tgt, &n_free);
+
+        int32_t n_older = 0;
+        for (const auto & other : slots) {
+            if (&other != &slot && preempt_rs_wants(other) && preempt_rank(other) < preempt_rank(slot)) {
+                n_older++;
+            }
+        }
+
+        return n_free > n_older;
+    }
+
     int32_t preempt_swa_step(const server_slot & slot) const {
         switch (slot.state) {
             case SLOT_STATE_GENERATING:
@@ -5171,6 +5240,11 @@ private:
             return true;
         }
 
+        // [TAG_KVU_RSROWS] no free recurrent state row
+        if (preempt_rs_held(slot)) {
+            return true;
+        }
+
         if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task) {
             return false;
         }
@@ -5431,6 +5505,11 @@ private:
                         continue;
                     }
 
+                    // [TAG_KVU_RSROWS] and the recurrent state rows a third one
+                    if (!preempt_rs_room(*slot)) {
+                        continue;
+                    }
+
                     if (occupied + preempt_n_need(*slot) + margin <= n_cells &&
                         (projected < 0 || preempt_n_final(*slot) < 0 || projected + preempt_n_final(*slot) + margin <= (int64_t) n_cells)) {
                         best = slot;
@@ -5639,6 +5718,21 @@ private:
         }
 
         preempt_update_reservation();
+
+        // [TAG_KVU_RSROWS] the prompts that may take a row now find it free: purge idle slots that still hold one
+        while (preempt_rs_rows > 0) {
+            int32_t n_free = 0;
+            llama_rs_n_rows(ctx_tgt, &n_free);
+
+            int32_t n_want = 0;
+            for (const auto & slot : slots) {
+                n_want += preempt_rs_wants(slot) && !preempt_held(slot) ? 1 : 0;
+            }
+
+            if (n_want <= n_free || !try_clear_idle_slots()) {
+                break;
+            }
+        }
 
         if (preempt_test_every > 0) {
             for (auto & slot : slots) {
