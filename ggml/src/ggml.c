@@ -2604,6 +2604,13 @@ struct ggml_tensor * ggml_argmax(
     return result;
 }
 
+void ggml_argmax_set_nan_null(
+        struct ggml_tensor * argmax,
+        bool                 on) {
+    GGML_ASSERT(argmax->op == GGML_OP_ARGMAX);
+    ggml_set_op_params_i32(argmax, 0, on ? 1 : 0);
+}
+
 // ggml_count_equal
 
 struct ggml_tensor * ggml_count_equal(

@@ -1922,7 +1922,12 @@ std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int i
     const auto * logits = llama_get_logits_ith(ctx, idx);
     const llama_token * sampled_ids = llama_get_sampled_candidates_ith(ctx, idx);
 
-    const int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    int n_logits = llama_get_sampled_logits_count_ith(ctx, idx);
+    if (n_logits == 0) {
+        // no backend sampler returned logits for this output (a parked or logits-less sampler): the raw logits row
+        n_logits    = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        sampled_ids = nullptr;
+    }
 
     cur.resize(n_logits);
     if (sampled_ids) {
