@@ -2544,7 +2544,8 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // GET_ROWS (token embeddings) takes a per-tensor weight scale too, applied after the row lookup
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && op != GGML_OP_GET_ROWS) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -2557,6 +2558,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         { "input_scale", &w_scales.input_scale },
     };
     for (const auto & [suffix, map] : scale_suffixes) {
+        if (op == GGML_OP_GET_ROWS && strcmp(suffix, "scale") != 0) {
+            continue;
+        }
         const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
         const std::string name = tn_s.str();
         const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
