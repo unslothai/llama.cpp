@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <future>
 #include <cstdint>
 #include <limits>
 #include <set>
@@ -1768,6 +1770,43 @@ struct llama_grammar * llama_grammar_init_impl(
     };
 }
 
+// Full grammar masks can dominate a structured decode step. Share disjoint
+// slices with one helper. The matcher reads the grammar and vocabulary and
+// changes only its own logits. The caller still owns all sampler state.
+static bool llama_grammar_apply_pair(const llama_grammar & grammar, llama_token_data_array * row) {
+    static const bool enabled = [] {
+        const char * flag = std::getenv("LLAMA_GRAMMAR_PAIR");
+        const char * slices = std::getenv("LLAMA_GRAMMAR_SLICES");
+        return flag && flag[0] == '1' && flag[1] == '\0' && !(slices && slices[0] == '0' && slices[1] == '\0');
+    }();
+    if (!enabled) {
+        return false;
+    }
+
+    const size_t slice = 16384; // smaller than the dispatch threshold, so no nested helpers
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const size_t start = next.fetch_add(slice, std::memory_order_relaxed);
+            if (start >= row->size) {
+                return;
+            }
+            llama_token_data_array part = { row->data + start, std::min(slice, row->size - start), -1, false };
+            llama_grammar_apply_impl(grammar, &part);
+        }
+    };
+
+    std::future<void> helper;
+    try {
+        helper = std::async(std::launch::async, work);
+    } catch (const std::system_error &) {
+        return false; // thread unavailable, use the original matcher
+    }
+    work();
+    helper.get(); // also propagates worker exceptions before the sampler continues
+    return true;
+}
+
 void llama_grammar_free_impl(struct llama_grammar * grammar) {
     if (grammar == nullptr) {
         return;
@@ -1818,6 +1857,10 @@ static bool llama_grammar_ascii_mask(const llama_grammar & grammar, bool (&allow
 template<bool use_filter>
 static void llama_grammar_apply_pieces(const struct llama_grammar & grammar, llama_token_data_array * cur_p) {
     GGML_ASSERT(grammar.vocab != nullptr);
+
+    if (cur_p->size >= 131072 && !grammar.awaiting_trigger && llama_grammar_apply_pair(grammar, cur_p)) {
+        return;
+    }
 
     if (grammar.awaiting_trigger) {
         return;
