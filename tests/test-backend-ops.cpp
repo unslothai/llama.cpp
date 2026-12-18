@@ -16098,6 +16098,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // q4_0 KV with a partial last KV tile (700 is not a multiple of nbatch_fa 64)
         test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, 7, 2, 17, kv_rows, true, GGML_TYPE_Q4_0));
+        // Inkling 2 Mini decode / DSpark verify shape on q8_0 KV (4 K/V heads x GQA 6, 1-3 queries, 4 slots, long KV):
+        // the case GGML_CUDA_FA_TILE_QUANT=2/3 moves to the direct quantized tile kernel on NVIDIA
+        for (int64_t nb : {1, 3}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 4, 6, 4096, nb, 4, 17, kv_rows, true, GGML_TYPE_Q8_0));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 4, 6, 4032, 3, 1, 17, kv_rows, true, GGML_TYPE_Q8_0, 0.0f, false, true));
         for (int64_t nb : {1, 7}) {
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 700, nb, 2, 17, kv_rows));
             test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 768, nb, 2, 17, kv_rows, true,  GGML_TYPE_F16, 10.0f));
