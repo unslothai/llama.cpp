@@ -830,6 +830,8 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    mutable int64_t dsv41_rows_cut = 0; // DeepSeek-V4.1: rows the prompt prune stopped in the current decode call (logged by decode)
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -1081,6 +1083,10 @@ struct llama_model {
     // separate calls that end at the cuts. An architecture whose graph reads where the call ends (rows pruned by the call's
     // output position before the last layer, state written per call instead of per ubatch) returns false.
     virtual bool batch_cuts_exact(const llama_cparams & cparams) const { (void) cparams; return true; }
+
+    // the graph depends on where the call ends, but it also reads llama_batch_allocr::state_reads (llama_set_batch_cuts fills
+    // them with the cuts) as call ends, so the cuts are exact as well: llama_supports_batch_cuts() is true
+    virtual bool batch_cuts_state_reads() const { return false; }
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 

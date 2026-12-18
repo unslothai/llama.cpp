@@ -206,6 +206,10 @@ public:
     // call once before splitting the batch to reset the internal state
     void split_reset();
 
+    // batch indices at which the state of the batch's sequence is read inside the decode, as at a batch end (in-call
+    // checkpoints): the DeepSeek-V4.1 prompt prune keeps the rows before each one like the rows before the batch end
+    std::vector<int32_t> state_reads;
+
     // simple split, unknown number of sequence sets of unequal lengths
     llama_ubatch split_simple(uint32_t n_ubatch);
 

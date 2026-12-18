@@ -20,6 +20,30 @@ static bool dsv41_env_on(const char * name) {
     return !v || atoi(v) != 0;
 }
 
+// The prompt prune below (pruning_helper) keeps, from layer c = prune_layer_id + 1 on, only the rows within keep_window of the
+// decode call's first output (else of its last row). By default keep_window = n_swa + n_rs_seq: a kept row near the cut loses the
+// window rows of the cut ones, so the logits depend on the batch split. LLAMA_DSV41_PRUNE=0: no prune (every row runs every layer).
+// LLAMA_DSV41_PRUNE_EXACT=1: keep_window = (n_layer - c + 1)*n_swa + n_rs_seq. From c on a row leaves only its own window K rows
+// behind (no compressor, no Engram, kv / index / candidate sources < c, top-k per query), and a wrong window row moves at most
+// n_swa - 1 positions forward per layer, so no output, no later decode (it starts at the call's end, a rollback at most n_rs_seq
+// before it) and no saved state can see a cut row: the results of the unpruned graph for any batch split.
+// LLAMA_DSV41_PRUNE_KEEP=N: keep_window = N (diagnostic: below the exact bound it is inexact on purpose).
+static int64_t dsv41_keep_window(const llama_hparams & hp, int64_t n_rs_seq) {
+    static const int64_t keep_env  = getenv("LLAMA_DSV41_PRUNE_KEEP") ? atoll(getenv("LLAMA_DSV41_PRUNE_KEEP")) : 0;
+    static const bool    exact_env = getenv("LLAMA_DSV41_PRUNE_EXACT") && atoi(getenv("LLAMA_DSV41_PRUNE_EXACT")) != 0;
+    if (keep_env > 0) {
+        return keep_env;
+    }
+    if (exact_env) {
+        int64_t c = 0;
+        for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+            c = hp.dsv41_kv_src[il] == (int32_t) il ? il + 1 : c;
+        }
+        return ((int64_t) hp.n_layer() - c + 1)*hp.n_swa + n_rs_seq;
+    }
+    return (int64_t) hp.n_swa + n_rs_seq;
+}
+
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     llama_model_deepseek4::load_arch_hparams(ml);
 
@@ -279,6 +303,21 @@ void llama_model_deepseek41::engram_hash(int e, const llama_ubatch & ubatch, con
     }
 }
 
+// A state read inside the batch (an in-call checkpoint at position r, llama_batch_allocr::state_reads) is a read end like the
+// batch end: the rows within keep_window before it run every layer, as if the batch ended there.
+static bool dsv41_read_near(const llama_kv_cache_dsv4_context * mctx, llama_seq_id s, llama_pos pos, int64_t keep_window) {
+    const auto & reads = mctx->get_state_reads();
+    if (s < 0 || (size_t) s >= reads.size()) {
+        return false;
+    }
+    for (const llama_pos r : reads[s]) {
+        if (pos < r && (int64_t) r - 1 - pos < keep_window) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const llama_kv_cache_dsv4_context * mctx, int64_t keep_window) {
     const auto & output_pos = mctx->get_output_pos();
     if (!output_pos.empty()) {
@@ -287,6 +326,7 @@ static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const ll
             for (int s = 0; s < ubatch.n_seq_id[t]; s++) {
                 const llama_seq_id seq_id = ubatch.seq_id[t][s];
                 res[t] |= ((int64_t) output_pos[seq_id] - (int64_t) ubatch.pos[t] < keep_window);
+                res[t] |= dsv41_read_near(mctx, seq_id, ubatch.pos[t], keep_window);
             }
         }
         return res;
@@ -357,6 +397,7 @@ public:
     ggml_tensor * out_k_idxs     = nullptr;
     ggml_tensor * full_raw_mask  = nullptr;
     ggml_tensor * out_raw_mask   = nullptr;
+    int64_t       n_cut          = 0; // rows the prune stops before layer prune_layer_id + 1 (counted in model.dsv41_rows_cut)
 
     const llama_model_deepseek41 & model;
     const llama_kv_cache_dsv4_context * mctx;
@@ -371,6 +412,7 @@ private:
 };
 
 void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
+    model.dsv41_rows_cut += n_cut;
     if (!engram_ids.empty()) {
         // a token shared by several sequences has the same history in each, so its first sequence resolves it
         std::vector<llama_token> prev;
@@ -466,7 +508,7 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                 memcpy(packed.data() + j * row_bytes, src + take[j] * row_bytes, row_bytes);
             }
 
-            const int64_t keep_window = (int64_t) model.hparams.n_swa + (int64_t) mctx->get_n_rs_seq();
+            const int64_t keep_window = dsv41_keep_window(model.hparams, mctx->get_n_rs_seq());
             const auto & output_pos   = mctx->get_output_pos();
             const auto & p_min        = mctx->get_p_min();
             if (!output_pos.empty() && !p_min.empty()) {
@@ -480,6 +522,23 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
                             // Masking happens only on the current batch's pruned tokens, the tokens from earlier batch still remain visible.
                             // Because of this, the final logits may differ in case of different batch sizes.
                             mctx->get_raw()->get_cells_in_pos_range(seq_id, p_min[seq_id], (llama_pos) p_end, (uint32_t) n_kv, it->second);
+                            // the rows kept before a state read inside the batch are not cut: mask only the cut ranges
+                            const auto & reads = mctx->get_state_reads();
+                            if ((size_t) seq_id < reads.size() && !reads[seq_id].empty()) {
+                                std::vector<llama_pos> rs = reads[seq_id];
+                                std::sort(rs.begin(), rs.end());
+                                std::vector<uint32_t> part;
+                                it->second.clear();
+                                llama_pos a = p_min[seq_id];
+                                for (size_t ri = 0; ri <= rs.size(); ++ri) {
+                                    const llama_pos b = ri < rs.size() ? std::min<llama_pos>((llama_pos) p_end, (llama_pos) std::max<int64_t>(a, rs[ri] - keep_window)) : (llama_pos) p_end;
+                                    if (a < b) {
+                                        mctx->get_raw()->get_cells_in_pos_range(seq_id, a, b, (uint32_t) n_kv, part);
+                                        it->second.insert(it->second.end(), part.begin(), part.end());
+                                    }
+                                    a = ri < rs.size() ? std::max<llama_pos>(a, rs[ri]) : a;
+                                }
+                            }
                         }
                     }
                     const auto & cols = it->second;
@@ -526,7 +585,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
         return false;
     }
     const int64_t n_slice_tokens = params.ubatch.n_tokens / n_stream;
-    const int64_t keep_window    = (int64_t) model.hparams.n_swa + (int64_t) mctx->get_n_rs_seq();
+    const int64_t keep_window    = dsv41_keep_window(model.hparams, mctx->get_n_rs_seq());
     int64_t n_slice_rows_new     = n_slice_tokens;
     bool new_can_prune = prune_enabled && mctx->get_raw()->get_n_write() == params.ubatch.n_tokens;
     if (new_can_prune) {
@@ -992,8 +1051,10 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             prune_enabled &= !hparams.is_ple(il);
         }
     }
+    static const bool prune_env = dsv41_env_on("LLAMA_DSV41_PRUNE");
+    prune_enabled = prune_enabled && prune_env;
     const bool can_prune = prune_enabled && (inp_dsv4->mctx->get_raw()->get_n_write() == (uint32_t) n_tokens);
-    const int64_t keep_window = (int64_t) hparams.n_swa + (int64_t) inp_dsv4->mctx->get_n_rs_seq();
+    const int64_t keep_window = dsv41_keep_window(hparams, inp_dsv4->mctx->get_n_rs_seq());
 
     int64_t n_slice_rows = n_slice_tokens;
     if (can_prune) {
@@ -1059,6 +1120,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         if (il == prune_layer_id + 1 && can_prune && (n_slice_rows < n_slice_tokens || need_raw_mask)) {
             if (n_slice_rows == 0) {
+                inp41_ptr->n_cut = n_tokens;
                 ggml_tensor * dummy_layer_inp = nullptr;
                 for (int jl = il; jl < n_layer; ++jl) {
                     const int64_t ratio  = hparams.dsv4_compress_ratios[jl];
@@ -1096,6 +1158,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             if (n_slice_rows < n_slice_tokens) {
                 const int64_t offset = n_slice_tokens - n_slice_rows;
                 n_rows = n_stream * n_slice_rows;
+                inp41_ptr->n_cut = n_tokens - n_rows;
 
                 if (n_outputs > 0) {
                     inp41_ptr->inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
