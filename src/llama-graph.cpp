@@ -8,6 +8,7 @@
 #include "llama-sampler.h"
 
 #include "llama-kv-cache.h"
+#include "llama-kv-row-pack.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
@@ -1002,7 +1003,49 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
-void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+// Older graphs have only a dense mask. Overload resolution keeps their original path.
+template<class Input>
+static bool try_pack_base_rows(const Input &, const llama_ubatch *, long) {
+    return false;
+}
+
+template<class Input>
+static auto try_pack_base_rows(const Input & in, const llama_ubatch * ub, int)
+        -> decltype(in.self_attn_mask.rows, bool()) {
+    const auto & m = in.self_attn_mask;
+    const auto * r = m.rows;
+    const auto * a = m.raw;
+    if (!r || !a || !r->buffer || !a->buffer || m.block_uniform || !in.cparams.causal_attn ||
+            !in.cparams.kv_unified || in.hparams.use_alibi || ub->is_pos_2d() ||
+            ub->n_seqs_unq != 1 || ub->n_tokens < 1 || ub->n_tokens > 8 ||
+            r->type != GGML_TYPE_I32 || r->ne[0] < 8192 || r->ne[0] > INT32_MAX ||
+            r->ne[1] != 1 || r->ne[2] != 1 || r->ne[3] != 1 ||
+            a->type != GGML_TYPE_F16 || a->ne[0] != r->ne[0] || a->ne[1] != ub->n_tokens ||
+            a->ne[2] != 1 || a->ne[3] != 1 || !ggml_is_contiguous(r) || !ggml_is_contiguous(a) ||
+            !ggml_backend_buffer_is_host(r->buffer) || !ggml_backend_buffer_is_host(a->buffer)) {
+        return false;
+    }
+
+    const llama_seq_id id = ub->seq_id_unq[0];
+    for (uint32_t i = 0; i < ub->n_tokens; ++i) {
+        if (ub->n_seq_id[i] != 1 || ub->seq_id[i][0] != id) {
+            return false;
+        }
+    }
+
+    const auto * base = in.mctx->get_base();
+    if (!llama_kv_row_pack::from_cache(*base, id, ub->pos, ub->n_tokens,
+                                      (int32_t *) r->data, (uint16_t *) a->data, r->ne[0])) {
+        return false;
+    }
+    if (llama_kv_row_pack::mode() == 2) {
+        LLAMA_LOG_INFO("%s: packed base KV rows, seq=%d width=%lld queries=%u\n",
+                       __func__, id, (long long) r->ne[0], ub->n_tokens);
+    }
+    return true;
+}
+
+void llm_graph_input_attn_kv_iswa::set_input_base(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
@@ -1011,8 +1054,17 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (llama_kv_row_pack::mode() && try_pack_base_rows(*this, ubatch, 0)) {
+        return;
+    }
+
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
     mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+
+}
+
+void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
+    set_input_base(ubatch);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
