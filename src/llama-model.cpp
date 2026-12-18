@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
+#include "llama-draft-head-budget.h"
 #include "llama-model-loader.h"
 
 #include "llama-kv-cache.h"
@@ -2232,9 +2233,15 @@ static std::vector<llama_token> llama_draft_vocab(const llama_vocab & vocab, int
 // the most frequent tokens makes it a fraction of that, and the target still verifies every draft. Made on first use, so a target
 // next to a separate drafter holds none; with no_alloc (--fit) it is sized like the weights.
 const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w) const {
+    return get_draft_head(w, 0);
+}
+
+// n_ubatch: the ubatch size of the MTP context whose graph asks first, priced by the free-memory check of init_draft_head
+const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w, uint32_t n_ubatch) const {
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
     if (!draft_head_done) {
+        draft_head_n_ubatch = n_ubatch;
         ggml_tensor * src = draft_head_source();
         if (src == nullptr || src != w) {
             return nullptr;
@@ -2317,24 +2324,59 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
         return;
     }
-    // the copy only speeds up drafting: on a nearly full card keep the full head rather than take the last free memory that
-    // later compute buffers, the backend runtime and other processes (a desktop) still need. The target KV cache and compute
-    // buffers are already allocated here. LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB (default 512; 0: no check) is the free memory
-    // the device must keep after the copy. 512 is the --fit-target Unsloth Studio uses: a --fit load already counts the copy
-    // and leaves at least its target free after it, so the check does not fire there.
+    // the copy only speeds up drafting: on a nearly full card keep the full head rather than take memory that runs after it. The
+    // target KV cache and compute buffers are already allocated here, but the draft context's own compute buffer is not (it is
+    // reserved right after this graph), and the first prompt-sized ubatch still grows the backend scratch of both contexts (on
+    // ROCm a Q6_K weight is dequantized to F16 for the BLAS path of a 512-token ubatch). A flat 512 MiB margin let a 24 GB
+    // RX 7900 XTX at -c 100000 keep the 394 MiB copy and then abort with out of memory on the first 8K-token prompt.
+    // So the margin is priced (llama-draft-head-budget.h): draft compute at n_ubatch + per-context ubatch scratch + backend
+    // runtime, never under LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB (default 512; 0: no check). LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB sets
+    // the margin directly; LLAMA_MTP_DRAFT_HEAD_PRICED=0 goes back to the flat LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB check.
+    // A --fit load already counts the copy and its compute, so it only fires there when the fit target is below the price.
     if (!no_alloc() && dev != nullptr && !ggml_backend_buft_is_host(buft)) {
         const char * mf = getenv("LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB");
-        const int64_t min_free = (int64_t) (mf ? atoll(mf) : 512) << 20;
-        const int64_t need = n_sub * (int64_t) src->nb[1] + n_sub * (int64_t) sizeof(int64_t);
+        const char * rv = getenv("LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB");
+        const char * pr = getenv("LLAMA_MTP_DRAFT_HEAD_PRICED");
+        llama_draft_head_budget bud;
+        bud.min_free     = (int64_t) (mf ? atoll(mf) : 512) << 20;
+        bud.reserve_over = rv && *rv ? (int64_t) atoll(rv) << 20 : -1;
+        bud.priced       = !(pr && atoi(pr) == 0);
+        bud.head         = n_sub * (int64_t) src->nb[1] + n_sub * (int64_t) sizeof(int64_t);
+        bud.n_ubatch     = draft_head_n_ubatch > 0 ? draft_head_n_ubatch : 512;
+        bud.n_embd       = hparams.n_embd;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            bud.n_ff = std::max<int64_t>(bud.n_ff, std::max(hparams.n_ff(il), hparams.n_ff_exp(il)));
+        }
+        bud.n_ff = std::max<int64_t>(bud.n_ff, hparams.n_ff_shexp);
+        for (const auto & [name, t] : tensors_by_name) {
+            if (t == src || t == output || t == tok_embd || t->buffer == nullptr || ggml_n_dims(t) < 2 || t->ne[1] == n_vocab ||
+                    t->ne[0] == n_vocab || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != dev) {
+                continue;
+            }
+            bud.max_w_elems = std::max<int64_t>(bud.max_w_elems, t->ne[0] * t->ne[1]);
+        }
+        // CUDA takes MMQ for every quantized batch on Turing and newer: no whole-weight dequantization
+        bud.dequant_scratch = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) != std::string("CUDA");
         size_t free = 0;
         size_t total = 0;
-        if (min_free > 0) {
+        if (bud.min_free > 0) {
             ggml_backend_dev_memory(dev, &free, &total);
         }
-        if (min_free > 0 && total > 0 && (int64_t) free < need + min_free) {
+        bud.free  = (int64_t) free;
+        bud.total = (int64_t) total;
+        const llama_draft_head_price price = llama_draft_head_decide(bud);
+        if (bud.min_free > 0 && total > 0) {
+            LLAMA_LOG_INFO("%s: %s: %.1f MiB free, restricted head %.1f MiB, must stay free %.1f MiB (draft compute %.1f + ubatch "
+                    "scratch %.1f + runtime %.1f at n_ubatch %lld%s) -> %s\n", __func__, ggml_backend_dev_name(dev), free / 1048576.0,
+                    bud.head / 1048576.0, price.reserve / 1048576.0, price.draft_compute / 1048576.0, price.scratch / 1048576.0,
+                    bud.priced && bud.reserve_over < 0 ? bud.runtime / 1048576.0 : 0.0, (long long) bud.n_ubatch,
+                    !bud.priced ? ", flat LLAMA_MTP_DRAFT_HEAD_PRICED=0" : bud.reserve_over >= 0 ? ", LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB" : "",
+                    price.keep ? "restricted head" : "full head");
+        }
+        if (!price.keep) {
             LLAMA_LOG_INFO("%s: keeping the full MTP draft head: %s has %.1f MiB free, the restricted head needs %.1f MiB and %.1f MiB "
-                    "must stay free (LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB)\n", __func__, ggml_backend_dev_name(dev), free / 1048576.0,
-                    need / 1048576.0, min_free / 1048576.0);
+                    "must stay free (LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB / LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB)\n", __func__,
+                    ggml_backend_dev_name(dev), free / 1048576.0, bud.head / 1048576.0, price.reserve / 1048576.0);
             return;
         }
     }
