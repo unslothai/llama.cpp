@@ -18,6 +18,7 @@
 #include "mmvq.cuh"
 #include "scale.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "internal-ops.cuh"
 #include "fwht.cuh"
 #include "norm.cuh"
 #include "gated-norm.cuh"
@@ -34,6 +35,7 @@
 #include "argmax.cuh"
 
 #include <atomic>
+#include <cinttypes>
 #include <cstring>
 #include <initializer_list>
 
@@ -3323,6 +3325,200 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// GGML_CUDA_MOE_SCALE_REDUCE (default off; 1 on, 2 verify): a MUL_MAT_ID whose per-expert weight scale is not folded
+// into its kernel (Gemma 4 ffn_down_exps_s on K-quants) gets a separate in-place scale pass over the whole
+// [n_embd, n_expert_used, n_tokens] output, which the expert reduction then reads again. When the reduction follows the
+// MUL_MAT_ID directly, run the MUL_MAT_ID without that pass and apply the scale inside the reduction: one full write and
+// read of the expert output less per MoE layer and ubatch, same bits (moe-scale-reduce.cuh). Prompt batches only
+// (>= 32 tokens), so decode and speculative verify graphs are unchanged. Mode 2 computes both paths, keeps the two-pass
+// result and logs bit differences (needs a stream that is not being captured; CUDA graph captures keep the two-pass path).
+// vendors/hip.h maps only cudaStreamCaptureModeRelaxed of the capture API (as in depth-mix.cu)
+#if defined(GGML_USE_HIP) && !defined(cudaStreamIsCapturing)
+#define cudaStreamCaptureStatus     hipStreamCaptureStatus
+#define cudaStreamCaptureStatusNone hipStreamCaptureStatusNone
+#define cudaStreamIsCapturing       hipStreamIsCapturing
+#endif
+
+static int ggml_cuda_moe_scale_reduce_mode() {
+    static const int mode = [] {
+        const char * env = getenv("GGML_CUDA_MOE_SCALE_REDUCE");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode;
+}
+
+static constexpr int64_t MOE_SCALE_REDUCE_MIN_TOKENS = 32;
+
+struct ggml_cuda_moe_scale_reduce_match {
+    const ggml_tensor *                    scale          = nullptr;
+    const ggml_tensor *                    ids            = nullptr;
+    size_t                                 channel_stride = 0;
+    size_t                                 expert_stride  = 0;
+    ggml_cuda_moe_weighted_reduction_match red;
+};
+
+// the structural part (no stream or memory checks): a scaled MUL_MAT_ID whose only user is the expert reduction right after it
+static bool ggml_cuda_match_moe_scale_reduce(const ggml_cgraph * cgraph, const int i, ggml_cuda_moe_scale_reduce_match & m) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT_ID || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * scale = ggml_get_src_scale(node, 0);
+    const ggml_tensor * src0  = node->src[0];
+    const ggml_tensor * ids   = node->src[2];
+    // (the input scale, src[4], is not used by the CUDA MUL_MAT_ID path on either side)
+    if (scale == nullptr || scale->type != GGML_TYPE_F32 || scale->data == nullptr ||
+            ids == nullptr || ids->type != GGML_TYPE_I32 || node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node) ||
+            node->ne[3] != 1 || ids->ne[1] != node->ne[2] || ids->ne[0] < node->ne[1]) {
+        return false;
+    }
+    // the kernels that fold the scale themselves (NVFP4 / FP8) keep their path
+    if (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    if (!ggml_node_has_n_uses(cgraph, i, 1)) {
+        return false;
+    }
+    if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, m.red) || m.red.experts != node || m.red.expert_scale != nullptr) {
+        return false;
+    }
+    // as ggml_cuda_op_mul_mat_scale
+    const bool per_channel_expert = scale->ne[0] == node->ne[0] && scale->ne[1] == src0->ne[2];
+    const bool per_expert         = ggml_nelements(scale) == src0->ne[2] || per_channel_expert;
+    m.scale          = scale;
+    m.ids            = ids;
+    m.channel_stride = per_channel_expert ? scale->nb[0] : 0;
+    m.expert_stride  = per_channel_expert ? scale->nb[1] : per_expert ? scale->nb[0] : 0;
+    return true;
+}
+
+// every node of [first, last] on one stream, no fork or join inside
+static bool ggml_cuda_moe_scale_reduce_streams_ok(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph,
+                                                  const int first, const int last) {
+    ggml_cuda_stream_context & sc = cuda_ctx->stream_context();
+    {
+        for (const auto & [fork, ev] : sc.concurrent_events) {
+            int stream_first = -1;
+            for (int k = first; k <= last; ++k) {
+                const ggml_tensor * n = cgraph->nodes[k];
+                if (n == fork || (k > first && n == ev.join_node)) {
+                    return false;
+                }
+                const auto it = ev.stream_mapping.find(n);
+                const int  st = it == ev.stream_mapping.end() ? -1 : it->second;
+                if (k == first) {
+                    stream_first = st;
+                } else if (st != stream_first) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static int ggml_cuda_try_fuse_moe_scale_reduce(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    const int mode = ggml_cuda_moe_scale_reduce_mode();
+    ggml_tensor * node = cgraph->nodes[i];
+    if (mode <= 0 || node->op != GGML_OP_MUL_MAT_ID || node->ne[2] < MOE_SCALE_REDUCE_MIN_TOKENS) {
+        return 0;
+    }
+    static std::atomic<int> n_declined_logged{0};
+    auto decline = [&](const char * why) {
+        if (n_declined_logged.fetch_add(1) < 8) {
+            GGML_LOG_INFO("%s: %s: %s, two-pass scale kept\n", __func__, node->name, why);
+        }
+        return 0;
+    };
+
+    ggml_cuda_moe_scale_reduce_match m;
+    if (!ggml_cuda_match_moe_scale_reduce(cgraph, i, m)) {
+        // not a candidate unless a scale would be applied in a separate pass
+        const ggml_tensor * scale = ggml_get_src_scale(node, 0);
+        if (scale != nullptr && node->src[0]->type != GGML_TYPE_NVFP4 && node->src[0]->type != GGML_TYPE_F8_E4M3) {
+            return decline("the expert reduction does not follow");
+        }
+        return 0;
+    }
+    const int first_red = i + 1;
+    const int last      = i + m.red.node_count;
+    for (int k = i; k <= last; ++k) {
+        if ((cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return decline("a node is not computed");
+        }
+        if (k > i && ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[k])) {
+            return decline("a node reads a side-stream result");
+        }
+    }
+    if (!ggml_cuda_moe_scale_reduce_streams_ok(cuda_ctx, cgraph, i, last)) {
+        return decline("a concurrent stream region overlaps");
+    }
+    // the reduction output must not alias the expert output, the router weights, the ids or the scale
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, first_red, m.red.node_count, &last, 1)) {
+        return decline("the reduction output aliases its inputs");
+    }
+    {
+        auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            if (a->buffer == nullptr || b->buffer == nullptr) {
+                return false;
+            }
+            const int64_t a0 = (int64_t) a->data, a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+            const int64_t b0 = (int64_t) b->data, b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+            return a0 < b1 && b0 < a1;
+        };
+        const ggml_tensor * dst = m.red.dst;
+        if (overlaps(dst, node) || overlaps(dst, m.ids) || overlaps(dst, m.scale)) {
+            return decline("the reduction output aliases the expert output, ids or scale");
+        }
+    }
+
+    const bool folded = ggml_cuda_moe_scale_reduce_mul_mat_id(*cuda_ctx, node);
+    if (folded) {
+        // the kernel applied the scale: the plain reduction, as the separate nodes would compute it
+        ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, node, nullptr, m.red.weights, m.red.dst);
+        return m.red.node_count;
+    }
+
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (mode == 2) {
+        CUDA_CHECK(cudaStreamIsCapturing(cuda_ctx->stream(), &capture));
+    }
+    if (mode == 2 && capture == cudaStreamCaptureStatusNone) {
+        static std::atomic<int64_t> n_checked{0};
+        static std::atomic<int64_t> n_diff_total{0};
+        const int64_t n = ggml_nelements(m.red.dst);
+        ggml_cuda_pool_alloc<float> fused(cuda_ctx->pool(), n);
+        ggml_cuda_op_moe_weighted_reduction_id_scale(*cuda_ctx, node, m.scale, m.ids, m.channel_stride, m.expert_stride,
+                                                     m.red.weights, m.red.dst, fused.get());
+        // the two-pass reference into dst
+        ggml_cuda_moe_scale_reduce_apply_scale(*cuda_ctx, node);
+        ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, node, nullptr, m.red.weights, m.red.dst);
+        const int64_t n_diff = ggml_cuda_moe_scale_reduce_count_diff(*cuda_ctx, fused.get(), (const float *) m.red.dst->data, n);
+        const int64_t checked = ++n_checked;
+        const int64_t total   = n_diff_total += n_diff;
+        if (n_diff != 0 || checked <= 4 || checked % 256 == 0) {
+            GGML_LOG_INFO("%s: verify %s: %" PRId64 " of %" PRId64 " values differ (%" PRId64 " checks, %" PRId64 " differing values so far)\n",
+                          __func__, node->name, n_diff, n, checked, total);
+        }
+        return m.red.node_count;
+    }
+    if (mode == 2) {
+        // capturing: keep the two-pass path
+        ggml_cuda_moe_scale_reduce_apply_scale(*cuda_ctx, node);
+        ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, node, nullptr, m.red.weights, m.red.dst);
+        return m.red.node_count;
+    }
+
+    ggml_cuda_op_moe_weighted_reduction_id_scale(*cuda_ctx, node, m.scale, m.ids, m.channel_stride, m.expert_stride,
+                                                 m.red.weights, m.red.dst, nullptr);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: the MUL_MAT_ID weight scale of %s runs inside the expert reduction (GGML_CUDA_MOE_SCALE_REDUCE=1)\n",
+                      __func__, node->name);
+    }
+    return m.red.node_count;
+}
+
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
 static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
@@ -3849,6 +4045,10 @@ static int ggml_cuda_try_fuse_router_topk_moe(ggml_backend_cuda_context * cuda_c
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_moe_scale_reduce(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (cgraph->nodes[i]->op == GGML_OP_TOP_K_MASK && ggml_cuda_qsa_topk_sparse_plan(*cuda_ctx, cgraph, i)) {
         return 0;
     }

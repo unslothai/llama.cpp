@@ -11929,6 +11929,82 @@ struct test_moe_reduce : public test_case {
     }
 };
 
+// MUL_MAT_ID with a weight scale (src[3]) followed by the weighted expert reduction, as the Gemma 4 down projection
+// (ffn_down_exps_s). GGML_CUDA_MOE_SCALE_REDUCE=1 applies the scale inside the CUDA expert reduction instead of a
+// separate pass (=2 also counts bit differences against the two-pass path).
+// scale_gran: 1 per expert [n_mats], 2 per row and expert [m, n_mats], 3 scalar [1]
+struct test_moe_scale_reduce : public test_case {
+    const ggml_type type_a;
+    const int       n_mats;
+    const int       n_used;
+    const int64_t   m;
+    const int64_t   k;
+    const int64_t   n_tokens;
+    const int       scale_gran;
+    const bool      broadcast_weights; // router weights [1, 1, n_tokens]: the reduction matcher declines
+
+    test_moe_scale_reduce(ggml_type type_a, int n_mats, int n_used, int64_t m, int64_t k, int64_t n_tokens,
+            int scale_gran, bool broadcast_weights = false) :
+        type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), k(k), n_tokens(n_tokens), scale_gran(scale_gran),
+        broadcast_weights(broadcast_weights) {}
+
+    std::string vars() override {
+        return VARS_TO_STR8(type_a, n_mats, n_used, m, k, n_tokens, scale_gran, broadcast_weights);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SCALE_REDUCE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n_tokens);
+        ggml_set_name(b, "b");
+
+        ggml_tensor * s;
+        if (scale_gran == 3) {
+            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        } else if (scale_gran == 2) {
+            s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats);
+        } else {
+            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats);
+        }
+        ggml_set_name(s, "s");
+
+        ggml_tensor * experts = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
+        ggml_set_name(experts, "experts");
+
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, broadcast_weights ? 1 : n_used, n_tokens);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        ggml_set_name(weighted, "weighted_experts");
+
+        ggml_tensor * out = nullptr;
+        for (int64_t e = 0; e < n_used; ++e) {
+            ggml_tensor * v = ggml_view_2d(ctx, weighted, m, n_tokens, weighted->nb[2], e * weighted->nb[1]);
+            out = out == nullptr ? v : ggml_add(ctx, out, v);
+        }
+        ggml_set_name(out, "moe_scale_reduce");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+};
+
 // MoE tail with a sigmoid-gated shared expert (Qwen3-Next, Qwen3.5/3.6 MoE, qwen4exp), in the node order of the CUDA
 // shared-expert stream plan: expert reduction, then out = reduce + shexp * sigmoid(gate_w . x)
 // (the CUDA backend fuses it into one kernel, GGML_CUDA_MOE_TAIL_FUSION=0 turns that off)
@@ -21666,6 +21742,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+
+    // prompt-sized MUL_MAT_ID weight scale + expert reduction (GGML_CUDA_MOE_SCALE_REDUCE): per-expert, per-row-and-expert
+    // and scalar scales, a Gemma 4 sized Q8_0 case, broadcast router weights (not fused) and a decode-sized batch
+    for (int scale_gran : {1, 2, 3}) {
+        test_cases.emplace_back(new test_moe_scale_reduce(GGML_TYPE_Q4_K, 32, 8, 256, 512, 64, scale_gran));
+    }
+    test_cases.emplace_back(new test_moe_scale_reduce(GGML_TYPE_Q8_0, 16, 8, 2816, 704, 40, 2));
+    test_cases.emplace_back(new test_moe_scale_reduce(GGML_TYPE_Q4_0, 16, 6, 64, 512, 33, 1, true));
+    test_cases.emplace_back(new test_moe_scale_reduce(GGML_TYPE_Q4_0, 16, 6, 64, 512, 8, 1));
 
     // fused MoE tail: decode (1 token) to the MMVF batch limit, then unfused shapes (more tokens, a single-warp MMVF block)
     for (int64_t n_tokens : { 1, 2, 3, 4, 8, 9 }) {
