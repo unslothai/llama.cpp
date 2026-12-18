@@ -1,4 +1,5 @@
 #include "fit.h"
+#include "fit-moe-cache.h"
 
 #include "common.h"
 #include "json.h"
@@ -7,12 +8,19 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 #include <cinttypes>
+#include <memory>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
@@ -28,6 +36,96 @@ enum common_layer_fraction_t {
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+// --moe-cache-mib auto keeps the layer split instead of a MoE cache when the split would hold at least this share of the expert weights in device memory (calibrated in the measurements on the pull request)
+static constexpr double MOE_CACHE_AUTO_MAX_RESIDENT = 0.80;
+
+// with a draft model every decode step verifies several tokens: the split runs its CPU expert layers for all of them, while the
+// cache uploads a missed expert once per step, so on CUDA the split is kept only when it holds nearly every expert
+// (RTX 4090, Qwen4-35B-A3B UD-Q4_K_XL + DFlash, 83% resident: the cache decodes 16-29% faster and reads 8K prompts 6% faster,
+// 512-token prompts 47% slower); LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT sets that share, 0 keeps MOE_CACHE_AUTO_MAX_RESIDENT
+static constexpr double MOE_CACHE_AUTO_DRAFT_MAX_RESIDENT = 0.95;
+
+static double common_fit_moe_cache_max_resident(const common_fit_extra_model * extra, ggml_backend_dev_t dev) {
+    if (extra == nullptr || dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return MOE_CACHE_AUTO_MAX_RESIDENT;
+    }
+    double share = MOE_CACHE_AUTO_DRAFT_MAX_RESIDENT;
+    if (const char * env = getenv("LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT"); env != nullptr && *env != '\0') {
+        char * end = nullptr;
+        const double v = strtod(env, &end);
+        if (end == env || *end != '\0' || !(v >= 0.0)) {
+            LOG_WRN("%s: ignoring LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT=%s\n", __func__, env);
+        } else {
+            share = v;
+        }
+    }
+    return share > 0.0 ? std::max(share, MOE_CACHE_AUTO_MAX_RESIDENT) : MOE_CACHE_AUTO_MAX_RESIDENT;
+}
+
+// Vulkan: the MoE cache decodes slower than the plain fit split (RX 9060 XT 16 GB, Qwen4-35B-A3B UD-Q4_K_XL spilled:
+// MTP 3 decode 10.7 tok/s with the cache vs 27.5 with the split), so --moe-cache-mib auto uses no cache there;
+// LLAMA_MOE_CACHE_AUTO_VULKAN=1 keeps the cache. An explicit --moe-cache-mib N is not affected.
+static bool common_fit_moe_cache_auto_vulkan_allowed() {
+    static const bool allowed = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_AUTO_VULKAN");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return allowed;
+}
+
+// --moe-cache-mib auto: the cache is allocated in whole expert slots, so a budget that overshoots the target by less than a slot
+// measures the same after a 1 MiB step and the plain overshoot steps can stall above the target. After those MOE_CACHE_AUTO_TRIES
+// tries the back-off keeps shrinking with a step that doubles from 2 MiB per try (at most 8 GiB in total), ending at a smaller cache
+// that fits instead of no cache. LLAMA_MOE_CACHE_AUTO_BACKOFF=0 restores giving up after the plain tries.
+static constexpr int MOE_CACHE_AUTO_TRIES         = 4;
+static constexpr int MOE_CACHE_AUTO_BACKOFF_TRIES = 12;
+
+bool common_fit_moe_cache_backoff_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_CACHE_AUTO_BACKOFF");
+        return env == nullptr || *env == '\0' || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+int common_fit_moe_cache_plain_tries() {
+    return MOE_CACHE_AUTO_TRIES;
+}
+
+int64_t common_fit_moe_cache_search(
+        int64_t cache, int64_t cache_min, bool backoff,
+        const std::function<int64_t(int64_t cache, int64_t & cache_cap)> & measure, int64_t & cache_tested, int * n_tried) {
+    const int64_t MiB = 1024*1024;
+    cache_tested = cache;
+    if (n_tried) {
+        *n_tried = 0;
+    }
+    const int n_tries = MOE_CACHE_AUTO_TRIES + (backoff ? MOE_CACHE_AUTO_BACKOFF_TRIES : 0);
+    for (int i = 0; i < n_tries && cache_min > 0 && cache >= cache_min; i++) {
+        cache_tested = cache;
+        int64_t cache_cap = INT64_MAX;
+        const int64_t overshoot = measure(cache, cache_cap);
+        if (n_tried) {
+            *n_tried = i + 1;
+        }
+        if (overshoot <= 0) {
+            return cache;
+        }
+        int64_t step = GGML_PAD(overshoot, MiB);
+        if (i >= MOE_CACHE_AUTO_TRIES - 1) {
+            // the next try is a back-off try
+            step = std::max(step, (2*MiB) << (i - (MOE_CACHE_AUTO_TRIES - 1)));
+        }
+        cache -= step;
+        if (cache_cap != INT64_MAX) {
+            cache = std::min(cache, cache_cap);
+            cache -= cache % MiB;
+        }
+    }
+    return 0;
+}
 
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
@@ -55,6 +153,28 @@ private:
     ggml_log_level min_level;
 };
 
+// CPU extra buffers (e.g. repacked weights): host RAM that is neither a host buffer nor a model device
+struct common_fit_cpu_extra {
+    size_t total = 0;
+    size_t model = 0;
+};
+
+// RAII: common_get_device_memory_data_impl adds the CPU extra buffers it measures in this scope to out
+static thread_local common_fit_cpu_extra * common_fit_cpu_extra_out = nullptr;
+struct common_fit_cpu_extra_scope {
+    common_fit_cpu_extra_scope(common_fit_cpu_extra & out) : prev(common_fit_cpu_extra_out) {
+        common_fit_cpu_extra_out = &out;
+    }
+    ~common_fit_cpu_extra_scope() {
+        common_fit_cpu_extra_out = prev;
+    }
+    common_fit_cpu_extra_scope(const common_fit_cpu_extra_scope &) = delete;
+    common_fit_cpu_extra_scope & operator=(const common_fit_cpu_extra_scope &) = delete;
+
+private:
+    common_fit_cpu_extra * prev;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -64,7 +184,8 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        size_t * moe_cache_min_size = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
@@ -80,6 +201,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     if (ctx == nullptr) {
         llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
+    }
+
+    // a draft measured next to its target (ctx_other set by common_fit_draft_target): the speculative decoder turns on
+    // nextn embeddings for DFlash/DSpark/Eagle3 drafts after creating them and installs the backend samplers only on
+    // those (not on DFlash2 / LiliCorr), so do the same and reserve again: the breakdown below then covers the compute
+    // graph the draft actually runs with
+    if (cparams->ctx_other != nullptr) {
+        const bool spec_draft = llama_model_target_layer_ids_n(model) > 0;
+        char buf[32] = {};
+        const bool is_lilicorr = llama_model_meta_val_str(model, "lilicorr.candidate_topk", buf, sizeof(buf)) >= 0 && std::atoi(buf) > 0;
+        const bool is_dflash2  = llama_model_dflash_selector_top_k(model) > 0;
+        if (!spec_draft || is_dflash2 || is_lilicorr) {
+            for (size_t i = 0; i < cparams->n_samplers; i++) {
+                llama_set_sampler(ctx, cparams->samplers[i].seq_id, nullptr);
+            }
+        }
+        if (spec_draft) {
+            llama_set_embeddings_nextn(ctx, true, /*masked*/ !is_dflash2 && !is_lilicorr);
+        }
+        llama_sched_reserve(ctx);
     }
 
     const size_t nd = llama_model_n_devices(model);
@@ -98,6 +239,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
         if (!dev) {
             continue;
+        }
+        if (common_fit_cpu_extra_out && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            common_fit_cpu_extra_out->total += mb.model + mb.context + mb.compute;
+            common_fit_cpu_extra_out->model += mb.model;
         }
         for (size_t i = 0; i < nd; i++) {
             if (dev == llama_model_get_device(model, i)) {
@@ -158,6 +303,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
+    if (moe_cache_min_size) {
+        *moe_cache_min_size = llama_model_moe_cache_min_size(model);
+    }
+
     common_memory_breakdown_print(ctx);
 
     llama_free(ctx);
@@ -209,12 +358,10 @@ common_memory_reports common_measure_memory(common_params & params) {
     auto cparams = common_context_params_to_llama(params);
 
     // max: what --fit picks now, no-op with -fit off
-    {
-        auto mparams_fit = mparams;
-        auto cparams_fit = cparams;
-        common_fit_apply(params, mparams_fit, cparams_fit);
-        res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
-    }
+    auto mparams_fit = mparams;
+    auto cparams_fit = cparams;
+    common_fit_apply(params, mparams_fit, cparams_fit);
+    res.info_max = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, &res.n_ctx_train, &res.n_ctx_max, log_level);
 
     // min: the smallest context --fit may pick (--fit only changes n_ctx when it is 0)
     uint32_t n_ctx_min = cparams.n_ctx;
@@ -225,11 +372,18 @@ common_memory_reports common_measure_memory(common_params & params) {
             uint64_t(params.fit_params_min_ctx) * n_streams,
             uint64_t(res.n_ctx_train) * n_streams);
     }
-    if (n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) {
+    if ((n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) && cparams_fit.n_ubatch != cparams.n_ubatch) {
+        // same context, but the minimum is a refit that keeps the default ubatch
+        cparams_fit.n_ubatch = cparams.n_ubatch;
+        res.info_min = common_fit_measure(paths_model, &mparams_fit, &cparams_fit, nullptr, &res.n_ctx_min, log_level);
+    } else if (n_ctx_min == 0 || n_ctx_min >= res.n_ctx_max) {
         // nothing to reduce, or -fit off with the trained context
         res.n_ctx_min = res.n_ctx_max;
         res.info_min  = res.info_max;
     } else {
+        // the fit may have moved the model onto one GPU (common_fit_one_gpu), measure min there too
+        mparams.split_mode = params.split_mode;
+        mparams.main_gpu   = params.main_gpu;
         cparams.n_ctx = n_ctx_min;
         res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
@@ -261,10 +415,72 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+// drafts that borrow token_embd/output from their target (DFlash, DSpark, Eagle3) cannot create a context on their
+// own: while measuring such a draft, give it an allocation-free target context as ctx_other (its memory is counted with
+// the main model, not here) and the backend top-k samplers the speculative decoder installs on the draft
+struct common_fit_draft_target {
+    llama_context_params * cparams_dft;
+    llama_context_params   cparams_dft_orig;
+    llama_model   * model = nullptr;
+    llama_context * ctx   = nullptr;
+    std::vector<llama_sampler *>         chains;
+    std::vector<llama_sampler_seq_config> configs;
+
+    common_fit_draft_target(const std::vector<std::string> & paths_model, const llama_model_params * mparams, const llama_context_params * cparams,
+            llama_context_params * cparams_dft, bool backend_sampling, ggml_log_level log_level)
+        : cparams_dft(cparams_dft), cparams_dft_orig(*cparams_dft) {
+        struct user_data_t {
+            ggml_log_callback callback;
+            void * user_data;
+            ggml_log_level min_level;
+        } ud;
+        llama_log_get(&ud.callback, &ud.user_data);
+        ud.min_level = log_level;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            const user_data_t * ud = (const user_data_t *) user_data;
+            ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+        }, &ud);
+
+        llama_model_params mparams_copy = *mparams;
+        mparams_copy.no_alloc  = true;
+        mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+        model = common_model_load(paths_model, mparams_copy);
+        if (model != nullptr) {
+            ctx = llama_init_from_model(model, *cparams);
+        }
+        llama_log_set(ud.callback, ud.user_data);
+        if (ctx == nullptr) {
+            return; // the draft is measured on its own, as before
+        }
+
+        cparams_dft->ctx_other = ctx;
+        if (backend_sampling && cparams_dft->n_samplers == 0) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) std::max<uint32_t>(1, cparams_dft->n_seq_max); ++seq_id) {
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                chains.push_back(chain);
+                configs.push_back({ seq_id, chain });
+            }
+            cparams_dft->samplers   = configs.data();
+            cparams_dft->n_samplers = configs.size();
+        }
+    }
+
+    ~common_fit_draft_target() {
+        *cparams_dft = cparams_dft_orig;
+        for (llama_sampler * chain : chains) {
+            llama_sampler_free(chain);
+        }
+        llama_free(ctx);
+        llama_model_free(model);
+    }
+};
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
-        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level) {
+        size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, bool moe_cache_auto,
+        enum ggml_log_level log_level) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -283,17 +499,34 @@ static void common_params_fit_impl(
     const uint32_t n_streams  = cparams->kv_unified ? 1 : std::max<uint32_t>(1, cparams->n_seq_max);
     const bool     n_ctx_auto = cparams->n_ctx == 0;
 
-    dmds_t   dmds_extra;       // memory of the extra model, laid out on the devices of the main model
-    uint32_t n_ctx_extra = 0;  // context that memory was measured at
+    dmds_t      dmds_extra;       // memory of the extra model, laid out on the devices of the main model
+    uint32_t    n_ctx_extra = 0;  // context that memory was measured at
+    std::string placement_extra;  // main model placement that memory was measured at, for a shared model
+
+    // a context that shares the main model runs on its weights wherever the fit puts them, so its memory follows the placement of the main model as well as the context size
+    auto placement_key = [&](const llama_model_params * mp) {
+        std::string key = std::to_string(mp->n_gpu_layers);
+        for (const llama_model_tensor_buft_override * o = mp->tensor_buft_overrides; o && o->pattern; o++) {
+            key += std::string("|") + o->pattern + "=" + (o->buft ? ggml_backend_buft_name(o->buft) : "");
+        }
+        if (mp->tensor_split) {
+            for (size_t id = 0; id < devs.size(); id++) {
+                key += "|" + std::to_string(mp->tensor_split[id]);
+            }
+        }
+        return key;
+    };
 
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
-    auto add_extra_memory = [&](dmds_t & dmds) {
+    // mp is the main model placement the memory in dmds was measured at
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * mp) {
         if (extra == nullptr) {
             return;
         }
 
-        if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx) {
+        const std::string placement = extra->shares_model ? placement_key(mp) : std::string();
+        if (dmds_extra.empty() || n_ctx_extra != cparams->n_ctx || placement_extra != placement) {
             std::vector<ggml_backend_dev_t> devs_extra;
             uint32_t ngl_extra = 0;
             uint32_t nsk_extra = 0;
@@ -305,15 +538,23 @@ static void common_params_fit_impl(
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
+            std::unique_ptr<common_fit_draft_target> draft_target;
+            if (!extra->shares_model) {
+                draft_target.reset(new common_fit_draft_target(
+                    paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
+            }
+
             dmds_t measured;
             try {
                 measured = common_get_device_memory_data_impl(
-                    extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+                    extra->paths_model, extra->shares_model ? mp : extra->mparams, extra->cparams,
+                    devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
             } catch (const std::runtime_error & e) {
                 // the extra model is optional, fit the main model alone rather than giving up
                 LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
                 dmds_extra = dmds_t(devs.size() + 1);
-                n_ctx_extra = cparams->n_ctx;
+                n_ctx_extra     = cparams->n_ctx;
+                placement_extra = placement;
                 return;
             }
 
@@ -335,7 +576,8 @@ static void common_params_fit_impl(
                 }
             }
 
-            n_ctx_extra = cparams->n_ctx;
+            n_ctx_extra     = cparams->n_ctx;
+            placement_extra = placement;
         }
 
         for (size_t id = 0; id < dmds.size(); id++) {
@@ -345,10 +587,96 @@ static void common_params_fit_impl(
         }
     };
 
+    // largest MoE cache keeping device 0 <= target with all routed experts in host RAM; mem_base = usage without a cache
+    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
+        // a cache with the slots for the experts of only one token thrashes and is slower than no cache
+        const int64_t cache_min = 2*int64_t(min_size);
+        int64_t cache = target - mem_base;
+        cache -= cache % MiB;
+        int64_t cache_tested = cache;
+        // host experts and the cache share RAM on an iGPU and on Apple Silicon Metal (which reports a GPU)
+        bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+#if defined(__APPLE__) && defined(__aarch64__)
+        unified = unified || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "MTL") == 0;
+#endif
+        if (!common_fit_moe_cache_backoff_enabled()) {
+            for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
+                cparams->moe_cache_size = cache;
+                cache_tested = cache;
+                LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
+                dmds_t dmds;
+                try {
+                    dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    add_extra_memory(dmds, mparams);
+                } catch (...) {
+                    // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
+                    cparams->moe_cache_size = 0;
+                    throw;
+                }
+                const int64_t used      = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
+                const int64_t overshoot = used - target;
+                if (overshoot <= 0) {
+                    // the cache caps itself at the host expert size, so this is a budget
+                    LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
+                        __func__, cache/MiB, (int64_t(dmds[0].free) - used)/MiB);
+                    return true;
+                }
+                cache -= GGML_PAD(overshoot, MiB);
+                if (unified) {
+                    // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
+                    cache = std::min(cache, target - mem_base - int64_t(dmds.back().mb.total()));
+                    cache -= cache % MiB;
+                }
+            }
+        } else {
+            int64_t used     = 0;
+            int64_t dev_free = 0;
+            auto measure = [&](const int64_t cache_try, int64_t & cache_cap) -> int64_t {
+                cparams->moe_cache_size = cache_try;
+                LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache_try/MiB);
+                dmds_t dmds;
+                try {
+                    dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    add_extra_memory(dmds, mparams);
+                } catch (...) {
+                    // the caller loads with cparams->moe_cache_size, never leave an unmeasured size there
+                    cparams->moe_cache_size = 0;
+                    throw;
+                }
+                used     = int64_t(dmds[0].mb.total()) + (unified ? int64_t(dmds.back().mb.total()) : 0);
+                dev_free = int64_t(dmds[0].free);
+                if (unified) {
+                    // a budget above the cache's own cap does not move the measurement, so shrinking by the overshoot alone can stall
+                    cache_cap = target - mem_base - int64_t(dmds.back().mb.total());
+                }
+                return used - target;
+            };
+            int n_tried = 0;
+            const int64_t cache_fit = common_fit_moe_cache_search(
+                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_tried);
+            if (cache_fit > 0) {
+                if (n_tried > common_fit_moe_cache_plain_tries()) {
+                    LOG_INF("%s: moe cache auto: %" PRId64 " MiB did not fit, backed off to %" PRId64 " MiB after %d tries\n",
+                        __func__, cache/MiB, cache_fit/MiB, n_tried);
+                }
+                // the cache caps itself at the host expert size, so this is a budget
+                LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
+                    __func__, cache_fit/MiB, (dev_free - used)/MiB);
+                return true;
+            }
+        }
+        cparams->moe_cache_size = 0;
+        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
+            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
+        return false;
+    };
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
-    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+    size_t moe_cache_min_size_user = 0; // minimum MoE cache for the user's placement, used with --cpu-moe
+    dmds_t dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level,
+        moe_cache_auto ? &moe_cache_min_size_user : nullptr);
 
     // saturate instead of overflowing, this also preserves the UINT32_MAX sentinel of n_ctx_min:
     const uint32_t n_ctx_max       = (uint32_t) std::min<uint64_t>(uint64_t(hp_nct)    * n_streams, UINT32_MAX);
@@ -363,9 +691,29 @@ static void common_params_fit_impl(
             dmds_full = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
         }
     }
-    add_extra_memory(dmds_full);
+    add_extra_memory(dmds_full, mparams);
 
     const size_t nd = devs.size(); // number of devices
+
+    if (moe_cache_auto && (hp_nex == 0 || nd != 1)) {
+        LOG_WRN("%s: --moe-cache-mib auto needs a MoE model on a single GPU, not using a MoE cache\n", __func__);
+        moe_cache_auto = false;
+    }
+    if (moe_cache_auto && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(devs[0])), "Vulkan") == 0 &&
+            !common_fit_moe_cache_auto_vulkan_allowed()) {
+        LOG_WRN("%s: --moe-cache-mib auto: the MoE cache is slower than the fit split on Vulkan, not using a MoE cache "
+            "(LLAMA_MOE_CACHE_AUTO_VULKAN=1 keeps it)\n", __func__);
+        moe_cache_auto = false;
+    }
+    // a lone --cpu-moe is the placement auto would choose; any other override would silently give no cache
+    const llama_model_tensor_buft_override * tbo_cli = mparams->tensor_buft_overrides;
+    const bool has_tbo_cli = tbo_cli && tbo_cli[0].pattern;
+    const bool user_cpu_moe = moe_cache_auto && has_tbo_cli && !tbo_cli[1].pattern &&
+        strcmp(tbo_cli[0].pattern, LLM_FFN_EXPS_REGEX) == 0 && tbo_cli[0].buft == ggml_backend_cpu_buffer_type();
+    if (moe_cache_auto && has_tbo_cli && !user_cpu_moe) {
+        LOG_WRN("%s: --moe-cache-mib auto places the tensors itself, drop -ot/--n-cpu-moe or give a size, not using a MoE cache\n", __func__);
+        moe_cache_auto = false;
+    }
 
     std::vector<int64_t> margins; // this function uses int64_t rather than size_t for memory sizes to more conveniently handle deficits
     margins.reserve(nd);
@@ -392,6 +740,140 @@ static void common_params_fit_impl(
         for (std::string & dn : dev_names) {
             dn.insert(dn.end(), max_length - dn.length(), ' ');
         }
+    }
+
+    // the MoE cache (--moe-cache-mib) has the lowest priority: it gets the device memory that is left once the layers are placed,
+    // the requested size is only a cap; LLAMA_FIT_MOE_CACHE=0 restores the old behaviour, which kept the requested size and placed the layers around it
+    // user tensor overrides (-ot, --cpu-moe, --n-cpu-moe) are then kept as constraints instead of aborting the fit
+    const char * fit_moe_cache_env = getenv("LLAMA_FIT_MOE_CACHE");
+    const bool   fit_moe_cache     = nd > 0 && hp_nex > 0 && cparams->moe_cache_size > 0 &&
+        (fit_moe_cache_env == nullptr || atoi(fit_moe_cache_env) != 0);
+
+    // the user overrides come first in every placement written below: the first matching pattern wins
+    std::vector<llama_model_tensor_buft_override> tbo_user;
+    if (fit_moe_cache && mparams->tensor_buft_overrides) {
+        for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
+            tbo_user.push_back(*tbo);
+        }
+    }
+
+    // adds the memory of the extra contexts to the memory data d of the placement with model params mp: add_extra_memory takes the
+    // placement where it is known (a shared context measured at the placement being tried), else the memory data only
+    const auto add_extra_memory_at = [](auto & add, dmds_t & d, const llama_model_params * mp) {
+        if constexpr (std::is_invocable_v<decltype(add), dmds_t &, const llama_model_params *>) {
+            add(d, mp);
+        } else {
+            GGML_UNUSED(mp);
+            add(d);
+        }
+    };
+
+    // shrinks the MoE cache until the measured placement dmds (model params mp) meets the targets, returns the remaining total surplus
+    // the cache memory is measured (probe without the cache), the slot sizing itself stays in llama_moe_cache
+    // with several devices every device must meet its own target: the cache is split over the devices of its layers, so a device short of
+    // memory needs the total shrunk by its deficit scaled by its share of the cache (a total surplus can hide a device that misses its target)
+    auto fit_moe_cache_size = [&](dmds_t & dmds, const llama_model_params * mp, const bool use_margins) -> int64_t {
+        auto margin_of = [&](size_t id) -> int64_t {
+            return use_margins ? int64_t(margins[id]) : 0;
+        };
+        auto surplus_of = [&](const dmds_t & d) {
+            int64_t s = 0;
+            for (size_t id = 0; id < nd; id++) {
+                s += d[id].free;
+                s -= int64_t(d[id].mb.total()) + margin_of(id);
+            }
+            return s;
+        };
+        auto devices_ok = [&](const dmds_t & d) {
+            for (size_t id = 0; id < nd; id++) {
+                if (int64_t(d[id].free) - int64_t(d[id].mb.total()) - margin_of(id) < 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto measure = [&](const llama_context_params * cp) {
+            dmds_t res = common_get_device_memory_data_impl(paths_model, mp, cp, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            add_extra_memory_at(add_extra_memory, res, mp);
+            return res;
+        };
+        const int64_t surplus = surplus_of(dmds);
+        if (surplus >= 0 && devices_ok(dmds)) {
+            return surplus;
+        }
+        const int64_t size_requested = cparams->moe_cache_size;
+
+        llama_context_params cparams_nc = *cparams;
+        cparams_nc.moe_cache_size = 0;
+        LOG_TRC("%s: getting device memory data without the MoE cache:\n", __func__);
+        dmds_t dmds_nc = measure(&cparams_nc);
+        const int64_t surplus_nc  = surplus_of(dmds_nc);
+        const int64_t cache_bytes = surplus_nc - surplus; // device memory the cache takes in this placement
+        if (cache_bytes <= 0) {
+            return surplus; // no layer of this placement uses the cache
+        }
+
+        // bytes of cache to give back so that the total and every device meet their targets, INT64_MAX if a device misses its target
+        // even without its share of the cache
+        auto shortfall = [&](const dmds_t & d) -> int64_t {
+            int64_t need = -surplus_of(d);
+            int64_t cache_total = 0;
+            for (size_t id = 0; id < nd; id++) {
+                cache_total += std::max<int64_t>(0, int64_t(d[id].mb.total()) - int64_t(dmds_nc[id].mb.total()));
+            }
+            for (size_t id = 0; id < nd; id++) {
+                const int64_t s_id = int64_t(d[id].free) - int64_t(d[id].mb.total()) - margin_of(id);
+                if (s_id >= 0) {
+                    continue;
+                }
+                const int64_t cache_id = std::max<int64_t>(0, int64_t(d[id].mb.total()) - int64_t(dmds_nc[id].mb.total()));
+                if (cache_id <= 0 || cache_total <= 0) {
+                    return INT64_MAX;
+                }
+                need = std::max(need, int64_t(double(-s_id) * double(cache_total) / double(cache_id)));
+            }
+            return need;
+        };
+
+        const int64_t need0 = shortfall(dmds);
+        int64_t size = need0 == INT64_MAX ? 0 : std::min(size_requested, cache_bytes) - need0;
+        for (int it = 0; it < 6 && size > 0 && surplus_nc > 0; it++) {
+            // whole MiB, so that the printed --moe-cache-mib is the size that was measured
+            size -= size % MiB;
+            if (size <= 0) {
+                break;
+            }
+            cparams->moe_cache_size = size;
+            dmds_t dmds_test;
+            try {
+                dmds_test = measure(cparams);
+            } catch (const std::runtime_error &) {
+                break; // too small to hold the experts of one token
+            }
+            const int64_t need = shortfall(dmds_test);
+            if (need <= 0) {
+                LOG_TRC("%s: MoE cache reduced from %" PRId64 " to %" PRId64 " MiB to keep the layers in device memory\n",
+                    __func__, size_requested/MiB, size/MiB);
+                dmds = dmds_test;
+                return surplus_of(dmds_test);
+            }
+            if (need == INT64_MAX) {
+                break;
+            }
+            size -= need + MiB;
+        }
+        LOG_TRC("%s: MoE cache disabled (requested %" PRId64 " MiB) to keep the layers in device memory\n", __func__, size_requested/MiB);
+        cparams->moe_cache_size = 0;
+        dmds = dmds_nc;
+        return surplus_nc;
+    };
+
+    // a placement given by the user (host experts through overrides) already holds the cache: shrink it before the context or the layers
+    // the margins stay the target with user-fixed layers too: else the context would be reduced to make room for the cache
+    // the requested size is kept: the placements with the experts in system memory below get the cache back if it fits next to them
+    const size_t moe_cache_size_requested = cparams->moe_cache_size;
+    if (fit_moe_cache && !tbo_user.empty()) {
+        fit_moe_cache_size(dmds_full, mparams, true);
     }
 
     int64_t sum_free            = 0;
@@ -440,6 +922,9 @@ static void common_params_fit_impl(
             if (projected_free_per_device[0] >= margins[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                if (user_cpu_moe) {
+                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
+                }
                 return;
             }
         } else {
@@ -500,7 +985,7 @@ static void common_params_fit_impl(
                     int64_t sum_projected_used_min_ctx = 0;
                     cparams->n_ctx = n_ctx_min_total;
                     dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-                    add_extra_memory(dmds_min_ctx);
+                    add_extra_memory(dmds_min_ctx, mparams);
                     if (nd == 0) {
                         sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
@@ -522,6 +1007,9 @@ static void common_params_fit_impl(
                             __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
+                            if (user_cpu_moe && nd == 1) {
+                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
+                            }
                             return;
                         }
                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
@@ -568,7 +1056,7 @@ static void common_params_fit_impl(
     if (!tensor_buft_overrides) {
         throw common_params_fit_exception("did not provide buffer to set tensor_buft_overrides, abort");
     }
-    if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft)) {
+    if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft) && tbo_user.empty()) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
     }
 
@@ -663,6 +1151,9 @@ static void common_params_fit_impl(
         mparams.tensor_split = tensor_split;
 
         size_t itbo = 0;
+        for (const llama_model_tensor_buft_override & tbo : tbo_user) {
+            tensor_buft_overrides[itbo++] = tbo;
+        }
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
@@ -696,7 +1187,7 @@ static void common_params_fit_impl(
 
         dmds_t dmd_nl = common_get_device_memory_data_impl(
             paths_model, &mparams_copy, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmd_nl);
+        add_extra_memory(dmd_nl, &mparams_copy);
 
         LOG_TRC("%s: memory for test allocation by device:\n", func_name);
         for (size_t id = 0; id < nd; id++) {
@@ -714,19 +1205,99 @@ static void common_params_fit_impl(
         return ret;
     };
 
+    const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
     int64_t global_surplus_cpu_moe = 0;
+
+    // the placement with every layer in device memory, all experts in system memory and the MoE cache at its requested size, when it fits:
+    // steps 3 and 4 below are only used instead if they place every layer in device memory as well
+    std::vector<llama_model_tensor_buft_override> tbo_cpu_moe; // empty if that placement does not fit
+    int32_t            ngl_cpu_moe = 0;
+    const float *      ts_cpu_moe  = nullptr;
+    std::vector<float> ts_cpu_moe_vals;
+
+    int64_t mem_cpu_moe            = 0; // memory use of device 0 with all MoE tensors in system memory
+    int64_t mem_cpu_moe_model      = 0; // model memory of device 0 with all MoE tensors in system memory
+    size_t  moe_cache_min_size     = 0;
     if (hp_nex > 0) {
-        const static std::string pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps"; // matches all MoE tensors
         ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-        tensor_buft_overrides[0] = {pattern_moe_all.c_str(), cpu_buft};
-        tensor_buft_overrides[1] = {nullptr, nullptr};
+        const size_t n_user = tbo_user.size();
+        if (n_user + 2 > llama_max_tensor_buft_overrides()) {
+            throw common_params_fit_exception("too many tensor_buft_overrides set by user, abort");
+        }
+        for (size_t i = 0; i < n_user; i++) {
+            tensor_buft_overrides[i] = tbo_user[i];
+        }
+        tensor_buft_overrides[n_user + 0] = {pattern_moe_all.c_str(), cpu_buft};
+        tensor_buft_overrides[n_user + 1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+        // the cache may have been shrunk for the placement of the user at the full context: measured again at its requested size
+        if (fit_moe_cache) {
+            cparams->moe_cache_size = moe_cache_size_requested;
+        }
 
         LOG_TRC("%s: getting device memory data with all MoE tensors moved to system memory:\n", __func__);
         dmds_t dmds_cpu_moe = common_get_device_memory_data_impl(
-            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        add_extra_memory(dmds_cpu_moe);
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, moe_cache_auto ? &moe_cache_min_size : nullptr);
+        add_extra_memory(dmds_cpu_moe, mparams);
+        mem_cpu_moe       = dmds_cpu_moe[0].mb.total();
+        mem_cpu_moe_model = dmds_cpu_moe[0].mb.model;
 
+        if (fit_moe_cache) {
+            // order: the dense weights of all layers, then the cache (up to the requested size), then experts in device memory
+            const size_t size_before = cparams->moe_cache_size;
+            fit_moe_cache_size(dmds_cpu_moe, mparams, true);
+            bool fits_per_device = cparams->moe_cache_size > 0;
+            for (size_t id = 0; id < nd; id++) {
+                fits_per_device = fits_per_device && int64_t(dmds_cpu_moe[id].free) - int64_t(dmds_cpu_moe[id].mb.total()) >= margins[id];
+            }
+            bool keep = fits_per_device && cparams->moe_cache_size != size_before;
+            if (fits_per_device && !keep) {
+                // the cache has its requested size: steps 3 and 4 may add experts in device memory if they fit next to it,
+                // their first placement keeps the experts of one layer in device memory, without room for it they would drop layers instead
+                // one device: that first placement is probed, if it misses the target the placement with all experts in system memory is final
+                // several devices: no single split decides it (the output layer, the compute buffers and the shares of the cache are per-device
+                // costs that a split by layers misjudges), a failed probe could discard a placement of steps 3 and 4 with more experts in device
+                // memory: they always run, and their placement is replaced at the end only if it cannot keep every layer in device memory
+                if (nd == 1) {
+                    std::vector<ngl_t> ngl_all(nd);
+                    ngl_all[0].n_layer = hp_ngl + 1;
+                    ngl_all[0].n_part  = hp_ngl;
+                    llama_model_params mparams_all = *mparams;
+                    set_ngl_tensor_split_tbo(ngl_all, std::vector<ggml_backend_buffer_type_t>(nd, cpu_buft), mparams_all);
+                    LOG_TRC("%s: getting device memory data with all layers in device memory and the experts of one layer:\n", __func__);
+                    dmds_t dmds_all = common_get_device_memory_data_impl(
+                        paths_model, &mparams_all, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                    add_extra_memory_at(add_extra_memory, dmds_all, &mparams_all);
+                    keep = int64_t(dmds_all[0].free) - int64_t(dmds_all[0].mb.total()) < margins[0];
+                    // restore the overrides of the probe with all MoE tensors in system memory
+                    for (size_t i = 0; i < n_user; i++) {
+                        tensor_buft_overrides[i] = tbo_user[i];
+                    }
+                    tensor_buft_overrides[n_user + 0] = {pattern_moe_all.c_str(), cpu_buft};
+                    tensor_buft_overrides[n_user + 1] = {nullptr, nullptr};
+                    mparams->tensor_buft_overrides = tensor_buft_overrides;
+                }
+                if (!keep) {
+                    tbo_cpu_moe.assign(tensor_buft_overrides, tensor_buft_overrides + n_user + 2);
+                    ngl_cpu_moe = mparams->n_gpu_layers;
+                    ts_cpu_moe  = mparams->tensor_split;
+                    if (ts_cpu_moe != nullptr) {
+                        ts_cpu_moe_vals.assign(ts_cpu_moe, ts_cpu_moe + nd);
+                    }
+                }
+            }
+            if (keep) {
+                // every layer in device memory with all experts in system memory and the cache: the placement of --cpu-moe
+                LOG_TRC("%s: all layers in device memory, MoE tensors in system memory, MoE cache of %zu MiB\n",
+                    __func__, size_t(cparams->moe_cache_size/MiB));
+                for (size_t id = 0; id < nd; id++) {
+                    LOG_TRC("%s:   - %s: %6" PRId64 " MiB used, %6" PRId64 " MiB free\n", __func__, dev_names[id].c_str(),
+                        int64_t(dmds_cpu_moe[id].mb.total())/MiB, (int64_t(dmds_cpu_moe[id].free) - int64_t(dmds_cpu_moe[id].mb.total()))/MiB);
+                }
+                return;
+            }
+        }
         for (size_t id = 0; id < nd; id++) {
             global_surplus_cpu_moe += dmds_cpu_moe[id].free;
             global_surplus_cpu_moe -= int64_t(dmds_cpu_moe[id].mb.total()) + margins[id];
@@ -741,8 +1312,61 @@ static void common_params_fit_impl(
         }
 
         // reset
-        tensor_buft_overrides[0] = {nullptr, nullptr};
+        tensor_buft_overrides[n_user] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
+    }
+
+    // MoE cache: every routed expert stays in system memory and the device memory that is left over caches the used ones
+    // all sizes are relative to the free memory measured at the start, as for the layers below
+    //
+    // the cache gets the same device memory the layer split below would spend on resident expert layers, so when that memory already holds most of the experts the split wins: its resident layers cost nothing per token, while the cache pays an upload for every miss
+    const int64_t target_moe     = dmds_full[0].free - margins[0];
+    // compare model memory only: dmds_full can be measured at a larger context than the one the fit settled on
+    const int64_t mem_experts    = int64_t(dmds_full[0].mb.model) - mem_cpu_moe_model;
+    const double  frac_resident  = mem_experts > 0 ? double(target_moe - mem_cpu_moe) / double(mem_experts) : 1.0;
+    const double  max_resident   = common_fit_moe_cache_max_resident(extra, devs.empty() ? nullptr : devs[0]);
+    if (moe_cache_auto && global_surplus_cpu_moe > 0 && frac_resident >= max_resident) {
+        LOG_INF("%s: moe cache auto: the layer split keeps %.0f%% of the expert weights in device memory, not using a MoE cache\n",
+            __func__, 100.0*frac_resident);
+    } else if (moe_cache_auto && global_surplus_cpu_moe > 0) {
+        if (frac_resident >= MOE_CACHE_AUTO_MAX_RESIDENT) {
+            LOG_INF("%s: moe cache auto: the layer split would keep %.0f%% of the expert weights in device memory, the draft model "
+                "prefers the MoE cache below %.0f%% (LLAMA_MOE_CACHE_AUTO_DRAFT_RESIDENT=0 keeps the split)\n",
+                __func__, 100.0*frac_resident, 100.0*max_resident);
+            // an empty cache would cost the first prompt against the split: fill it at load (see llama_moe_cache warm),
+            // unless the user set LLAMA_MOE_CACHE_WARM
+            if (getenv("LLAMA_MOE_CACHE_WARM") == nullptr) {
+                common_set_env("LLAMA_MOE_CACHE_WARM", "1");
+                LOG_INF("%s: moe cache auto: the cache is filled at load (LLAMA_MOE_CACHE_WARM=0 disables)\n", __func__);
+            }
+        }
+        const int64_t target = target_moe;
+
+        // on any error, do not load the model with a partially applied MoE cache
+        struct rollback_t {
+            llama_model_params               * mparams;
+            llama_context_params             * cparams;
+            llama_model_tensor_buft_override * tbo;
+            bool active = true;
+            ~rollback_t() {
+                if (active) {
+                    cparams->moe_cache_size = 0;
+                    tbo[0] = {nullptr, nullptr};
+                    mparams->tensor_buft_overrides = tbo;
+                }
+            }
+        } rollback = {mparams, cparams, tensor_buft_overrides};
+
+        tensor_buft_overrides[0] = {pattern_moe_all.c_str(), ggml_backend_cpu_buffer_type()};
+        tensor_buft_overrides[1] = {nullptr, nullptr};
+        mparams->tensor_buft_overrides = tensor_buft_overrides;
+
+        if (fit_moe_cache_auto(target, mem_cpu_moe, moe_cache_min_size)) {
+            rollback.active = false;
+            return;
+        }
+    } else if (moe_cache_auto) {
+        LOG_INF("%s: moe cache auto: the dense weights do not fit, not using a MoE cache\n", __func__);
     }
 
     std::vector<int64_t> targets; // maximum acceptable memory use per device
@@ -828,8 +1452,31 @@ static void common_params_fit_impl(
             "%s:   - %s: %2" PRIu32 " layers, %6" PRId64 " MiB used, %6" PRId64 " MiB free\n",
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, mem[id]/MiB, projected_margin/MiB);
     }
+    // writes the placement of steps 3 and 4, or the one with all experts in system memory if they could not place every layer in device memory
+    auto set_final_placement = [&]() {
+        uint32_t n_layer = 0;
+        for (size_t id = 0; id < nd; id++) {
+            n_layer += ngl_per_device[id].n_layer;
+        }
+        if (tbo_cpu_moe.empty() || n_layer >= hp_ngl + 1) {
+            set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+            return;
+        }
+        LOG_TRC("%s: %" PRIu32 " of %" PRIu32 " layers in device memory with experts next to the MoE cache: "
+            "all layers in device memory, MoE tensors in system memory, MoE cache of %zu MiB instead\n",
+            __func__, n_layer, hp_ngl + 1, size_t(cparams->moe_cache_size/MiB));
+        std::copy(tbo_cpu_moe.begin(), tbo_cpu_moe.end(), tensor_buft_overrides);
+        mparams->tensor_buft_overrides = tensor_buft_overrides;
+        mparams->n_gpu_layers = ngl_cpu_moe;
+        if (ts_cpu_moe != nullptr && ts_cpu_moe == tensor_split) {
+            // the tensor_split of the user is the buffer that set_ngl_tensor_split_tbo writes to
+            std::copy(ts_cpu_moe_vals.begin(), ts_cpu_moe_vals.end(), tensor_split);
+        }
+        mparams->tensor_split = ts_cpu_moe;
+    };
+
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
-        set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        set_final_placement();
         return;
     }
 
@@ -974,7 +1621,7 @@ static void common_params_fit_impl(
             __func__, dev_names[id].c_str(), ngl_per_device[id].n_layer, ngl_per_device[id].n_part, mem[id]/MiB, projected_margin/MiB);
     }
 
-    set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    set_final_placement();
 }
 
 enum common_params_fit_status common_fit_params(
@@ -986,11 +1633,12 @@ enum common_params_fit_status common_fit_params(
         size_t * margins,
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
+        bool moe_cache_auto,
         ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
@@ -1002,6 +1650,434 @@ enum common_params_fit_status common_fit_params(
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);
     return status;
+}
+
+void common_fit_one_gpu(
+        common_params & params, llama_model_params & mparams, llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    const char * env = getenv("LLAMA_FIT_ONE_GPU");
+    if ((env && atoi(env) == 0) || params.split_mode != LLAMA_SPLIT_MODE_LAYER || mparams.split_mode != LLAMA_SPLIT_MODE_LAYER ||
+            params.n_gpu_layers != llama_model_default_params().n_gpu_layers || cparams.moe_cache_size != 0 ||
+            !params.speculative.draft.devices.empty()) {
+        return;
+    }
+    if (mparams.tensor_buft_overrides && mparams.tensor_buft_overrides->pattern) {
+        return;
+    }
+    // with all layers at the default, a non-zero split is the user's -ts (the fit only writes one with the layer counts it sets)
+    if (mparams.n_gpu_layers < 0 && mparams.tensor_split) {
+        for (size_t i = 0; i < llama_max_devices(); i++) {
+            if (mparams.tensor_split[i] != 0.0f) {
+                return;
+            }
+        }
+    }
+    // a host accelerator in -dev (e.g. BLAS) reports host memory and must never be picked
+    auto is_gpu = [](ggml_backend_dev_t dev) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
+    size_t n_gpu = 0;
+    if (mparams.devices) {
+        for (const ggml_backend_dev_t * d = mparams.devices; *d; d++) {
+            n_gpu += is_gpu(*d);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            n_gpu += is_gpu(ggml_backend_dev_get(i));
+        }
+    }
+    if (n_gpu < 2) {
+        return;
+    }
+
+    int     best      = -1;
+    int64_t best_free = 0;
+    int64_t need      = 0;
+    int64_t need_dft  = 0;
+    try {
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
+        const std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+            params.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        if (devs.size() < 2 || (mparams.n_gpu_layers >= 0 && uint32_t(mparams.n_gpu_layers) < hp_ngl + hp_nsk + 1)) {
+            return;
+        }
+        for (size_t i = 0; i < devs.size(); i++) {
+            if (is_gpu(devs[i]) && (best < 0 || dmds[i].free > best_free)) {
+                best      = int(i);
+                best_free = dmds[i].free;
+            }
+        }
+        if (best < 0) {
+            return;
+        }
+
+        // the host row holds the input layers in every placement, so only the device rows count
+        llama_model_params mp = mparams;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu     = best;
+        mp.n_gpu_layers = -1;
+        mp.tensor_split = nullptr;
+        std::vector<ggml_backend_dev_t> devs_1;
+        const std::vector<llama_device_memory_data> dm = common_get_device_memory_data_impl(
+            params.model.get_paths(), &mp, &cparams, devs_1, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        for (size_t i = 0; i + 1 < dm.size(); i++) {
+            need += dm[i].mb.total();
+        }
+
+        if (extra) {
+            llama_model_params   mp_dft = *extra->mparams;
+            llama_context_params cp_dft = *extra->cparams;
+            mp_dft.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp_dft.main_gpu     = best;
+            mp_dft.tensor_split = nullptr;
+            cp_dft.n_ctx        = cparams.n_ctx;
+            std::vector<ggml_backend_dev_t> devs_dft;
+            const std::vector<llama_device_memory_data> dd = common_get_device_memory_data_impl(
+                extra->paths_model, &mp_dft, &cp_dft, devs_dft, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            for (size_t i = 0; i + 1 < dd.size(); i++) {
+                need_dft += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context + dd[i].mb.compute;
+            }
+        }
+    } catch (const std::exception & e) {
+        LOG_INF("%s: --fit: one GPU not measured (%s): the split stays\n", __func__, e.what());
+        return;
+    }
+
+    const int64_t margin = int64_t(size_t(best) < params.fit_params_target.size() ? params.fit_params_target[best] : params.fit_params_target[0]);
+    const bool    holds  = best_free - need - need_dft >= margin;
+    LOG_INF("%s: --fit: one GPU (%d) %s the model: needs %" PRId64 " + %" PRId64 " MiB, %" PRId64 " MiB free, margin %" PRId64 " MiB%s\n",
+        __func__, best, holds ? "holds" : "does not hold", need/MiB, need_dft/MiB, best_free/MiB, margin/MiB, holds ? ": -sm none on it" : "");
+    if (!holds) {
+        return;
+    }
+
+    // params too: a -md drafter and a reload take their placement from them
+    mparams.split_mode   = LLAMA_SPLIT_MODE_NONE;
+    mparams.main_gpu     = best;
+    mparams.n_gpu_layers = -1;
+    params.split_mode    = LLAMA_SPLIT_MODE_NONE;
+    params.main_gpu      = best;
+    std::fill(std::begin(params.tensor_split), std::end(params.tensor_split), 0.0f);
+    mparams.tensor_split = params.tensor_split;
+}
+
+// device buffers from host RAM; OpenCL (Adreno, Intel), Hexagon (HTP) and OpenVINO (NPU, iGPU) report these as discrete GPUs.
+// An OpenVINO dGPU is counted too, which only makes its check stricter.
+static bool common_fit_dev_shares_host_memory(ggml_backend_dev_t dev) {
+    const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU || reg == "OpenCL" || reg == "HTP" || reg == "OPENVINO";
+}
+
+// whether the loader will mmap the weights instead of copying them into host RAM
+static bool common_fit_loads_mapped(const llama_model_params * mparams, const std::vector<ggml_backend_dev_t> & devs) {
+    bool mapped = llama_supports_mmap() &&
+        (mparams->load_mode == LLAMA_LOAD_MODE_MMAP || mparams->load_mode == LLAMA_LOAD_MODE_AUTO);
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(dev, &props);
+        mapped = mapped && (mparams->load_mode != LLAMA_LOAD_MODE_AUTO || props.caps.mmap_support);
+    }
+    return mapped;
+}
+
+// memory of the extra model, laid out on the devices of the main model (as in common_params_fit_impl)
+// outside is set if the extra model also uses a device the main model does not
+static std::vector<llama_device_memory_data> common_fit_extra_memory(
+        const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs, bool & outside, ggml_log_level log_level) {
+    std::vector<ggml_backend_dev_t> devs_extra;
+    uint32_t ngl_extra = 0;
+    uint32_t nsk_extra = 0;
+    uint32_t nct_extra = 0;
+    uint32_t nex_extra = 0;
+    common_fit_cpu_extra cpu_extra;
+    std::vector<llama_device_memory_data> measured;
+    {
+        common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+        measured = common_get_device_memory_data_impl(
+            extra->paths_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nsk_extra, nct_extra, nex_extra, log_level);
+    }
+
+    outside = false;
+    std::vector<llama_device_memory_data> ret(devs.size() + 1);
+    ret.back().mb = measured.back().mb;
+    // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
+    // An MTP head shares the target's repacked weights, which the main measurement already charges.
+    ret.back().mb.context += extra->shares_model ? cpu_extra.total - cpu_extra.model : cpu_extra.total;
+    if (!extra->shares_model && !common_fit_loads_mapped(extra->mparams, devs_extra)) {
+        ret.back().mb.context += ret.back().mb.model;
+        ret.back().mb.model    = 0;
+    }
+    for (size_t je = 0; je < devs_extra.size(); je++) {
+        bool found = false;
+        for (size_t id = 0; id < devs.size(); id++) {
+            if (devs_extra[je] == devs[id]) {
+                ret[id].mb.model   += measured[je].mb.model;
+                ret[id].mb.context += measured[je].mb.context;
+                ret[id].mb.compute += measured[je].mb.compute;
+                found = true;
+                break;
+            }
+        }
+        outside = outside || (!found && measured[je].mb.total() > 0);
+        if (!found && common_fit_dev_shares_host_memory(devs_extra[je])) {
+            ret.back().mb.context += measured[je].mb.total();
+        }
+    }
+    if (extra->shares_model) {
+        for (llama_device_memory_data & dmd : ret) {
+            dmd.mb.model = 0;
+        }
+    }
+    return ret;
+}
+
+uint32_t common_fit_n_ubatch(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        llama_context_params * cparams,
+        const size_t * margins,
+        uint32_t n_ubatch_max,
+        const common_fit_extra_model * extra,
+        bool extra_follows,
+        int64_t host_free,
+        ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    constexpr int64_t host_margin = 1024*MiB;
+
+    extra_follows = extra_follows && extra != nullptr;
+
+    // memory of the main model's context (KV cache, recurrent state), summed over devices and host
+    auto context_bytes = [](const std::vector<llama_device_memory_data> & dmds) {
+        size_t ret = 0;
+        for (const llama_device_memory_data & dmd : dmds) {
+            ret += dmd.mb.context;
+        }
+        return ret;
+    };
+
+    size_t context_ref = 0;
+    try {
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t hp_ngl = 0;
+        uint32_t hp_nsk = 0;
+        uint32_t hp_nct = 0;
+        uint32_t hp_nex = 0;
+        const std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        if (devs.empty()) {
+            return cparams->n_ubatch; // the gain is fewer expert passes and uploads on a GPU
+        }
+        context_ref = context_bytes(dmds);
+    } catch (const std::runtime_error & e) {
+        LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cparams->n_ubatch, e.what());
+        return cparams->n_ubatch;
+    }
+
+    while (cparams->n_ubatch < n_ubatch_max) {
+        const uint32_t n_ubatch_prev = cparams->n_ubatch;
+        cparams->n_ubatch = std::min(2*n_ubatch_prev, n_ubatch_max);
+        if (extra_follows) {
+            extra->cparams->n_ubatch = cparams->n_ubatch;
+        }
+
+        bool fits = true;
+        try {
+            std::vector<ggml_backend_dev_t> devs;
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nsk = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+            common_fit_cpu_extra cpu_extra;
+            std::vector<llama_device_memory_data> dmds;
+            {
+                common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+                dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            }
+
+            // a cache that grows with the ubatch is a sliding-window cache (n_swa + n_ubatch cells), which every decode step reads
+            if (context_bytes(dmds) > context_ref) {
+                LOG_TRC("%s: n_ubatch=%" PRIu32 " grows the context memory (sliding-window cache), keeping n_ubatch=%" PRIu32 "\n",
+                    __func__, cparams->n_ubatch, n_ubatch_prev);
+                fits = false;
+            }
+
+            if (extra != nullptr) {
+                extra->cparams->n_ctx = cparams->n_ctx;
+                bool outside = false;
+                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
+                for (size_t id = 0; id < dmds.size(); id++) {
+                    dmds[id].mb.model   += dmds_extra[id].mb.model;
+                    dmds[id].mb.context += dmds_extra[id].mb.context;
+                    dmds[id].mb.compute += dmds_extra[id].mb.compute;
+                }
+                // a draft device outside the main model's (possibly the same GPU through another backend) has no margin checked here
+                if (outside) {
+                    fits = false;
+                }
+            }
+
+            // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
+            const bool mapped = common_fit_loads_mapped(mparams, devs);
+            const llama_memory_breakdown_data & host = dmds.back().mb;
+            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
+
+            // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
+            int64_t uma_used = 0;
+            for (size_t id = 0; id < devs.size(); id++) {
+                const llama_device_memory_data & dmd = dmds[id];
+                const bool uma = common_fit_dev_shares_host_memory(devs[id]);
+                uma_used += uma ? int64_t(dmd.mb.total()) : 0;
+                const int64_t projected_free = dmd.free - int64_t(dmd.mb.total()) - (uma ? host_used : 0);
+                LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
+                    __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
+                if (projected_free < int64_t(margins[id])) {
+                    fits = false;
+                }
+            }
+
+            if (host_free >= 0) {
+                LOG_TRC("%s: n_ubatch=%" PRIu32 ", host: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
+                    __func__, cparams->n_ubatch, (host_free - host_used - uma_used)/MiB, host_margin/MiB);
+                if (host_free - host_used - uma_used < host_margin) {
+                    fits = false;
+                }
+            }
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cparams->n_ubatch, e.what());
+            fits = false;
+        }
+
+        if (!fits) {
+            cparams->n_ubatch = n_ubatch_prev;
+            if (extra_follows) {
+                extra->cparams->n_ubatch = n_ubatch_prev;
+            }
+            break;
+        }
+    }
+
+    return cparams->n_ubatch;
+}
+
+uint32_t common_fit_n_ubatch_moe_cache(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        llama_context_params * cparams,
+        const size_t * margins,
+        uint32_t n_ubatch_max,
+        double frac,
+        int64_t host_free,
+        ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    constexpr int64_t host_margin = 1024*MiB;
+
+    const uint32_t n_ubatch_ref = cparams->n_ubatch;
+    const int64_t  cache        = int64_t(cparams->moe_cache_size);
+    if (cache <= 0 || n_ubatch_max <= n_ubatch_ref) {
+        return n_ubatch_ref;
+    }
+
+    struct probe {
+        bool ok = false;
+        std::vector<ggml_backend_dev_t> devs;
+        std::vector<llama_device_memory_data> dmds;
+        int64_t host_used = 0;
+    };
+    auto measure = [&](const llama_context_params & cp) {
+        probe p;
+        try {
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nsk = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+            common_fit_cpu_extra cpu_extra;
+            {
+                common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
+                p.dmds = common_get_device_memory_data_impl(paths_model, mparams, &cp, p.devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            }
+            const bool mapped = common_fit_loads_mapped(mparams, p.devs);
+            const llama_memory_breakdown_data & host = p.dmds.back().mb;
+            p.host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
+            p.ok = !p.devs.empty() && p.dmds.size() == p.devs.size() + 1;
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure memory at n_ubatch = %" PRIu32 ": %s\n", __func__, cp.n_ubatch, e.what());
+        }
+        return p;
+    };
+    auto dev_total = [](const probe & p) {
+        return int64_t(p.dmds[0].mb.total());
+    };
+
+    const probe ref = measure(*cparams);
+    // one device only: the growth is taken from the share of the cache on that device
+    if (!ref.ok || ref.devs.size() != 1 || common_fit_dev_shares_host_memory(ref.devs[0])) {
+        return n_ubatch_ref;
+    }
+    // the cache must be in use: the experts are in host memory and the cache takes device memory
+    {
+        llama_context_params cp = *cparams;
+        cp.moe_cache_size = 0;
+        const probe nc = measure(cp);
+        if (!nc.ok || dev_total(ref) - dev_total(nc) <= 0) {
+            return n_ubatch_ref;
+        }
+    }
+
+    // at least 2048: n_ubatch 1024 measured +15% on an 8K prompt for -7% decode (Qwen4-35B-A3B, 8 GB on an RTX 4090)
+    for (uint32_t n_ubatch = n_ubatch_max; n_ubatch >= 2048 && n_ubatch > n_ubatch_ref; n_ubatch /= 2) {
+        llama_context_params cp = *cparams;
+        cp.n_ubatch = n_ubatch;
+        cp.n_batch  = std::max(cp.n_batch, n_ubatch);
+        const probe m = measure(cp);
+        if (!m.ok || m.devs.size() != 1) {
+            continue;
+        }
+        // a context that grows with the ubatch is a sliding-window cache, which every decode step reads
+        if (m.dmds[0].mb.context > ref.dmds[0].mb.context + size_t(MiB)) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " grows the context memory, skipped\n", __func__, n_ubatch);
+            continue;
+        }
+        int64_t growth = std::max<int64_t>(0, dev_total(m) - dev_total(ref));
+        if (n_ubatch > 2048) {
+            growth *= 2; // headroom for the backend pools of a large MoE ubatch, which the compute buffers do not hold
+        }
+        growth += (MiB - growth % MiB) % MiB;
+        if (double(growth) > frac*double(cache)) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " takes %" PRId64 " of %" PRId64 " MiB of the MoE cache, more than %.2f\n",
+                __func__, n_ubatch, growth/MiB, cache/MiB, frac);
+            continue;
+        }
+        if (host_free >= 0 && host_free - m.host_used < host_margin) {
+            LOG_TRC("%s: n_ubatch=%" PRIu32 " leaves less than %" PRId64 " MiB of system memory\n", __func__, n_ubatch, host_margin/MiB);
+            continue;
+        }
+        // the cache gives up the growth; checked again with the smaller cache (its slots are sized in whole experts)
+        cp.moe_cache_size = size_t(cache - growth);
+        bool fits = false;
+        for (int it = 0; it < 3 && int64_t(cp.moe_cache_size) > 0; it++) {
+            const probe c = measure(cp);
+            if (!c.ok) {
+                break;
+            }
+            const int64_t over = int64_t(margins[0]) - (c.dmds[0].free - dev_total(c));
+            if (over <= 0) {
+                fits = true;
+                break;
+            }
+            cp.moe_cache_size -= size_t(over + (MiB - over % MiB) % MiB);
+        }
+        if (!fits || double(cache - int64_t(cp.moe_cache_size)) > frac*double(cache)) {
+            continue;
+        }
+        cparams->n_ubatch       = cp.n_ubatch;
+        cparams->n_batch        = cp.n_batch;
+        cparams->moe_cache_size = cp.moe_cache_size;
+        return cparams->n_ubatch;
+    }
+    return n_ubatch_ref;
 }
 
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {

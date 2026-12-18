@@ -259,8 +259,18 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // MXFP8 (E4M3, E8M0 scale), gather-only. Fork-local, top of the reserved range so the
+        // count above the IQ1 types stays put; files written while it was 43 (before upstream
+        // took 43 for F8_E4M3) are told apart by their byte size when read (gguf.cpp).
+        GGML_TYPE_MXFP8   = 63,
+        // IQ1_S's 8-element ternary codebook with a narrower index; see ggml-common.h.
+        // 42..63 stay reserved for upstream (42 is already Q2_0), so fork-local types start
+        // at 64 and a stock build rejects these files instead of misreading them.
+        GGML_TYPE_IQ1_XS   = 64, // 1.4375 bpw, 1024-entry grid
+        GGML_TYPE_IQ1_XXS  = 65, // 1.3125 bpw,  512-entry grid
+        GGML_TYPE_IQ1_XXXS = 66, // 1.1875 bpw,  256-entry grid
+        GGML_TYPE_COUNT   = 67,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
     };
 
     // [TAG_GGML_PREC]
@@ -316,6 +326,10 @@ extern "C" {
         GGML_FTYPE_MOSTLY_NVFP4   = 26, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
+        // 28..39 are reserved for upstream ggml, which is already using 28 for Q2_0.
+        GGML_FTYPE_MOSTLY_IQ1_XS   = 40, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_XXS  = 41, // except 1d tensors
+        GGML_FTYPE_MOSTLY_IQ1_XXXS = 42, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
     };
 
@@ -434,6 +448,8 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        GGML_OP_MOE_CACHE_LOOKUP,
 
         GGML_OP_COUNT,
     };
@@ -1358,6 +1374,24 @@ extern "C" {
             struct ggml_tensor  * ids,
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
+
+    // device-side lookup in a cache of MoE experts (see llama-moe-cache.cpp)
+    // ids:   I32 [n_expert_used, n_tokens], the experts selected in layer il
+    // map:   I32 [n_expert, n_layer], the slot of each expert of each layer, -1 if not cached (updated in place)
+    // state: I32 [8 + 3*n_slots], eviction state of the slots of the cache (updated in place)
+    // banks: the cached experts, [ne0, ne1, n_slots + 1] each (updated in place)
+    // host:  device-accessible pointers to the experts of layer il in host memory, with the layout of the banks
+    // the missing experts get a slot (the least recently used one, approximated with a CLOCK) and are copied from host memory
+    // result: I32 [n_expert_used, n_tokens] slots of the selected experts, then the copied experts; ggml_view_2d(ctx, res, n_expert_used, n_tokens, res->nb[1], 0) gives the ids for ggml_mul_mat_id with a bank
+    GGML_API struct ggml_tensor * ggml_moe_cache_lookup(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * map,
+            struct ggml_tensor  * state,
+            struct ggml_tensor ** banks,
+            const void         ** host,
+            int                   n_banks,
+            int                   il);
 
     // A: m columns, n rows,
     // B: p columns, n rows,

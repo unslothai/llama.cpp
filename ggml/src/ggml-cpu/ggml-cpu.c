@@ -386,6 +386,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IQ1_XS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ1_XXS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xxs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ1_XXXS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xxxs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_IQ4_NL] = {
         .from_float               = quantize_row_iq4_nl,
         .vec_dot                  = ggml_vec_dot_iq4_nl_q8_0,
@@ -2323,6 +2341,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            {
+                GGML_ABORT("%s: not supported by the CPU backend", ggml_op_name(tensor->op));
+            }
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");

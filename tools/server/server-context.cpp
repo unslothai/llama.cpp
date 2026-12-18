@@ -271,6 +271,9 @@ struct server_batch {
 struct server_slot {
     int id;
 
+    // the current task restored a context checkpoint, i.e. the client did not resend the cached tokens verbatim
+    bool ckpt_restored = false;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -410,6 +413,43 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // the slot's device argmax for greedy requests (common_gpu_argmax_init): once attached it stays in the context, parked
+    // while a request needs the logits on the host, so the graphs keep their topology and no request pays a scheduler re-plan
+    llama_sampler_ptr gpu_argmax;
+    bool gpu_argmax_on     = false; // attached to ctx_tgt
+    bool gpu_argmax_failed = false; // the backend refused it once (no CUDA/ROCm/MUSA output device): not retried
+
+    // attach (or unpark) the device argmax; false: the logits are read on the host
+    bool gpu_argmax_attach() {
+        if (gpu_argmax_on) {
+            if (llama_set_sampler_parked(ctx_tgt, id, false)) {
+                return true;
+            }
+            gpu_argmax_on = false; // the context no longer has it
+        }
+        if (gpu_argmax_failed) {
+            return false;
+        }
+        if (!gpu_argmax) {
+            gpu_argmax.reset(common_gpu_argmax_init());
+        }
+        gpu_argmax_on = gpu_argmax && llama_set_sampler(ctx_tgt, id, gpu_argmax.get()) && common_gpu_argmax_ok(gpu_argmax.get());
+        if (!gpu_argmax_on) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+            gpu_argmax_failed = true;
+        }
+        return gpu_argmax_on;
+    }
+
+    // park the device argmax if attached, else detach whatever backend sampler the slot has
+    void sampler_park_or_detach() {
+        if (gpu_argmax_on) {
+            llama_set_sampler_parked(ctx_tgt, id, true);
+        } else {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -469,7 +509,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        sampler_park_or_detach();
 
         // clear alora start
         alora_invocation_start = -1;
@@ -1144,6 +1184,12 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
+    // env: LLAMA_SERVER_CKPT_TAIL_FUSE (default 512, 0 = off)
+    // with context checkpoints on, a rest of the prompt of at most this many tokens (and at most n_ubatch) is
+    // decoded in one batch instead of being cut at the last user message and 4 tokens before the end.
+    // the checkpoint created at the start of that batch then bounds a rollback to the size of the rest
+    int ckpt_tail_fuse = 512;
+
     // env: LLAMA_SERVER_CKPT_INCALL (default 0 = off)
     // the prompt tokens past a checkpoint break (the last user message start, 4 + n_ubatch and 4 tokens before the end) stay
     // in the same llama_decode call: the break becomes a ubatch cut (llama_set_batch_cuts), so every ubatch boundary stays
@@ -1527,6 +1573,10 @@ private:
 
         slots.clear();
 
+        // keep the logits rows of small decodes (generation, draft verification) on the device and read only their top-k:
+        // the samplers take the top-k when it settles their candidates, any other reader copies the row on demand
+        llama_set_logits_topk(ctx_tgt, 136);
+
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
@@ -1611,6 +1661,30 @@ private:
             slot.reset();
         }
 
+        // attach every slot's device argmax now and park it, then run the scheduler reserve that asks for here, during
+        // the load: otherwise the first greedy request of each slot attaches it, and its decode re-reserves the scheduler
+        // (the pinned host compute buffer is freed and allocated again, ~200 ms on a large-vocab model such as gemma-4)
+        // GGML_DISABLE_ARGMAX_LOAD_RESERVE=1: attach at the first greedy request, as before
+        {
+            const char * e = getenv("GGML_DISABLE_ARGMAX_LOAD_RESERVE");
+            const bool at_load = (e == nullptr || atoi(e) == 0) && common_gpu_argmax_enabled() &&
+                !params_base.embedding && !params_base.sampling.backend_sampling && !has_cap_tts();
+            if (at_load) {
+                int n_attached = 0;
+                for (auto & slot : slots) {
+                    if (slot.gpu_argmax_attach()) {
+                        slot.sampler_park_or_detach();
+                        n_attached++;
+                    }
+                }
+                // also when no slot kept it (no device output): the failed attach asked for a reserve as well
+                const int64_t t0 = ggml_time_us();
+                llama_sampler_reserve(ctx_tgt);
+                SRV_INF("device argmax attached and parked on %d slot(s), scheduler reserve %.1f ms\n",
+                        n_attached, (ggml_time_us() - t0) / 1000.0);
+            }
+        }
+
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
             trace = LLAMA_TRACE ? atoi(LLAMA_TRACE) : 0;
@@ -1635,6 +1709,12 @@ private:
 
             if (slots_n_diff) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+            }
+
+            const char * LLAMA_SERVER_CKPT_TAIL_FUSE = getenv("LLAMA_SERVER_CKPT_TAIL_FUSE");
+            if (LLAMA_SERVER_CKPT_TAIL_FUSE) {
+                ckpt_tail_fuse = std::max(0, atoi(LLAMA_SERVER_CKPT_TAIL_FUSE));
+                SRV_WRN("LLAMA_SERVER_CKPT_TAIL_FUSE = %d\n", ckpt_tail_fuse);
             }
 
             const char * LLAMA_SERVER_CKPT_INCALL = getenv("LLAMA_SERVER_CKPT_INCALL");
@@ -2080,7 +2160,9 @@ private:
             }
         }
 
-        // initialize samplers
+        // initialize samplers (the context must not keep a backend sampler of the sampler freed here; the slot's own
+        // device argmax stays)
+        slot.sampler_park_or_detach();
         if (task.need_sampling()) {
             try {
                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
@@ -2102,10 +2184,17 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.gpu_argmax_on = false;
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else {
+            } else if (!need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+                    common_sampler_gpu_argmax_eligible(slot.smpl.get()) && slot.gpu_argmax_attach()) {
+                // a greedy chain: take the argmax on the device, and copy one token per output instead of its logits row
+                common_sampler_set_gpu_argmax(slot.smpl.get(), true);
+            } else if (task.type == SERVER_TASK_TYPE_TTS) {
+                slot.gpu_argmax_on = false;
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
+            // any other chain reads the logits on the host, with the device argmax parked
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
@@ -4078,6 +4167,7 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+                        slot.ckpt_restored = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -4321,6 +4411,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        slot.ckpt_restored = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4499,6 +4590,29 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a short rest of the prompt (a typical chat turn) goes in one batch: the checkpoint splits below would
+                    // add one or two passes over all weights for a few tokens each. the checkpoint created at the start of
+                    // this batch still bounds a rollback to n_rest tokens, which a later request re-processes in the pass
+                    // it runs anyway. only when this request extends the cached tokens without a checkpoint restore: a client
+                    // that rewrites the end of the previous prompt (e.g. a template dropping the reasoning of past turns)
+                    // keeps the split, so the checkpoint 4 tokens before the end stays available to its next request.
+                    // also kept off for a prompt decoded from the start, when the rest holds an mtmd chunk, or when this
+                    // batch gets no checkpoint. "decoded from the start" is judged by the cached tokens at the start of the
+                    // request (stats.n_prompt_cached), not by slot.prompt.n_tokens(): the latter is also > 0 in the later
+                    // batches of a cold prompt that was cut at its last user message, whose tail must keep the split
+                    bool fuse_rest = false;
+                    if (do_checkpoint && ckpt_tail_fuse > 0 && !has_mtmd && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                            slot.stats.n_prompt_cached > 0 && !slot.ckpt_restored) {
+                        const int32_t n_rest = slot.task->n_tokens() - slot.prompt.n_tokens();
+                        fuse_rest = n_rest > 4 && n_rest <= std::min(ckpt_tail_fuse, n_ubatch) && n_rest <= n_batch - batch.size();
+                        for (int32_t i = slot.prompt.n_tokens(); fuse_rest && i < slot.task->n_tokens(); ++i) {
+                            fuse_rest = input_tokens[i] != LLAMA_TOKEN_NULL;
+                        }
+                        if (fuse_rest) {
+                            SLT_DBG(slot, "decoding the last %d prompt tokens in one batch (LLAMA_SERVER_CKPT_TAIL_FUSE = %d)\n", n_rest, ckpt_tail_fuse);
+                        }
+                    }
+
                     // LLAMA_SERVER_CKPT_INCALL=1 (see ckpt_incall): each checkpoint break starts a virtual call inside this batch,
                     // which the code below takes through the same steps as a call of its own (the breaks, the
                     // checkpoint decision at its end). Only for the slot alone in the batch (the cuts are its call boundaries),
@@ -4531,10 +4645,10 @@ private:
                     // as at the end of a call that does not finish the prompt, and the next one starts. false: end the batch here
                     auto incall_cut = [&]() -> bool {
                         const int32_t e = slot.prompt.n_tokens();
-                        if (!incall || e >= slot.task->n_tokens() || batch.size() >= n_batch || input_tokens[e] == LLAMA_TOKEN_NULL) {
+                        if (!incall || e >= n_input_tokens || batch.size() >= n_batch || input_tokens[e] == LLAMA_TOKEN_NULL) {
                             return false;
                         }
-                        const bool near_end = slot.task->n_tokens() < e + n_ubatch;
+                        const bool near_end = n_input_tokens < e + n_ubatch;
                         bool ck = do_checkpoint && (spans.is_user_start(incall_start) || near_end);
                         ck = ck && !(incall_start == incall_first && has_mtmd);
                         ck = ck && (incall_ck_empty() || incall_start == last_user_pos || near_end ||
@@ -4603,7 +4717,7 @@ private:
                             if (!brk && do_checkpoint) {
                                 for (int offset : { 4 + n_ubatch, 4 }) {
                                     const int n_last = std::min(n_batch, offset);
-                                    brk = brk || slot.task->n_tokens() == slot.prompt.n_tokens() + n_last;
+                                    brk = brk || n_input_tokens == slot.prompt.n_tokens() + n_last;
                                 }
                             }
                             if (brk && !incall_cut()) {
@@ -4613,7 +4727,7 @@ private:
                         }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        if (do_checkpoint && !fuse_rest && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
@@ -4627,7 +4741,7 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        if (do_checkpoint) {
+                        if (do_checkpoint && !fuse_rest) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
@@ -4649,7 +4763,7 @@ private:
                             // the batch ended at the last cut: that call is not in this batch
                             ckpt_incall_cuts.pop_back();
                             incall_final_decided = true;
-                        } else if (batch.size() >= n_batch && slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        } else if (batch.size() >= n_batch && slot.prompt.n_tokens() < n_input_tokens) {
                             // a call of its own would take more tokens than the batch has room for: it starts the next batch instead
                             batch.truncate(n_tokens_prev + ckpt_incall_cuts.back().idx);
                             slot.prompt.tokens.keep_first(incall_start);
@@ -4911,6 +5025,8 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        // the speculative context processes the batch in the same yield; its outputs are read at the end of
+        // post_decode(), so the draft decode overlaps with the sampling of the target outputs
         // LLAMA_SERVER_CKPT_INCALL=1: the cuts inside this view (a retry with a smaller n_batch may end a view at one)
         std::vector<int32_t> incall_cuts;
         if (ckpt_incall_slot >= 0) {
@@ -4928,19 +5044,33 @@ private:
         }
 
         int ret = 0;
-        bool incall_spec    = false; // the speculative decoding processed the view in segments (incall_spec_segments)
-        bool incall_spec_ok = true;
+        bool spec_ok = true;
         queue_tasks.yield_to_queue([&]() {
+            // a draft decode left in flight may still read the target outputs this decode overwrites
+            common_speculative_sync(spec.get());
+
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && spec && !incall_cuts.empty() && common_speculative_can_process_segments(spec.get())) {
                 // the draft processes the batch in the segments of the separate calls, in their order (the target rows of
                 // every segment are in this call's outputs), and its state is saved at each cut as a call end left it
                 llama_synchronize(ctx_tgt);
-                incall_spec    = true;
-                incall_spec_ok = incall_spec_segments(off, batch.view.size(), incall_cuts);
+                spec_ok = incall_spec_segments(off, batch.view.size(), incall_cuts);
             } else
-            if (ret == 0 && has_output) {
+            if (ret == 0 && has_output && spec && common_speculative_can_overlap_target(spec.get())) {
+                spec_ok = common_speculative_process_overlap(spec.get(), batch.view);
                 llama_synchronize(ctx_tgt);
+                common_speculative_finish_target_read(spec.get());
+            } else {
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
+
+                // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+                //       for now, always re-evaluate for simplicity
+                //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+                if (ret == 0 && spec) {
+                    spec_ok = common_speculative_process_async(spec.get(), batch.view);
+                }
             }
         });
 
@@ -5002,23 +5132,11 @@ private:
             }
         }
 
-        // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-        //       for now, always re-evaluate for simplicity
-        //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
-            bool ok = incall_spec_ok;
-            if (!incall_spec) {
-                queue_tasks.yield_to_queue([&]() {
-                    ok = common_speculative_process(spec.get(), batch.view);
-                });
-            }
+        if (!spec_ok) {
+            SRV_ERR("%s", "failed to process speculative batch\n");
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
-
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
-            }
+            // TODO: handle error
+            throw std::runtime_error("failed to process speculative batch");
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
@@ -5184,9 +5302,16 @@ private:
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
+            // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // only a checkpoint restore needs the sampler as it was before the draft
+                // the copy holds the candidates of the last sampling, a full vocab of token data
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5212,11 +5337,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5315,6 +5435,9 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+
+        // the draft decode of this batch ran during the sampling above, collect its outputs
+        common_speculative_sync(spec.get());
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

@@ -1,6 +1,6 @@
 # MoE cache
 
-When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), the MoE cache keeps the most used ones in device memory for small batches (decode, speculative decoding). Large batches still upload the experts they use.
+When the experts of MoE layers stay in host memory (`-cmoe`, `-ncmoe`, `-ot`), the MoE cache keeps the most used ones in device memory for small batches (decode, speculative decoding). Large batches still upload the experts they use, except those already in the cache: on CUDA and HIP these are copied from device memory in one batched call per expert tensor, also when the host experts are pageable (mmap without the CUDA 12.8 batch API, as on HIP), where only the misses are uploaded. `LLAMA_MOE_CACHE_PROMPT_REUSE=0` turns off that split path (pageable host experts then only reuse cached runs of at least 4 MiB).
 
 | Argument | |
 |---|---|

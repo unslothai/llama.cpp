@@ -1,5 +1,8 @@
 #pragma once
 
+// at most this many output rows per decode keep their logits on the device, see llama_set_logits_topk()
+#define LLAMA_LOGITS_TOPK_MAX_ROWS 16
+
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-hparams.h"
@@ -132,6 +135,10 @@ protected:
 
 using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 
+// dst[i] = row ids[i] of host table tab as F32, same conversion as CPU GET_ROWS (bitwise equal)
+bool llm_graph_host_rows_supported(const ggml_tensor * tab);
+void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst);
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
@@ -148,6 +155,10 @@ public:
     ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
     ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
     ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
+
+    // host-gather mode: token rows are dequantized into `embd` in set_input (no CPU split before the first device)
+    const ggml_tensor * tok_host = nullptr;
+    std::vector<float>  tok_rows;
 
     float scale_tok = 1.0f;
 
@@ -963,6 +974,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // the device top-k of the logits is in the graph or not (llama_set_logits_topk, per ubatch)
+        if (cparams.logits_topk != other.cparams.logits_topk) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
@@ -1063,6 +1079,9 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_logits_topk_ids  = nullptr; // I32 [k, n_outputs],    see llama_set_logits_topk()
+    ggml_tensor * t_logits_topk_vals = nullptr; // F32 [1, k, n_outputs]
+    ggml_tensor * t_logits_rowsum    = nullptr; // F32 [1, n_outputs], not finite when the row holds a NaN or an inf
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1333,7 +1352,9 @@ struct llm_graph_context {
     //
 
     // tok_scale: applied to token rows only
-    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+    // host_gather: gather tok_embd rows on the host in set_input when it lives in host memory (bitwise equal to
+    // GET_ROWS); silently falls back to GET_ROWS when it cannot apply
+    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f, bool host_gather = false) const;
 
     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
     // or uploaded from ubatch.embd_state
