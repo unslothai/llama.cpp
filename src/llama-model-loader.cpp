@@ -1572,6 +1572,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         n_created++;
     }
 
+    if (!duplicated && ggml_backend_buft_is_host(buft)) {
+        bool input = false;
+        try {
+            input = llm_tensor_info_for(tn.tensor).layer == LLM_TENSOR_LAYER_INPUT;
+        } catch (const std::out_of_range &) {
+        }
+        if (is_lazy) {
+            host_bytes_lazy  += ggml_backend_buft_get_alloc_size(buft, tensor);
+        } else if (input) {
+            host_bytes_input += ggml_backend_buft_get_alloc_size(buft, tensor);
+        }
+    }
+
     return tensor;
 }
 

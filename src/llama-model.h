@@ -1068,6 +1068,9 @@ struct llama_model {
     // total number of parameters in the model
     uint64_t n_elements() const;
 
+    // see llama_model_host_fixed_weights
+    void host_fixed_weights(size_t & input, size_t & lazy) const;
+
     void print_info() const;
 
     ggml_backend_dev_t dev_layer(int il) const;
