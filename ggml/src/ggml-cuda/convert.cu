@@ -336,6 +336,44 @@ static void dequantize_block_cont_cuda(const void * __restrict__ vx, dst_t * __r
     dequantize_block_cuda<qk, qr, dequantize_kernel, dst_t>(vx, y, k, 1, 1, 1, k/qk, k/qk, k/qk, stream);
 }
 
+// rows of ne00 elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static __global__ void dequantize_block_f16_rows(const void * __restrict__ vx, half * __restrict__ y, const int64_t ne00,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t i01 = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    const int64_t i00 = 2 * (int64_t(blockDim.x)*blockIdx.y + threadIdx.x);
+
+    if (i01 < 0 || i00 >= ne00) {
+        return; // padding
+    }
+
+    const int64_t ib       = (i01*ne00 + i00)/qk; // block index, ne00 % qk == 0
+    const int64_t iqs      = (i00%qk)/qr;         // quant index
+    const int64_t iybs     = i00 - i00%qk;        // y block start index
+    const int64_t y_offset = qr == 1 ? 1 : qk/2;
+
+    float2 v;
+    dequantize_kernel(vx, ib, iqs, v);
+
+    const int64_t iy0 = i01*ne00 + iybs + iqs;
+    y[iy0 + 0]        = ggml_cuda_cast<half>(v.x);
+    y[iy0 + y_offset] = ggml_cuda_cast<half>(v.y);
+}
+
+// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
+template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
+static void dequantize_block_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    const int64_t nparts = (ne00 + 2*CUDA_DEQUANTIZE_BLOCK_SIZE - 1) / (2*CUDA_DEQUANTIZE_BLOCK_SIZE);
+    // convert all of the data if the list covers as many rows, so this never does more work than the full conversion
+    if (n_rows + 1 >= ne01 || nparts > 65535 || ne00 % qk != 0) {
+        dequantize_block_cont_cuda<qk, qr, dequantize_kernel, half>(vx, y, ne00*ne01, stream);
+        return;
+    }
+    const dim3 num_blocks(n_rows + 1, nparts, 1);
+    dequantize_block_f16_rows<qk, qr, dequantize_kernel><<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
+}
+
 static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * __restrict__ y, const int64_t k, cudaStream_t stream) {
     const int num_blocks = (k + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     if (k % CUDA_Q8_0_NE_ALIGN == 0) {
@@ -805,6 +843,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    if (type == GGML_TYPE_Q4_0) {
+        return dequantize_block_f16_rows_cuda<QK4_0, QR4_0, dequantize_q4_0>;
     }
     return nullptr;
 }
