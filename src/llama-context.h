@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-lm-auto-off.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -482,6 +483,8 @@ private:
     std::vector<uint8_t>                 lm_meta;
     int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
     int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
+    // the auto off rule over groups with whole expert copies (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS, llama-lm-auto-off.h)
+    llama_lm_auto_off lm_off_state;
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it

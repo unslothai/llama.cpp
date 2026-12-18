@@ -3383,6 +3383,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
     // a merged graph that would grow the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB is split in halves
     static const size_t lm_grow_max = (size_t) (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB"))) : 1024) << 20;
+    // whole expert copies of this group (the auto off rule below)
+    const int64_t lm_whole0 = lm_n_whole;
     int n_sub = 0;
     size_t n_done = 0; // a fallback must not compute these again (recurrent states would advance twice)
     bool first_run = true;
@@ -3510,11 +3512,43 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    // A whole copy also follows a transient fallback (the scheduler dropped its prefetch for lack of device memory): the prefetch is
+    // re-armed and layer-major turns off only after LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS (default 2) such groups in a row, at once
+    // where there is nothing to re-arm (llama-lm-auto-off.h; 0 = never off). With LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS=1 the rule
+    // below decides exactly as before (cumulative, no re-arm); otherwise it is skipped for this group (lm_auto restored after it).
+    // LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM=0 keeps the scheduler state (every trip then turns it off at once)
+    const bool lm_auto_rule = lm_auto;
+    if (lm_auto) {
+        static const int32_t lm_off_trips = llama_lm_auto_off_trips_max(getenv("LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS"));
+        static const bool    lm_rearm_env = getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM") == nullptr ||
+            atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM")) != 0;
+        lm_off_state.trips_max = lm_off_trips;
+        if (lm_off_trips != 1) {
+            const int64_t n_whole_group = lm_n_whole - lm_whole0;
+            int n_rearm = 0;
+            if (n_whole_group > 0 && llama_lm_auto_off_rearm(lm_off_state, lm_rearm_env)) {
+                n_rearm = ggml_backend_sched_prefetch_rearm(sched.get());
+            }
+            const llama_lm_auto_off_verdict verdict = llama_lm_auto_off_update(lm_off_state, n_whole_group, lm_n_whole, n_rearm > 0);
+            if (n_whole_group > 0) {
+                LLAMA_LOG_INFO("%s: MoE cache: %" PRId64 " expert copies of a group of %zu not prefetched, uploaded whole; tripped group %d "
+                    "in a row (%" PRId64 " so far), off at %d (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS)%s\n", __func__, n_whole_group,
+                    group.size(), lm_off_state.streak, lm_off_state.n_trips, lm_off_state.trips_max,
+                    n_rearm > 0 ? "; scheduler prefetch re-armed" : "; no prefetch to re-arm");
+            }
+            if (verdict == LLAMA_LM_AUTO_OFF_OFF && lm_enabled) {
+                lm_enabled = false;
+                LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
+            }
+            lm_auto = false;
+        }
+    }
     // no scheduler prefetch (e.g. a backend it does not support): whole copies cost more than the cache-aware usual path
     if (lm_auto && lm_n_whole > 0) {
         lm_enabled = false;
         LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
     }
+    lm_auto = lm_auto_rule;
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "

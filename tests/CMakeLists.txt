@@ -452,6 +452,7 @@ endif()
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-lm-batch-cap.cpp)
+llama_build_and_test(test-lm-auto-off.cpp)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)

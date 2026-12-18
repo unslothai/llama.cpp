@@ -440,6 +440,9 @@ extern "C" {
     // past the prefetch headroom; get_alloc_over returns the growth of the last refused graph (0 if none)
     GGML_API void                 ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow);
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
+    // re-enable the host weight prefetch of the backends that support it where it was dropped (a staging arena or a graph allocation
+    // failed for lack of device memory); returns how many backends were re-armed, 0 where there is no prefetch to re-arm
+    GGML_API int                  ggml_backend_sched_prefetch_rearm(ggml_backend_sched_t sched);
 
     //
     // Meta backend
