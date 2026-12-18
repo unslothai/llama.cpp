@@ -9004,7 +9004,10 @@ static inline int64_t ggml_flash_attn_ext_banded_dist(const ggml_tensor * dst, i
         const int64_t rel_dist = iq1 + (nek1 - neq1) - ic;
         return rel_dist;
     }
-    const int32_t kp = *(const int32_t *) ((const char *) k_pos->data + ic*k_pos->nb[0] + (iq3 % k_pos->ne[1])*k_pos->nb[1]);
+    // ggml_flash_attn_ext_banded_set_pos_seq: the row of k_pos of each query, else the row of its stream
+    const ggml_tensor * q_seq = dst->src[9];
+    const int64_t row = q_seq ? *(const int32_t *) ((const char *) q_seq->data + iq1*q_seq->nb[0]) : iq3 % k_pos->ne[1];
+    const int32_t kp = *(const int32_t *) ((const char *) k_pos->data + ic*k_pos->nb[0] + row*k_pos->nb[1]);
     const int32_t qp = *(const int32_t *) ((const char *) q_pos->data + iq1*q_pos->nb[0] + (iq3 % q_pos->ne[1])*q_pos->nb[1]);
     return kp < 0 ? -1 : int64_t(qp) - kp;
 }

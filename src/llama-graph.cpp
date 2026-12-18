@@ -1497,6 +1497,17 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         }
     }
 
+    // the row of the keys of each query: its sequence, the one its mask row is made for
+    if (self_q_seq && self_q_seq->buffer) {
+        GGML_ASSERT(self_q_seq->ne[0] == ubatch->n_tokens);
+        std::vector<int32_t> data(ubatch->n_tokens);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            data[i] = ubatch->seq_id[i][0];
+            GGML_ASSERT(self_k_pos[0] && data[i] >= 0 && data[i] < self_k_pos[0]->ne[1]);
+        }
+        ggml_backend_tensor_set(self_q_seq, data.data(), 0, ggml_nbytes(self_q_seq));
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1605,6 +1616,12 @@ void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_i
     // causal attention applies: it then needs neither the shift table nor the n_kv x n_tokens mask, which the reserve graph
     // (a full ubatch, causal) does not hold, so the first such span would grow the compute buffers
     if (banded_causal_ok && banded_pad && n_tokens > 1 && banded_pos != 0 && n[0] > 0 && !use_pos[0]) {
+        n[0]       = kv->get_base()->get_n_kv();
+        use_pos[0] = true;
+    }
+    // several sequences: the keys of each sequence separate them, every banded ubatch takes the positions, so that the
+    // reserved graph (no mask) is the graph of every prompt ubatch
+    if (banded_causal_seqs && n[0] > 0 && !use_pos[0]) {
         n[0]       = kv->get_base()->get_n_kv();
         use_pos[0] = true;
     }

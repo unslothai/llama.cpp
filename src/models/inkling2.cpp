@@ -23,6 +23,17 @@ static bool inkling2_banded_causal_enabled() {
     return enabled;
 }
 
+// LLAMA_INKLING_BANDED_CAUSAL_SEQS=1 extends that to a unified cache of several sequences (-np N --kv-unified): the keys
+// of the cells for each sequence (position, or -1 for the cells of other sequences) and the sequence of each query
+// replace the n_kv x n_tokens F16 mask of the full-attention layers. Default off
+static bool inkling2_banded_causal_seqs_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_INKLING_BANDED_CAUSAL_SEQS");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // ubatches of 2 to this many tokens over at most n_kv_dense_max cells take the dense attention with the indexed
 // relative bias (one FA tile kernel), not the banded op and its merge. On a B200 the dense path is faster for 2 to 8
 // tokens up to 128K cells; 16 tokens lose from 64K cells. LLAMA_INKLING_DENSE_NMAX and LLAMA_INKLING_DENSE_KV_MAX
@@ -464,9 +475,14 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
         causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
     }
-    const bool causal_ok = inp->banded && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 &&
+    // several sequences in a unified cache: the keys of each sequence take the place of the mask, with the positions
+    const bool causal_seqs = inp->banded && cparams.n_seq_max > 1 && cparams.kv_unified && inp->banded_pos != 0 &&
+        cparams.causal_attn && n_tokens <= 65535 && causal_devs && inkling2_banded_causal_enabled() &&
+        inkling2_banded_causal_seqs_enabled();
+    const bool causal_ok = inp->banded && (cparams.n_seq_max == 1 || causal_seqs) && cparams.causal_attn && n_tokens <= 65535 &&
         causal_devs && inkling2_banded_causal_enabled();
     inp->banded_causal_ok = causal_ok;
+    inp->banded_causal_seqs = causal_seqs;
     // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
     bool use_pos[2];
     inp->get_n_kv_banded(attn->mctx, ubatch, inp->n_kv_banded, use_pos);
@@ -474,6 +490,15 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         if (use_pos[i]) {
             k_pos(i);
         }
+    }
+    // several sequences: the keys of the full-attention cache per sequence, and the sequence of each query
+    if (causal_seqs && inp->self_k_pos[0]) {
+        inp->self_k_pos[0] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_kv_banded[0], cparams.n_seq_max);
+        ggml_set_input(inp->self_k_pos[0]);
+        ggml_set_name(inp->self_k_pos[0], "attn_inp_k_pos_seq");
+        inp->self_q_seq = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->self_q_seq);
+        ggml_set_name(inp->self_q_seq, "attn_inp_q_seq");
     }
     // the band of a padded span is shifted by the padding; with the positions the distances need no shift
     for (int i = 0; i < 2 && inp->banded_pad; ++i) {
@@ -494,6 +519,17 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     banded_causal = causal_ok && inp->n_kv_banded[0] > 0 &&
         (inp->self_k_pos[0] || (!inp->banded_pad && ubatch.pos != nullptr &&
             inp->n_kv_banded[0] == (uint32_t) ubatch.pos[n_tokens - 1] + 1));
+    // several sequences: only with the keys of each sequence
+    if (causal_seqs) {
+        banded_causal = banded_causal && inp->self_q_seq;
+        // not in the memory probes of a model loaded without buffers (--fit), which run with the log silenced
+        static bool logged = false;
+        if (banded_causal && !logged && !model.no_alloc()) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: LLAMA_INKLING_BANDED_CAUSAL_SEQS=1: causal banded attention without the KQ mask over %u sequences of a unified cache\n",
+                    __func__, cparams.n_seq_max);
+        }
+    }
 
     ggml_tensor * inp_pos = build_inp_pos();
     // the query positions of the banded attention
@@ -676,7 +712,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             rel_b = ggml_reshape_4d(ctx0, rel_b, rel_b->ne[0], n_head, n_tokens, 1);
             cur = ggml_flash_attn_ext_banded(ctx0, q_fa, k_fa, v_fa, m, rel_b, 1.0f/sqrtf(n_embd_head), rel_b->ne[0]);
             ggml_flash_attn_ext_set_sinks(cur, ggml_reshape_3d(ctx0, sinks, n_head, n_tokens, 1));
-            if (inp->self_k_pos[is_swa]) {
+            if (!is_swa && inp->self_q_seq) {
+                // the keys of the query's sequence: the positions of its cells, -1 for the cells of other sequences
+                ggml_flash_attn_ext_banded_set_pos_seq(cur, inp->self_k_pos[0], q_pos_banded, inp->self_q_seq);
+            } else if (inp->self_k_pos[is_swa]) {
                 ggml_flash_attn_ext_banded_set_pos(cur, inp->self_k_pos[is_swa], q_pos_banded);
             }
             if (causal) {

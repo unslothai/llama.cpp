@@ -35,6 +35,13 @@ static __device__ __forceinline__ int64_t fattn_banded_dist(
     return rel_dist;
 }
 
+// the row of k_pos of query iq: its row q_seq[iq] (ggml_flash_attn_ext_banded_set_pos_seq), else the row of stream ib
+static __device__ __forceinline__ const int32_t * fattn_banded_kp(
+        const int32_t * __restrict__ k_pos, const int32_t * __restrict__ q_seq, const int64_t kpos_s1, const int64_t ib,
+        const int64_t iq) {
+    return k_pos ? k_pos + (q_seq ? int64_t(q_seq[iq]) : ib)*kpos_s1 : nullptr;
+}
+
 template<int D, int WARPS_PER_BLOCK>
 static __global__ void flash_attn_ext_banded_f32(
         const char * __restrict__ q,
@@ -74,13 +81,15 @@ static __global__ void flash_attn_ext_banded_f32(
         int64_t sinks_s2,
         const int32_t * __restrict__ k_pos,
         const int32_t * __restrict__ q_pos,
+        const int32_t * __restrict__ q_seq,
         int64_t kpos_s1,
         int64_t qpos_s1,
         uint64_t r_nb0,
         uint64_t r_nb1,
         uint64_t r_nb2,
         uint64_t r_nb3,
-        int64_t rel_ne3) {
+        int64_t rel_ne3,
+        const int causal) {
     constexpr int values_per_lane = D / WARP_SIZE;
     static_assert(D == 64 || D == 128, "banded FA supports head dimensions 64 and 128");
     static_assert(D % WARP_SIZE == 0, "head dimension must be divisible by warp size");
@@ -97,7 +106,7 @@ static __global__ void flash_attn_ext_banded_f32(
 
     const int64_t ih_kv = ih / (n_head_q / n_head_kv);
     const char * q_row = q + uint64_t(iq)*q_nb1 + uint64_t(ih)*q_nb2 + uint64_t(ib)*q_nb3;
-    const int32_t * kp = k_pos ? k_pos + ib*kpos_s1 : nullptr;
+    const int32_t * kp = fattn_banded_kp(k_pos, q_seq, kpos_s1, ib, iq);
     const int32_t * qp = q_pos ? q_pos + ib*qpos_s1 : nullptr;
 
     float q_reg[values_per_lane];
@@ -114,6 +123,10 @@ static __global__ void flash_attn_ext_banded_f32(
     const int64_t q_offset = n_kv - n_q;
 
     for (int64_t ik = 0; ik < n_kv; ++ik) {
+        // causal without a mask: the cells the F16 mask would hide are skipped, so the order is that of the mask path
+        if (causal && fattn_banded_dist(kp, qp, iq, ik, q_offset) < 0) {
+            continue;
+        }
         if (mask && __half2float(*(const half *) (mask + uint64_t(ik)*sizeof(half) +
                 uint64_t(iq)*m_nb1 + uint64_t(ih % mask_ne2)*m_nb2 +
                 uint64_t(ib % mask_ne3)*m_nb3)) == -INFINITY) {
@@ -232,6 +245,7 @@ static __global__ void flash_attn_ext_banded_f32_split(
         uint64_t m_nb3,
         const int32_t * __restrict__ k_pos,
         const int32_t * __restrict__ q_pos,
+        const int32_t * __restrict__ q_seq,
         int64_t kpos_s1,
         int64_t qpos_s1,
         uint64_t r_nb0,
@@ -252,7 +266,7 @@ static __global__ void flash_attn_ext_banded_f32_split(
 
     const int64_t ih_kv = ih / (n_head_q / n_head_kv);
     const char * q_row = q + uint64_t(iq)*q_nb1 + uint64_t(ih)*q_nb2 + uint64_t(ib)*q_nb3;
-    const int32_t * kp = k_pos ? k_pos + ib*kpos_s1 : nullptr;
+    const int32_t * kp = fattn_banded_kp(k_pos, q_seq, kpos_s1, ib, iq);
     const int32_t * qp = q_pos ? q_pos + ib*qpos_s1 : nullptr;
 
     float q_reg[values_per_lane];
@@ -638,6 +652,7 @@ static __global__ void flash_attn_ext_banded_vec(
         const int64_t sinks_s2,
         const int32_t * __restrict__ k_pos,
         const int32_t * __restrict__ q_pos_d,
+        const int32_t * __restrict__ q_seq,
         const int64_t kpos_s1,
         const int64_t qpos_s1,
         const int causal) {
@@ -692,7 +707,7 @@ static __global__ void flash_attn_ext_banded_vec(
     const char * m_row = mask ? mask + uint64_t(iq_r[rt])*m_nb1 + uint64_t(ih_r[rt] % mask_ne2)*m_nb2 + uint64_t(ib % mask_ne3)*m_nb3 : nullptr;
     const char * r_row = rel + uint64_t(ih_r[rt])*r_nb1 + uint64_t(iq_r[rt])*r_nb2 + uint64_t(ib % rel_ne3)*r_nb3;
     // the cell the row's query is aligned to, or its position when the cells are not the positions
-    const int32_t * kp = k_pos ? k_pos + ib*kpos_s1 : nullptr;
+    const int32_t * kp = fattn_banded_kp(k_pos, q_seq, kpos_s1, ib, iq_r[rt]);
     const int64_t q_pos = kp ? int64_t(q_pos_d[ib*qpos_s1 + iq_r[rt]]) : iq_r[rt] + (n_kv - n_q);
 
     if (tid < NR) {
@@ -1037,6 +1052,7 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * q_pos = dst->src[8];
     const int32_t * k_pos_d = k_pos ? (const int32_t *) k_pos->data : nullptr;
     const int32_t * q_pos_d = q_pos ? (const int32_t *) q_pos->data : nullptr;
+    const int32_t * q_seq_d = dst->src[9] ? (const int32_t *) dst->src[9]->data : nullptr;
     const int64_t kpos_s1 = k_pos && k_pos->ne[1] > 1 ? k_pos->ne[0] : 0;
     const int64_t qpos_s1 = q_pos && q_pos->ne[1] > 1 ? q_pos->ne[0] : 0;
 
@@ -1049,7 +1065,7 @@ static void fattn_banded_vec_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         m ? m->ne[2] : 1, m ? m->ne[3] : 1, q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[2], k->nb[3], \
         v->nb[1], v->nb[2], v->nb[3], m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
         rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], sinks_s1, sinks_s2, \
-        k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal)
+        k_pos_d, q_pos_d, q_seq_d, kpos_s1, qpos_s1, causal)
 #define LAUNCH_BANDED_VEC_NR(DD, TK, TV) \
     switch (NR) { \
         case 1:  LAUNCH_BANDED_VEC_T(DD, 1, TK, TV); break; \
@@ -1402,6 +1418,7 @@ static __global__ void flash_attn_ext_banded_mma(
         int64_t sinks_s2,
         const int32_t * __restrict__ k_pos,
         const int32_t * __restrict__ q_pos,
+        const int32_t * __restrict__ q_seq,
         int64_t kpos_s1,
         int64_t qpos_s1,
         const int causal) {
@@ -1448,7 +1465,11 @@ static __global__ void flash_attn_ext_banded_mma(
     const char * m_base = mask ? mask + uint64_t(ih % mask_ne2)*m_nb2 + uint64_t(ib % mask_ne3)*m_nb3 : nullptr;
     const uint8_t * f_base = flags ? flags + ((ih % mask_ne2) + mask_ne2*(ib % mask_ne3))*n_qt*n_kt + qt*n_kt : nullptr;
     const char * r_base = rel + uint64_t(ih)*r_nb1 + uint64_t(ib % rel_ne3)*r_nb3;
-    const int32_t * kp = k_pos ? k_pos + ib*kpos_s1 : nullptr;
+    // the rows of k_pos of the two queries of this thread (ggml_flash_attn_ext_banded_set_pos_seq), else of the stream
+    const int32_t * kp_r[2] = {
+        fattn_banded_kp(k_pos, q_seq, kpos_s1, ib, iq_r[0] < n_q ? iq_r[0] : n_q - 1),
+        fattn_banded_kp(k_pos, q_seq, kpos_s1, ib, iq_r[1] < n_q ? iq_r[1] : n_q - 1),
+    };
     const int32_t * qp = q_pos ? q_pos + ib*qpos_s1 : nullptr;
 
     uint32_t Q_a[NK][4];
@@ -1541,7 +1562,7 @@ static __global__ void flash_attn_ext_banded_mma(
         const int64_t dist_hi = iq_w + 15 + q_offset - kv0;
         const int64_t dist_lo = iq_w + q_offset - (kv0 + BK - 1);
         // with positions the band is not a cell range: test every element
-        const bool in_band = kp || (dist_hi >= 0 && dist_lo < rel_extent);
+        const bool in_band = k_pos || (dist_hi >= 0 && dist_lo < rel_extent);
 
 #pragma unroll
         for (int j = 0; j < BK/8; ++j) {
@@ -1554,7 +1575,7 @@ static __global__ void flash_attn_ext_banded_mma(
                     s = -INFINITY;
                 } else if (iq_r[r] < n_q) {
                     if (in_band || causal) {
-                        const int64_t dist = fattn_banded_dist(kp, qp, iq_r[r], ik, q_offset);
+                        const int64_t dist = fattn_banded_dist(kp_r[r], qp, iq_r[r], ik, q_offset);
                         if (in_band && dist >= 0 && dist < rel_extent) {
                             s += fattn_banded_load(r_base + uint64_t(dist)*r_nb0 + uint64_t(iq_r[r])*r_nb2, type_rel);
                         }
@@ -1699,7 +1720,7 @@ static __global__ void flash_attn_ext_banded_mma(
     GGML_UNUSED_VARS(q, k, v, mask, flags, rel, sinks, dst, part, scale, type_rel, n_q, n_kv, n_head_q, n_head_kv,
         n_chunks, tiles_per_chunk, rel_extent, mask_ne2, mask_ne3, q_nb1, q_nb2, q_nb3, k_nb1, k_nb2, k_nb3,
         v_nb1, v_nb2, v_nb3, m_nb1, m_nb2, m_nb3, r_nb0, r_nb1, r_nb2, r_nb3, rel_ne3, sinks_s1, sinks_s2,
-        k_pos, q_pos, kpos_s1, qpos_s1);
+        k_pos, q_pos, q_seq, kpos_s1, qpos_s1);
     NO_DEVICE_CODE;
 #endif // FATTN_BANDED_MMA_AVAILABLE
 }
@@ -1802,7 +1823,13 @@ bool ggml_cuda_flash_attn_ext_banded_supported(int device, const ggml_tensor * d
     if (k_pos && (k_pos->type != GGML_TYPE_I32 || q_pos->type != GGML_TYPE_I32 ||
             !ggml_is_contiguous(k_pos) || !ggml_is_contiguous(q_pos) ||
             k_pos->ne[0] != k->ne[1] || q_pos->ne[0] != q->ne[1] ||
-            (k_pos->ne[1] != 1 && k_pos->ne[1] != q->ne[3]) || (q_pos->ne[1] != 1 && q_pos->ne[1] != q->ne[3]))) {
+            (k_pos->ne[1] != 1 && k_pos->ne[1] != q->ne[3] && !dst->src[9]) || (q_pos->ne[1] != 1 && q_pos->ne[1] != q->ne[3]))) {
+        return false;
+    }
+    // ggml_flash_attn_ext_banded_set_pos_seq: one row of k_pos per sequence, the row of each query
+    const ggml_tensor * q_seq = dst->src[9];
+    if (q_seq && (!k_pos || q_seq->type != GGML_TYPE_I32 || !ggml_is_contiguous(q_seq) || q_seq->ne[0] != q->ne[1] ||
+            ggml_nrows(q_seq) != 1 || q->ne[3] != 1 || q_pos->ne[1] != 1)) {
         return false;
     }
     if (m && m->type == GGML_TYPE_F16 && m->nb[0] == sizeof(half) && !ggml_is_contiguous(m)) {
@@ -1965,6 +1992,7 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_tensor * q_pos = dst->src[8];
     const int32_t * k_pos_d = k_pos ? (const int32_t *) k_pos->data : nullptr;
     const int32_t * q_pos_d = q_pos ? (const int32_t *) q_pos->data : nullptr;
+    const int32_t * q_seq_d = dst->src[9] ? (const int32_t *) dst->src[9]->data : nullptr;
     const int64_t kpos_s1 = k_pos && k_pos->ne[1] > 1 ? k_pos->ne[0] : 0;
     const int64_t qpos_s1 = q_pos && q_pos->ne[1] > 1 ? q_pos->ne[0] : 0;
 
@@ -1978,7 +2006,7 @@ static void fattn_banded_mma_launch(ggml_backend_cuda_context & ctx, ggml_tensor
         k_nb[1], k_nb[2], k_nb[3], v_nb[1], v_nb[2], v_nb[3], \
         m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
         rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], sinks_s1, sinks_s2, \
-        k_pos_d, q_pos_d, kpos_s1, qpos_s1, causal)
+        k_pos_d, q_pos_d, q_seq_d, kpos_s1, qpos_s1, causal)
 #define LAUNCH_BANDED_MMA(DD, NW) \
     switch (type_kv) { \
         case GGML_TYPE_Q8_0: LAUNCH_BANDED_MMA_T(DD, NW, GGML_TYPE_Q8_0); break; \
@@ -2057,6 +2085,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
     const ggml_tensor * q_pos = dst->src[8];
     const int32_t * k_pos_d = k_pos ? (const int32_t *) k_pos->data : nullptr;
     const int32_t * q_pos_d = q_pos ? (const int32_t *) q_pos->data : nullptr;
+    const int32_t * q_seq_d = dst->src[9] ? (const int32_t *) dst->src[9]->data : nullptr;
     const int64_t kpos_s1 = k_pos && k_pos->ne[1] > 1 ? k_pos->ne[0] : 0;
     const int64_t qpos_s1 = q_pos && q_pos->ne[1] > 1 ? q_pos->ne[0] : 0;
 
@@ -2080,8 +2109,10 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
         const int64_t target_blocks = int64_t(ggml_cuda_info().devices[ctx.device].nsm)*16;
         int64_t n_chunks = n_rows < target_blocks ? (target_blocks + n_rows - 1)/n_rows : 1;
         n_chunks = std::min<int64_t>(n_chunks, (n_kv + min_chunk - 1)/min_chunk);
-        // the causal attention without a mask is masked in the split kernel, even in one chunk
-        if ((n_chunks > 1 || causal) && q->ne[1]*q->ne[3] <= 65535) {
+        // the causal attention without a mask is masked in the split kernel, even in one chunk; with the keys of each
+        // sequence (ggml_flash_attn_ext_banded_set_pos_seq) one chunk takes the single-pass kernel, as with the F16 mask,
+        // so that both give the same bits
+        if ((n_chunks > 1 || (causal && !q_seq_d)) && q->ne[1]*q->ne[3] <= 65535) {
             const int64_t chunk = (n_kv + n_chunks - 1)/n_chunks;
             n_chunks = (n_kv + chunk - 1)/chunk;
             const int64_t D = q->ne[0];
@@ -2101,7 +2132,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
                 q->nb[1], q->nb[2], q->nb[3], k->nb[0], k->nb[1], k->nb[2], k->nb[3], \
                 v->nb[0], v->nb[1], v->nb[2], v->nb[3], \
                 m ? m->nb[1] : 0, m ? m->nb[2] : 0, m ? m->nb[3] : 0, \
-                k_pos_d, q_pos_d, kpos_s1, qpos_s1, \
+                k_pos_d, q_pos_d, q_seq_d, kpos_s1, qpos_s1, \
                 rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], causal); \
             flash_attn_ext_banded_f32_merge<DD><<<mblocks, mthreads, 0, stream>>>( \
                 part.get(), (float *) dst->data, n_rows, q->ne[2], q->ne[1], n_chunks, \
@@ -2118,7 +2149,7 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
         }
     }
 
-    GGML_ASSERT(!causal && "the causal banded attention without a mask needs the split kernel");
+    GGML_ASSERT((!causal || q_seq_d) && "the causal banded attention without a mask needs the split kernel");
     constexpr int warps_per_block = 4;
     const dim3 blocks((q->ne[1] + warps_per_block - 1) / warps_per_block, q->ne[2], q->ne[3]);
     const dim3 threads(warps_per_block * WARP_SIZE, 1, 1);
@@ -2136,8 +2167,8 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
         sinks ? (const float *) sinks->data : nullptr, \
         sinks && sinks->ne[1] > 1 ? int64_t(sinks->nb[1] / sizeof(float)) : 0, \
         sinks && sinks->ne[2] > 1 ? int64_t(sinks->nb[2] / sizeof(float)) : 0, \
-        k_pos_d, q_pos_d, kpos_s1, qpos_s1, \
-        rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3])
+        k_pos_d, q_pos_d, q_seq_d, kpos_s1, qpos_s1, \
+        rel->nb[0], rel->nb[1], rel->nb[2], rel->nb[3], rel->ne[3], causal)
 
     if (q->ne[0] == 64) {
         LAUNCH_BANDED(64);

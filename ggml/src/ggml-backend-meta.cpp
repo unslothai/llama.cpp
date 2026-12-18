@@ -982,6 +982,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             // the optional K/V cell and query positions (src[7], src[8]) are shared by every head
             GGML_ASSERT(tensor->src[7] == nullptr || src_ss[7].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             GGML_ASSERT(tensor->src[8] == nullptr || src_ss[8].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(tensor->src[9] == nullptr || src_ss[9].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
 
         bool has_none_axis = false;
