@@ -8698,7 +8698,6 @@ static void test_nemochonk_mistral_common() {
         return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
     };
 
-    // text parts are joined without separator, a single trailing image moves to the front of the turn
     assert_equals(S + "[INST]" + M + "ab[/INST]", render({ user({ "a", "b", M }) }));
     assert_equals(S + "[INST]a" + M + "b[/INST]", render({ user({ "a", M, "b" }) }));
     assert_equals(S + "[INST]" + M + "a" + M + "[/INST]", render({ user({ M, "a", M }) }));
@@ -8714,7 +8713,6 @@ static void test_nemochonk_mistral_common() {
     assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
                   render({ msg("user", "q") }, R"({"type": "object"})"));
 
-    // OpenAI-format requests: thinking parts, an unclosed one, empty-string tool arguments
     auto render_oai = [&](const char * messages, const char * tools = nullptr) {
         common_chat_templates_inputs inputs;
         inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages));
@@ -8787,7 +8785,6 @@ static void test_nemochonk_mistral_common() {
         .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
         .expect_content("   leading spaces")
         .run();
-    // a response schema with a non-JSON prefilled answer continues as plain content instead of failing
     {
         common_chat_msg prefill;
         prefill.role    = "assistant";
@@ -8800,7 +8797,6 @@ static void test_nemochonk_mistral_common() {
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Partial answer: 42")
             .run();
-        // a scalar schema keeps its constraint after a prefill
         prefill.content = "\"hel";
         tst.test("lo\"")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
