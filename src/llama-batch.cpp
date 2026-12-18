@@ -683,6 +683,13 @@ void llama_batch_allocr::set_cuts(const std::vector<int32_t> & cuts) {
     cut_state_reads(*this, cuts, 0);
 }
 
+// the cuts are batch indices with an exclusive end: cut c saves the state after the tokens [0, c), i.e. after the token at index
+// c - 1, at position batch.pos[c - 1] of the one sequence the batch holds (llama_context::decode checks both). Adjust here to the
+// form state_reads takes (index or position, inclusive or exclusive end, per sequence), and its type in the declaration.
+std::vector<int32_t> llama_batch_allocr::state_reads_of_cuts(const std::vector<int32_t> & cuts) const {
+    return cuts;
+}
+
 bool llama_batch_allocr::has_state_reads() {
     using res = decltype(cut_state_reads(std::declval<llama_batch_allocr &>(), std::declval<const std::vector<int32_t> &>(), 0));
     return res::value;

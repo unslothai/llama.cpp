@@ -236,14 +236,17 @@ public:
 private:
     // the glue for set_cuts(): picked by overload resolution, so it compiles with and without the state_reads member
     template <typename T>
-    static auto cut_state_reads(T & b, const std::vector<int32_t> & c, int) -> decltype(b.state_reads = c, std::true_type()) {
-        b.state_reads = c;
+    static auto cut_state_reads(T & b, const std::vector<int32_t> & c, int) -> decltype(b.state_reads = b.state_reads_of_cuts(c), std::true_type()) {
+        b.state_reads = b.state_reads_of_cuts(c);
         return {};
     }
     template <typename T>
     static std::false_type cut_state_reads(T &, const std::vector<int32_t> &, long) {
         return {};
     }
+
+    // the one place that maps the cuts to the state_reads value: see the definition
+    std::vector<int32_t> state_reads_of_cuts(const std::vector<int32_t> & cuts) const;
 
     void clear();
 
