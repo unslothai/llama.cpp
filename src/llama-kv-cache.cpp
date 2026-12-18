@@ -6,6 +6,7 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -1920,6 +1921,111 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// I32 position mask over the kv_rows slices: per slice, the key of each listed row (-1 if the row is padding, an empty
+// cell or a cell of another sequence) followed by the key of each query of the slice, a query sees a row iff 0 <= key_row <= key_query
+// keys are the positions, for a 2D (M-RoPE) ubatch the dense ranks of (pos, y, x) in lexicographic order, which is the order
+// of the causal M-RoPE rule: a cell is masked iff p0 > p1 || (p0 == p1 && ext0.is_2d_gt(x1, y1))
+static void set_input_attn_pos_mask_rows(
+        const llama_ubatch  * ubatch,
+        const llama_kv_cells & cells,
+        const int32_t * rows,
+        int64_t n_rows,
+        int64_t n_slices,
+        bool block_uniform,
+        int32_t * out,
+        int64_t ne0) {
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t n_tps    = n_tokens/n_slices;
+
+    GGML_ASSERT(n_tokens % n_slices == 0);
+    GGML_ASSERT(ne0 >= n_rows + n_tps);
+
+    const bool is_2d = ubatch->is_pos_2d();
+
+    // first token of each sequence, used when the mask rows are shared within a sequence
+    std::vector<uint32_t> seq_first(LLAMA_MAX_SEQ, ubatch->n_tokens);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        seq_first[seq_id] = std::min(seq_first[seq_id], i);
+    }
+
+    using key_t = std::array<llama_pos, 3>;
+    std::vector<key_t> keys;
+
+    for (int64_t s = 0; s < n_slices; ++s) {
+        const int32_t * rows_s = rows + s*n_rows;
+        int32_t       * out_s  = out  + s*ne0;
+        int32_t       * out_q  = out_s + n_rows;
+
+        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+
+        llama_pos q_min = std::numeric_limits<llama_pos>::max();
+        llama_pos q_max = std::numeric_limits<llama_pos>::min();
+
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const int64_t i = s*n_tps + ii;
+            GGML_ASSERT(ubatch->seq_id[i][0] == seq_id && "each kv_rows slice must hold the queries of one sequence");
+
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) i;
+
+            out_q[ii] = ubatch->pos[iq];
+            q_min = std::min(q_min, ubatch->pos[iq]);
+            q_max = std::max(q_max, ubatch->pos[iq]);
+        }
+
+        for (int64_t c = 0; c < n_rows; ++c) {
+            const int32_t j = rows_s[c];
+            out_s[c] = (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) ? -1 : cells.pos_get(j);
+        }
+
+        for (int64_t c = n_rows + n_tps; c < ne0; ++c) {
+            out_s[c] = -1;
+        }
+
+        if (!is_2d) {
+            continue;
+        }
+
+        // ranks of the (pos, y, x) of the queries and of the cells at a query position
+        // cells below every query position are seen by all queries, cells above every query position by none
+        keys.clear();
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) (s*n_tps + ii);
+            keys.push_back({ ubatch->pos[iq], ubatch->pos[iq + ubatch->n_tokens], ubatch->pos[iq + ubatch->n_tokens*2] });
+        }
+        for (int64_t c = 0; c < n_rows; ++c) {
+            if (out_s[c] >= q_min && out_s[c] <= q_max) {
+                const auto & ext = cells.ext_get(rows_s[c]);
+                keys.push_back({ out_s[c], ext.y, ext.x });
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+        auto rank = [&](const key_t & k) {
+            return (int32_t) (1 + (std::lower_bound(keys.begin(), keys.end(), k) - keys.begin()));
+        };
+
+        for (int64_t c = 0; c < n_rows; ++c) {
+            if (out_s[c] < 0) {
+                continue;
+            }
+            if (out_s[c] < q_min) {
+                out_s[c] = 0;
+            } else if (out_s[c] > q_max) {
+                out_s[c] = -1;
+            } else {
+                const auto & ext = cells.ext_get(rows_s[c]);
+                out_s[c] = rank({ out_s[c], ext.y, ext.x });
+            }
+        }
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) (s*n_tps + ii);
+            out_q[ii] = rank({ ubatch->pos[iq], ubatch->pos[iq + ubatch->n_tokens], ubatch->pos[iq + ubatch->n_tokens*2] });
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1941,6 +2047,30 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
+
+        if (dst->type == GGML_TYPE_I32 && rows) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+            GGML_ASSERT(n_stream == 1);
+            GGML_ASSERT(ggml_is_contiguous(dst));
+            GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == attn_mask.rows->ne[1]);
+
+            // see llama_non_causal_type, the causal order of one key per cell cannot express the other masks
+            bool causal = causal_attn;
+            if (!causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+                causal = swa_type == LLAMA_SWA_TYPE_NONE;
+            }
+            GGML_ASSERT(causal && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi);
+
+            // logged at the first real use: fit and reserve passes build the graph but never set its inputs
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: FA position mask over kv rows: on (LLAMA_FA_POS_MASK_ROWS=1)\n", __func__);
+            }
+
+            set_input_attn_pos_mask_rows(ubatch, v_cells[0], rows, attn_mask.rows->ne[0], attn_mask.rows->ne[1],
+                    attn_mask.block_uniform, (int32_t *) dst->data, dst->ne[0]);
+            return;
+        }
 
         if (dst->type == GGML_TYPE_I32) {
             GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));

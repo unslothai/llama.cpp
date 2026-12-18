@@ -390,6 +390,9 @@ struct llm_attn_mask {
     // compact 1D I32 position causal mask eligibility (opt-in LLAMA_FA_POS_MASK=1)
     bool allow_pos_mask        = false;
     bool pos_mask_force_causal = false;
+
+    // I32 position mask over the kv_rows slices (opt-in LLAMA_FA_POS_MASK_ROWS=1)
+    bool allow_pos_mask_rows   = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1458,6 +1461,7 @@ struct llm_graph_context {
                     int   il) const;
 
     bool can_use_fa_pos_mask() const;
+    bool can_use_fa_pos_mask_rows() const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 
