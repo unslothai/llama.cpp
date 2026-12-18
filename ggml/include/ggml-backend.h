@@ -463,6 +463,10 @@ extern "C" {
     // after ggml_backend_sched_release_buffers: allocate the compute buffer of a backend again at size bytes (see ggml_gallocr_alloc_released)
     GGML_API bool                 ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size);
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
+    // While enabled (default off), the alloc limit also counts the host weight staging arena the graph still allocates, which comes
+    // out of the same free memory; get_alloc_pending returns those bytes for the last refused graph (0 if none)
+    GGML_API void                 ggml_backend_sched_set_alloc_limit_staging(ggml_backend_sched_t sched, bool enable);
+    GGML_API size_t               ggml_backend_sched_get_alloc_pending(ggml_backend_sched_t sched);
     // re-enable the host weight prefetch of the backends that support it where it was dropped (a staging arena or a graph allocation
     // failed for lack of device memory); returns how many backends were re-armed, 0 where there is no prefetch to re-arm
     GGML_API int                  ggml_backend_sched_prefetch_rearm(ggml_backend_sched_t sched);

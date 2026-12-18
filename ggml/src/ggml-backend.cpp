@@ -1327,6 +1327,8 @@ struct ggml_backend_sched {
     size_t alloc_limit;
     size_t alloc_over;
     size_t alloc_headroom; // free memory the alloc limit leaves; SIZE_MAX: max(pf_headroom, 512 MiB)
+    bool   alloc_limit_staging; // the alloc limit also counts the staging arena the graph still allocates (default off)
+    size_t alloc_pending;       // the staging bytes a refused graph would still have allocated
 
     // host weight prefetch [GGML_SCHED_PREFETCH]
     int  pf_mode;      // 0 = off, 1 = CUDA-family backends, 2 = any backend with async copies and events
@@ -3484,6 +3486,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     ggml_backend_sched_split_graph(sched, graph);
 
     sched->alloc_over = 0;
+    sched->alloc_pending = 0;
     if (sched->alloc_limit_on) {
         // measured with the prefetched copies bound as placeholders; otherwise a too large graph would drop the prefetch for good
         ggml_backend_sched_prefetch_bind(sched, /*dry =*/ true);
@@ -3505,6 +3508,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
             return headroom;
         }();
         size_t over = 0;
+        size_t over_pending = 0;
         for (int b = 0; b < sched->n_backends; b++) {
             ggml_backend_dev_t dev = sched->backends[b]->device;
             if (dev == NULL || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
@@ -3518,13 +3522,23 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
             size_t free  = 0;
             size_t total = 0;
             ggml_backend_dev_memory(dev, &free, &total);
+            // the staging arena the bind below still allocates comes out of the same free memory (measured: the dry bind sized it)
+            size_t pending = 0;
+            if (sched->alloc_limit_staging) {
+                const struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
+                const size_t have = pf->arena != NULL ? pf->arena_size : 0;
+                pending = pf->n_bound > 0 && pf->staging > have ? pf->staging - have : 0;
+            }
+            free = free > pending ? free - pending : 0;
             const size_t allow = std::min(sched->alloc_limit, free > headroom ? free - headroom : 0);
             if (grow > allow) {
                 over = std::max(over, grow);
+                over_pending = std::max(over_pending, pending);
             }
         }
         if (over > 0) {
             sched->alloc_over = over;
+            sched->alloc_pending = over_pending;
             sched->next_copy  = sched->cur_copy;
             sched->cur_copy   = cur_copy_prev;
             return false;
@@ -3817,6 +3831,16 @@ void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable,
 void ggml_backend_sched_set_alloc_headroom(ggml_backend_sched_t sched, size_t headroom) {
     GGML_ASSERT(sched);
     sched->alloc_headroom = headroom;
+}
+
+void ggml_backend_sched_set_alloc_limit_staging(ggml_backend_sched_t sched, bool enable) {
+    GGML_ASSERT(sched);
+    sched->alloc_limit_staging = enable;
+}
+
+size_t ggml_backend_sched_get_alloc_pending(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    return sched->alloc_pending;
 }
 
 size_t ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched) {

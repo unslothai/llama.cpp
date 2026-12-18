@@ -9,6 +9,7 @@
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
 #include "llama-lm-auto-off.h"
+#include "llama-lm-lend-size.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -580,6 +581,8 @@ private:
     int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
     // the auto off rule over groups with whole expert copies (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS, llama-lm-auto-off.h)
     llama_lm_auto_off lm_off_state;
+    // growth per member measured on the first range of earlier groups (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH, llama-lm-lend-size.h)
+    llama_lm_growth_learned lm_growth_learned;
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it

@@ -459,6 +459,7 @@ llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-moe-cache-lend.cpp)
 llama_build_and_test(test-fit-moe-cache-backoff.cpp)
+llama_build_and_test(test-lm-lend-size.cpp)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
