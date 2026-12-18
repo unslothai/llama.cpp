@@ -316,6 +316,16 @@ static __global__ void flash_attn_ext_vec(
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        // Inkling indexed bias (n_head_log2 == 0, see launch_fattn): each warp consumes exactly its own
+        // 32 consecutive K/V rows for this one query; skip them when all 32 mask cells are -inf.
+        if constexpr (!use_logit_softcap && D == 128 && ncols == 1 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+            if (n_head_log2 == 0 && !warp_reduce_any(__half2float(maskh[tid]) != -INFINITY)) {
+                continue;
+            }
+        }
+#endif
+
         float KQ_max_new[ncols];
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
