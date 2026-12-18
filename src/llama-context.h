@@ -98,6 +98,8 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    // row of the h_nextn device buffer free for seq 0 (seq s: + s), see llama_get_embeddings_nextn_tail_row(); -1 if none
+    int64_t       get_h_nextn_tail_row() const;
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -266,6 +268,8 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    // caps cparams.n_batch so a device buffer of row_bytes per batch row leaves the layer-major floor free (see the definition)
+    void lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what);
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();

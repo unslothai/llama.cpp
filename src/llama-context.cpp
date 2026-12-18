@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-lm-batch-cap.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1561,6 +1562,49 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+// A layer-major n_batch raise above the default window (LLAMA_MOE_LAYER_MAJOR_BATCH, a -b above 4096) grows the device buffers
+// that hold one row per batch token and are allocated after the fit placed the MoE cache: the DFlash target features
+// (n_layers x n_embd floats per token) and the MTP h_nextn rows (n_embd_out floats). The fit did not price them, so the cache
+// kept that memory: on an RTX 4090 (Qwen4-35B-A3B + DFlash2, n_batch 16384: 640 MiB of target features) the device ran out on
+// the first prompt (cudaGraphInstantiate out of memory). Before such a buffer is allocated, n_batch is capped to the largest
+// multiple of n_ubatch whose rows leave LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB (default 384) of the device free; never below the
+// 4096 window. Nothing comes out of the MoE cache. With n_ubatch dividing the old n_batch the ubatch boundaries stay, so the
+// outputs are those of the raised n_batch. Measured: 4090 DFlash, free when the features are allocated ~750 MiB, the default
+// window then leaves 248 MiB at the start of a group, n_batch 9216 (360 MiB of features) ran, 16384 (640 MiB) did not.
+// LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off (the old behaviour)
+void llama_context::lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what) {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_CAP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const size_t floor_bytes = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB");
+        return (size_t) std::max(0, e ? atoi(e) : 384) << 20;
+    }();
+    const uint32_t window = 4096;
+    if (!enabled || dev == nullptr || row_bytes == 0 || cparams.moe_cache_size == 0 || cparams.n_batch <= window ||
+            cparams.n_ubatch == 0 || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    const size_t   need    = (size_t) (cparams.n_batch + rows_extra)*row_bytes;
+    const uint32_t n_batch = llama_lm_batch_cap_rows(cparams.n_batch, cparams.n_ubatch, rows_extra, row_bytes, free, floor_bytes, window);
+    if (n_batch >= cparams.n_batch) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: %s of n_batch %u would take %.2f MiB of %.2f MiB free (floor %zu MiB): n_batch = %u for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off)\n",
+        __func__, what, cparams.n_batch, need/1048576.0, free/1048576.0, floor_bytes >> 20, n_batch);
+    cparams.n_batch = n_batch;
+    // the other per-token buffer follows the smaller n_batch
+    if (layer_inp_dev != nullptr && layer_inp_dev->ne[1] > (int64_t) cparams.n_batch) {
+        layer_inp_dev_alloc();
+    }
+    if (h_nextn_dev != nullptr && h_nextn_dev->ne[1] > (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+        h_nextn_dev_alloc();
+    }
+}
+
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
@@ -1587,6 +1631,8 @@ void llama_context::layer_inp_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) n_layer_inp*model.hparams.n_embd*sizeof(float), 0, model.dev_output(), "the DFlash target features");
+
     ctx_layer_inp_dev.reset(ggml_init(params));
 
     layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
@@ -1615,6 +1661,10 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+int64_t llama_context::get_h_nextn_tail_row() const {
+    return h_nextn_dev != nullptr ? h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max : -1;
 }
 
 bool llama_context::h_nextn_dev_alloc() {
@@ -1656,6 +1706,8 @@ bool llama_context::h_nextn_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) model.hparams.n_embd_out()*sizeof(float), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
+
     ctx_h_nextn_dev.reset(ggml_init(params));
 
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + cparams.n_seq_max);
@@ -5945,6 +5997,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+int64_t llama_get_embeddings_nextn_tail_row(const llama_context * ctx) {
+    return ctx->get_h_nextn_tail_row();
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

@@ -1223,6 +1223,11 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // The row of the h_nextn device buffer free for seq 0 after the last decode (seq s: + s), -1 if there is no buffer. It is
+    // n_batch unless the buffer holds fewer batch rows (n_batch capped when the buffer was allocated, or a buffer sized per decode);
+    // read it after each target decode, before setting or reading these rows.
+    LLAMA_API int64_t llama_get_embeddings_nextn_tail_row(const struct llama_context * ctx);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
