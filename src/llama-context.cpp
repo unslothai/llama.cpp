@@ -119,6 +119,13 @@ static void llama_verify_hadamard_graph(
     }
 }
 
+// the layer-major fit sums compare the compute buffers with the free device memory: the CPU backend's buffer is host
+// memory, and ggml_gallocr_release keeps it, so it must not count against the device
+static bool llama_lm_buf_is_host(ggml_backend_t b) {
+    ggml_backend_dev_t dev = ggml_backend_get_device(b);
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     switch (ctx_type) {
         case LLAMA_CONTEXT_TYPE_DEFAULT: return LLM_GRAPH_TYPE_DEFAULT;
@@ -850,6 +857,9 @@ llama_context::llama_context(
 
         sched_reserve();
         for (auto & b : backend_ptrs) {
+            if (llama_lm_buf_is_host(b)) {
+                continue;
+            }
             lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
         }
 
@@ -3130,6 +3140,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (res && moe_cache && lm_largest_host > 0 && ubatch.n_tokens == cparams.n_ubatch && ubatch.n_seqs_unq == 1) {
             size_t buf = 0;
             for (auto & b : backend_ptrs) {
+                if (llama_lm_buf_is_host(b)) {
+                    continue;
+                }
                 buf += ggml_backend_sched_get_buffer_size(sched.get(), b);
             }
             lm_buf_seen     = buf;
@@ -3594,6 +3607,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     if (lm_guarded) {
         size_t buf_now = 0;
         for (auto & b : backend_ptrs) {
+            if (llama_lm_buf_is_host(b)) {
+                continue;
+            }
             buf_now += ggml_backend_sched_get_buffer_size(sched.get(), b);
         }
         auto measure_free = [&]() {
@@ -4214,6 +4230,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 
     size_t buf_before = 0, buf_after = 0;
     for (auto & b : backend_ptrs) {
+        if (llama_lm_buf_is_host(b)) {
+            continue;
+        }
         buf_before += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     // a merged graph that would grow the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB is split in halves
@@ -4426,6 +4445,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
     }
     for (auto & b : backend_ptrs) {
+        if (llama_lm_buf_is_host(b)) {
+            continue;
+        }
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
