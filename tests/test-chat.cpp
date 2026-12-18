@@ -8717,6 +8717,38 @@ static void test_nemochonk_mistral_common() {
     assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
                   render({ msg("user", "q") }, R"({"type": "object"})"));
 
+    // OpenAI-format requests (the server path): thinking content parts are the message's reasoning, an unclosed one
+    // stays open, and empty-string tool arguments mean {} (all as mistral_common encodes them)
+    auto render_oai = [&](const char * messages, const char * tools = nullptr) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages));
+        if (tools) {
+            inputs.tools = common_chat_tools_parse_oaicompat(json::parse(tools));
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}, {"type": "text", "text": "a"}]},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a", "reasoning_content": "r"},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]unfinishedtail</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "unfinished", "closed": false}, {"type": "text", "text": "tail"}]},
+                                 {"role": "user", "content": "n"}])"));
+    {
+        const char * tools_json = R"([{"type": "function", "function": {"name": "now", "description": "time", "parameters": {"type": "object", "properties": {}}}}])";
+        const std::string out = render_oai(R"([{"role": "user", "content": "q"},
+                                               {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}],
+                                                "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": "now", "arguments": ""}}]},
+                                               {"role": "tool", "tool_call_id": "abcdefghi", "content": "12:00"}])", tools_json);
+        const std::string tail = "[INST]q[/INST][THINK]r[/THINK][TOOL_CALLS]now[ARGS]{}</s>[TOOL_RESULTS]12:00[/TOOL_RESULTS]";
+        assert_equals(true, string_ends_with(out, tail));
+    }
+
     // the answer to a response schema is bare JSON, optionally after the reasoning
     auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", false);
     const char * schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}})";
@@ -8735,6 +8767,30 @@ static void test_nemochonk_mistral_common() {
         .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
         .expect(message_assist_thoughts)
         .run();
+    // leading whitespace of the answer is content, as mistral_common decodes it
+    tst.test("[THINK]r[/THINK]   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_reasoning("r")
+        .expect_content("   leading spaces")
+        .run();
+    tst.test("   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_content("   leading spaces")
+        .run();
+    // a response schema with a non-JSON prefilled answer continues as plain content instead of failing
+    {
+        common_chat_msg prefill;
+        prefill.role    = "assistant";
+        prefill.content = "Partial answer:";
+        tst.test(" 42")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("Partial answer: 42")
+            .run();
+    }
     tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"
              R"([TOOL_CALLS]special_function_with_opt[ARGS]{"arg1": 1, "arg2": 2})")
         .reasoning_format(COMMON_REASONING_FORMAT_AUTO)

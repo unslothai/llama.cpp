@@ -196,6 +196,13 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
                         {"type", part.type},
                         {"name", part.name},
                     });
+                } else if (part.type == "thinking") {
+                    // only unclosed thinking blocks stay content parts, closed ones become reasoning_content
+                    parts.push_back({
+                        {"type", part.type},
+                        {"thinking", part.text},
+                        {"closed", false},
+                    });
                 } else {
                     parts.push_back({
                         {"type", part.type},
@@ -436,6 +443,17 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         msg_part.type = type;
                         if (type == "text" || type == "media_marker") {
                             msg_part.text = part.at("text");
+                        } else if (type == "thinking" && msg.role == "assistant") {
+                            // reasoning sent back as a content block (Mistral ThinkChunk, Anthropic style): it is the
+                            // message's reasoning, rendered before the text the way mistral_common does
+                            const auto & thinking = part.contains("thinking") ? part.at("thinking") : part.at("text");
+                            if (part.value("closed", true)) {
+                                msg.reasoning_content += thinking.get<std::string>();
+                                continue;
+                            }
+                            // an unclosed block ([THINK] without [/THINK]) has no reasoning_content form: keep it as
+                            // a typed part, passed to the template as {"type": "thinking", "closed": false}
+                            msg_part.text = thinking;
                         } else if (type == "tool_reference") {
                             // names a request tool, the template renders its definition
                             msg_part.name = part.at("name");
@@ -485,8 +503,12 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
-            if (message.contains("reasoning_content")) {
-                msg.reasoning_content = message.at("reasoning_content");
+            if (message.contains("reasoning_content") && !message.at("reasoning_content").is_null()) {
+                const std::string reasoning = message.at("reasoning_content");
+                if (!reasoning.empty()) {
+                    // an explicit reasoning_content wins over thinking content parts
+                    msg.reasoning_content = reasoning;
+                }
             }
             if (message.contains("name")) {
                 msg.tool_name = message.at("name");
@@ -1421,7 +1443,10 @@ static void func_args_not_string(json & messages) {
             for (auto & tool_call : message["tool_calls"]) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
-                    if (args.is_string()) {
+                    if (args.is_string() && trim_whitespace(args.get<std::string>()).empty()) {
+                        // no arguments: OpenAI clients send "", mistral_common and most templates expect {}
+                        args = json::object();
+                    } else if (args.is_string()) {
                         try {
                             args = json::parse(args.get<std::string>());
                         } catch (const std::exception & e) {
