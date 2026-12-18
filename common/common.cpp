@@ -1233,12 +1233,236 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
 
+    const int64_t exp_id = gguf_find_key(gguf_ctx.get(), (arch + ".expert_count").c_str());
+    if (exp_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), exp_id) == GGUF_TYPE_UINT32) {
+        info.n_expert = gguf_get_val_u32(gguf_ctx.get(), exp_id);
+    }
+
     return info;
 }
+
+// bytes of system memory available to new allocations, -1 if unknown
+static int64_t common_host_memory_available() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status = {};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (int64_t) status.ullAvailPhys;
+    }
+    return -1;
+#elif defined(__linux__)
+    int64_t avail = -1;
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    int64_t value = 0;
+    std::string unit;
+    while (meminfo >> key >> value >> unit) {
+        if (key == "MemAvailable:") {
+            avail = value * 1024;
+            break;
+        }
+    }
+
+    // a memory-limited cgroup (e.g. a container) has less headroom than the host; lines are id:controllers:path
+    std::ifstream self_cgroup("/proc/self/cgroup");
+    std::string line;
+    while (avail >= 0 && std::getline(self_cgroup, line)) {
+        const size_t c1 = line.find(':');
+        const size_t c2 = c1 == std::string::npos ? c1 : line.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = "," + line.substr(c1 + 1, c2 - c1 - 1) + ",";
+        const bool v2 = ctrl == ",,";
+        if (!v2 && ctrl.find(",memory,") == std::string::npos) {
+            continue;
+        }
+        const std::string root = v2 ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        // the limit can sit on any ancestor, up to the mount root (the root of a namespaced container)
+        for (std::string rel = line.substr(c2 + 1);; rel = rel.substr(0, rel.find_last_of('/'))) {
+            std::ifstream max_file(root + rel + (v2 ? "/memory.max" : "/memory.limit_in_bytes"));
+            std::ifstream cur_file(root + rel + (v2 ? "/memory.current" : "/memory.usage_in_bytes"));
+            std::string max_str;
+            int64_t cur = 0;
+            if (max_file >> max_str && max_str != "max" && cur_file >> cur) {
+                avail = std::min(avail, std::max<int64_t>(0, std::stoll(max_str) - cur));
+            }
+            if (rel.empty() || rel == "/") {
+                break;
+            }
+        }
+    }
+    return avail;
+#else
+    return -1;
+#endif
+}
+
+// MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1): with experts in host memory and a MoE cache that does not hold them all, each prompt
+// ubatch uploads the experts the cache misses, so the ubatch grows (to LLAMA_MOE_CACHE_V2_UB_MAX, 2048) and the cache gives up the
+// growth, at most LLAMA_MOE_CACHE_V2_UB_FRAC (0.15) of it. Single GPU only, not with a draft model or an MTP head.
+// 4096 is opt-in: on an RTX 4090 (Qwen3.8-Flash-Next, 24 GB) the fitted -ub 4096 ran out of memory in the first prompt ubatch (the
+// backend pools of a 4096-token MoE ubatch are not in the measured compute buffers), so above 2048 the cache also gives up the growth
+// once more as headroom for them
+static void common_fit_apply_moe_cache_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
+        bool has_spec_model, ggml_log_level log_level) {
+    const char * env = getenv("LLAMA_MOE_CACHE_V2");
+    if (env == nullptr || atoi(env) == 0) {
+        return;
+    }
+    if (!params.fit_ubatch || params.n_ubatch_set || has_spec_model || cparams.moe_cache_size == 0) {
+        return;
+    }
+    if (!params.lora_adapters.empty() || (!params.mmproj.path.empty() && !params.mmproj_use_gpu)) {
+        return;
+    }
+    const uint32_t n_ubatch_def = common_params().n_ubatch;
+    if ((uint32_t) params.n_ubatch != cparams.n_ubatch || (params.n_ubatch != (int32_t) n_ubatch_def && !params.n_ubatch_grown)) {
+        return;
+    }
+    // n_batch grows with n_ubatch only from its default
+    const bool batch_default = params.n_batch == common_params().n_batch;
+    uint32_t n_ubatch_max = 2048;
+    if (const char * e = getenv("LLAMA_MOE_CACHE_V2_UB_MAX")) {
+        n_ubatch_max = (uint32_t) std::max(0, atoi(e));
+    }
+    if (!batch_default) {
+        n_ubatch_max = std::min<uint32_t>(n_ubatch_max, (uint32_t) params.n_batch);
+    }
+    double frac = 0.15;
+    if (const char * e = getenv("LLAMA_MOE_CACHE_V2_UB_FRAC")) {
+        frac = std::max(0.0, atof(e));
+    }
+    if (n_ubatch_max <= cparams.n_ubatch) {
+        return;
+    }
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        has_gpu = has_gpu || ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    }
+    const int64_t host_free = has_gpu ? common_host_memory_available() : -1;
+    if (host_free < 0) {
+        return;
+    }
+    const size_t * margins = params.fit_params_target.data();
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
+        margins += mparams.main_gpu;
+    }
+    const uint32_t n_ubatch_prev = cparams.n_ubatch;
+    const size_t   cache_prev    = cparams.moe_cache_size;
+    common_fit_n_ubatch_moe_cache(params.model.get_paths(), &mparams, &cparams, margins, n_ubatch_max, frac, host_free, log_level);
+    if (cparams.n_ubatch != n_ubatch_prev) {
+        params.n_ubatch       = cparams.n_ubatch;
+        params.n_ubatch_grown = true;
+        params.n_batch        = std::max<int32_t>(params.n_batch, (int32_t) cparams.n_batch);
+        COM_INF("MoE cache v2: n_ubatch = %u, n_batch = %u, MoE cache %zu -> %zu MiB (LLAMA_MOE_CACHE_V2=0 or -ub to override)\n",
+            cparams.n_ubatch, cparams.n_batch, cache_prev/(1024*1024), cparams.moe_cache_size/(1024*1024));
+    }
+}
+
+// the draft ubatch a block drafter (DFlash / DSpark) will run with, as common_speculative_size_block_ubatch sizes it once the
+// draft model is loaded: the fit measures the draft context at that ubatch, not at the target's, whose compute buffer is several
+// times larger (Qwen4-35B-A3B DFlash at -ub 1024: about 1 GiB measured against 63 MiB used); 0 if the draft keeps the target's.
+// LLAMA_FIT_DRAFT_UBATCH=0 measures the draft at the target's ubatch again
+static uint32_t common_fit_block_draft_n_ubatch(const common_params & params) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_FIT_DRAFT_UBATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const bool has_block_draft = std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+        return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+               t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
+    });
+    if (!enabled || !has_block_draft || !params.speculative.has_dft() || params.speculative.draft.n_ubatch > 0) {
+        return 0;
+    }
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(params.speculative.draft.mparams.path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return 0;
+    }
+    const int64_t id = gguf_find_key(gguf_ctx.get(), "dflash.block_size");
+    if (id < 0) {
+        return 0;
+    }
+    int64_t block = 0;
+    switch (gguf_get_kv_type(gguf_ctx.get(), id)) {
+        case GGUF_TYPE_UINT32: block = gguf_get_val_u32(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_INT32:  block = gguf_get_val_i32(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_UINT64: block = (int64_t) gguf_get_val_u64(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_INT64:  block = gguf_get_val_i64(gguf_ctx.get(), id); break;
+        default: return 0;
+    }
+    if (block <= 0) {
+        return 0;
+    }
+    return (uint32_t) std::max<int64_t>(64, (int64_t) std::max(1, params.n_parallel)*(block + 1));
+}
+
+// a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
+// grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
+static void common_fit_apply_ubatch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    if (!params.fit_ubatch || params.n_ubatch_set || params.n_ubatch != common_params().n_ubatch || params.n_ubatch >= params.n_batch) {
+        return; // -ub, a preset or a tool chose the ubatch
+    }
+    if (!params.lora_adapters.empty() || (!params.mmproj.path.empty() && !params.mmproj_use_gpu)) {
+        return; // adapters and a CPU projector load into the memory the fit left, which the growth would take
+    }
+
+    bool has_gpu = false;
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+        has_gpu = has_gpu || type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
+    // without a host memory reading (e.g. macOS) the host buffers it adds cannot be budgeted
+    const int64_t host_free = has_gpu ? common_host_memory_available() : -1;
+    if (host_free < 0 || common_get_gguf_info(params.model.path).n_expert == 0) {
+        return;
+    }
+
+    // -sm none (e.g. from common_fit_one_gpu) leaves only the main GPU in the model, which takes that GPU's margin
+    const size_t * margins = params.fit_params_target.data();
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
+        margins += mparams.main_gpu;
+    }
+    if (common_fit_block_draft_n_ubatch(params) > 0) {
+        // a block drafter runs at its own draft ubatch, so the draft context does not follow the target's (LLAMA_FIT_DRAFT_UBATCH=0 restores)
+        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams, margins, std::min(params.n_batch, 4096), extra,
+            /* draft follows the target's ubatch */ false, host_free, log_level);
+    } else {
+        common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
+            margins,
+            std::min(params.n_batch, 4096),
+            extra,
+            params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+            host_free,
+            log_level);
+    }
+    if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
+        params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
+        params.n_ubatch_grown = true;
+        COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
+    }
+}
+
+static struct llama_model_params common_model_params_to_llama_impl(common_params & params, bool fit_deferred);
+static enum llama_load_mode common_moe_cache_load_mode(const common_params & params, enum llama_load_mode load_mode, int32_t n_gpu_layers, bool experts_on_host);
+static bool common_experts_on_offloaded_host(const common_params & params, const llama_model_tensor_buft_override * overrides, int32_t n_gpu_layers);
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
         return;
+    }
+
+    if (params.n_ubatch_grown) {
+        // e.g. a server waking from sleep: fit at the default ubatch again, then grow into what is free now
+        params.n_ubatch        = common_params().n_ubatch;
+        params.n_ubatch_grown  = false;
+        cparams.n_ubatch       = params.n_ubatch;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1257,6 +1481,11 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     }
     cparams_dft.n_rs_seq = 0;
+    if (const uint32_t n_ubatch_dft = common_fit_block_draft_n_ubatch(params); n_ubatch_dft > 0 && n_ubatch_dft < cparams_dft.n_ubatch) {
+        COM_INF("fit: the block drafter is measured at its draft n_ubatch = %u, not the target's %u (LLAMA_FIT_DRAFT_UBATCH=0 to measure at the target's)\n",
+            n_ubatch_dft, cparams_dft.n_ubatch);
+        cparams_dft.n_ubatch = n_ubatch_dft;
+    }
 
     const common_fit_extra_model extra = {
         /*.paths_model  =*/ params_dft.model.get_paths(),
@@ -1265,21 +1494,102 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
+        params.moe_cache_auto,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+
+    if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+        const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+        common_fit_one_gpu(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
+        if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && params.speculative.draft.devices.empty()) {
+            // the draft or MTP context inherits the placement from params, grow the ubatch with it on the same GPU
+            mparams_dft.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mparams_dft.main_gpu     = mparams.main_gpu;
+            mparams_dft.tensor_split = nullptr;
+        }
+        // after the one-GPU placement, so the ubatch grows into what is left on the GPU the model loads on
+        common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
+        common_fit_apply_moe_cache_ubatch(params, mparams, cparams, has_draft || spec_mtp, log_level);
+    }
+}
+
+// layer-major MoE cache prompts (llama_context::decode_layer_major) copy each host expert once per batch, so a batch of two
+// ubatches (the default n_batch 2048 at -ub 1024, or Studio's -b 2 x ub next to an MTP drafter) still uploads the spilled experts
+// of an 8K prompt four or more times. With a MoE cache, n_batch grows to the largest multiple of itself up to
+// LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch) when n_ubatch divides it, so the outputs do not change; the context
+// keeps the device memory a group needs out of the MoE cache. LLAMA_MOE_LAYER_MAJOR=0, LLAMA_MOE_LAYER_MAJOR_SERVER=0, embeddings, or a model split over
+// several GPUs keep n_batch.
+static void common_fit_apply_lm_batch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams) {
+    if (cparams.moe_cache_size == 0 || params.embedding) {
+        return;
+    }
+    if (mparams.split_mode != LLAMA_SPLIT_MODE_NONE) {
+        int n_gpu = 0;
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            const auto type = ggml_backend_dev_type(ggml_backend_dev_get(i));
+            n_gpu += type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        }
+        const char * srv = getenv("LLAMA_MOE_LAYER_MAJOR_SERVER");
+        if (n_gpu > 1 && (srv == nullptr || atoi(srv) == 0)) {
+            return;
+        }
+    }
+    if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR"); e != nullptr && strcmp(e, "auto") != 0 && atoi(e) == 0) {
+        return;
+    }
+    const char * srv = getenv("LLAMA_MOE_LAYER_MAJOR_SERVER");
+    int32_t n_batch = srv != nullptr && atoi(srv) == 0 ? 0 : 4096;
+    if (const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH")) {
+        n_batch = std::max(0, atoi(e));
+    }
+    if (cparams.n_ctx > 0) {
+        n_batch = std::min<int32_t>(n_batch, (int32_t) cparams.n_ctx);
+    }
+    // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
+    // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
+    const int32_t n_batch_old = params.n_batch;
+    if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
+        return;
+    }
+    n_batch -= n_batch % n_batch_old;
+    if (n_batch <= n_batch_old || n_batch < 2*params.n_ubatch) {
+        return;
+    }
+    params.n_batch  = n_batch;
+    cparams.n_batch = (uint32_t) n_batch;
+    LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch);
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
-    auto mparams = common_model_params_to_llama(params);
+    // with --fit the MoE cache load mode is decided after the fit has placed the experts
+    auto mparams = common_model_params_to_llama_impl(params, params.fit_params);
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+    common_fit_apply_lm_batch(params, mparams, cparams);
+
+    if (params.fit_params) {
+        // the fit may have reduced the MoE cache (it gets the memory left after the layers, it never grows it), the load mode below follows the fitted size
+        params.moe_cache_size = std::min(params.moe_cache_size, cparams.moe_cache_size);
+
+        // decide on the params the model is loaded with, whatever the fit status: a failed or skipped fit leaves the user placement, which then decides like the path without --fit
+        // the fitted overrides live in params.tensor_buft_overrides, which mparams points to
+        mparams.load_mode = common_moe_cache_load_mode(params, mparams.load_mode, mparams.n_gpu_layers, common_experts_on_offloaded_host(params, mparams.tensor_buft_overrides, mparams.n_gpu_layers));
+    }
+
+    if (params.fit_params && params.moe_cache_auto) {
+        // the fit writes its expert placement into params, keep the cache size it chose with it, so that a reload from params (e.g. the server waking from sleep) gets the same cache
+        params.moe_cache_size = cparams.moe_cache_size;
+        params.moe_cache_auto = false;
+    } else if (params.moe_cache_auto) {
+        LOG_WRN("%s: --moe-cache-mib auto needs --fit on, not using a MoE cache\n", __func__);
+    }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -1420,7 +1730,8 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
 
 void common_init_result::reset_samplers() {
     for (int i = 0; i < (int) pimpl->samplers.size(); ++i) {
-        llama_sampler_reset(common_sampler_get(pimpl->samplers[i].get()));
+        // the history too: the greedy argmax of common_sampler_sample reads its penalties window from it
+        common_sampler_reset(pimpl->samplers[i].get());
     }
 }
 
@@ -1430,6 +1741,10 @@ std::vector<llama_adapter_lora_ptr> & common_init_result::lora() {
 
 // only for warmup and probe decodes, fill zeros as dummy input
 static void common_batch_set_zero_state(common_batch & batch, const llama_model * model, std::vector<float> & zeros) {
+    // the fused Inkling2 DSpark draft takes a 3*n_embd state that only drafting fills: its probe and warmup decodes run without one
+    if (llama_model_dflash_variant(model) == LLAMA_DFLASH_VARIANT_DSPARK_INKLING2) {
+        return;
+    }
     zeros.assign(llama_model_n_embd_out(model), 0.0f);
     for (int32_t i = 0; i < batch.size(); ++i) {
         batch.set_embd_state(i, { zeros.data(), 1, zeros.size() });
@@ -1690,7 +2005,307 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
-struct llama_model_params common_model_params_to_llama(common_params & params) {
+// size of the model files, all the splits of a split model, 0 if unknown
+static uint64_t common_model_file_bytes(const std::string & path) {
+    std::vector<std::string> files = { path };
+    static const std::regex re_split("-([0-9]{5})-of-([0-9]{5})\\.gguf$");
+    std::smatch m;
+    if (std::regex_search(path, m, re_split)) {
+        const int n_split = std::stoi(m[2].str());
+        const std::string prefix = path.substr(0, m.position(0));
+        files.clear();
+        for (int i = 1; i <= n_split; ++i) {
+            char suffix[64];
+            snprintf(suffix, sizeof(suffix), "-%05d-of-%05d.gguf", i, n_split);
+            files.push_back(prefix + suffix);
+        }
+    }
+    uint64_t res = 0;
+    for (const auto & f : files) {
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(f, ec);
+        if (ec) {
+            return 0;
+        }
+        res += size;
+    }
+    return res;
+}
+
+// system memory usable without swapping, 0 if unknown (the CPU backend reports total memory as free on Linux and macOS)
+// the estimate of the MoE cache when it copies memory-mapped experts (src/llama-moe-cache.cpp), so that both decide on the same memory:
+// on Linux MemAvailable capped by the cgroup limits (/proc/meminfo shows the memory of the host in a container), with reclaimable page cache
+static uint64_t common_available_memory() {
+    return llama_moe_cache_available_memory();
+}
+
+// the devices llama_model_load picks when none are given (src/llama.cpp): RPC servers, GPUs without a duplicate device id, integrated GPUs only without a discrete one
+static std::vector<ggml_backend_dev_t> common_default_model_devices() {
+    std::vector<ggml_backend_dev_t> rpc;
+    std::vector<ggml_backend_dev_t> gpus;
+    std::vector<ggml_backend_dev_t> igpus;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        switch (ggml_backend_dev_type(dev)) {
+            case GGML_BACKEND_DEVICE_TYPE_GPU: {
+                if (ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) == std::string("RPC")) {
+                    rpc.push_back(dev);
+                    break;
+                }
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                bool dup = false;
+                for (ggml_backend_dev_t g : gpus) {
+                    ggml_backend_dev_props g_props;
+                    ggml_backend_dev_get_props(g, &g_props);
+                    dup = dup || (props.device_id && g_props.device_id && strcmp(props.device_id, g_props.device_id) == 0);
+                }
+                if (!dup) {
+                    gpus.push_back(dev);
+                }
+                break;
+            }
+            case GGML_BACKEND_DEVICE_TYPE_IGPU:
+                if (igpus.empty() || ggml_backend_dev_backend_reg(dev) == ggml_backend_dev_backend_reg(igpus.back())) {
+                    igpus.push_back(dev);
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    std::vector<ggml_backend_dev_t> devs = rpc;
+    devs.insert(devs.end(), gpus.begin(), gpus.end());
+    if (gpus.empty()) {
+        devs.insert(devs.end(), igpus.begin(), igpus.end());
+    }
+    return devs;
+}
+
+// expert tensors a layer of the model has, from the tensor names of the GGUF
+enum common_expert_tensor : uint8_t {
+    COMMON_EXPERT_DOWN    = 1, // ffn_down_exps
+    COMMON_EXPERT_GATE_UP = 2, // fused ffn_gate_up_exps
+    COMMON_EXPERT_GATE    = 4, // ffn_gate_exps
+    COMMON_EXPERT_UP      = 8, // ffn_up_exps
+    COMMON_EXPERT_SCALED  = 16, // a weight or input scale of an expert tensor (<family>.scale or <family>.input_scale)
+};
+
+// number of repeating layers of the model (the <arch>.block_count key the loader reads into n_layer_all), -1 if unknown, and the expert tensors of each layer (common_expert_tensor bits)
+// for a split model the metadata is read from the first split and the tensor names from every split, the expert tensors are left empty (unknown) if a split cannot be read
+static int64_t common_model_n_layer(const std::string & path, std::vector<uint8_t> & experts) {
+    experts.clear();
+    std::string fname = path;
+    std::string prefix;
+    int n_split = 1;
+    static const std::regex re_split("-([0-9]{5})-of-([0-9]{5})\\.gguf$");
+    std::smatch m;
+    if (std::regex_search(path, m, re_split)) {
+        prefix  = path.substr(0, m.position(0));
+        n_split = std::stoi(m[2].str());
+        fname   = prefix + "-00001-of-" + m[2].str() + ".gguf";
+    }
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return -1;
+    }
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return -1;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + ".block_count").c_str());
+    if (id < 0) {
+        return -1;
+    }
+    int64_t n_layer = -1;
+    switch (gguf_get_kv_type(gguf_ctx.get(), id)) {
+        case GGUF_TYPE_UINT32: n_layer = gguf_get_val_u32(gguf_ctx.get(), id); break;
+        case GGUF_TYPE_INT32:  n_layer = gguf_get_val_i32(gguf_ctx.get(), id); break;
+        default: break;
+    }
+    // the loader rejects more than LLAMA_MAX_LAYERS (512) layers, so a larger count is malformed: treat it as unknown rather than scan it
+    if (n_layer <= 0 || n_layer > 512) {
+        return -1;
+    }
+    std::vector<uint8_t> found(n_layer, 0);
+    const auto scan = [&found, n_layer](const gguf_context * ctx) {
+        for (int64_t i = 0; i < gguf_get_n_tensors(ctx); ++i) {
+            const char * name = gguf_get_tensor_name(ctx, i);
+            if (strncmp(name, "blk.", 4) != 0) {
+                continue;
+            }
+            char * end = nullptr;
+            const long il = strtol(name + 4, &end, 10);
+            if (end == name + 4 || *end != '.' || il < 0 || il >= n_layer) {
+                continue;
+            }
+            const size_t len = strlen(end);
+            const bool is_scale = (len > 6 && strcmp(end + len - 6, ".scale") == 0) || (len > 12 && strcmp(end + len - 12, ".input_scale") == 0);
+            if (is_scale && (strstr(end, ".ffn_down_exps.") != nullptr || strstr(end, ".ffn_gate_up_exps.") != nullptr ||
+                    strstr(end, ".ffn_gate_exps.") != nullptr || strstr(end, ".ffn_up_exps.") != nullptr)) {
+                // the MoE cache keeps the host lookup for a layer whose experts have scales, which mmap serves as well
+                found[il] |= COMMON_EXPERT_SCALED;
+                continue;
+            }
+            if (strstr(end, ".ffn_down_exps.") != nullptr) {
+                found[il] |= COMMON_EXPERT_DOWN;
+            } else if (strstr(end, ".ffn_gate_up_exps.") != nullptr) {
+                found[il] |= COMMON_EXPERT_GATE_UP;
+            } else if (strstr(end, ".ffn_gate_exps.") != nullptr) {
+                found[il] |= COMMON_EXPERT_GATE;
+            } else if (strstr(end, ".ffn_up_exps.") != nullptr) {
+                found[il] |= COMMON_EXPERT_UP;
+            }
+        }
+    };
+    scan(gguf_ctx.get());
+    // only the metadata of the other splits is read
+    for (int i = 1; i < n_split; ++i) {
+        std::vector<char> split_path(prefix.size() + 32);
+        llama_split_path(split_path.data(), split_path.size(), prefix.c_str(), i, n_split);
+        gguf_context_ptr split_ctx(gguf_init_from_file(split_path.data(), gguf_params));
+        if (!split_ctx) {
+            return n_layer;
+        }
+        scan(split_ctx.get());
+    }
+    experts = std::move(found);
+    return n_layer;
+}
+
+// whether the tensor overrides (terminated by a null pattern, nullptr for none) put every routed expert of some layer in [il_begin, il_end) served by the MoE cache in a host buffer
+// the MoE cache only serves a layer whose expert tensors are all host-resident, so an override of a single expert family is not enough
+// the loader applies the first override whose pattern matches the tensor name (std::regex_search), so try representative expert names
+static bool common_overrides_put_experts_on_host(const llama_model_tensor_buft_override * overrides, int64_t il_begin, int64_t il_end, const std::vector<uint8_t> & experts) {
+    std::vector<std::regex> patterns;
+    std::vector<bool> valid;
+    bool any_host = false;
+    for (size_t i = 0; overrides != nullptr && overrides[i].pattern != nullptr; ++i) {
+        const llama_model_tensor_buft_override & ovr = overrides[i];
+        // the loader rejects an invalid pattern anyway, here it matches nothing
+        std::regex re;
+        bool ok = true;
+        try {
+            re = std::regex(ovr.pattern);
+        } catch (const std::regex_error &) {
+            ok = false;
+        }
+        patterns.push_back(std::move(re));
+        valid.push_back(ok);
+        any_host = any_host || (ovr.buft != nullptr && ggml_backend_buft_is_host(ovr.buft));
+    }
+    if (!any_host) {
+        return false;
+    }
+    // whether the first override matching the tensor name puts it in a host buffer
+    const auto is_host = [&](int il, const char * family) {
+        const std::string name = "blk." + std::to_string(il) + "." + family + ".weight";
+        for (size_t i = 0; i < patterns.size(); ++i) {
+            if (valid[i] && std::regex_search(name, patterns[i])) {
+                return overrides[i].buft != nullptr && ggml_backend_buft_is_host(overrides[i].buft);
+            }
+        }
+        return false;
+    };
+    // the expert tensors the MoE cache serves (ffn_*_exps of llama-arch.cpp): a layer has either separate gate/up/down experts or fused gate_up/down experts
+    // only the tensors the GGUF has for a layer are checked, so a layer without experts (e.g. the leading dense layers of DeepSeek2) never counts
+    // unknown expert tensors count a layer if either complete set is on the host
+    // the layer index matters for per-layer patterns such as --n-cpu-moe
+    il_end = std::min<int64_t>(il_end, 512);
+    for (int64_t il = std::max<int64_t>(il_begin, 0); il < il_end; ++il) {
+        const uint8_t has = experts.empty() ? (COMMON_EXPERT_DOWN | COMMON_EXPERT_GATE_UP | COMMON_EXPERT_GATE | COMMON_EXPERT_UP) :
+                            il < (int64_t) experts.size() ? experts[il] : 0;
+        // a layer whose experts have scales keeps the host lookup of the MoE cache, so it never needs the device lookup that loading without mmap is for
+        if ((has & COMMON_EXPERT_SCALED) || !(has & COMMON_EXPERT_DOWN) || !is_host((int) il, "ffn_down_exps")) {
+            continue;
+        }
+        const bool fused    = (has & COMMON_EXPERT_GATE_UP) && is_host((int) il, "ffn_gate_up_exps");
+        const bool separate = (has & COMMON_EXPERT_GATE) && (has & COMMON_EXPERT_UP) && is_host((int) il, "ffn_gate_exps") && is_host((int) il, "ffn_up_exps");
+        // ungated experts (e.g. Nemotron-H) have only up/down, which the cache serves as well; only when the GGUF says so
+        const bool ungated  = !experts.empty() && (has & COMMON_EXPERT_UP) && !(has & (COMMON_EXPERT_GATE | COMMON_EXPERT_GATE_UP)) &&
+                              is_host((int) il, "ffn_up_exps");
+        if (fused || separate || ungated) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// whether the overrides put a complete host expert set on a layer the model offloads to a device: the MoE cache rejects layers assigned to the CPU
+// the placement of llama-model.cpp offloads the last n_gpu_layers of the n_layer repeating layers plus the output layer (all of them when n_gpu_layers < 0), so layers [max(n_layer + 1 - n_gpu_layers, 0), n_layer) are on a device
+// the device list and split mode only choose which device serves an offloaded layer, not whether it is offloaded; an empty device list keeps every layer on the CPU but then no device can do the lookup either
+// if the layer count cannot be read, every layer index up to 512 counts as before
+static bool common_experts_on_offloaded_host(const common_params & params, const llama_model_tensor_buft_override * overrides, int32_t n_gpu_layers) {
+    if (params.moe_cache_size <= 0 || !(n_gpu_layers < 0 || n_gpu_layers > 1)) {
+        return false;
+    }
+    std::vector<uint8_t> experts;
+    const int64_t n_layer = common_model_n_layer(params.model.path, experts);
+    if (n_layer < 0) {
+        return common_overrides_put_experts_on_host(overrides, 0, 512, experts);
+    }
+    const int64_t n_gpu = n_gpu_layers < 0 ? n_layer + 1 : n_gpu_layers;
+    return common_overrides_put_experts_on_host(overrides, std::max<int64_t>(n_layer + 1 - n_gpu, 0), n_layer, experts);
+}
+
+// the load mode for the MoE cache once the expert placement is known: n_gpu_layers and the tensor overrides are the ones the model is loaded with
+// n_gpu_layers: -1 is auto, <= -2 is all, 0 keeps every layer on the CPU and 1 offloads only the output layer: the MoE cache then has no repeating layer to serve, keep mmap
+// the MoE cache only serves experts kept in host memory, which the placement does not do by itself: they get there through a tensor override to a host buffer (-ot, --cpu-moe, --n-cpu-moe or the overrides written by --fit), otherwise keep mmap
+static enum llama_load_mode common_moe_cache_load_mode(const common_params & params, enum llama_load_mode load_mode, int32_t n_gpu_layers, bool experts_on_host) {
+    if (params.moe_cache_size <= 0 || !experts_on_host || load_mode != LLAMA_LOAD_MODE_AUTO || !(n_gpu_layers < 0 || n_gpu_layers > 1)) {
+        return load_mode;
+    }
+    // the device lookup of the MoE cache needs pinned host experts and mmap'ed files usually cannot be pinned: load without mmap if the model fits in system memory and a device that will be used can do the lookup (the other backends keep the host lookup, mmap costs them nothing)
+    // every device that gets layers must do the lookup: which device serves the host-expert layers is only known after placement, and a device without it keeps the host lookup that mmap serves as well
+    std::vector<ggml_backend_dev_t> devs;
+    for (ggml_backend_dev_t dev : params.devices) {
+        if (dev != nullptr) {
+            devs.push_back(dev);
+        }
+    }
+    // only an unset list means the default devices: an explicit --device none ({nullptr}) uses none
+    if (params.devices.empty()) {
+        devs = common_default_model_devices();
+    }
+    if (params.split_mode == LLAMA_SPLIT_MODE_NONE && !devs.empty()) {
+        devs = params.main_gpu >= 0 && params.main_gpu < (int) devs.size() ? std::vector<ggml_backend_dev_t>{ devs[params.main_gpu] } : std::vector<ggml_backend_dev_t>{};
+    }
+    bool dev_lookup = !devs.empty();
+    for (ggml_backend_dev_t dev : devs) {
+        dev_lookup = dev_lookup && llama_moe_cache_device_lookup_supported(dev);
+    }
+    // CPU misses (cpu_share > 0) and LLAMA_MOE_CACHE_TRACE keep every lookup on the host
+    const char * env   = getenv("LLAMA_MOE_CACHE_DEVICE");
+    const char * trace = getenv("LLAMA_MOE_CACHE_TRACE");
+    dev_lookup = dev_lookup && params.moe_cache_cpu_share <= 0.0f && (trace == nullptr || *trace == '\0');
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev_lookup && (env == nullptr || atoi(env) != 0) && cpu != nullptr) {
+        size_t mem_free  = 0;
+        size_t mem_total = 0;
+        ggml_backend_dev_memory(cpu, &mem_free, &mem_total);
+        uint64_t mem_avail = std::min(mem_free, mem_total);
+        const uint64_t mem_sys = common_available_memory();
+        if (mem_sys > 0) {
+            mem_avail = std::min(mem_avail, mem_sys);
+        }
+        const uint64_t model_bytes = common_model_file_bytes(params.model.path);
+        const bool fits = model_bytes > 0 && model_bytes <= 0.8*mem_avail;
+        LOG_INF("%s: MoE cache: %.0f MiB of model files, %.0f MiB of system memory available: load %s\n", __func__,
+            model_bytes/1048576.0, mem_avail/1048576.0, fits ? "without mmap" : "with mmap (the device lookup copies the experts it cannot map)");
+        if (fits) {
+            return LLAMA_LOAD_MODE_NONE;
+        }
+    }
+    return load_mode;
+}
+
+// fit_deferred: the caller runs common_fit_params() and decides the MoE cache load mode afterwards with common_moe_cache_load_mode() on the fitted params
+static struct llama_model_params common_model_params_to_llama_impl(common_params & params, bool fit_deferred) {
     auto mparams = llama_model_default_params();
 
     if (!params.devices.empty()) {
@@ -1701,6 +2316,11 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.main_gpu        = params.main_gpu;
     mparams.split_mode      = params.split_mode;
     mparams.load_mode       = params.load_mode;
+    // without a deferred fit decide from the overrides as they are now: a caller that never runs common_fit_params() has no fitted placement, so --fit alone is no proof of host experts
+    if (!fit_deferred) {
+        const bool experts_on_host = common_experts_on_offloaded_host(params, params.tensor_buft_overrides.empty() ? nullptr : params.tensor_buft_overrides.data(), params.n_gpu_layers);
+        mparams.load_mode = common_moe_cache_load_mode(params, mparams.load_mode, params.n_gpu_layers, experts_on_host);
+    }
     mparams.lazy_mode = params.lazy_mode;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
@@ -1740,6 +2360,10 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
         c_paths.push_back(path.c_str());
     }
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
+}
+
+struct llama_model_params common_model_params_to_llama(common_params & params) {
+    return common_model_params_to_llama_impl(params, false);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
