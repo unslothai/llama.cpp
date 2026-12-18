@@ -15,6 +15,8 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -495,6 +497,40 @@ private:
 
     llama_seq_id moe_cache_seq     = -1;
     llama_pos    moe_cache_pos_next = -1;
+
+    bool lm_enabled = false;
+    bool lm_auto    = false;
+    int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX
+    bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
+    double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
+    std::vector<llm_graph_result_ptr>    lm_res;
+    ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
+    std::vector<ggml_backend_buffer_ptr> lm_arena_old;
+    size_t                               lm_arena_used = 0;
+    std::vector<uint8_t>                 lm_meta;
+    int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
+    int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
+    // a merged graph is being allocated or computed: expert copies hold every expert
+    bool lm_merged_active = false;
+    // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it
+    size_t lm_refused_min = SIZE_MAX;
+    int64_t lm_refused_pos = 0;
+    int64_t lm_batch_end   = 0;
+    // per-layer MoE cache seed of a merged graph, issued once the routing is computed
+    struct lm_seed_layer {
+        ggml_tensor * ids;
+        const ggml_tensor * w_first;            // keys the layer's seed counts
+        std::vector<const ggml_tensor *> ws;
+        bool done = false;
+    };
+    bool lm_seed_active = false;
+    std::unordered_map<const ggml_tensor *, lm_seed_layer> lm_ask;                                // ask node -> layer
+    std::unordered_map<const ggml_tensor *, std::pair<ggml_backend_t, const ggml_tensor *>> lm_staged; // expert tensor -> (copy backend, copy)
+    std::unordered_set<const ggml_tensor *> lm_seeded;
+    static bool lm_eval_cb(ggml_tensor * t, bool ask, void * user_data);
+    // ubatches processed (0: none), < 0 on error with ret = the decode() return
+    int decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
+            int64_t & n_tokens_prev, bool & more, int & ret);
 
     void moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub);
     void moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_outputs_ub);
