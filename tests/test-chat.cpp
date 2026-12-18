@@ -8792,6 +8792,24 @@ static void test_nemochonk_mistral_common() {
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Partial answer: 42")
             .run();
+        // a scalar schema keeps its constraint after a prefill
+        prefill.content = "\"hel";
+        tst.test("lo\"")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(R"({"type": "string"})")
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("\"hello\"")
+            .run();
+    }
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg("user", "q"), msg("assistant", "\"hel") };
+        inputs.json_schema            = R"({"type": "string"})";
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(true, common_chat_templates_apply(tmpls.get(), inputs).grammar.find("root ::= space string") != std::string::npos);
     }
     {
         common_chat_msg prefill;

@@ -86,12 +86,14 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         data.prompt.append(data.generation_prompt);
     }
 
-    // a prefill that cannot start schema-valid JSON continues as plain content
+    // a prefill that cannot start an object / array schema's JSON continues as plain content
     bool prefill_not_json = false;
     if (has_response_format && schema_in_settings && inputs.has_continuation() &&
         inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-        const auto prefill = trim_whitespace(inputs.continue_msg.render_content());
-        prefill_not_json   = !prefill.empty() && prefill.front() != '{' && prefill.front() != '[';
+        const auto root_type = inputs.json_schema.value("type", json());
+        const bool container = root_type == "object" || root_type == "array";
+        const auto prefill   = trim_whitespace(inputs.continue_msg.render_content());
+        prefill_not_json     = container && !prefill.empty() && prefill.front() != '{' && prefill.front() != '[';
     }
 
     data.parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
