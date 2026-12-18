@@ -197,7 +197,6 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
                         {"name", part.name},
                     });
                 } else if (part.type == "thinking") {
-                    // only unclosed thinking blocks stay content parts, closed ones become reasoning_content
                     parts.push_back({
                         {"type", part.type},
                         {"thinking", part.text},
@@ -444,15 +443,12 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         if (type == "text" || type == "media_marker") {
                             msg_part.text = part.at("text");
                         } else if (type == "thinking" && msg.role == "assistant") {
-                            // reasoning sent back as a content block (Mistral ThinkChunk, Anthropic style): it is the
-                            // message's reasoning, rendered before the text the way mistral_common does
                             const auto & thinking = part.contains("thinking") ? part.at("thinking") : part.at("text");
                             if (part.value("closed", true)) {
                                 msg.reasoning_content += thinking.get<std::string>();
                                 continue;
                             }
-                            // an unclosed block ([THINK] without [/THINK]) has no reasoning_content form: keep it as
-                            // a typed part, passed to the template as {"type": "thinking", "closed": false}
+                            // an unclosed block ([THINK] without [/THINK]) has no reasoning_content form
                             msg_part.text = thinking;
                         } else if (type == "tool_reference") {
                             // names a request tool, the template renders its definition
@@ -639,9 +635,7 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
     return messages_inp_normalizer(c).normalize(messages);
 }
 
-// Templates that render "media_marker" content parts themselves (e.g. Mistral NemoChonk, which follows
-// mistral_common: no separator around images, a trailing image moved to the front of the turn) get the media
-// messages as typed parts instead of one string joined with "\n"
+// templates that place "media_marker" parts themselves (NemoChonk) get typed parts, not a "\n"-joined string
 static json render_message_to_json_typed_media(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
     json messages = json::array();
     for (const auto & msg : msgs) {
@@ -2136,9 +2130,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
-// Re-split the parts so only the template's special tokens stay template parts and its plain text joins the
-// neighbouring input: part-wise tokenization (parse_special = !is_input) then keeps BPE merges across part
-// boundaries, as reference encoders that tokenize the whole prompt do. False if the split is not exact.
+// Only the template's special tokens stay template parts, its plain text joins the neighbouring input, so part-wise
+// tokenization keeps BPE merges across part boundaries. False if the split is not exact.
 static bool chat_prompt_join_text(const llama_vocab * vocab, const common_chat_prompt & prompt, common_chat_prompt & result) {
     result = prompt;
     common_chat_prompt out;

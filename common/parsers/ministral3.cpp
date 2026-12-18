@@ -48,8 +48,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = true;
 
-    // NemoChonk (mistral_common tokenizer v15) puts the response schema in [MODEL_SETTINGS] and answers with bare
-    // JSON, optionally after [THINK]...[/THINK]; Ministral 3 has no such setting and wraps the JSON in code fences
+    // NemoChonk: schema in [MODEL_SETTINGS], bare JSON answer; Ministral 3 wraps the JSON in code fences
     const bool schema_in_settings = tmpl.source().find("[MODEL_SETTINGS]") != std::string::npos &&
                                     tmpl.source().find("json_schema") != std::string::npos;
     std::optional<json> extra_context;
@@ -57,7 +56,6 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         extra_context = json{{"json_schema", inputs.json_schema}};
     }
 
-    // mistral_common tokenizes the whole prompt string, so "\n\n" between two user texts merges with the text
     data.join_text_parts    = schema_in_settings;
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
@@ -88,8 +86,7 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
         data.prompt.append(data.generation_prompt);
     }
 
-    // a prefilled answer that is not the start of a JSON value cannot be continued as schema-valid JSON:
-    // keep it and the continuation as plain content instead of rejecting the request
+    // a prefill that cannot start schema-valid JSON continues as plain content
     bool prefill_not_json = false;
     if (has_response_format && schema_in_settings && inputs.has_continuation() &&
         inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {

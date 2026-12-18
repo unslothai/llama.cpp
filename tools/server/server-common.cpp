@@ -1679,7 +1679,6 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        // assistant reasoning sent back as {"type": "thinking"} parts
         oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, role == "assistant");
     }
 

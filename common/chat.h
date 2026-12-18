@@ -345,8 +345,7 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
-    // tokenize plain template text together with the input around it, as the model's reference encoder
-    // tokenizes the whole rendered prompt (see common_chat_session); opt-in per template handler
+    // tokenize the prompt per part, template text joined into the input (common_chat_session)
     bool                                join_text_parts      = false;
 };
 
@@ -467,7 +466,6 @@ class common_chat_session {
 
     bool has_template() const { return templated; }
 
-    // prompt parts re-split by join_text_parts: tokenizing them part by part equals the reference encoder
     bool tokenize_by_part() const { return by_part; }
 
     const common_chat_msg & feed(const common_chat_input & chunk);

@@ -8702,7 +8702,6 @@ static void test_nemochonk_mistral_common() {
     assert_equals(S + "[INST]" + M + "ab[/INST]", render({ user({ "a", "b", M }) }));
     assert_equals(S + "[INST]a" + M + "b[/INST]", render({ user({ "a", M, "b" }) }));
     assert_equals(S + "[INST]" + M + "a" + M + "[/INST]", render({ user({ M, "a", M }) }));
-    // consecutive user messages form one turn: "\n\n" between texts, nothing before an image
     assert_equals(S + "[INST]" + M + "a[/INST]", render({ msg("user", "a"), user({ M }) }));
     assert_equals(S + "[INST]a\n\nb[/INST]", render({ msg("user", "a"), msg("user", "b") }));
     // a plain-text assistant turn loses its trailing spaces, one with reasoning keeps them
@@ -8710,15 +8709,12 @@ static void test_nemochonk_mistral_common() {
                   render({ msg("user", "q"), msg("assistant", "answer  "), msg("user", "n") }));
     assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]answer  </s>[INST]n[/INST]",
                   render({ msg("user", "q"), msg("assistant", "answer  ", "r"), msg("user", "n") }));
-    // continuing an assistant message without reasoning adds no empty [THINK][/THINK]
     assert_equals(S + "[INST]q[/INST]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ") }));
     assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ", "r") }));
-    // the response schema goes in [MODEL_SETTINGS]
     assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
                   render({ msg("user", "q") }, R"({"type": "object"})"));
 
-    // OpenAI-format requests (the server path): thinking content parts are the message's reasoning, an unclosed one
-    // stays open, and empty-string tool arguments mean {} (all as mistral_common encodes them)
+    // OpenAI-format requests: thinking parts, an unclosed one, empty-string tool arguments
     auto render_oai = [&](const char * messages, const char * tools = nullptr) {
         common_chat_templates_inputs inputs;
         inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages));
@@ -8749,7 +8745,6 @@ static void test_nemochonk_mistral_common() {
         assert_equals(true, string_ends_with(out, tail));
     }
 
-    // the answer to a response schema is bare JSON, optionally after the reasoning
     auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", false);
     const char * schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}})";
     tst.test(R"([THINK]Need JSON[/THINK]{"amount": 1.5})")
@@ -8767,7 +8762,6 @@ static void test_nemochonk_mistral_common() {
         .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
         .expect(message_assist_thoughts)
         .run();
-    // leading whitespace of the answer is content, as mistral_common decodes it
     tst.test("[THINK]r[/THINK]   leading spaces")
         .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
         .expect_reasoning("r")
