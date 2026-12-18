@@ -2144,8 +2144,8 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
-// Only the template's special tokens stay template parts, its plain text joins the neighbouring input, so part-wise
-// tokenization keeps BPE merges across part boundaries. False if the split is not exact.
+// Only the template's special tokens stay template parts; its plain text joins the neighbouring input.
+// Part-wise tokenization then keeps BPE merges across part boundaries. False if the split is not exact.
 static bool chat_prompt_join_text(const llama_vocab * vocab, const common_chat_prompt & prompt, common_chat_prompt & result) {
     result = prompt;
     common_chat_prompt out;
