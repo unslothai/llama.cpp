@@ -446,6 +446,12 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     ggml_tensor * inpL = model.dspark_mask_embd
         ? build_dspark_inp_block(*this, model, inp_tokens)
         : ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    // per-tensor weight scale of the (possibly target-shared) table, e.g. NVFP4 weight_scale_2
+    if (!model.dspark_mask_embd) {
+        if (ggml_tensor * s = get_weight_scale(get_tok_embd(*this, model))) {
+            inpL = ggml_mul(ctx0, inpL, s);
+        }
+    }
     if (model.tok_norm && !model.dspark_mask_embd) {
         inpL = build_norm(inpL, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
