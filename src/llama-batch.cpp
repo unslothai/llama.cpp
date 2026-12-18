@@ -680,6 +680,8 @@ llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
 
 void llama_batch_allocr::set_cuts(const std::vector<int32_t> & cuts) {
     this->cuts = cuts;
+    // each cut is a state read (the prompt prune of deepseek41 keeps the rows before it)
+    this->state_reads = cuts;
 }
 
 uint32_t llama_batch_allocr::split_limit() const {
@@ -987,6 +989,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
 void llama_batch_allocr::clear() {
     n_outputs = 0;
+    state_reads.clear();
 
     cuts.clear();
 

@@ -830,6 +830,8 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    mutable int64_t dsv41_rows_cut = 0; // DeepSeek-V4.1: rows the prompt prune stopped in the current decode call (logged by decode)
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 

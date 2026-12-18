@@ -2435,6 +2435,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         llama_sampler_backend_begin(entry.second);
     }
 
+    // DeepSeek-V4.1: one line per decode call in which the prompt prune stopped rows (see dsv41_keep_window, LLAMA_DSV41_PRUNE=0 off)
+    model.dsv41_rows_cut = 0;
+    struct dsv41_prune_log {
+        const llama_model & m; const int64_t n;
+        ~dsv41_prune_log() {
+            if (m.dsv41_rows_cut > 0) {
+                int32_t c = 0;
+                for (uint32_t il = 0; il < m.hparams.n_layer(); ++il) {
+                    c = m.hparams.dsv41_kv_src[il] == (int32_t) il ? (int32_t) il + 1 : c;
+                }
+                LLAMA_LOG_INFO("decode: DeepSeek-V4.1 prompt prune: %lld of %lld rows stop before layer %d\n", (long long) m.dsv41_rows_cut, (long long) n, c);
+            }
+            m.dsv41_rows_cut = 0;
+        }
+    } dsv41_prune_log_guard { model, (int64_t) n_tokens_all };
+
     int64_t n_outputs_prev = 0;
     int64_t n_tokens_prev  = 0;
 
