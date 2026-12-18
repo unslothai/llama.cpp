@@ -4,8 +4,10 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-ext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -16,6 +18,31 @@
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
+}
+
+//
+// resident KV window
+//
+
+static thread_local const llama_kv_resident_params * g_kv_resident = nullptr;
+
+llama_kv_resident_scope::llama_kv_resident_scope(const llama_kv_resident_params * params) {
+    g_kv_resident = params;
+}
+
+llama_kv_resident_scope::~llama_kv_resident_scope() {
+    g_kv_resident = nullptr;
+}
+
+typedef ggml_backend_buffer_type_t (*llama_kv_resident_buft_fn)(ggml_backend_dev_t, size_t);
+
+llama_kv_cache::kv_resident_state::~kv_resident_state() {
+    if (buf && stats) {
+        uint64_t st[5];
+        stats(buf, st);
+        LLAMA_LOG_INFO("llama_kv_cache: resident KV window: %llu of %llu pages in device memory, %llu pages moved in and %llu out in %llu moves\n",
+                (unsigned long long) st[0], (unsigned long long) st[1], (unsigned long long) st[2], (unsigned long long) st[3], (unsigned long long) st[4]);
+    }
 }
 
 // orthonormal Walsh-Hadamard rotation matrix
@@ -61,6 +88,28 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 //
 // llama_kv_cache
 //
+
+static bool mtp_verify_kv_requested() {
+    static const bool v = [] {
+        const char * s = getenv("LLAMA_MTP_VERIFY_KV");
+        return s && strcmp(s, "1") == 0;
+    }();
+    return v;
+}
+
+static std::atomic<bool> mtp_verify_kv_allowed{true};
+
+bool llama_mtp_verify_kv_requested() {
+    return mtp_verify_kv_requested();
+}
+
+void llama_mtp_verify_kv_allow(bool allow) {
+    mtp_verify_kv_allowed.store(allow);
+}
+
+bool llama_mtp_verify_kv_enabled() {
+    return mtp_verify_kv_requested() && mtp_verify_kv_allowed.load();
+}
 
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
@@ -162,6 +211,133 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // resident KV window: the K/V of the requested layers share one buffer whose pages are in device or host memory
+    const llama_kv_resident_params * kvres_req = g_kv_resident;
+    auto kvres_layer = [&](uint32_t il) {
+        return kvres_req && hparams.has_kv(il) && (!filter || filter(il)) && kvres_req->layer && kvres_req->layer((int32_t) il);
+    };
+    // only the model's own attention cache: the indexer cache of llama_memory_hybrid_idx has its own hparams copy, and its
+    // pooled keys are scored for every block on every token
+    if (kvres_req && kvres_req->n_cells > 0 && !is_indexer && !other && offload && &hparams == &model.hparams) {
+        const char * why = nullptr;
+        ggml_backend_dev_t dev = nullptr;
+        size_t page = 0;
+        llama_kv_resident_buft_fn get_buft = nullptr;
+        // the window pays off only where attention reads just the selected rows: the CUDA sparse gather reads f16 directly
+        // and converts only the selected q8_0 / q4_0 rows, while other types (and q4_0 with the rows converter turned off)
+        // convert the whole cache every token, and the row lists index a single stream, so separate per-sequence streams
+        // would be converted whole as well
+        auto sparse_type = [](ggml_type t) {
+            if (t == GGML_TYPE_Q4_0) {
+                const char * env = getenv("GGML_CUDA_FATTN_SPARSE_QKV");
+                return env == nullptr || atoi(env) != 0;
+            }
+            return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0;
+        };
+        if (!sparse_type(type_k) || !sparse_type(type_v)) {
+            why = "the K/V type has no selected-rows attention path (f16, q8_0 and q4_0 do)";
+        } else if (n_stream > 1) {
+            why = "each sequence has its own KV stream and attention would read all of it (--kv-unified keeps one stream)";
+        }
+        for (uint32_t il = 0; il < n_layer && !why; il++) {
+            if (!kvres_layer(il)) {
+                continue;
+            }
+            if (share && share(il) >= 0) {
+                why = "shared layers";
+            } else if (dev && model.dev_layer(il) != dev) {
+                why = "the layers are on more than one device";
+            }
+            dev = model.dev_layer(il);
+        }
+        if (!why && !dev) {
+            why = "no layer qualifies";
+        }
+        if (!why) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            get_buft = reg ? (llama_kv_resident_buft_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_resident_buffer_type") : nullptr;
+            ggml_backend_buffer_type_t probe = get_buft ? get_buft(dev, 0) : nullptr;
+            if (!probe) {
+                why = "the device cannot map host memory into its address space";
+            } else {
+                page = ggml_backend_buft_get_alignment(probe);
+                kvres.set_hot = (int (*)(ggml_backend_buffer_t, const int32_t *, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_resident_set_hot");
+                kvres.stats   = (void (*)(ggml_backend_buffer_t, uint64_t *))           ggml_backend_reg_get_proc_address(reg, "ggml_backend_kv_resident_stats");
+                if (!kvres.set_hot || page == 0) {
+                    why = "the backend has no page control";
+                }
+            }
+        }
+        if (!why) {
+            // a unified stream holds every sequence, so it keeps n_cells per sequence
+            const uint64_t n_recent = (uint64_t) kvres_req->n_cells * (n_stream == 1 ? n_seq_max : 1);
+            size_t total = 0;
+            size_t dev_bytes = 0;
+            uint32_t sink_cells = UINT32_MAX;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                if (!kvres_layer(il)) {
+                    continue;
+                }
+                const size_t rows[2] = {
+                    ggml_row_size(type_k, hparams.n_embd_k_gqa(il)),
+                    is_mla ? 0 : ggml_row_size(type_v, !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max()),
+                };
+                for (const size_t row : rows) {
+                    if (row == 0) {
+                        continue;
+                    }
+                    total     += GGML_PAD(row*kv_size*n_stream, page);
+                    // recent cells: their pages plus one for the straddle; the sink: the first page of each stream, two for a straddle
+                    dev_bytes += n_stream*page*((n_recent*row + page - 1)/page + 1 + (n_stream > 1 ? 2 : 1));
+                    sink_cells = std::min<uint32_t>(sink_cells, (uint32_t) std::max<size_t>(1, page/row));
+                }
+            }
+            const char * env_sink = getenv("LLAMA_KV_RESIDENT_SINK");
+            if (env_sink && atoi(env_sink) == 0) {
+                sink_cells = 0;
+            }
+            if (dev_bytes >= total - total/8) {
+                why = "the context fits the window";
+            } else {
+                kvres.buft       = get_buft(dev, dev_bytes);
+                kvres.page       = page;
+                kvres.dev_bytes  = dev_bytes;
+                kvres.n_dev      = dev_bytes/page;
+                kvres.n_cells    = (uint32_t) n_recent;
+                kvres.sink_cells = sink_cells;
+                if (!kvres.buft) {
+                    why = "no buffer type";
+                } else {
+                    LLAMA_LOG_INFO("%s: resident KV window: %u cells per sequence (+ %u sink cells) of %u in %s, %.2f of %.2f MiB in device memory, the rest in pinned host memory\n",
+                            __func__, kvres_req->n_cells, sink_cells, kv_size, ggml_backend_dev_name(dev), dev_bytes/1024.0/1024.0, total/1024.0/1024.0);
+                }
+            }
+        }
+        if (why) {
+            LLAMA_LOG_WARN("%s: resident KV window off: %s, the whole cache stays in device memory\n", __func__, why);
+            kvres = {};
+        }
+    }
+
+    // MTP verify K/V placement (see the device choice below): dense Qwen3.8-27B geometry with its MTP block
+    // loaded, Q8_0 K/V, one sequence, one CUDA device. The moved banks are sized from the context: at most
+    // 3, within the memory of 3 banks at 32K cells (3 up to 32K, 1 at 64K and 96K, none above 96K).
+    uint32_t mtp_kv_max = 0;
+    uint32_t n_mtp_kv   = 0;
+    if (offload && llama_mtp_verify_kv_enabled() && !other && !v_trans && !is_mla && !is_indexer && n_seq_max == 1 &&
+            type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q8_0 && model.arch == LLM_ARCH_QWEN35 &&
+            hparams.n_layer_all == 65 && hparams.n_layer_nextn == 1 && hparams.n_embd == 5120 &&
+            model.layers.size() == 65 && model.layers.back().nextn.eh_proj && model.n_devices() == 1) {
+        auto * gpu = model.dev_output();
+        ggml_backend_reg_t reg = gpu ? ggml_backend_dev_backend_reg(gpu) : nullptr;
+        if (gpu && reg && ggml_backend_dev_type(gpu) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1) {
+            const size_t bank   = 2 * ggml_row_size(GGML_TYPE_Q8_0, 4 * 256) * (size_t) kv_size;
+            const size_t budget = 3 * 2 * ggml_row_size(GGML_TYPE_Q8_0, 4 * 256) * (size_t) 32768;
+            mtp_kv_max = (uint32_t) std::min<size_t>(3, budget / std::max<size_t>(1, bank));
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -215,9 +391,25 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
+            // One MTP proposal gives the target two queries. With 24 heads CUDA takes the Q rotation and
+            // attention even when the layer weights are on the CPU, so a CPU-homed K/V history is uploaded
+            // on every verify pass. Opt-in (LLAMA_MTP_VERIFY_KV=1): place the first K/V banks of CPU layers
+            // with the output GPU instead. The same choice is made in the --fit dry runs, which also turn it
+            // off (llama_mtp_verify_kv_allow) when it would cost a target layer.
+            if (n_mtp_kv < mtp_kv_max && il < 64 && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                    hparams.n_head(il) == 24 && hparams.n_head_kv(il) == 4 &&
+                    hparams.n_embd_head_k(il) == 256 && hparams.n_embd_head_v(il) == 256) {
+                dev = model.dev_output();
+                n_mtp_kv++;
+                LLAMA_LOG_INFO("%s: MTP verify KV layer %u on %s\n", __func__, il, ggml_backend_dev_name(dev));
+            }
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+        }
+
+        if (kvres.buft && kvres_layer(il)) {
+            buft = kvres.buft;
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -277,7 +469,30 @@ llama_kv_cache::llama_kv_cache(
     for (auto & [buft, ctx] : ctx_map) {
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
+        if (buft == kvres.buft && ggml_backend_buffer_get_base(buf) != nullptr) {
+            kvres.buf = buf;
+        }
+
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (kvres.buf) {
+        const char * base = (const char *) ggml_backend_buffer_get_base(kvres.buf);
+        for (const auto & layer : layers) {
+            for (ggml_tensor * t : { layer.k, layer.v }) {
+                if (!t || t->buffer != kvres.buf) {
+                    continue;
+                }
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    const size_t row = t->nb[1];
+                    kvres.regions.push_back({ (size_t) ((const char *) t->data - base) + s*t->nb[2], row,
+                            (uint32_t) (((size_t) kvres.n_cells*row + kvres.page - 1)/kvres.page + 1) });
+                }
+            }
+        }
+        const size_t n_pages = (ggml_backend_buffer_get_size(kvres.buf) + kvres.page - 1)/kvres.page;
+        kvres.page_tick.assign(n_pages, 0);
+        kvres.page_hot.assign(n_pages, 0);
     }
 
     {
@@ -387,7 +602,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (buft == kvres.buft) {
+                // the matrices are small and read by every token, keep them out of the paged buffer
+                buft = ggml_backend_dev_buffer_type(ggml_backend_buft_get_device(buft));
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -727,6 +946,15 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
+
+    // the resident KV window buffer holds only its device pages in device memory
+    if (kvres.buft) {
+        auto it = ret.find(kvres.buft);
+        if (it != ret.end() && it->second > kvres.dev_bytes) {
+            ret[ggml_backend_cpu_buffer_type()] += it->second - kvres.dev_bytes;
+            it->second = kvres.dev_bytes;
+        }
+    }
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
@@ -1145,6 +1373,82 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     assert(res.s1 >= res.s0);
 
     return res;
+}
+
+void llama_kv_cache::kv_resident_update(const slot_info & sinfo) {
+    if (!kvres.buf) {
+        return;
+    }
+
+    const size_t page = kvres.page;
+    const uint64_t tick = ++kvres.tick;
+
+    // stamp the pages of the cells just written, note whether one of them is in host memory
+    bool miss = false;
+    const size_t n_regions_per_stream = kvres.regions.size()/n_stream;
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const uint32_t strm = sinfo.strm[s];
+        for (size_t r = 0; r < n_regions_per_stream; ++r) {
+            const auto & reg = kvres.regions[r*n_stream + strm];
+            for (const uint32_t idx : sinfo.idxs[s]) {
+                const size_t p0 = (reg.offs + (size_t) idx*reg.row)/page;
+                const size_t p1 = (reg.offs + (size_t) (idx + 1)*reg.row - 1)/page;
+                for (size_t p = p0; p <= p1; ++p) {
+                    kvres.page_tick[p] = tick;
+                    miss |= !kvres.page_hot[p];
+                }
+            }
+        }
+    }
+    if (!miss) {
+        return;
+    }
+
+    // the sink pages first, then the most recently written pages of every region, newest first
+    const size_t kv_size = get_size();
+    std::vector<int32_t> want;
+    std::vector<std::pair<uint64_t, int32_t>> recent;
+    for (const auto & reg : kvres.regions) {
+        const size_t p_lo = reg.offs/page;
+        const size_t p_hi = (reg.offs + kv_size*reg.row - 1)/page;
+        size_t p_sink = p_lo;
+        if (kvres.sink_cells > 0) {
+            p_sink = (reg.offs + (size_t) kvres.sink_cells*reg.row - 1)/page;
+            for (size_t p = p_lo; p <= p_sink; ++p) {
+                want.push_back((int32_t) p);
+            }
+            p_sink++;
+        }
+        std::vector<std::pair<uint64_t, int32_t>> cand;
+        for (size_t p = p_sink; p <= p_hi; ++p) {
+            if (kvres.page_tick[p] > 0) {
+                cand.push_back({ kvres.page_tick[p], (int32_t) p });
+            }
+        }
+        const size_t n_keep = std::min<size_t>(cand.size(), reg.n_recent);
+        std::partial_sort(cand.begin(), cand.begin() + n_keep, cand.end(), std::greater<>());
+        recent.insert(recent.end(), cand.begin(), cand.begin() + n_keep);
+    }
+    std::sort(recent.begin(), recent.end(), std::greater<>());
+    for (const auto & [t, p] : recent) {
+        want.push_back(p);
+    }
+
+    std::fill(kvres.page_hot.begin(), kvres.page_hot.end(), 0);
+    size_t n_hot = 0;
+    for (const int32_t p : want) {
+        if (n_hot < kvres.n_dev && !kvres.page_hot[p]) {
+            kvres.page_hot[p] = 1;
+            n_hot++;
+        }
+    }
+
+    const int n_in = kvres.set_hot(kvres.buf, want.data(), (int) want.size());
+    kvres.n_updates++;
+    if (n_in > 0) {
+        LLAMA_LOG_DEBUG("%s: resident KV window: %d pages moved to device memory (%zu wanted, %zu device pages)\n",
+                __func__, n_in, want.size(), kvres.n_dev);
+    }
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
@@ -2215,6 +2519,27 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     }
 }
 
+void llama_kv_cache::get_cells_in_pos_range(
+        llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const {
+    res.clear();
+    if (p0 >= p1) {
+        return;
+    }
+
+    const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+    const uint32_t lim = std::min<uint32_t>(n_kv, cells.size());
+
+    for (uint32_t c = 0; c < lim; ++c) {
+        if (cells.is_empty(c) || !cells.seq_has(c, seq_id)) {
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (p >= p0 && p < p1) {
+            res.push_back(c);
+        }
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -3167,6 +3492,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->kv_resident_update(sinfos[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
