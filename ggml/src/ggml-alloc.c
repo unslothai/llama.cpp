@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml.h"
 #include "ggml-impl.h"
+#include "ggml-threading.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -482,6 +483,7 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+    bool pack_q;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -497,10 +499,34 @@ struct ggml_gallocr {
     uint64_t generation; // incremented whenever a buffer is replaced
 };
 
+// Cache the process setting when constructing schedulers, outside graph planning.
+static bool ggml_gallocr_pack_q(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+    if (n_bufs != 2) {
+        return false;
+    }
+    static int enabled = -1;
+    ggml_critical_section_start();
+    if (enabled < 0) {
+        const char * s = getenv("GGML_ALLOC_PACK_Q");
+        enabled = s != NULL && strcmp(s, "1") == 0;
+    }
+    const bool requested = enabled != 0;
+    ggml_critical_section_end();
+    if (!requested || !ggml_backend_buft_is_host(bufts[1])) {
+        return false;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(bufts[0]);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+    return reg && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+           strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1;
+}
+
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
     GGML_ASSERT(galloc != NULL);
 
+    galloc->pack_q = ggml_gallocr_pack_q(bufts, n_bufs);
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
     GGML_ASSERT(galloc->bufts != NULL);
 
@@ -709,6 +735,39 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
     }
 }
 
+// In spilled Qwen3.8-27B prefill, the interleaved Q/gate projection and rotated
+// query both live across attention. Reserve them together before placing the
+// short-lived Q weight copy and normalization scratch. Both are out-of-place
+// MUL_MAT nodes. This only extends allocation lifetimes, never moves execution.
+static void ggml_gallocr_reserve_q_pair(ggml_gallocr_t galloc, struct ggml_cgraph * graph,
+        const int * ids, int i) {
+    struct ggml_tensor * node = graph->nodes[i];
+    const int p = i + (node->op == GGML_OP_NONE);
+    if (p == graph->n_nodes || ids[p] != 0) {
+        return;
+    }
+    struct ggml_tensor * proj = graph->nodes[p];
+    if (proj->op != GGML_OP_MUL_MAT || proj->ne[0] != 12288 || proj->ne[1] < 256 || proj->ne[1] > 512 ||
+            !ggml_is_matrix(proj) || !proj->src[0] || proj->src[0]->ne[0] != 5120 || (p != i && proj->src[0] != node) ||
+            ggml_gallocr_is_allocated(galloc, proj)) {
+        return;
+    }
+
+    // The first following matmul must be the 256-wide Q rotation (24 heads).
+    for (int j = p + 1; j < graph->n_nodes && j - p <= 16; ++j) {
+        struct ggml_tensor * rot = graph->nodes[j];
+        if (rot->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        if (ids[j] == 0 && ggml_is_matrix(rot) && rot->ne[0] == 256 && rot->ne[1] == 24 * proj->ne[1] &&
+                rot->src[0] && rot->src[0]->ne[0] == 256 && !ggml_gallocr_is_allocated(galloc, rot)) {
+            ggml_gallocr_allocate_node(galloc, proj, 0);
+            ggml_gallocr_allocate_node(galloc, rot,  0);
+        }
+        break;
+    }
+}
+
 static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * node) {
     // graph outputs are never freed
     if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
@@ -799,6 +858,11 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+
+        if (galloc->pack_q && node_buffer_ids && buffer_id == 0 &&
+                (node->op == GGML_OP_NONE || node->op == GGML_OP_MUL_MAT)) {
+            ggml_gallocr_reserve_q_pair(galloc, graph, node_buffer_ids, i);
+        }
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
