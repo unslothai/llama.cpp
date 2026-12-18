@@ -183,6 +183,9 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] a raw and a compressed stream per sequence, even when unified: parking one frees nothing for another
+    bool shares_cells() const override { return false; }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
