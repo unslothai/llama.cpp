@@ -9,6 +9,9 @@
 
 #include "ggml-cpp.h"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1246,6 +1249,99 @@ struct moe_cache_pins {
 }
 
 struct llama_moe_cache::impl {
+    // Host-routed Gemma: only the down projection can arrive after the gate/up matmul.
+    // The cache owns one copy queue. Source pointers refer to immutable expert weights.
+    struct down_dma {
+        bool enabled = false;
+        bool tried   = false;
+        ggml_backend_ptr queue;
+        ggml_backend_event_ptr start, ready;
+        struct region { const void * src; size_t offset, size; };
+        region parts[24];
+        size_t splits = 0;
+        size_t immediate = 0;
+        int count = 0;
+        int join  = 0;
+        ggml_tensor * bank = nullptr;
+
+        ~down_dma() {
+            if (tried) {
+                LLAMA_LOG_INFO("Gemma MoE down DMA: %zu split waits, %zu serial fallbacks\n", splits, immediate);
+            }
+        }
+
+        void init(const llama_model & model, ggml_backend_t backend) {
+            static const bool opt_in = [] {
+                const char * value = std::getenv("LLAMA_MOE_CACHE_GEMMA_DMA");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            if (opt_in && model.arch == LLM_ARCH_GEMMA4 && model.hparams.n_expert_used_max() == 8) {
+                const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+                enabled = reg && std::strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1;
+            }
+        }
+
+        // Ignore metadata views, but reject any earlier reader of the down bank.
+        static int boundary(ggml_cgraph * graph, ggml_tensor * gate, ggml_tensor * down) {
+            bool seen_gate = false;
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const ggml_tensor * t = ggml_graph_node(graph, i);
+                if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                    continue;
+                }
+                if (t->op != GGML_OP_GET_ROWS && t->op != GGML_OP_MUL_MAT_ID && t->op != GGML_OP_GLU) {
+                    return 0;
+                }
+                for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                    const ggml_tensor * src = t->src[k];
+                    if (!src) {
+                        continue;
+                    }
+                    const ggml_tensor * base = src->view_src ? src->view_src : src;
+                    if (base == down) {
+                        return seen_gate && k == 0 && t->op == GGML_OP_MUL_MAT_ID ? i : 0;
+                    }
+                    seen_gate |= base == gate && k == 0 && t->op == GGML_OP_MUL_MAT_ID;
+                }
+            }
+            return 0;
+        }
+
+        void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+            if (!tried) {
+                tried = true;
+                const auto dev = ggml_backend_get_device(backend);
+                queue.reset(ggml_backend_dev_init(dev, nullptr));
+                start.reset(ggml_backend_event_new(dev));
+                ready.reset(ggml_backend_event_new(dev));
+                if (!start || !ready) {
+                    queue.reset();
+                }
+            }
+            // The gate, scales and slot map are now enqueued. Give them PCIe priority.
+            if (queue) {
+                ggml_backend_event_record(start.get(), backend);
+                ggml_backend_event_wait(queue.get(), start.get());
+            }
+            for (int i = 0; i < count; ++i) {
+                const auto & p = parts[i];
+                ggml_backend_tensor_set_async(queue ? queue.get() : backend, bank, p.src, p.offset, p.size);
+            }
+            count = 0;
+            if (queue) {
+                ggml_backend_event_record(ready.get(), queue.get());
+                if (ggml_backend_sched_set_copy_wait(sched, graph, join, ready.get())) {
+                    if (++splits == 1) {
+                        LLAMA_LOG_INFO("%s: first Gemma MoE down DMA split at node %d\n", __func__, join);
+                    }
+                    return;
+                }
+                ggml_backend_event_wait(backend, ready.get());
+            }
+            ++immediate;
+        }
+    } dma;
+
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
         ggml_backend_t backend;
@@ -1767,6 +1863,10 @@ struct llama_moe_cache::impl {
         ctx_views = init_ctx(2);
 
         std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales; // device copy, model tensor
+
+        if (devices.size() == 1) {
+            dma.init(model, devices[0].backend);
+        }
 
         ggml_backend_buffer_type_t buft_host = ggml_backend_cpu_buffer_type();
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
@@ -2797,6 +2897,20 @@ struct llama_moe_cache::impl {
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
+            const bool defer = dma.enabled && src == l.slot_map && ip == 1 && l.experts.size() == 2 && !fills.empty() &&
+                ids.size() <= 24 && bank->type == GGML_TYPE_Q5_1 && bank->ne[0] == 704 && bank->ne[1] == 2816 &&
+                g.banks[0]->type == GGML_TYPE_Q4_K && (dma.join = down_dma::boundary(graph, g.banks[0], bank)) > 0;
+            // Filter only direct writes to this bank. Scale writes and reader jobs stay on their normal path.
+            const auto & send = ggml_backend_tensor_set_async;
+            const auto ggml_backend_tensor_set_async = [&](ggml_backend_t b, ggml_tensor * t, const void * data,
+                                                            size_t offset, size_t size) {
+                if (defer && t == bank && dma.count < 24) {
+                    dma.bank = bank;
+                    dma.parts[dma.count++] = { data, offset, size };
+                } else {
+                    send(b, t, data, offset, size);
+                }
+            };
             const size_t expert_size = w->nb[2];
             const bool use_reader    = reader && !pins.has(w);
             for (size_t i = 0; i < fills.size();) {
@@ -3582,8 +3696,12 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
     return pimpl->get_scales(w, kind);
 }
 
-bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
-    return pimpl->copy(backend, src, dst, graph);
+bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+    const bool handled = pimpl->copy(backend, src, dst, graph);
+    if (pimpl->dma.count) {
+        pimpl->dma.submit(backend, graph, sched);
+    }
+    return handled;
 }
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, std::vector<ggml_backend_copy_region> * regions) {
