@@ -1744,6 +1744,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--kv-resident-seqs"}, "N",
+        "with --kv-unified and --preempt-ram: size the SWA cache for the windows of N sequences, so N = 1 gives one user the\n"
+        "SWA memory of -np 1; more users run batched while their windows fit and the others are parked in host RAM until\n"
+        "there is room (default: 0 = a window per slot)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_seq_resident = value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT_SEQS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--preempt-policy"}, "{fcfs}",
         string_format("which slot is parked when the cache fills: fcfs parks the most recently arrived request and resumes "
             "in arrival order (default: %s)", COMMON_PREEMPT_POLICY_DEFAULT),

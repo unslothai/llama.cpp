@@ -2275,6 +2275,23 @@ private:
                 SRV_WRN("%s", "preemption: off, this cache keeps its own cells per sequence even when unified, so parking one frees no room for another\n");
             }
 
+            // [TAG_KVU_RESIDENT] the context sized its SWA windows for this many sequences: the SWA cells are a second pool, and a
+            // parked slot comes back only when its window fits there too (LLAMA_KVU_RESIDENT=0 sizes a window per slot again)
+            preempt_n_seq_resident = (int32_t) llama_n_seq_resident(ctx_tgt);
+            if (preempt_n_seq_resident > 0) {
+                if (!preempt_last_resort_possible() || params_base.preempt_ram_mib == 0) {
+                    SRV_ERR("--kv-resident-seqs %d needs a shared pool of cells and --preempt-ram to park the other slots\n", preempt_n_seq_resident);
+                    return false;
+                }
+                preempt_swa_cells = std::max(0, llama_swa_n_cells(ctx_tgt, &preempt_swa_window));
+                if (preempt_swa_cells > 0) {
+                    SRV_INF("preemption: SWA cache of %d cells holds the windows (%d tokens) of %d of %d slots (--kv-resident-seqs); more run while their windows fit, the others are parked in host RAM\n",
+                            preempt_swa_cells, preempt_swa_window, preempt_n_seq_resident, (int) slots.size());
+                } else {
+                    SRV_INF("preemption: --kv-resident-seqs %d has no effect here (no sliding-window cache smaller than the pool)\n", preempt_n_seq_resident);
+                }
+            }
+
             // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
             // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context
             // (its memory buffers only: the breakdown's context column also carries a MoE expert cache, which is never parked).
@@ -4433,6 +4450,60 @@ private:
 
     bool preempt_unshared = false;  // the sequences do not draw on one pool of cells
 
+    // [TAG_KVU_RESIDENT] sequences that may hold cells at once (--kv-resident-seqs), 0 = every slot
+    int32_t preempt_n_seq_resident = 0;
+
+    // [TAG_KVU_RESIDENT] the SWA cache when it holds fewer windows than slots (0 = not modelled): between steps a sequence holds
+    // at most preempt_swa_window of its cells there, plus what it decodes next (one step, or one ubatch of its prompt)
+    int32_t preempt_swa_cells  = 0;
+    int32_t preempt_swa_window = 0;
+
+    int32_t preempt_swa_step(const server_slot & slot) const {
+        switch (slot.state) {
+            case SLOT_STATE_GENERATING:
+            case SLOT_STATE_DONE_PROMPT:
+                return 1 + preempt_n_spec(slot);
+            case SLOT_STATE_STARTED:
+            case SLOT_STATE_PROCESSING_PROMPT:
+                return preempt_held(slot) ? 0 : std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - preempt_n_retained(slot)));
+            default:
+                return 0;
+        }
+    }
+
+    // SWA cells the slots in the cache hold or take next (idle slots with a cached prompt included)
+    int32_t preempt_swa_used() const {
+        int32_t res = 0;
+
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_PREEMPTED) {
+                res += std::min(slot.prompt.n_tokens(), preempt_swa_window) + preempt_swa_step(slot);
+            }
+        }
+
+        return res;
+    }
+
+    // a parked slot's window plus its first step after the resume
+    int32_t preempt_swa_need(const server_slot & slot) const {
+        const int32_t n_have = preempt_n_retained(slot);
+        const int32_t n_step = slot.state_before_preempt == SLOT_STATE_GENERATING ? 1 + preempt_n_spec(slot) :
+                std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - n_have));
+
+        return std::min(n_have, preempt_swa_window) + n_step;
+    }
+
+    // a parked slot fits the SWA cache beside everyone's next step (with nobody there, any window fits by construction)
+    bool preempt_swa_room(const server_slot & slot) const {
+        if (preempt_swa_cells <= 0) {
+            return true;
+        }
+
+        const int32_t used = preempt_swa_used();
+
+        return used == 0 || used + preempt_swa_need(slot) + preempt_n_margin() <= preempt_swa_cells;
+    }
+
     bool preempt_batch_abandoned = false;
 
     // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
@@ -5355,6 +5426,11 @@ private:
                 const int64_t projected = occupied == 0 ? 0 : preempt_kv_projected();
 
                 for (auto * slot : parked) {
+                    // [TAG_KVU_RESIDENT] the SWA cache is a second pool when it holds fewer windows than slots
+                    if (!preempt_swa_room(*slot)) {
+                        continue;
+                    }
+
                     if (occupied + preempt_n_need(*slot) + margin <= n_cells &&
                         (projected < 0 || preempt_n_final(*slot) < 0 || projected + preempt_n_final(*slot) + margin <= (int64_t) n_cells)) {
                         best = slot;
@@ -7029,7 +7105,7 @@ private:
 
     // [TAG_PREEMPT] For clients deciding whether to rely on parking; notices is the in-stream notice protocol version.
     json preempt_props() const {
-        return json {
+        json res = json {
             { "enabled",     params_base.kv_unified && slots.size() >= 2 && params_base.preempt_ram_mib != 0 &&
                              !preempt_recurrent && !preempt_unshared && ctx_tgt && llama_get_memory(ctx_tgt) },
             { "ram_mib",     params_base.preempt_ram_mib },
@@ -7040,6 +7116,13 @@ private:
             { "policy",      "fcfs" },
             { "recompute",   params_base.preempt_recompute },
         };
+
+        // [TAG_KVU_RESIDENT] only with --kv-resident-seqs, so the default contract keeps its keys
+        if (preempt_n_seq_resident > 0) {
+            res["resident"] = preempt_n_seq_resident;
+        }
+
+        return res;
     }
 
     bool preempt_last_resort_possible() const {

@@ -700,6 +700,7 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t n_seq_resident      = 0;     // with --preempt-ram: sequences resident in the unified cache at once, the rest parked (0 = all slots)
     int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
     std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
     bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)

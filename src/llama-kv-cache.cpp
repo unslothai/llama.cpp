@@ -1178,6 +1178,111 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // [TAG_KVU_RESIDENT] apply_ubatch() also purges, outside the slot, a sequence's positions below a cell the ubatch overwrites
+    // (an SWA cell masked for it). The slot copy above does not hold them, so a prepare that fails at a later ubatch (an SWA cache
+    // out of cells) or that is retried with another split would leave holes inside the sequences' windows: keep them too, per ubatch.
+    // Only for an SWA cache created with --kv-resident-seqs (sized below a window per sequence, so it runs out of cells); every
+    // other cache, and LLAMA_KVU_RESIDENT=0, keeps the code path as before
+    struct purge_t {
+        std::vector<uint32_t>              strm;
+        std::vector<std::vector<uint32_t>> idxs;
+        std::vector<llama_kv_cells>        cells;
+    };
+
+    std::vector<purge_t> purges;
+
+    const bool keep_purged = keep_purged_swa;
+
+    auto purge_backup = [&](const slot_info & sinfo) {
+        purge_t res;
+
+        // the positions apply_ubatch() will purge: per sequence, all those <= the largest one it overwrites in the slot
+        std::vector<std::pair<llama_seq_id, llama_pos>> rm;
+
+        auto note = [&](llama_seq_id seq_id, llama_pos pos) {
+            for (auto & r : rm) {
+                if (r.first == seq_id) {
+                    r.second = std::max(r.second, pos);
+                    return;
+                }
+            }
+            rm.emplace_back(seq_id, pos);
+        };
+
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            const auto & cells = v_cells[sinfo.strm[s]];
+
+            for (const uint32_t idx : sinfo.idxs[s]) {
+                if (cells.is_empty(idx)) {
+                    continue;
+                }
+
+                if (cells.seq_count(idx) == 1) {
+                    note(cells.seq_get(idx), cells.pos_get(idx));
+                    continue;
+                }
+
+                const auto & seq_set = cells.seq_get_all(idx);
+
+                for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
+                    if (seq_set.test(seq_id)) {
+                        note(seq_id, cells.pos_get(idx));
+                    }
+                }
+            }
+        }
+
+        if (rm.empty()) {
+            return res;
+        }
+
+        // the cells of those positions, read from the per-sequence position sets (no scan of the cache), minus the slot's own
+        for (uint32_t strm = 0; strm < v_cells.size(); ++strm) {
+            const auto & cells = v_cells[strm];
+
+            std::vector<uint32_t> idxs;
+
+            for (const auto & [seq_id, pos_rm] : rm) {
+                if ((uint32_t) seq_id >= seq_to_stream.size() || (uint32_t) seq_to_stream[seq_id] != strm) {
+                    continue;
+                }
+
+                for (const auto & [pos, idx] : cells.seq_pos_get(seq_id)) {
+                    if (pos > pos_rm) {
+                        break;
+                    }
+                    idxs.push_back(idx);
+                }
+            }
+
+            if (idxs.empty()) {
+                continue;
+            }
+
+            std::vector<uint32_t> in_slot;
+
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                if ((uint32_t) sinfo.strm[s] == strm) {
+                    in_slot.insert(in_slot.end(), sinfo.idxs[s].begin(), sinfo.idxs[s].end());
+                }
+            }
+
+            std::sort(in_slot.begin(), in_slot.end());
+            std::sort(idxs.begin(), idxs.end());
+            idxs.erase(std::unique(idxs.begin(), idxs.end()), idxs.end());
+            idxs.erase(std::remove_if(idxs.begin(), idxs.end(),
+                    [&](uint32_t idx) { return std::binary_search(in_slot.begin(), in_slot.end(), idx); }), idxs.end());
+
+            if (!idxs.empty()) {
+                res.cells.push_back(cells.cp(idxs));
+                res.idxs.push_back(std::move(idxs));
+                res.strm.push_back(strm);
+            }
+        }
+
+        return res;
+    };
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -1204,6 +1309,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             states.push_back(std::move(state));
         }
 
+        if (keep_purged) {
+            purges.push_back(purge_backup(sinfo_new));  // [TAG_KVU_RESIDENT]
+        }
+
         // now emplace the ubatch
         apply_ubatch(sinfo_new, ubatch);
     }
@@ -1220,6 +1329,13 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
             cells.set(sinfo.idxs[s], it->v_cells[s]);
             head = it->v_heads_old[s];
+        }
+
+        // [TAG_KVU_RESIDENT] the positions this ubatch purged outside its slot, in the same reverse order
+        const size_t k = (size_t) std::distance(it, states.rend()) - 1;
+
+        for (size_t j = 0; k < purges.size() && j < purges[k].strm.size(); ++j) {
+            v_cells[purges[k].strm[j]].set(purges[k].idxs[j], purges[k].cells[j]);
         }
     }
 

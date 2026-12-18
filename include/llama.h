@@ -452,6 +452,12 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // with a unified iSWA KV cache: size the SWA cells for the windows of this many sequences, 0 = n_seq_max. More
+        // sequences may hold cells while their windows fit; when they do not, llama_decode() returns 1 (no KV slot) and the
+        // caller frees room, e.g. by parking a sequence (llama-server --preempt-ram). Ignored for caches that do not share
+        // cells. [EXPERIMENTAL]
+        uint32_t n_seq_resident;
     };
 
     struct llama_model_tensor_override {
@@ -922,6 +928,13 @@ extern "C" {
     // [TAG_PREEMPT] true when the sequences draw on one pool of cells, so one sequence's growth takes room from the others
     // false for a recurrent state, a cache with a stream per sequence, or one that keeps its own streams per sequence whatever the unified flag says
     LLAMA_API bool llama_memory_shares_cells(llama_memory_t mem);
+
+    // llama_context_params.n_seq_resident once resolved (0 = SWA windows for n_seq_max sequences)
+    LLAMA_API uint32_t llama_n_seq_resident(const struct llama_context * ctx);
+
+    // cells of the SWA cache of a unified iSWA memory with a standard sliding window when it holds fewer cells than the base
+    // cache, else -1; n_window, if not NULL, receives the window (a sequence holds at most that many SWA cells between steps)
+    LLAMA_API int32_t llama_swa_n_cells(const struct llama_context * ctx, int32_t * n_window);
 
     // [TAG_PREEMPT] cells held by at least one sequence, read from the cells themselves: a cell several sequences share counts once
     // n_reclaimable, if not NULL, receives how many of them are held only by sequences in seq_free (freed if those sequences were removed)
