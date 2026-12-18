@@ -617,6 +617,34 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
     return messages_inp_normalizer(c).normalize(messages);
 }
 
+// Templates that render "media_marker" content parts themselves (e.g. Mistral NemoChonk, which follows
+// mistral_common: no separator around images, a trailing image moved to the front of the turn) get the media
+// messages as typed parts instead of one string joined with "\n"
+static json render_message_to_json_typed_media(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
+    json messages = json::array();
+    for (const auto & msg : msgs) {
+        if (!msg.contains_media() || !msg.content.empty()) {
+            messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
+            continue;
+        }
+        common_chat_msg typed = msg;
+        for (auto & part : typed.content_parts) {
+            if (part.type == "media_marker") {
+                part.type = "text";
+            }
+        }
+        json jmsg = typed.to_json_oaicompat(/* concat_typed_text= */ false);
+        auto & parts = jmsg.at("content");
+        for (size_t i = 0; i < msg.content_parts.size() && i < parts.size(); i++) {
+            if (msg.content_parts[i].type == "media_marker") {
+                parts[i]["type"] = "media_marker";
+            }
+        }
+        messages.push_back(std::move(jmsg));
+    }
+    return messages_inp_normalizer(c).normalize(messages);
+}
+
 // DeepSeek V4.1 reads non-OpenAI message keys and joins content blocks with "\n\n" around images,
 // so keep media markers as separate text parts and restore the extra keys
 static json render_message_to_json_deepseek_v4_1(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
@@ -1688,6 +1716,8 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
     params.media_markers = chat_collect_media_markers(*messages_to_render);
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
+                                   src.find("media_marker") != std::string::npos ?
+                                       render_message_to_json_typed_media(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;

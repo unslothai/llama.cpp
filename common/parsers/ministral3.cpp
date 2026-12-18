@@ -48,11 +48,20 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = true;
 
+    // NemoChonk (mistral_common tokenizer v15) puts the response schema in [MODEL_SETTINGS] and answers with bare
+    // JSON, optionally after [THINK]...[/THINK]; Ministral 3 has no such setting and wraps the JSON in code fences
+    const bool schema_in_settings = tmpl.source().find("[MODEL_SETTINGS]") != std::string::npos &&
+                                    tmpl.source().find("json_schema") != std::string::npos;
+    std::optional<json> extra_context;
+    if (has_response_format && schema_in_settings) {
+        extra_context = json{{"json_schema", inputs.json_schema}};
+    }
+
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tags  = {"[/THINK]", "[TOOL_CALLS]"};
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
-    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages);
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, extra_context);
+    data.generation_prompt = common_chat_template_generation_prompt_impl(tmpl, inputs, /* messages_override = */ adjusted_messages, std::nullopt, extra_context);
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.preserved_tokens  = {
         "[THINK]",
@@ -66,7 +75,12 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         data.generation_prompt = "[THINK]" + msg.reasoning_content;
         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
-            data.generation_prompt += "[/THINK]" + msg.render_content();
+            if (schema_in_settings && msg.reasoning_content.empty()) {
+                // mistral_common encodes a prefix without reasoning as bare content, no empty [THINK][/THINK]
+                data.generation_prompt = msg.render_content();
+            } else {
+                data.generation_prompt += "[/THINK]" + msg.render_content();
+            }
         }
 
         data.prompt.append(data.generation_prompt);
@@ -79,6 +93,9 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
 
         // Response format parser
         if (has_response_format) {
+            if (schema_in_settings) {
+                return generation_prompt + (reasoning << p.content(p.schema(p.json(), "response-format", inputs.json_schema)));
+            }
             // Ministral wants to emit json surrounded by code fences
             return generation_prompt + (reasoning << "```json" << p.content(p.schema(p.json(), "response-format", inputs.json_schema)) << "```");
         }
