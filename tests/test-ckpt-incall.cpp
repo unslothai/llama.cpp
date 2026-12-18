@@ -5,7 +5,7 @@
 // - the same logits (memcmp, every token is an output),
 // - the same checkpoint bytes: llama_get_batch_cut_state() at each cut against llama_state_seq_get_data_ext(PARTIAL_ONLY) taken
 //   between the separate calls, and the same llama_memory_seq_pos_min / pos_max.
-// usage: test-ckpt-incall <model.gguf> [graph | multiturn [strict]]
+// usage: test-ckpt-incall <model.gguf> [graph | multiturn [strict] | layermajor]
 //   graph: LLAMA_CKPT_INCALL_GRAPH=1, the state at a cut is copied by an eval callback right after the last node of the ubatch
 //          graph that writes it (as a layer-major group does), instead of being read after the ubatch
 //   multiturn: two server turns. Turn 1 is a prompt with its output at the last token only (as the server decodes it), the
@@ -16,6 +16,10 @@
 //          On a model without it (a graph that prunes rows by the call's output position and does not keep the rows before
 //          the cuts, DeepSeek-V4.1 before its state_reads fix) the cuts are also forced (LLAMA_BATCH_CUTS_FORCE=1) to show what
 //          the check guards against: they must differ. strict: a forced difference fails the run.
+//   layermajor: layer-major MoE cache groups (LLAMA_MOE_LAYER_MAJOR=1, experts in host memory, the rest on the first GPU)
+//          whose ubatches run past a cut. The in-call arm (one call, the cuts inside groups) against the separate calls (one
+//          call per segment, a group never crosses a call end): the checkpoint bytes and positions, the last output and the
+//          full seq state, byte for byte, and no assert. Needs a GPU device for the MoE cache: without one it exits 77 (not run).
 #include "llama.h"
 
 #include <cstdio>
@@ -28,10 +32,14 @@ static int fails  = 0;
 static int checks = 0;
 
 static int n_graph_copies = 0; // "copied from the graph" log lines
+static int n_lm_groups    = 0; // layer-major groups run (LLAMA_MOE_LAYER_MAJOR_LOG=1: one "N ubatches (" line per group)
 
 static void log_cb(ggml_log_level level, const char * text, void * /*user_data*/) {
     if (strstr(text, "copied from the graph") != nullptr) {
         n_graph_copies++;
+    }
+    if (strstr(text, "decode_layer_major: ") != nullptr && strstr(text, " ubatches (") != nullptr) {
+        n_lm_groups++;
     }
     if (level >= GGML_LOG_LEVEL_WARN) {
         fputs(text, stderr);
@@ -428,20 +436,176 @@ static int run_multiturn_mode(llama_model * model, int32_t n_vocab, bool strict)
     return 0;
 }
 
+// layermajor: see the usage above
+struct lm_result {
+    bool                              ok = false;
+    std::vector<std::vector<uint8_t>> states;
+    std::vector<llama_pos>            pos_min, pos_max;
+    std::vector<float>                logits; // the last output
+    std::vector<uint8_t>              full;   // the full seq state after the prompt
+    int                               groups = 0;
+};
+
+static lm_result run_layer_major(llama_model * model, const std::vector<llama_token> & toks, const std::vector<int32_t> & cuts,
+        uint32_t n_ubatch, int32_t n_vocab, bool incall) {
+    lm_result r;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 2048;
+    cp.n_batch         = 2048;
+    cp.n_ubatch        = n_ubatch;
+    cp.n_seq_max       = 1;
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.no_perf         = true;
+    cp.moe_cache_size  = 128*1024;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    if (ctx == nullptr) {
+        return r;
+    }
+    const int groups0 = n_lm_groups;
+    llama_batch_ext * b = llama_batch_ext_init(ctx);
+    llama_memory_t mem = llama_get_memory(ctx);
+    const int32_t n = (int32_t) toks.size();
+    r.ok = true;
+    if (incall) {
+        fill_server(b, toks, 0, n, 0, true);
+        r.ok = llama_set_batch_cuts(ctx, cuts.data(), (int32_t) cuts.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) &&
+            llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+        for (size_t i = 0; r.ok && i < cuts.size(); ++i) {
+            const uint8_t * data = nullptr;
+            size_t size = 0;
+            llama_pos p0 = -1, p1 = -1;
+            r.ok = llama_get_batch_cut_state(ctx, (int32_t) i, &data, &size, &p0, &p1);
+            r.states.emplace_back(r.ok ? data : nullptr, r.ok ? data + size : nullptr);
+            r.pos_min.push_back(p0);
+            r.pos_max.push_back(p1);
+        }
+    } else {
+        std::vector<int32_t> bounds = { 0 };
+        bounds.insert(bounds.end(), cuts.begin(), cuts.end());
+        bounds.push_back(n);
+        for (size_t k = 0; r.ok && k + 1 < bounds.size(); ++k) {
+            if (k > 0) {
+                r.pos_min.push_back(llama_memory_seq_pos_min(mem, 0));
+                r.pos_max.push_back(llama_memory_seq_pos_max(mem, 0));
+                const size_t sz = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                std::vector<uint8_t> st(sz);
+                r.ok = sz > 0 && llama_state_seq_get_data_ext(ctx, st.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == sz;
+                r.states.push_back(std::move(st));
+            }
+            fill_server(b, toks, bounds[k], bounds[k + 1], bounds[k], k + 2 == bounds.size());
+            r.ok = r.ok && llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+        }
+    }
+    if (r.ok) {
+        const float * l = llama_get_logits_ith(ctx, -1);
+        r.logits.assign(l, l + n_vocab);
+        r.full.resize(llama_state_seq_get_size(ctx, 0));
+        r.ok = llama_state_seq_get_data(ctx, r.full.data(), r.full.size(), 0) == r.full.size();
+    }
+    r.groups = n_lm_groups - groups0;
+    llama_batch_ext_free(b);
+    llama_free(ctx);
+    return r;
+}
+
+static int run_layer_major_mode(const char * path) {
+    ggml_backend_dev_t gpu = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count() && gpu == nullptr; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            gpu = dev;
+        }
+    }
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (gpu == nullptr || cpu == nullptr) {
+        printf("NOT RUN: layermajor needs a GPU device for the MoE cache\n");
+        return 77;
+    }
+    setenv("LLAMA_MOE_LAYER_MAJOR", "1", 1);
+    setenv("LLAMA_MOE_LAYER_MAJOR_LOG", "1", 1);
+
+    const llama_model_tensor_buft_override overrides[] = {
+        { "\\.ffn_(up|down|gate|gate_up)_exps", ggml_backend_dev_buffer_type(cpu) },
+        { nullptr, nullptr },
+    };
+    ggml_backend_dev_t devs[] = { gpu, nullptr };
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers          = 999;
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    llama_model * model = llama_model_load_from_file(path, mp);
+    if (!model) {
+        fprintf(stderr, "failed to load %s\n", path);
+        return 1;
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    std::vector<llama_token> toks(1500);
+    uint32_t x = 4242;
+    for (auto & t : toks) {
+        x = x*1664525u + 1013904223u;
+        t = (llama_token) (1000 + (x >> 8) % 20000);
+    }
+    const int32_t n = (int32_t) toks.size();
+    struct cfg {
+        const char * name;
+        uint32_t n_ubatch;
+        std::vector<int32_t> cuts;
+    };
+    // the server's breaks at the ubatch boundaries (groups run past them), then one off a boundary
+    const std::vector<cfg> cfgs = {
+        { "lm-ub256",        256, { 512, 1024, n - 4 - 256, n - 4 } },
+        { "lm-ub256-uneven", 256, { 300, 1100, n - 4 } },
+    };
+    for (const auto & c : cfgs) {
+        const lm_result a = run_layer_major(model, toks, c.cuts, c.n_ubatch, n_vocab, false);
+        const lm_result b = run_layer_major(model, toks, c.cuts, c.n_ubatch, n_vocab, true);
+        const std::string nm = c.name;
+        expect(a.ok, nm + ": separate calls ran");
+        expect(b.ok, nm + ": in-call cuts ran (no assert, every cut state saved)");
+        expect(b.groups > 0, nm + ": layer-major groups ran in the in-call arm (" + std::to_string(b.groups) + ")");
+        expect(a.states.size() == b.states.size(), nm + ": number of checkpoints");
+        for (size_t i = 0; i < a.states.size() && i < b.states.size(); ++i) {
+            expect(a.states[i] == b.states[i] && !a.states[i].empty(), nm + ": checkpoint " + std::to_string(i) + " bytes");
+            expect(a.pos_min[i] == b.pos_min[i] && a.pos_max[i] == b.pos_max[i], nm + ": checkpoint " + std::to_string(i) + " positions");
+        }
+        expect(a.logits.size() == b.logits.size() && !a.logits.empty() &&
+            memcmp(a.logits.data(), b.logits.data(), a.logits.size()*sizeof(float)) == 0, nm + ": last output bit-identical");
+        expect(a.full == b.full && !a.full.empty(), nm + ": full seq state bit-identical");
+        printf("%s: %zu checkpoints, layer-major groups %d (separate calls) / %d (in-call), graph copies so far %d\n", c.name,
+            b.states.size(), a.groups, b.groups, n_graph_copies);
+    }
+    llama_model_free(model);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <model.gguf> [graph | multiturn [strict]]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model.gguf> [graph | multiturn [strict] | layermajor]\n", argv[0]);
         return 1;
     }
     const bool graph = argc > 2 && strcmp(argv[2], "graph") == 0;
     const bool multiturn = argc > 2 && strcmp(argv[2], "multiturn") == 0;
     const bool strict    = argc > 3 && strcmp(argv[3], "strict") == 0;
+    const bool layermajor = argc > 2 && strcmp(argv[2], "layermajor") == 0;
     if (graph) {
         setenv("LLAMA_CKPT_INCALL_GRAPH", "1", 1);
     }
 
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
+
+    if (layermajor) {
+        const int rc = run_layer_major_mode(argv[1]);
+        llama_backend_free();
+        if (rc != 0) {
+            return rc;
+        }
+        printf("%s: %d/%d checks passed (layermajor)\n", fails ? "FAIL" : "OK", checks - fails, checks);
+        return fails ? 1 : 0;
+    }
 
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
