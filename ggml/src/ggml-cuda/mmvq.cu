@@ -353,6 +353,57 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
+// The src1 of the quantized MUL_MAT that reads the output of node i whole through mul_mat_vec_q, when node i is an F32 UNARY: its
+// kernel then writes the q8_1 copy of its output into the src1 cache, so the reader skips its quantize_q8_1. nullptr: no such
+// reader, or a node in between would overwrite the output or replace the cache entry. GGML_CUDA_DISABLE_PRODUCER_Q8_1=1 turns this off.
+const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_PRODUCER_Q8_1"); return env != nullptr && atoi(env) != 0; }();
+    const ggml_tensor * out = cgraph->nodes[i];
+    const int i_out = i;
+    if (out->op != GGML_OP_UNARY) {
+        return nullptr;
+    }
+    if (disabled || out == nullptr || out->type != GGML_TYPE_F32 || out->data == nullptr || !ggml_is_contiguous(out)) {
+        return nullptr;
+    }
+    auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data;
+        const char * b0 = (const char *) b->data;
+        return a0 != nullptr && b0 != nullptr && a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    for (int j = i_out + 1; j < cgraph->n_nodes && j <= i_out + 32; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        if (t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) {
+            if (overlaps(t, out)) {
+                return nullptr;
+            }
+            continue;
+        }
+        const ggml_tensor * src0  = t->src[0];
+        const ggml_tensor * src1  = t->src[1];
+        const bool          quant = ggml_is_quantized(src0->type);
+        const bool          reads = src1->data == out->data && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+            ggml_nbytes(src1) == ggml_nbytes(out) && t->type == GGML_TYPE_F32;
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            if (reads) {
+                return nullptr; // a MUL_MAT_ID quantizes its own src1
+            }
+        } else if (reads) {
+            return quant && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) ? src1 : nullptr;
+        } else if (quant) {
+            return nullptr; // its quantization replaces the entry
+        }
+        if (overlaps(t, out)) {
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
