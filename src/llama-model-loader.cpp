@@ -2142,6 +2142,7 @@ bool llama_model_loader::load_all_data(
                 auto & mmap_used = mmaps_used[weight->idx];
                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mapped_ranges.push_back({ weight->idx, weight->offs, n_size });
             } else {
                 if (upload_backend && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer) &&
                         ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cur->buffer)) == upload_dev) {
@@ -2155,6 +2156,9 @@ bool llama_model_loader::load_all_data(
                     }
                 } else {
                     ggml_backend_tensor_set(cur, data, 0, n_size);
+                }
+                if (use_mmap && !lazy.has(cur) && cur->buffer != nullptr && !ggml_backend_buffer_is_host(cur->buffer)) {
+                    device_ranges.push_back({ weight->idx, weight->offs, n_size });
                 }
             }
         } else {
@@ -2283,6 +2287,31 @@ bool llama_model_loader::load_all_data(
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
             }
+
+            // With host experts (--n-cpu-moe), the trim above leaves device-copied tensors mapped and they crowd out the experts.
+            // Unmap them; LLAMA_MMAP_UNMAP_DEVICE=0 keeps them.
+            const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
+            if (unmap_env == nullptr || atoi(unmap_env) != 0) {
+                size_t n_bytes = 0;
+                for (const auto & r : device_ranges) {
+                    const auto & mmap_used = mmaps_used.at(r.idx);
+                    const size_t first = std::max(r.offs, mmap_used.first);
+                    const size_t last  = std::min(r.offs + r.size, mmap_used.second);
+                    // tied token_embd / output: a mapped tensor still reads these bytes
+                    const bool shared = std::any_of(mapped_ranges.begin(), mapped_ranges.end(), [&](const device_range & m) {
+                        return m.idx == r.idx && m.offs < last && first < m.offs + m.size;
+                    });
+                    if (first < last && !shared) {
+                        mappings.at(r.idx)->unmap_fragment(first, last);
+                        n_bytes += last - first;
+                    }
+                }
+                if (n_bytes > 0) {
+                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied to a device (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
+                }
+            }
+            device_ranges.clear();
+            mapped_ranges.clear();
         }
         if (progress_callback) {
             // Even though the model is done loading, we still honor
