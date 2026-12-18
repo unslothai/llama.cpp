@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmq-fill.cuh"
 
 #include <cstdint>
 
@@ -272,7 +273,22 @@ void ggml_cuda_mul_mat_q(
         * src1_load_chunk_size;
 
     if (!ids) {
-        const int ntj = (ne1 + J_best - 1) / J_best;
+        // GGML_HIP_MMQ_FILL: the tile width of a dense launch, J_best unless the launch leaves CUs idle (see mmq-fill.h).
+        // The src1 padding above stays sized for J_best; a narrower J is only taken if that padding covers it too.
+        int J_dense = J_best;
+        if (!fusion && !use_native_fp4) {
+            J_dense = ggml_cuda_mmq_fill_J(src0->type, J_best, ne01, ne1, ne12*ne13, ne00, fallback, cc,
+                ggml_cuda_info().devices[id].nsm, smpbo, prec_src1);
+            if (J_dense != J_best) {
+                const size_t chunk_dense = ggml_cuda_mmq_get_config(src0->type, J_dense, fallback, cc, prec_src1).nthreads * sizeof(int);
+                const size_t pad_dense   = ((J_dense * sizeof(block_q8_1_mmq) + chunk_dense - 1) / chunk_dense) * chunk_dense;
+                if (pad_dense > src1_q8_1_padding) {
+                    J_dense = J_best;
+                }
+            }
+        }
+
+        const int ntj = (ne1 + J_dense - 1) / J_dense;
 
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
         ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
@@ -311,7 +327,7 @@ void ggml_cuda_mul_mat_q(
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
-            ntj, J_best, fusion_device};
+            ntj, J_dense, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }

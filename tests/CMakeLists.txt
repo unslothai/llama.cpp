@@ -199,6 +199,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
+    llama_build_and_test(test-hip-mmq-fill.cpp LABEL behavior LINK ggml)
+    target_include_directories(test-hip-mmq-fill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 
     if (NOT GGML_BACKEND_DL)
         llama_build(test-quantize-stats.cpp)
