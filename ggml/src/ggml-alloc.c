@@ -1256,6 +1256,37 @@ void ggml_gallocr_release(ggml_gallocr_t galloc) {
     galloc->n_leafs = 0;
 }
 
+bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t size) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    if (size == 0 || galloc->buffers[buffer_id] != NULL || galloc->buf_tallocs[buffer_id]->n_chunks > 1) {
+        return false;
+    }
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        if (i != buffer_id && galloc->bufts[i] == galloc->bufts[buffer_id]) {
+            return false; // the buffer type is used twice: keep the plain release
+        }
+    }
+    if (size > ggml_backend_buft_get_max_size(galloc->bufts[buffer_id])) {
+        return false;
+    }
+    struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
+    if (buf == NULL) {
+        return false;
+    }
+    buf->chunks[0] = ggml_backend_buft_alloc_buffer(galloc->bufts[buffer_id], size);
+    if (buf->chunks[0] == NULL) {
+        free(buf);
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf->chunks[0], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    galloc->buffers[buffer_id] = buf;
+    galloc->generation++;
+    // no plan points into the new buffer: the next ggml_gallocr_alloc_graph reserves again (and keeps it while the graph fits)
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
+    return true;
+}
+
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
 
