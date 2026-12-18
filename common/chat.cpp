@@ -421,6 +421,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
             }
 
             common_chat_msg msg;
+            bool            closed_thinking = false;
             if (!message.contains("role")) {
                 throw std::invalid_argument("Missing 'role' in message: " + message.dump());
             }
@@ -446,6 +447,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                             const auto & thinking = part.contains("thinking") ? part.at("thinking") : part.at("text");
                             if (part.value("closed", true)) {
                                 msg.reasoning_content += thinking.get<std::string>();
+                                closed_thinking = true;
                                 continue;
                             }
                             // an unclosed block ([THINK] without [/THINK]) has no reasoning_content form
@@ -505,6 +507,10 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     // an explicit reasoning_content wins over thinking content parts
                     msg.reasoning_content = reasoning;
                 }
+            }
+            if (closed_thinking && &message == &messages.back() && msg.content_parts.empty() && msg.tool_calls.empty()) {
+                // a final message of finished reasoning only: a prefill continues after [/THINK], not inside it
+                msg.content_parts.push_back({ "text", "", "" });
             }
             if (message.contains("name")) {
                 msg.tool_name = message.at("name");

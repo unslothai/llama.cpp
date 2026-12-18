@@ -8744,6 +8744,14 @@ static void test_nemochonk_mistral_common() {
         assert_equals(S + "[INST]q[/INST][THINK]partial", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
     }
     {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "done"}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]done[/THINK]", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
         const char * tools_json = R"([{"type": "function", "function": {"name": "now", "description": "time", "parameters": {"type": "object", "properties": {}}}}])";
         const std::string out = render_oai(R"([{"role": "user", "content": "q"},
                                                {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}],
