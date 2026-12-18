@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -80,6 +81,59 @@ static llama_token sample_dist(llama_sampler * sampler, const std::vector<float>
     GGML_ASSERT(cur_p.selected >= 0);
     GGML_ASSERT((size_t) cur_p.selected < cur_p.size);
     return cur_p.data[cur_p.selected].id;
+}
+
+static void test_raw_draw() {
+    const int n = 200058;
+    auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(0));
+    llama_sampler_chain_add(chain, llama_sampler_init_temp_ext(1.0f, 0.0f, 1.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(17));
+    auto * ref = llama_sampler_init_dist(17);
+    std::vector<float> logits(n);
+    std::vector<llama_token_data> data(n);
+    GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), 0) == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), 262145) == LLAMA_TOKEN_NULL);
+    for (int t = 0; t < 12; ++t) {
+        for (int i = 0; i < n; ++i) {
+            logits[i] = t == 0 ? 0.0f : float((i*37 + t)%127 - 63);
+        }
+        if (t == 1) {
+            std::fill(logits.begin(), logits.end(), -INFINITY);
+            GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), n) == LLAMA_TOKEN_NULL);
+            logits.back() = 1.0f;
+        }
+        if (t == 2) {
+            logits[42] = NAN;
+            GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), n) == LLAMA_TOKEN_NULL);
+            logits[42] = -INFINITY;
+        }
+        for (int i = 0; i < n; ++i) {
+            data[i] = { i, logits[i], 0.0f };
+        }
+        llama_token_data_array a = { data.data(), data.size(), -1, false };
+        llama_sampler_apply(ref, &a);
+        GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), n) == data[a.selected].id);
+        // Simulate an invalid first draw. The full masked retry must use the
+        // next RNG draw and leave all subsequent unmasked draws aligned.
+        if (t == 0 || t == 7) {
+            const auto rejected = a.selected;
+            std::vector<llama_token_data> retry(n);
+            for (int j = 0; j < n; ++j) {
+                retry[j] = { j, (j == rejected || j % 31) ? -INFINITY : logits[j], 0.0f };
+            }
+            auto control = retry;
+            llama_token_data_array b = { retry.data(), retry.size(), -1, false };
+            llama_token_data_array c = { control.data(), control.size(), -1, false };
+            llama_sampler_apply(chain, &b);
+            llama_sampler_apply(ref, &c);
+            GGML_ASSERT(b.selected == c.selected && b.selected != rejected);
+        }
+    }
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(20));
+    GGML_ASSERT(llama_sampler_chain_draw_raw(chain, logits.data(), n) == LLAMA_TOKEN_NULL);
+    llama_sampler_free(chain);
+    llama_sampler_free(ref);
 }
 
 static void test_dist_singleton_rng() {
@@ -450,6 +504,7 @@ int main(int argc, char ** argv) {
     test_dist_fp_traps();
 
     test_dist_singleton_rng();
+    test_raw_draw();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
