@@ -33,6 +33,7 @@ static int checks = 0;
 
 static int n_graph_copies = 0; // "copied from the graph" log lines
 static int n_lm_groups    = 0; // layer-major groups run (LLAMA_MOE_LAYER_MAJOR_LOG=1: one "N ubatches (" line per group)
+static int n_dsv4_pooled  = 0; // DeepSeek V4 caches on the unified row pools: one "shared by all sequences" line per cache
 
 static void log_cb(ggml_log_level level, const char * text, void * /*user_data*/) {
     if (strstr(text, "copied from the graph") != nullptr) {
@@ -40,6 +41,9 @@ static void log_cb(ggml_log_level level, const char * text, void * /*user_data*/
     }
     if (strstr(text, "decode_layer_major: ") != nullptr && strstr(text, " ubatches (") != nullptr) {
         n_lm_groups++;
+    }
+    if (strstr(text, "(unified, shared by all sequences)") != nullptr) {
+        n_dsv4_pooled++;
     }
     if (level >= GGML_LOG_LEVEL_WARN) {
         fputs(text, stderr);
@@ -89,7 +93,8 @@ struct arm_result {
     bool                              ok = true;
 };
 
-static llama_context * make_ctx(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, ub_log & log, uint32_t n_ctx = 512) {
+static llama_context * make_ctx(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, ub_log & log, uint32_t n_ctx = 512,
+        bool pooled = false) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx             = n_ctx;
     cp.n_batch           = n_ctx;
@@ -98,6 +103,11 @@ static llama_context * make_ctx(llama_model * model, uint32_t n_ubatch, uint32_t
     cp.n_threads         = 4;
     cp.n_threads_batch   = 4;
     cp.n_rs_seq          = n_rs_seq;
+    if (pooled) {
+        // two sequences in one unified KV cache: DeepSeek V4 keeps its compressed rows in the shared row pools
+        cp.n_seq_max  = 2;
+        cp.kv_unified = true;
+    }
     cp.no_perf           = true;
     cp.cb_eval           = eval_cb;
     cp.cb_eval_user_data = &log;
@@ -228,12 +238,25 @@ static void fill_server(llama_batch_ext * b, const std::vector<llama_token> & to
     }
 }
 
+// pooled: another sequence (1) decodes before turn 1 and while sequence 0 is parked
+static bool decode_seq1(llama_context * ctx, llama_batch_ext * b, const std::vector<llama_token> & toks, llama_pos p0, int32_t n) {
+    llama_batch_ext_clear(b);
+    for (int32_t i = 0; i < n; ++i) {
+        const int32_t idx = llama_batch_ext_add_token(b, 1, toks[i % toks.size()]);
+        const llama_pos pos = p0 + i;
+        llama_batch_ext_set_pos(b, idx, &pos);
+        llama_batch_ext_set_output_logits(b, idx, i == n - 1);
+    }
+    return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0;
+}
+
 static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t n_rs_seq, uint32_t n_ctx, const std::vector<llama_token> & toks1,
-        const std::vector<int32_t> & cuts, const std::vector<llama_token> & toks2, int32_t n_vocab, const std::string & last_name, bool incall) {
+        const std::vector<int32_t> & cuts, const std::vector<llama_token> & toks2, int32_t n_vocab, const std::string & last_name, bool incall,
+        bool pooled = false) {
     mt_result r;
     ub_log log;
     log.last_name = last_name;
-    llama_context * ctx = make_ctx(model, n_ubatch, n_rs_seq, log, n_ctx);
+    llama_context * ctx = make_ctx(model, n_ubatch, n_rs_seq, log, n_ctx, pooled);
     if (ctx == nullptr) {
         r.t1.ok = false;
         return r;
@@ -241,6 +264,11 @@ static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t 
     llama_batch_ext * b = llama_batch_ext_init(ctx);
     llama_memory_t mem = llama_get_memory(ctx);
     const int32_t n1 = (int32_t) toks1.size();
+
+    // pooled: sequence 1 takes the first pool pages, so the pages of sequence 0 are not the identity
+    if (pooled && !decode_seq1(ctx, b, toks2, 0, 40)) {
+        r.t1.ok = false;
+    }
 
     if (incall) {
         fill_server(b, toks1, 0, n1, 0, true);
@@ -280,6 +308,21 @@ static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t 
     }
     r.t1.ubatches = log.n_tokens;
     r.last_rows   = log.last_rows;
+
+    // pooled: park sequence 0 as KV preemption does (its full state to host memory, its cells and pool pages freed), let
+    // sequence 1 take the freed pages, then restore it: turn 2 reads the checkpoints of a sequence that moved in the pools
+    if (pooled && r.t1.ok) {
+        std::vector<uint8_t> parked(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        bool ok = !parked.empty() &&
+            llama_state_seq_get_data_ext(ctx, parked.data(), parked.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) == parked.size();
+        ok = ok && llama_memory_seq_rm(mem, 0, -1, -1);
+        ok = ok && decode_seq1(ctx, b, toks1, 40, 48);
+        ok = ok && llama_state_seq_set_data_ext(ctx, parked.data(), parked.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) == parked.size();
+        std::vector<uint8_t> back(ok ? llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+        ok = ok && llama_state_seq_get_data_ext(ctx, back.data(), back.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) == back.size();
+        expect(ok && back == parked, std::string("pooled: sequence 0 parked and restored with the same state bytes") + (incall ? " (in-call)" : ""));
+        r.t1.ok = ok;
+    }
 
     // turn 2: restore each checkpoint, the latest first (each restore drops every position past it)
     for (int32_t k = (int32_t) r.t1.states.size() - 1; r.t1.ok && k >= 0; --k) {
@@ -379,15 +422,24 @@ static int run_multiturn_mode(llama_model * model, int32_t n_vocab, bool strict)
         uint32_t n_ubatch;
         uint32_t n_rs_seq;
         std::vector<int32_t> cuts;
+        bool pooled;
     };
     const std::vector<cfg> cfgs = {
-        { "mt-ub16",     16, 0, { 13, n1 - 4 - 16, n1 - 4 } },
-        { "mt-ub16-rs3", 16, 3, { 13, n1 - 4 - 16, n1 - 4 } },
-        { "mt-ub32",     32, 0, { 13, n1 - 4 - 32, n1 - 4 } },
+        { "mt-ub16",          16, 0, { 13, n1 - 4 - 16, n1 - 4 }, false },
+        { "mt-ub16-rs3",      16, 3, { 13, n1 - 4 - 16, n1 - 4 }, false },
+        { "mt-ub32",          32, 0, { 13, n1 - 4 - 32, n1 - 4 }, false },
+        // two sequences in a unified KV cache, sequence 0 parked and restored between the turns (DeepSeek V4: the row pools)
+        { "mt-ub16-pool",     16, 0, { 13, n1 - 4 - 16, n1 - 4 }, true  },
+        { "mt-ub32-pool",     32, 0, { 13, n1 - 4 - 32, n1 - 4 }, true  },
     };
     const uint32_t n_ctx = 256;
     for (const auto & c : cfgs) {
-        const mt_result a = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, false);
+        const int pooled0 = n_dsv4_pooled;
+        const mt_result a = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, false, c.pooled);
+        if (c.pooled && strncmp(arch, "deepseek4", 9) == 0) {
+            expect(n_dsv4_pooled > pooled0, std::string(c.name) + ": the DeepSeek V4 caches are on the unified row pools (" +
+                std::to_string(n_dsv4_pooled - pooled0) + " pooled caches)");
+        }
 
         int pruned = 0;
         for (size_t i = 0; i < a.last_rows.size(); ++i) {
@@ -401,20 +453,20 @@ static int run_multiturn_mode(llama_model * model, int32_t n_vocab, bool strict)
         }
 
         // what the server runs: one call with cuts if the model supports them, else the separate calls
-        const mt_result b = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, supported);
+        const mt_result b = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, supported, c.pooled);
         expect(!supported || b.cuts_set, std::string(c.name) + ": the cuts were set");
         compare_mt(std::string(c.name) + (supported ? " in-call" : " fallback"), a, b, true);
         if (!supported) {
             // the refusal itself
             ub_log log;
-            llama_context * ctx = make_ctx(model, c.n_ubatch, c.n_rs_seq, log, n_ctx);
+            llama_context * ctx = make_ctx(model, c.n_ubatch, c.n_rs_seq, log, n_ctx, c.pooled);
             expect(ctx && !llama_set_batch_cuts(ctx, c.cuts.data(), (int32_t) c.cuts.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY),
                 std::string(c.name) + ": llama_set_batch_cuts refused");
             llama_free(ctx);
 
             // the cuts forced past the check: what INCALL would do without the guard
             setenv("LLAMA_BATCH_CUTS_FORCE", "1", 1);
-            const mt_result f = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, true);
+            const mt_result f = run_multiturn(model, c.n_ubatch, c.n_rs_seq, n_ctx, toks1, c.cuts, toks2, n_vocab, last_name, true, c.pooled);
             unsetenv("LLAMA_BATCH_CUTS_FORCE");
             int pruned_f = 0;
             for (size_t i = 0; i < f.last_rows.size(); ++i) {
