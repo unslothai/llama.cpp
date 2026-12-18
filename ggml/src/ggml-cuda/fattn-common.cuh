@@ -1625,6 +1625,10 @@ void launch_fattn(
     // TODO other tensor dimensions after removal of WMMA kernel:
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
+    // m1 is only read for ALiBi: without it a negative m1 turns off the masked KV skip of the vector kernel
+    static const bool vec_skip_masked = !getenv("GGML_CUDA_FA_VEC_SKIP_MASKED") || atoi(getenv("GGML_CUDA_FA_VEC_SKIP_MASKED")) != 0;
+    const float m1_arg = max_bias <= 0.0f && !vec_skip_masked ? -1.0f : m1;
+
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
@@ -1637,7 +1641,7 @@ void launch_fattn(
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        scale, max_bias, m0, m1_arg, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
