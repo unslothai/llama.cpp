@@ -161,6 +161,12 @@
         { "kind": "mtmd",       "projector": "deepseek41v" }
       ]
     },
+    "nemochonk": {
+      "owner": "unslothai#738",
+      "checks": [
+        { "kind": "arch",       "arch": "nemochonk" }
+      ]
+    },
     "minimax-m31": {
       "owner": "unslothai#320",
       "checks": [
