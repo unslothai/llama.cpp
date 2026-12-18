@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -428,6 +429,14 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
+    // [TAG_KVU_RESIDENT] a unified cache whose caller keeps at most n_seq_resident sequences in it (llama-server parks the
+    // others with --preempt-ram) needs the SWA windows and the worst-case ubatch of those only; LLAMA_KVU_RESIDENT=0 turns it off
+    cparams.n_seq_resident = 0;
+    if (params.n_seq_resident > 0 && params.n_seq_resident < cparams.n_seq_max && cparams.kv_unified &&
+            !llm_arch_is_recurrent(model.arch) && llama_kvu_resident_enabled()) {
+        cparams.n_seq_resident = params.n_seq_resident;
+    }
+
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
@@ -753,8 +762,22 @@ llama_context::llama_context(
             }
         }
         llama_kv_resident_scope kvres_scope(kvres_params.n_cells > 0 ? &kvres_params : nullptr);
+        llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);  // [TAG_KVU_RESIDENT]
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // [TAG_KVU_RESIDENT] a cache with its own cells per sequence cannot park one to make room: created again with full windows
+        if (cparams.n_seq_resident > 0 && !(memory && memory->shares_cells())) {
+            LLAMA_LOG_WARN("%s: n_seq_resident = %u ignored, this cache does not share its cells between sequences\n", __func__, cparams.n_seq_resident);
+            cparams.n_seq_resident = 0;
+            llama_kv_seq_resident_scope seq_res_off(0);
+            memory.reset();
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
+        if (cparams.n_seq_resident > 0) {
+            LLAMA_LOG_INFO("%s: n_seq_resident        = %u (of %u sequences: SWA windows sized for %u, more run while their windows fit)\n",
+                    __func__, cparams.n_seq_resident, cparams.n_seq_max, cparams.n_seq_resident);
+        }
     }
 
     // init backends
@@ -7412,6 +7435,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_seq_resident              =*/ 0,
     };
 
     return result;
@@ -7979,6 +8003,35 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+uint32_t llama_n_seq_resident(const llama_context * ctx) {
+    return ctx ? ctx->get_cparams().n_seq_resident : 0;
+}
+
+int32_t llama_swa_n_cells(const llama_context * ctx, int32_t * n_window) {
+    if (n_window) {
+        *n_window = 0;
+    }
+
+    if (!ctx) {
+        return -1;
+    }
+
+    // [TAG_KVU_RESIDENT] a standard sliding window of a unified iSWA cache whose SWA cells are fewer than the base cache's
+    const auto & hp   = ctx->get_model().hparams;
+    const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(ctx->get_memory());
+
+    if (!iswa || hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0 || !iswa->get_swa() || !iswa->get_base() ||
+            iswa->get_swa()->get_size() >= iswa->get_base()->get_size()) {
+        return -1;
+    }
+
+    if (n_window) {
+        *n_window = (int32_t) hp.n_swa;
+    }
+
+    return (int32_t) iswa->get_swa()->get_size();
 }
 
 bool llama_memory_shares_cells(llama_memory_t mem) {

@@ -5,6 +5,8 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cassert>
 
 //
@@ -71,6 +73,12 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+
+    // [TAG_KVU_RESIDENT] a unified SWA cache holds the windows of the resident sequences only
+    if (unified && llama_kv_seq_resident_cap() > 0 && llama_kv_seq_resident_cap() < n_seq_max) {
+        size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*llama_kv_seq_resident_cap() + n_ubatch), 256);
+        LLAMA_LOG_INFO("%s: SWA KV cache sized for %u resident sequences of %u\n", __func__, llama_kv_seq_resident_cap(), n_seq_max);
+    }
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -352,4 +360,30 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+}
+
+//
+// [TAG_KVU_RESIDENT] resident sequence cap
+//
+
+static thread_local uint32_t g_kv_seq_resident = 0;
+
+llama_kv_seq_resident_scope::llama_kv_seq_resident_scope(uint32_t n) {
+    g_kv_seq_resident = n;
+}
+
+llama_kv_seq_resident_scope::~llama_kv_seq_resident_scope() {
+    g_kv_seq_resident = 0;
+}
+
+uint32_t llama_kv_seq_resident_cap() {
+    return g_kv_seq_resident;
+}
+
+bool llama_kvu_resident_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_KVU_RESIDENT");
+        return !(s && strcmp(s, "0") == 0);
+    }();
+    return enabled;
 }
