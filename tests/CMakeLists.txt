@@ -303,6 +303,11 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# lookup extension after a model draft (LLAMA_SPEC_EXTEND): the lookup and the row policy, off and on
+llama_build_and_test(test-speculative-extend.cpp LABEL behavior)
+llama_test(test-speculative-extend NAME test-speculative-extend-on ARGS on)
+set_tests_properties(test-speculative-extend-on PROPERTIES ENVIRONMENT "LLAMA_SPEC_EXTEND=16")
+
 # the greedy argmax of common_sampler_sample selects what the sampler chain selects, also with its kill switches set
 llama_build_and_test(test-sampling-greedy-argmax.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-sampling-greedy-argmax PROPERTIES FIXTURES_REQUIRED speculative-model)

@@ -430,6 +430,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // LLAMA_SPEC_EXTEND=N: rows a lookup extension may append to a model draft (0: off), see speculative.h
+    static uint32_t extend_rows();
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -440,6 +443,10 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
+        // the extension rows are verified with the draft, so they need the same rollback room
+        if (needs_rs_seq) {
+            return draft.n_max + extend_rows();
+        }
         return needs_rs_seq ? draft.n_max : 0u;
     }
 };
