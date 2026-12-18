@@ -7,6 +7,9 @@
 
 #include "../src/llama-ext.h"
 
+#include <cstdlib>
+#include <type_traits>
+
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -1642,6 +1645,78 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
 }
 
+// The fit tries powers of two. If doubling failed, try the smallest 64-row
+// multiple that removes one pass over the host experts in a full batch.
+// Require the fit-ubatch API so an explicit -ub or -fitu off always wins.
+static int64_t common_host_memory_available();
+
+template<class Params, class Measure>
+static void common_fit_one_less_pass(const Params & params, const llama_model * model,
+                                     const llama_model_params & mp, llama_context_params & cp, Measure measure) {
+    using devices = std::vector<ggml_backend_dev_t>;
+    if constexpr (std::is_invocable_v<Measure, const std::vector<std::string> &, const llama_model_params *,
+                  const llama_context_params *, devices &, uint32_t &, uint32_t &, uint32_t &, uint32_t &, ggml_log_level>) {
+        static const bool enabled = [] {
+            const char * s = std::getenv("LLAMA_FIT_FEWER_PASSES");
+            return s && std::strcmp(s, "1") == 0;
+        }();
+        if (!enabled || !params.fit_params || !params.fit_ubatch || params.n_ubatch_set ||
+                params.fit_params_target.empty() || mp.main_gpu != 0 || mp.no_alloc || !mp.tensor_buft_overrides ||
+                !mp.tensor_buft_overrides->pattern || cp.moe_cache_size || cp.embeddings || !cp.offload_kqv ||
+                cp.n_seq_max != 1 || cp.n_ubatch != 512 || cp.n_batch <= 2*cp.n_ubatch || cp.n_batch > 4096 ||
+                !params.lora_adapters.empty() || !params.mmproj.path.empty() || params.speculative.has_dft() ||
+                std::any_of(params.speculative.types.begin(), params.speculative.types.end(),
+                            [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; }) ||
+                llama_model_n_devices(model) != 1 || !llama_model_n_expert(model) || llama_model_n_swa(model)) {
+            return;
+        }
+        const auto dev = llama_model_get_device(model, 0);
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+            return;
+        }
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto other = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(other);
+            if (other != dev && (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+                return;
+            }
+        }
+
+        const uint32_t passes = (cp.n_batch - 1)/cp.n_ubatch + 1;
+        auto trial = cp;
+        trial.n_ubatch = ((cp.n_batch - 1)/(passes - 1)/64 + 1)*64;
+        if (trial.n_ubatch >= 2*cp.n_ubatch) {
+            return;
+        }
+
+        // Probe the final placement, including any partially spilled layer.
+        // Weights are already loaded and excluded from the live free readings.
+        auto probe = mp;
+        probe.progress_callback = nullptr;
+        probe.progress_callback_user_data = nullptr;
+        try {
+            devices devs;
+            uint32_t ngl = 0, skip = 0, ctx = 0, experts = 0;
+            const auto mem = measure(params.model.get_paths(), &probe, &trial, devs,
+                                     ngl, skip, ctx, experts, GGML_LOG_LEVEL_ERROR);
+            if (devs.size() != 1 || devs[0] != dev || mem.size() != 2 || mem[0].free <= 0) {
+                return;
+            }
+            const auto host_free = common_host_memory_available();
+            if (host_free <= 0 || uint64_t(host_free) < (1ull << 30) + mem[1].context + mem[1].compute ||
+                    uint64_t(mem[0].free) < params.fit_params_target[0] + mem[0].context + mem[0].compute) {
+                return;
+            }
+            COM_INF("MoE fit: %u -> %u prompt passes at n_ubatch = %u (unset LLAMA_FIT_FEWER_PASSES to keep the fitted width)\n",
+                    passes, passes - 1, trial.n_ubatch);
+            cp.n_ubatch = trial.n_ubatch;
+        } catch (const std::runtime_error & e) {
+            COM_WRN("keeping n_ubatch = %u after prompt fit probe failed: %s\n", cp.n_ubatch, e.what());
+        }
+    }
+}
+
 // layer-major MoE cache prompts (llama_context::decode_layer_major) copy each host expert once per batch, so a batch of two
 // ubatches (the default n_batch 2048 at -ub 1024, or Studio's -b 2 x ub next to an MTP drafter) still uploads the spilled experts
 // of an 8K prompt four or more times. With a MoE cache, n_batch grows to the largest multiple of itself up to
@@ -1725,6 +1800,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (model_only) {
         return;
     }
+
+    common_fit_one_less_pass(params, model, mparams, cparams, common_get_device_memory_data);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
