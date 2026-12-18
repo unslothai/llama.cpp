@@ -4802,6 +4802,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
+    static const bool pending_kvg = [] {
+        const char * e = getenv("GGML_VK_GDN_PENDING");
+        return e && strcmp(e, "1") == 0;
+    }();
+    if (pending_kvg && is_rdna3_or_4) {
+        ggml_vk_create_pipeline(device, device->pipeline_pending_kvg, "pending_kvg", pending_kvg_len,
+                pending_kvg_data, "main", 6, sizeof(uint32_t), {64, 1, 1}, {}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     static const bool qk_rms = [] {
         const char * e = getenv("GGML_VK_QK_RMS_PAIR");
@@ -15448,6 +15456,24 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     case GGML_OP_CPY:
     case GGML_OP_CONT:
     case GGML_OP_DUP:
+        if (node->op == GGML_OP_CPY && ctx->num_additional_fused_ops == 2 && ctx->fused_ops_write_mask == 7) {
+            const ggml_tensor * v = cgraph->nodes[node_idx + 1];
+            const ggml_tensor * g = cgraph->nodes[node_idx + 2];
+            auto pipeline = ctx->device->pipeline_pending_kvg;
+            static const bool logged = [] {
+                GGML_LOG_INFO("ggml_vulkan: gdn pending rows read in place (pending_kvg)\n");
+                return true;
+            }();
+            (void) logged;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            const std::array<uint32_t, 1> pc = { uint32_t(v->src[0]->nb[2] / 16) };
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipeline,
+                    { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, v->src[0]),
+                      ggml_vk_tensor_subbuffer(ctx, g->src[0]), ggml_vk_tensor_subbuffer(ctx, node),
+                      ggml_vk_tensor_subbuffer(ctx, v), ggml_vk_tensor_subbuffer(ctx, g) },
+                    pc, { 1536, uint32_t(node->ne[2]), 1 });
+            break;
+        }
         ggml_vk_cpy(ctx, compute_ctx, src0, node);
 
         break;
@@ -17402,6 +17428,47 @@ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool 
     return false;
 }
 
+// Three independent pending-row stores. Only V can have a gap between tokens.
+// Check all three write ranges here, including against leaf sources.
+static bool ggml_vk_pending_kvg(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
+    if (!ctx->device->pipeline_pending_kvg || ctx->device->disable_fusion || i + 2 >= graph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * dst[] = { graph->nodes[i], graph->nodes[i + 1], graph->nodes[i + 2] };
+    const int64_t tokens = dst[0]->ne[2];
+    if (tokens < 1 || tokens > 4) {
+        return false;
+    }
+    const int width[] = { 128, 128, 1 };
+    const int heads[] = { 16, 32, 32 };
+    for (int j = 0; j < 3; ++j) {
+        const ggml_tensor * d = dst[j];
+        const ggml_tensor * x = d->src[0];
+        if (d->op != GGML_OP_CPY || !(d->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            d->ne[0] != width[j] || d->ne[1] != heads[j] || d->ne[2] != tokens || d->ne[3] != 1 ||
+            !ggml_is_contiguous(d) || !ggml_are_same_shape(x, d) ||
+            x->nb[0] != sizeof(float) || x->nb[1] != width[j]*sizeof(float) ||
+            (j == 1 ? (x->nb[2] != 4096*4 && x->nb[2] != 8192*4) : !ggml_is_contiguous(x))) {
+            return false;
+        }
+        for (const ggml_tensor * t : { x, d }) {
+            if (t->type != GGML_TYPE_F32 || !t->buffer || !ggml_backend_buffer_is_vk(t->buffer) ||
+                get_misalign_bytes(ctx, t) || (vk_tensor_offset(t) + t->view_offs) % 16 != 0) {
+                return false;
+            }
+        }
+    }
+    for (const ggml_tensor * d : dst) {
+        for (const ggml_tensor * other : dst) {
+            if ((other != d && ggml_vk_tensors_overlap(d, other, false)) ||
+                ggml_vk_tensors_overlap(d, other->src[0], false)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Two independent 128-wide RMS norms followed by their two scalar scales.
 // The optimizer can put metadata-only views between the pairs. Leave them
 // in place and validate the actual four compute nodes, including both users.
@@ -18265,6 +18332,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
             }
+        }
+
+        // Independent CPYs have three visible outputs. The matcher checks
+        // all overlaps separately because the generic check handles two outputs.
+        if (cgraph->nodes[i]->op == GGML_OP_CPY && ggml_vk_pending_kvg(ctx, cgraph, i)) {
+            ctx->num_additional_fused_ops = 2;
+            ctx->fused_ops_write_mask = 0x7;
+            fusion_string = "PENDING_KVG";
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
