@@ -4614,7 +4614,7 @@ private:
                     }
 
                     // LLAMA_SERVER_CKPT_INCALL=1 (see ckpt_incall): each checkpoint break starts a virtual call inside this batch,
-                    // which the code below takes through the same steps as a call of its own (the breaks, the
+                    // which the code below takes through the same steps as a call of its own (the tail fuse, the breaks, the
                     // checkpoint decision at its end). Only for the slot alone in the batch (the cuts are its call boundaries),
                     // without a draft context or a speculative state stashed with the checkpoints (both follow the calls) and
                     // without alora
@@ -4639,6 +4639,20 @@ private:
                             }
                         }
                         return slot.prompt.checkpoints.back()->n_tokens;
+                    };
+
+                    // the tail fuse of a call that starts at start, with the batch empty
+                    auto incall_fuse_rest = [&](int32_t start) {
+                        if (!(do_checkpoint && ckpt_tail_fuse > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                                slot.stats.n_prompt_cached > 0 && !slot.ckpt_restored)) {
+                            return false;
+                        }
+                        const int32_t n_rest = slot.task->n_tokens() - start;
+                        bool fuse = n_rest > 4 && n_rest <= std::min(ckpt_tail_fuse, n_ubatch) && n_rest <= n_batch;
+                        for (int32_t i = start; fuse && i < slot.task->n_tokens(); ++i) {
+                            fuse = input_tokens[i] != LLAMA_TOKEN_NULL;
+                        }
+                        return fuse;
                     };
 
                     // a checkpoint break at the current position: the virtual call [incall_start, here) ends, its checkpoint is decided
@@ -4666,6 +4680,7 @@ private:
                         ckpt_incall_cuts.push_back({ batch.size() - n_tokens_prev, e, false, false, {}, {} });
                         ckpt_incall_slot = slot.id;
                         incall_start = e;
+                        fuse_rest    = incall_fuse_rest(e);
                         SLT_TRC(slot, "in-call checkpoint cut at n_tokens = %d (batch index %d)\n", e, batch.size() - n_tokens_prev);
                         return true;
                     };
@@ -4710,11 +4725,11 @@ private:
                         // LLAMA_SERVER_CKPT_INCALL=1: the breaks below, with the checkpoints the separate calls would have made
                         if (incall) {
                             bool brk = false;
-                            if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                            if (do_checkpoint && !fuse_rest && spans.is_user_start(slot.prompt.n_tokens())) {
                                 const auto pos = slot.prompt.n_tokens();
                                 brk = pos == last_user_pos || incall_ck_empty() || pos > incall_ck_back() + params_base.checkpoint_min_step;
                             }
-                            if (!brk && do_checkpoint) {
+                            if (!brk && do_checkpoint && !fuse_rest) {
                                 for (int offset : { 4 + n_ubatch, 4 }) {
                                     const int n_last = std::min(n_batch, offset);
                                     brk = brk || n_input_tokens == slot.prompt.n_tokens() + n_last;
