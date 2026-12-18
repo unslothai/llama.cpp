@@ -1008,6 +1008,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (copy_regions_fork != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(copy_regions_fork));
+    }
+    if (copy_regions_join != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(copy_regions_join));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -5199,8 +5205,27 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     }
 
     ggml_cuda_set_device(cuda_ctx->device);
+    // GGML_CUDA_COPY_REGIONS_OVERLAP (default on, =0 runs them one after the other on the stream as before): the regions are
+    // disjoint, so the device-to-device kernel runs on a side stream while the copy engines upload the host regions on the
+    // stream; the stream waits for both before the next work. Same bytes to the same places, only the order between them changes
+    static const bool overlap = [] {
+        const char * env = getenv("GGML_CUDA_COPY_REGIONS_OVERLAP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const bool d2d_side = overlap && !d2d_dsts.empty() && (!dsts.empty() || !h2d_dsts.empty() || !d2d_sizes_engine.empty());
+    cudaStream_t d2d_stream = cuda_ctx->stream();
+    if (d2d_side) {
+        if (cuda_ctx->copy_regions_fork == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->copy_regions_fork, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->copy_regions_join, cudaEventDisableTiming));
+        }
+        // the last stream index: graph concurrency (concurrent_stream_context) uses the low ones
+        d2d_stream = cuda_ctx->stream(cuda_ctx->device, GGML_CUDA_MAX_STREAMS - 1);
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->copy_regions_fork, cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(d2d_stream, cuda_ctx->copy_regions_fork, 0));
+    }
     if (!d2d_dsts.empty()) {
-        ggml_cuda_copy_regions_d2d(cuda_ctx->stream(), ggml_cuda_info().devices[cuda_ctx->device].nsm,
+        ggml_cuda_copy_regions_d2d(d2d_stream, ggml_cuda_info().devices[cuda_ctx->device].nsm,
             d2d_dsts.data(), d2d_srcs.data(), d2d_sizes.data(), (int) d2d_dsts.size());
     }
 #ifdef GGML_CUDA_COPY_BATCH_API
@@ -5225,6 +5250,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     }
     for (size_t i = 0; i < h2d_dsts.size(); i++) {
         CUDA_CHECK(cudaMemcpyAsync(h2d_dsts[i], h2d_srcs[i], h2d_sizes[i], cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
+    if (d2d_side) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->copy_regions_join, d2d_stream));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->copy_regions_join, 0));
     }
     return true;
 #endif

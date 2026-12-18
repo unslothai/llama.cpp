@@ -1494,6 +1494,9 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    // GGML_CUDA_COPY_REGIONS_OVERLAP: the device-to-device part of a batched region copy runs on a side stream next to the uploads
+    cudaEvent_t copy_regions_fork = nullptr;
+    cudaEvent_t copy_regions_join = nullptr;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
