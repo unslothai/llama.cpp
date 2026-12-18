@@ -1758,6 +1758,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             params.messages.erase(params.messages.size() - 1);
         }
 
+        // a prefill ending in an unclosed thinking part resumes inside the reasoning
+        auto & cparts = params.continue_msg.content_parts;
+        if (cparts.size() == 1 && cparts[0].type == "thinking" && params.continue_msg.content.empty() &&
+            params.continue_msg.reasoning_content.empty()) {
+            params.continue_msg.reasoning_content = cparts[0].text;
+            cparts.clear();
+        }
+
         if (params.continue_final_message == COMMON_CHAT_CONTINUATION_AUTO && !inputs.messages.empty()) {
             // Resolve based on message content
             params.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;

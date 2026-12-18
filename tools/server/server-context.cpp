@@ -7285,6 +7285,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     size_t n_tokens;
     if (ctx_server.mctx != nullptr) {
         n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
+    } else if (session.tokenize_by_part()) {
+        n_tokens = tokenize_chat_prompt_parts(ctx_server.vocab, session).size();
     } else {
         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
     }

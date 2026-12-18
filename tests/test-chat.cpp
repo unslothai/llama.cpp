@@ -8736,6 +8736,14 @@ static void test_nemochonk_mistral_common() {
                                  {"role": "assistant", "content": [{"type": "thinking", "thinking": "unfinished", "closed": false}, {"type": "text", "text": "tail"}]},
                                  {"role": "user", "content": "n"}])"));
     {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "partial", "closed": false}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]partial", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
         const char * tools_json = R"([{"type": "function", "function": {"name": "now", "description": "time", "parameters": {"type": "object", "properties": {}}}}])";
         const std::string out = render_oai(R"([{"role": "user", "content": "q"},
                                                {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}],
@@ -8783,6 +8791,19 @@ static void test_nemochonk_mistral_common() {
             .add_generation_prompt(false)
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Partial answer: 42")
+            .run();
+    }
+    {
+        common_chat_msg prefill;
+        prefill.role = "assistant";
+        prefill.content_parts.push_back({ /* .type = */ "thinking", /* .text = */ "partial", /* .name = */ "" });
+        tst.test(" more[/THINK]answer")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect_reasoning("partial more")
+            .expect_content("answer")
             .run();
     }
     tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"

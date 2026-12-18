@@ -58,7 +58,54 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
-{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, img_first=false, strip_idx=-1) -%}
+{#- one pass over the runs of consecutive messages with the same role -#}
+{%- set pre = namespace(runs=[], n_img=0, n_text=0, last_img=false, img='', think=false, strip_idx=-1) -%}
+{%- for m in messages -%}
+    {%- set mi = loop.index0 -%}
+    {%- if loop.first or messages[mi - 1].role != m.role -%}
+        {%- set pre.n_img = 0 -%}
+        {%- set pre.n_text = 0 -%}
+        {%- set pre.last_img = false -%}
+        {%- set pre.img = '' -%}
+        {%- set pre.think = false -%}
+        {%- set pre.strip_idx = -1 -%}
+    {%- endif -%}
+    {%- if m.reasoning_content or m.reasoning -%}
+        {%- set pre.think = true -%}
+    {%- endif -%}
+    {%- if m.content is string -%}
+        {%- set pieces = m.content.split('<__media_') if m.role == 'user' else [m.content] -%}
+        {%- if pieces[0] or (pieces | length > 1 and not m.content.endswith('__>')) -%}
+            {%- set pre.n_text = pre.n_text + 1 -%}
+            {%- set pre.strip_idx = mi -%}
+        {%- endif -%}
+        {%- if pieces | length > 1 -%}
+            {%- set pre.n_img = pre.n_img + pieces | length - 1 -%}
+            {%- set pre.img = m.content[(m.content | length) - (pieces[-1] | length) - 9:] -%}
+            {%- set pre.last_img = m.content.endswith('__>') -%}
+        {%- elif m.content -%}
+            {%- set pre.last_img = false -%}
+        {%- endif -%}
+    {%- elif m.content -%}
+        {%- for part in m.content -%}
+            {%- if part.type == 'text' and part.text -%}
+                {%- set pre.n_text = pre.n_text + 1 -%}
+                {%- set pre.last_img = false -%}
+                {%- set pre.strip_idx = mi -%}
+            {%- elif part.type in ['image', 'image_url', 'media_marker'] -%}
+                {%- set pre.n_img = pre.n_img + 1 -%}
+                {%- set pre.last_img = true -%}
+                {%- set pre.img = part.text if part.type == 'media_marker' else '[IMG]' -%}
+            {%- elif part.type == 'thinking' -%}
+                {%- set pre.think = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if loop.last or messages[loop.index].role != m.role -%}
+        {%- set pre.runs = pre.runs + [{'n_img': pre.n_img, 'n_text': pre.n_text, 'last_img': pre.last_img, 'img': pre.img, 'think': pre.think, 'strip_idx': pre.strip_idx}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, img_first=false, strip_idx=-1, run=0) -%}
 {%- for message in messages -%}
     {%- set idx = loop.index0 -%}
     {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
@@ -66,48 +113,9 @@
     {%- if first or message.role == 'system' -%}
         {%- set ns.text = false -%}
     {%- endif -%}
-    {%- if first and message.role in ['user', 'assistant'] -%}
-        {#- scan the run of consecutive messages with this role -#}
-        {%- set run = namespace(open=true, n_img=0, n_text=0, last_img=false, img='', think=false, strip_idx=-1) -%}
-        {%- for m in messages[idx:] -%}
-            {%- set mi = idx + loop.index0 -%}
-            {%- if m.role != message.role -%}
-                {%- set run.open = false -%}
-            {%- endif -%}
-            {%- if run.open -%}
-                {%- if m.reasoning_content or m.reasoning -%}
-                    {%- set run.think = true -%}
-                {%- endif -%}
-                {%- if m.content is string -%}
-                    {%- set pieces = m.content.split('<__media_') if m.role == 'user' else [m.content] -%}
-                    {%- if pieces[0] or (pieces | length > 1 and not m.content.endswith('__>')) -%}
-                        {%- set run.n_text = run.n_text + 1 -%}
-                        {%- set run.strip_idx = mi -%}
-                    {%- endif -%}
-                    {%- if pieces | length > 1 -%}
-                        {%- set run.n_img = run.n_img + pieces | length - 1 -%}
-                        {%- set run.img = m.content[(m.content | length) - (pieces[-1] | length) - 9:] -%}
-                        {%- set run.last_img = m.content.endswith('__>') -%}
-                    {%- elif m.content -%}
-                        {%- set run.last_img = false -%}
-                    {%- endif -%}
-                {%- elif m.content -%}
-                    {%- for part in m.content -%}
-                        {%- if part.type == 'text' and part.text -%}
-                            {%- set run.n_text = run.n_text + 1 -%}
-                            {%- set run.last_img = false -%}
-                            {%- set run.strip_idx = mi -%}
-                        {%- elif part.type in ['image', 'image_url', 'media_marker'] -%}
-                            {%- set run.n_img = run.n_img + 1 -%}
-                            {%- set run.last_img = true -%}
-                            {%- set run.img = part.text if part.type == 'media_marker' else '[IMG]' -%}
-                        {%- elif part.type == 'thinking' -%}
-                            {%- set run.think = true -%}
-                        {%- endif -%}
-                    {%- endfor -%}
-                {%- endif -%}
-            {%- endif -%}
-        {%- endfor -%}
+    {%- if first -%}
+        {%- set run = pre.runs[ns.run] -%}
+        {%- set ns.run = ns.run + 1 -%}
         {%- set ns.img_first = message.role == 'user' and run.n_img == 1 and run.last_img and run.n_text > 0 -%}
         {%- set ns.img = run.img -%}
         {#- a pure-text assistant turn has its trailing spaces stripped -#}
