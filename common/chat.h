@@ -467,6 +467,9 @@ class common_chat_session {
 
     bool has_template() const { return templated; }
 
+    // prompt parts re-split by join_text_parts: tokenizing them part by part equals the reference encoder
+    bool tokenize_by_part() const { return by_part; }
+
     const common_chat_msg & feed(const common_chat_input & chunk);
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
@@ -489,6 +492,7 @@ class common_chat_session {
     common_chat_msg            result;
     bool                       templated = false;
     bool                       finished  = false;
+    bool                       by_part   = false;
 };
 
 // used by arg and server

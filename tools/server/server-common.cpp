@@ -1490,7 +1490,7 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false, bool allow_thinking = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "media_marker" && allow_media_marker_parts) {
@@ -1541,7 +1541,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             p.erase("input_video");
             p.erase("video_url");
 
-        } else if (type != "text" && type != "tool_reference") {
+        } else if (type != "text" && type != "tool_reference" && !(type == "thinking" && allow_thinking)) {
             throw std::invalid_argument("unsupported content[].type");
         }
     }
@@ -1565,6 +1565,17 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     }
 
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
+}
+
+server_tokens tokenize_chat_prompt_parts(const llama_vocab * vocab, const common_chat_session & session) {
+    llama_tokens tokens;
+    bool         first = true;
+    for (const auto & part : session.prompt().parts) {
+        const auto t = common_tokenize(vocab, part.text, first, !part.is_input());
+        tokens.insert(tokens.end(), t.begin(), t.end());
+        first = false;
+    }
+    return server_tokens(tokens, false);
 }
 
 // used by /chat/completions endpoint
@@ -1668,7 +1679,8 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
+        // assistant reasoning sent back as {"type": "thinking"} parts
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, role == "assistant");
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());

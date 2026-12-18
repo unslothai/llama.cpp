@@ -5353,6 +5353,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+        } else if (chat_session.has_template() && chat_session.tokenize_by_part()) {
+            // special tokens only where the template wrote them, never from user text
+            inputs.push_back(tokenize_chat_prompt_parts(ctx_server.vocab, chat_session));
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
