@@ -641,7 +641,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     ggml_tensor * tok_embd;
     if (ubatch.token) {
-        tok_embd = ggml_get_rows(ctx0, model.tok_embd, inp->tokens);
+        tok_embd = build_get_rows_scaled(model.tok_embd, inp->tokens);
     } else {
         tok_embd = inp->embd;
     }

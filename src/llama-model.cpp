@@ -2580,7 +2580,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // token tables take a scalar weight scale too, applied after the row lookup (build_get_rows_scaled)
+    const bool is_tok_table = tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_NEXTN_EMBED_TOKENS;
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && !is_tok_table) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -2593,6 +2595,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         { "input_scale", &w_scales.input_scale },
     };
     for (const auto & [suffix, map] : scale_suffixes) {
+        if (op == GGML_OP_GET_ROWS && strcmp(suffix, "scale") != 0) {
+            continue;
+        }
         const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
         const std::string name = tn_s.str();
         const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
@@ -2612,6 +2617,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+            }
+            if (is_tok_table && !ggml_is_scalar(s)) {
+                throw std::runtime_error(format("weight scale tensor %s of a token embedding must be scalar", s->name));
             }
             if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
                     !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
@@ -4412,6 +4420,19 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     }
 }
 
+// rows of the token table come back without its per-tensor weight scale, apply it here like build_get_rows_scaled
+static void llama_tok_embd_apply_scale(const llama_model * model, float * out, size_t n) {
+    const ggml_tensor * s = model->w_scales.get(model->tok_embd);
+    if (s == nullptr) {
+        return;
+    }
+    float v;
+    ggml_backend_tensor_get(s, &v, 0, sizeof(v));
+    for (size_t i = 0; i < n; i++) {
+        out[i] *= v;
+    }
+}
+
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
@@ -4426,6 +4447,7 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
     }
 
     llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
+    llama_tok_embd_apply_scale(model, out, nelements);
 
     return (uint32_t) nelements;
 }
@@ -4450,6 +4472,7 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
         }
         llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
     }
+    llama_tok_embd_apply_scale(model, out, (size_t) n_tokens * tensor->ne[0]);
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }
