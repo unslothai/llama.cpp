@@ -611,7 +611,19 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 if (bias_indexed || ncols2 > 1 || mask) {
                     const int k = use_sparse ? rows[k_VKQ_0 + i_KQ] : k_VKQ_0 + i_KQ;
                     __builtin_assume(k >= 0); // avoid sign extension and register spills on RDNA
-                    const float m = __half2float(mask[int64_t(j)*stride_mask + k]);
+                    float m;
+                    if constexpr (!use_sparse) {
+                        if (stride_mask < 0) {
+                            const int32_t * const __restrict__ k_pos = (const int32_t *) mask;
+                            const int32_t kp = k_pos[k];
+                            const int32_t qp = k_pos[-stride_mask + j];
+                            m = (kp >= 0 && kp <= qp) ? 0.0f : -INFINITY;
+                        } else {
+                            m = __half2float(mask[int64_t(j)*stride_mask + k]);
+                        }
+                    } else {
+                        m = __half2float(mask[int64_t(j)*stride_mask + k]);
+                    }
                     KQ_acc[(i_KQ_0/(np*warp_size))*cpw + jc0] += slope*(bias_indexed ? bias.add(m, j, k) : m);
                 }
 
