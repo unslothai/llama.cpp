@@ -300,6 +300,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_test(test-server-host-ram NAME test-server-host-ram-drive LABEL behavior ARGS drive)
     llama_test(test-server-host-ram NAME test-server-host-ram-rocm LABEL behavior ARGS rocm)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
+    llama_build_and_test(test-hip-mmq-fill.cpp LABEL behavior LINK ggml)
+    target_include_directories(test-hip-mmq-fill PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 
     if (NOT GGML_BACKEND_DL)
         llama_build(test-quantize-stats.cpp)
