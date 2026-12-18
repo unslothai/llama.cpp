@@ -103,6 +103,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+
+    // pin-kvu-fast-swaring: the ring a 1-slot cache would have, for a lone sequence of a unified cache
+    if (unified && !swa_full) {
+        kv_swa->kvufast_set_ring(GGML_PAD(std::min(size_base, hparams.n_swa + n_ubatch), 256));
+    }
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

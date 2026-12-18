@@ -1439,7 +1439,30 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         // for non-continuous slots, we test the tokens one by one
         const uint32_t n_test = cont ? n_tokens : 1;
 
+        // pin-kvu-fast-swaring: a lone sequence of a unified SWA cache wraps at the ring size of a 1-slot cache
+        uint32_t n_wrap = kvufast_ring(ubatch);
+        const uint32_t head_ring = head_cur;
+        if (n_wrap < cells.size() && head_cur > n_wrap) {
+            head_cur = 0;
+        }
+
         while (true) {
+            if (n_wrap < cells.size()) {
+                if (n_tested >= n_wrap) {
+                    // nothing fits in the ring: search the whole cache from the head, as without the ring
+                    n_wrap   = cells.size();
+                    n_tested = 0;
+                    head_cur = head_ring;
+                    res.idxs[s].clear();
+                    continue;
+                }
+                if (head_cur + n_test > n_wrap) {
+                    n_tested += n_wrap - head_cur;
+                    head_cur = 0;
+                    continue;
+                }
+            }
+
             if (head_cur + n_test > cells.size()) {
                 n_tested += cells.size() - head_cur;
                 head_cur = 0;
@@ -4009,6 +4032,10 @@ bool llama_kv_cache_context::apply() {
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
     // pin-kvu-fast-rows: one lone sequence attends densely, as in a 1-slot cache
     if (n_kv_rows > 0 && kv->kvufast_dense(ubatches[i_cur])) {
+        n_kv_rows = 0;
+    }
+    // pin-kvu-fast-swaring: and so does a lone sequence of an SWA cache whose cells stay in the 1-slot ring
+    if (n_kv_rows > 0 && kv->kvufast_ring_dense(ubatches[i_cur])) {
         n_kv_rows = 0;
     }
 

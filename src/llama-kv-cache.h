@@ -338,7 +338,19 @@ public:
     // a lone ubatch of a non-SWA cache attends densely, as a 1-slot cache does, instead of over row lists
     bool kvufast_dense(const llama_ubatch & ubatch) const;
 
+    // pin-kvu-fast-swaring: the SWA ring size of the 1-slot cache (min(size_base, n_swa + n_ubatch) padded), 0 = none
+    // a lone sequence of a unified SWA cache searches its cells in that ring, so its cells, head and n_kv evolve as in
+    // the 1-slot cache, and then attends densely too (kvufast_ring_dense)
+    void kvufast_set_ring(uint32_t n_ring);
+
+    // the size the slot search of the ubatch wraps at: the ring for a lone sequence that fits it, else the cache size
+    uint32_t kvufast_ring(const llama_ubatch & ubatch) const;
+
+    bool kvufast_ring_dense(const llama_ubatch & ubatch) const;
+
 private:
+    uint32_t kvufast_n_ring = 0;
+
     std::bitset<LLAMA_MAX_SEQ> kvufast_shared;
 
     mutable bool kvufast_lone_last = false;
