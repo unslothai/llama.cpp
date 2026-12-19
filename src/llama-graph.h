@@ -1169,6 +1169,9 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    // optional, called once by the next build_moe_ffn right after the MoE cache lookup is built, then cleared:
+    // lets a model build independent work (e.g. the token mixer) between the cache fills and their first consumer
+    mutable std::function<void()> moe_after_lookup;
 
     const llama_hadamard * hdmd;
 
