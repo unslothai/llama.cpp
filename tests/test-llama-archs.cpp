@@ -1662,6 +1662,17 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 test_ok = false;
                             }
                         }
+
+                        // the NemoChonk GDP layers roll back a rejected draft by the recurrent replay (LLAMA_NEMOCHONK_RS_ROLLBACK)
+                        if (arch == LLM_ARCH_NEMOCHONK && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_rollback <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
                     }
 
                     if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
