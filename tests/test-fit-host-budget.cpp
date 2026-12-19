@@ -36,6 +36,25 @@ int main() {
     // unknown host memory: no check
     check(common_fit_host_fits(-1, 100*GiB, 100*GiB), "unknown host memory is not a refusal");
 
+    // issue 24472: Strix Halo with a 96 GB BIOS carve-out, Windows sees ~32 GB (32 GiB here) and has ~22156 MiB free; Vulkan reports
+    // 114507 MiB for the iGPU (carve-out heap + shared heap). All of a 33.8 GB MoE on the iGPU (~36000 MiB with KV and compute)
+    {
+        const int64_t host_total = 32*GiB;
+        const int64_t host_free  = 22156*MiB;
+        const int64_t vk_total   = 114507*MiB;
+        const int64_t on_gpu     = 36000*MiB;
+        const int64_t host_need  = 600*MiB;
+        const bool before = common_fit_host_fits(host_free, host_need, on_gpu);
+        const bool after  = common_fit_host_fits(host_free, host_need, common_fit_igpu_host_used(on_gpu, vk_total, host_total));
+        printf("issue 24472 host check, all layers on the iGPU: before %s, after %s\n", before ? "fits" : "refused", after ? "fits" : "refused");
+        check(!before, "before: the carve-out counted as system memory refuses the full GPU placement");
+        check(after, "after: what fits the carve-out is not system memory");
+        check(common_fit_igpu_host_used(on_gpu, vk_total, host_total) == 0, "36000 MiB fits a ~81 GB carve-out entirely");
+        check(common_fit_igpu_host_used(100*GiB, vk_total, host_total) == 100*GiB - (vk_total - host_total), "beyond the carve-out counts");
+        check(common_fit_igpu_host_used(on_gpu, 114540*MiB, 128*GiB) == on_gpu, "no carve-out (shared memory only): all of it, as before");
+        check(common_fit_igpu_host_used(on_gpu, -1, host_total) == on_gpu, "unknown totals: all of it");
+    }
+
     // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
     // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
     const int64_t host_free = 117156*MiB;

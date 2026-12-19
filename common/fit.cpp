@@ -4,6 +4,7 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "fit-host-budget.h"
 
 #include "../src/llama-ext.h"
 
@@ -1153,10 +1154,15 @@ static void common_params_fit_impl(
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
                 host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
             }
-            // an integrated GPU's buffers are system RAM too
+            // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
+            // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
+            static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
             int64_t uma_used = 0;
             for (size_t jd = 0; jd < nd; jd++) {
-                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
+                if (ggml_backend_dev_type(devs[jd]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                uma_used += uma_dedicated ? common_fit_igpu_host_used(mem[jd], int64_t(dmds_full[jd].total), int64_t(dmds_full.back().total)) : mem[jd];
             }
             common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
         }

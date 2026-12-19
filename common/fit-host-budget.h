@@ -30,6 +30,20 @@ static inline int64_t common_fit_host_left(int64_t host_free, int64_t host_need,
     return host_free - host_need - uma_used;
 }
 
+// the part of `used` bytes on an integrated GPU that comes out of system memory. A GPU that reports more memory (dev_total) than the
+// host has (host_total) has a BIOS carve-out of at least the difference (Strix Halo with 96 of 128 GB given to the GPU in firmware:
+// Windows sees 32 GB), dedicated VRAM the host never sees, which is filled first. Unknown totals (<= 0): all of it, as before
+static inline int64_t common_fit_igpu_host_used(int64_t used, int64_t dev_total, int64_t host_total) {
+    if (used <= 0) {
+        return 0;
+    }
+    if (dev_total <= 0 || host_total <= 0) {
+        return used;
+    }
+    const int64_t dedicated = std::max<int64_t>(dev_total - host_total, 0);
+    return used - std::min(used, dedicated);
+}
+
 // whether the placement keeps the floor free; host_free < 0 means unknown (no check)
 static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
