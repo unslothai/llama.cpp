@@ -3504,6 +3504,12 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    // the NemoChonk MTP block reads its indexer cache unconditionally (it has no compress ratios),
+                    // so its MTP draft context always keeps that cache
+                    if (arch == LLM_ARCH_NEMOCHONK && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.indexer_head_size > 0) {
+                        filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
