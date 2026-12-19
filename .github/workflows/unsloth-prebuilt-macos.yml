@@ -73,16 +73,43 @@ jobs:
       # (the x64 leg passes -DGGML_METAL=OFF), so the OBJC launchers matter here
       # in a way they do not elsewhere. Setting a launcher for a language this
       # build never enables is inert, so both are set unconditionally.
+      - name: Install ccache (pinned, x64)
+        # The ccache action installs with brew when ccache is missing, and the
+        # macos-15-intel image gets no Homebrew bottles, so brew rebuilds every
+        # outdated dependency from source (cmake included). That overran the
+        # action's timeout, the kill landed while brew was replacing cmake, and the
+        # Build step then failed on "cmake: command not found". So the x64 leg
+        # skipped the action and built uncached ("ccache unusable (found 'none')").
+        # Install the pinned release tarball instead (no brew), checked against the
+        # release asset's sha256, and put it first on PATH; the action below then
+        # runs with `install: no` on x64 and only restores + configures the cache.
+        # Best-effort: on any failure Configure ccache builds this leg uncached.
+        if: ${{ matrix.build == 'x64' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -uo pipefail
+          ver=4.13.3
+          sha=995b9a1b14772112d435d4aec9ca2413feea023b35e101c3854c602f0dc1e3b1
+          name="ccache-$ver-darwin"
+          tgz="$RUNNER_TEMP/$name.tar.gz"
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 --max-time 300 \
+              -o "$tgz" "https://github.com/ccache/ccache/releases/download/v$ver/$name.tar.gz"; then
+            echo "::warning::$name.tar.gz download failed; pinned ccache not installed"; exit 0
+          fi
+          got="$(shasum -a 256 "$tgz" | awk '{print $1}')"
+          if [ "$got" != "$sha" ]; then
+            echo "::warning::$name.tar.gz sha256 $got, expected $sha; pinned ccache not installed"; exit 0
+          fi
+          if ! tar -xzf "$tgz" -C "$RUNNER_TEMP" || ! v="$("$RUNNER_TEMP/$name/ccache" --version)"; then
+            echo "::warning::$name.tar.gz did not yield a working ccache; pinned ccache not installed"; exit 0
+          fi
+          echo "${v%%$'\n'*}"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
-        # Skipped on the x64 leg: the action installs ccache with brew, and the
-        # macos-15-intel image gets no Homebrew bottles, so brew rebuilds every
-        # outdated dependency from source (cmake included). That overruns the
-        # timeout below, and the kill lands while brew is replacing cmake, so the
-        # Build step then fails on "cmake: command not found". The x64 leg is a
-        # CPU-only build and finishes uncached; Configure ccache below already
-        # handles a missing ccache by building without a launcher.
-        if: ${{ matrix.build != 'x64' }}
         # A restore that stalls never errors, so continue-on-error alone does not
         # help: on 12-11 the macos x64 leg sat in this step for 3.5 h (twice in one
         # day). The timeout turns a stall into a failed step, and continue-on-error
@@ -96,6 +123,8 @@ jobs:
             macos-${{ matrix.build }}-${{ matrix.deploy_target }}
           append-timestamp: false
           variant: ccache
+          # x64: the pinned ccache from the step above is on PATH; `no` keeps brew out.
+          install: ${{ matrix.build == 'x64' && 'no' || 'detect' }}
           max-size: 2G
           save: false
 
