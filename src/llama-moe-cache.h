@@ -112,7 +112,8 @@ public:
     // prompt-time loans (LLAMA_MOE_PROMPT_LEND=1, the device buffers of the cache allocated lendable): evict the experts of windows of
     // slots of the groups on backend's device (each group at most max_frac of its slots) and give the whole chunks of device memory
     // under them back to the device, about `bytes`; the device is synchronized first. Returns the bytes unmapped (0: nothing lent).
-    // The loan goes back by itself before the next ubatch of up to n_small_max tokens (prepare), or by prompt_return.
+    // The context returns the loan before selecting the next small graph. prepare() leaves any failed returns for the
+    // next ubatch so lookup ownership stays fixed during execution (LLAMA_MOE_PROMPT_LEND_RETRY_SAFE=0 retries in prepare()).
     size_t prompt_lend(ggml_backend_t backend, size_t bytes, double max_frac);
     // map the lent memory again and upload the evicted experts (async on the cache's backend); false if some memory could not be
     // mapped (it stays lent, its slots unused, and is retried)

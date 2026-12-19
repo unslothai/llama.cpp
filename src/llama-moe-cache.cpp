@@ -1424,6 +1424,16 @@ struct llama_moe_cache::impl {
     lend_commit_t lend_decommit = nullptr;
     lend_commit_t lend_recommit = nullptr;
     llama_moe_cache_lend_book lend;
+    // A retry that changes lookup ownership must precede graph selection (LLAMA_MOE_PROMPT_LEND_RETRY_SAFE, default on).
+    static bool lend_retry_safe_env() {
+        static const bool on = [] {
+            const char * e = getenv("LLAMA_MOE_PROMPT_LEND_RETRY_SAFE");
+            return e == nullptr || strcmp(e, "0") != 0; // default on, =0 restores the retry inside prepare()
+        }();
+        return on;
+    }
+    const bool lend_retry_safe = lend_retry_safe_env();
+    int64_t lend_deferred = 0;
     bool    lend_on       = false; // the device buffers of the cache are lendable
     size_t  lend_margin   = 64u << 10;
     bool    lend_log      = getenv("LLAMA_MOE_PROMPT_LEND_LOG") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_LOG")) != 0; // synchronize after a return (timing)
@@ -2616,9 +2626,17 @@ struct llama_moe_cache::impl {
     }
 
     void prepare(int64_t n_tokens) {
-        // a small ubatch (decode) reads the whole cache, and the device lookups sweep every slot: the prompt loan goes back first
+        // process_ubatch already tried before selecting the graph. If the return failed, a second
+        // attempt here could give the device ownership of a group whose graph reads the host slot map.
         if (!lend.empty() && n_tokens <= max_batch) {
-            prompt_return();
+            if (lend_retry_safe) {
+                if (++lend_deferred == 1 || lend_log) {
+                    LLAMA_LOG_INFO("%s: prompt loan retries deferred until next graph selection: %lld (LLAMA_MOE_PROMPT_LEND_RETRY_SAFE)\n",
+                        __func__, (long long) lend_deferred);
+                }
+            } else {
+                prompt_return();
+            }
         }
         for (group & g : groups) {
             if (g.n_slots == 0 || !g.dev_lookup) {
@@ -2805,10 +2823,14 @@ struct llama_moe_cache::impl {
 
     // before a graph is computed, the side that looks up the layers of a group in it gets the state of the cache
     struct input : public llm_graph_input_i {
-        input(impl * cache, int32_t ig, bool in_graph) : cache(cache), ig(ig), in_graph(in_graph) {}
+        input(impl * cache, int32_t ig, bool in_graph) : cache(cache), ig(ig), in_graph(in_graph),
+            held(cache->lend_retry_safe && cache->lend_holds(ig)) {}
 
         void set_input(const llama_ubatch * ubatch) override {
             GGML_UNUSED(ubatch);
+            if (!cache->groups[ig].dev.ok) {
+                return; // device lookup has its own state transfer in prepare()
+            }
             if (in_graph) {
                 cache->upload(cache->groups[ig]);
             } else {
@@ -2818,6 +2840,10 @@ struct llama_moe_cache::impl {
 
         bool can_reuse(const llm_graph_params & params) override {
             GGML_UNUSED(params);
+            // Also invalidate the temporary host graph once this group's last window returns.
+            if (cache->lend_retry_safe && held != cache->lend_holds(ig)) {
+                return false;
+            }
             // a graph that looks up within the graph sweeps every slot: never while some are lent
             return !(in_graph && cache->lend_holds(ig));
         }
@@ -2825,6 +2851,7 @@ struct llama_moe_cache::impl {
         impl * cache;
         int32_t ig;
         bool in_graph;
+        bool held;
     };
 
     // true if the graph g looks up the experts of the layers of group ig within the graph
@@ -3651,6 +3678,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     const int32_t ig = il >= 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
     const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
     if (ig >= 0 && pimpl->groups[ig].dev.ok) {
+        g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
+    }
+    // LLAMA_MOE_PROMPT_LEND_RETRY_SAFE: a small graph of a lent group that reads the host slot map registers too, so it is
+    // not reused once the last window of the group comes back
+    if (ig >= 0 && !pimpl->groups[ig].dev.ok && pimpl->lend_retry_safe && pimpl->lend_on && pimpl->groups[ig].dev_lookup &&
+            g.n_tokens <= impl::max_batch) {
         g.res->add_input(std::make_unique<impl::input>(pimpl.get(), ig, in_graph));
     }
 
