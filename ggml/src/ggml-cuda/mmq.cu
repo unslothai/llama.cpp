@@ -226,7 +226,10 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (prec_src1 == GGML_PREC_Q8 && (ggml_cuda_mmq_pipe_try(args, stream) || ggml_cuda_mmq_pipe_id_try(args, stream))) {
+    if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_try(args, stream)) {
+        return;
+    }
+    if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_id_try(args, stream)) {
         return;
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
