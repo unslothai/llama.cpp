@@ -326,6 +326,13 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
+    // the ubatch stride (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE=1) is the n_batch the caller started from: it must
+    // divide the grown n_batch and be smaller than it, else it is off
+    cparams.n_ubatch_stride = params.n_ubatch_stride;
+    if (cparams.n_ubatch_stride > 0 && (cparams.n_ubatch_stride >= cparams.n_batch || cparams.n_batch % cparams.n_ubatch_stride != 0)) {
+        cparams.n_ubatch_stride = 0;
+    }
+
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
@@ -399,7 +406,13 @@ llama_context::llama_context(
         }
         // no group is larger than the ubatches of one batch
         if (cparams.n_ubatch > 0) {
+            const int lm_ub_max_env = lm_ub_max;
             lm_ub_max = std::max(1, std::min<int>(lm_ub_max, (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch)));
+            if (cparams.n_ubatch_stride > 0) {
+                // each stride piece is split on its own (e.g. -b 2048 -ub 1536 grown to 4096: 1536, 512, 1536, 512)
+                const int n_ub_stride = (int) ((cparams.n_batch/cparams.n_ubatch_stride)*((cparams.n_ubatch_stride + cparams.n_ubatch - 1)/cparams.n_ubatch));
+                lm_ub_max = std::max(1, std::min<int>(lm_ub_max_env, n_ub_stride));
+            }
         }
         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
         // LLAMA_MOE_LAYER_MAJOR_SERVER=0 turns off all of the following (server prompts: samplers, MTP targets, memory reserve and
@@ -486,6 +499,9 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
+    if (cparams.n_ubatch_stride > 0) {
+        LLAMA_LOG_INFO("%s: n_ubatch_stride       = %u (ubatches split as in batches of %u tokens, LLAMA_MOE_LAYER_MAJOR_STRIDE)\n", __func__, cparams.n_ubatch_stride, cparams.n_ubatch_stride);
+    }
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
@@ -2386,6 +2402,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+    // init() cleared it: only decode splits by the stride (the memory splits the whole batch in init_batch below)
+    balloc->set_ubatch_stride(cparams.n_ubatch_stride);
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
@@ -6136,6 +6154,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.n_ubatch_stride             =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

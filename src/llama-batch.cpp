@@ -52,6 +52,8 @@ bool llama_batch_allocr::init(
         bool output_all) {
     clear();
 
+    ubatch_stride = 0;
+
     this->vocab        = &vocab;
     this->n_embd       = batch_inp.n_embd > 0 ? batch_inp.n_embd : batch_inp.n_embd_inp;
     this->n_embd_state = batch_inp.n_embd_state;
@@ -687,7 +689,39 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
+bool llama_batch_allocr::stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
+    // one sequence set only: its tokens are used in batch order, so the pieces are [k*stride, (k + 1)*stride)
+    if (ubatch_stride == 0 || seq_set_map.size() != 1 || used.size() <= ubatch_stride) {
+        return false;
+    }
+    uint32_t cur = 0;
+    while (cur < used.size() && used[cur]) {
+        ++cur;
+    }
+    if (cur >= used.size()) {
+        return false;
+    }
+    const uint32_t end = std::min<uint32_t>((uint32_t) used.size(), (cur/ubatch_stride + 1)*ubatch_stride);
+    const uint32_t r   = end - cur;
+    uint32_t m = std::min(n_ubatch, r);
+    if (n_keep_tail > 0) {
+        GGML_ASSERT(n_ubatch > n_keep_tail);
+        // as split_equal at the end of the piece: the last n_keep_tail tokens of the piece are not split
+        if (r > n_ubatch && r - n_ubatch < n_keep_tail) {
+            m = r - n_keep_tail;
+        }
+    }
+    n_ubatch    = m;
+    n_keep_tail = 0;
+    return true;
+}
+
 llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+    {
+        uint32_t n_keep_tail = 0;
+        stride_limit(n_ubatch, n_keep_tail);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -722,6 +756,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+    stride_limit(n_ubatch, n_keep_tail);
+
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -893,6 +929,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 }
 
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+    {
+        uint32_t n_keep_tail = 0;
+        stride_limit(n_ubatch, n_keep_tail);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {

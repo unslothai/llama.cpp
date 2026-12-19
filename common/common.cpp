@@ -1284,6 +1284,32 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 // LLAMA_MOE_LAYER_MAJOR_BATCH (default 4096, 0 keeps n_batch) when n_ubatch divides it, so the outputs do not change; the context
 // keeps the device memory a group needs out of the MoE cache. LLAMA_MOE_LAYER_MAJOR=0, LLAMA_MOE_LAYER_MAJOR_SERVER=0, embeddings, or a model split over
 // several GPUs keep n_batch.
+// LLAMA_MOE_LAYER_MAJOR_STRIDE: =1 engages for NemoChonk models only (general.architecture of the model file), =all for any model
+static bool common_lm_stride_enabled(const common_params & params) {
+    const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_STRIDE");
+    if (e == nullptr) {
+        return false;
+    }
+    if (strcmp(e, "all") == 0) {
+        return true;
+    }
+    if (strcmp(e, "1") != 0 || params.model.path.empty()) {
+        return false;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * gctx = gguf_init_from_file(params.model.path.c_str(), gp);
+    if (gctx == nullptr) {
+        return false;
+    }
+    const int64_t kid = gguf_find_key(gctx, "general.architecture");
+    const bool ok = kid >= 0 && gguf_get_kv_type(gctx, kid) == GGUF_TYPE_STRING && strcmp(gguf_get_val_str(gctx, kid), "nemochonk") == 0;
+    gguf_free(gctx);
+    if (!ok) {
+        LOG_INF("%s: LLAMA_MOE_LAYER_MAJOR_STRIDE=1 applies to NemoChonk models only (=all for any model), kept off\n", __func__);
+    }
+    return ok;
+}
+
 static void common_fit_apply_lm_batch(common_params & params, const llama_model_params & mparams, llama_context_params & cparams) {
     if (cparams.moe_cache_size == 0 || params.embedding) {
         return;
@@ -1313,6 +1339,27 @@ static void common_fit_apply_lm_batch(common_params & params, const llama_model_
     // a multiple of the old n_batch, which n_ubatch divides: the ubatch boundaries of a prompt stay where they were, so the
     // outputs stay bit-identical (e.g. -b 2048 -ub 1536 is kept, -b 1792 -ub 896 grows to 3584)
     const int32_t n_batch_old = params.n_batch;
+    // already split by a stride (see below): keep it
+    if (params.n_ubatch_stride > 0) {
+        return;
+    }
+    // LLAMA_MOE_LAYER_MAJOR_STRIDE=1 (NemoChonk models only; =all for any model): when n_ubatch does not divide n_batch
+    // (Studio's -b 2048 -ub 1536 NemoChonk plan) grow n_batch all the same and split each one-sequence batch in pieces of the old
+    // n_batch (llama_batch_allocr::set_ubatch_stride), so the ubatches stay 1536, 512, 1536, 512, ... and the outputs bit-identical,
+    // while a layer-major group spans several old batches (one expert sweep for up to LLAMA_MOE_LAYER_MAJOR_BATCH tokens instead of
+    // two per 2048). Unset or 0: n_batch is kept, as before.
+    if (n_batch_old > 0 && params.n_ubatch > 0 && n_batch_old % params.n_ubatch != 0 && common_lm_stride_enabled(params)) {
+        const int32_t n_batch_s = n_batch - n_batch % n_batch_old;
+        if (n_batch_s > n_batch_old && n_batch_s >= 2*params.n_ubatch) {
+            params.n_batch          = n_batch_s;
+            cparams.n_batch         = (uint32_t) n_batch_s;
+            params.n_ubatch_stride  = n_batch_old;
+            cparams.n_ubatch_stride = (uint32_t) n_batch_old;
+            LOG_INF("%s: MoE cache: ubatches split as in batches of %d tokens (LLAMA_MOE_LAYER_MAJOR_STRIDE)\n", __func__, n_batch_old);
+            LOG_INF("%s: MoE cache: n_batch = %d for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH=0 keeps it)\n", __func__, n_batch_s);
+        }
+        return;
+    }
     if (n_batch_old <= 0 || params.n_ubatch <= 0 || n_batch_old % params.n_ubatch != 0) {
         return;
     }
@@ -2151,6 +2198,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.n_ubatch_stride     = (uint32_t) std::max(0, params.n_ubatch_stride);
 
     return cparams;
 }
