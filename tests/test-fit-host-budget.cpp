@@ -55,6 +55,35 @@ int main() {
         check(common_fit_igpu_host_used(on_gpu, -1, host_total) == on_gpu, "unknown totals: all of it");
     }
 
+    {
+
+        // every other unified-memory device keeps the exact old decision: a heap sum over the host total by a clear margin is the only
+        // trigger. dev = the GPU's reported total (llama-server device line), host = ggml's CPU total (Windows ullTotalPhys, Linux
+        // _SC_PHYS_PAGES). (m) = measured device line from our logs, (a) = assumed / derived host total
+        struct uma_case { const char * name; int64_t dev_total_mib; int64_t host_total_mib; };
+        const uma_case keep[] = {
+            { "Linux Strix Halo ROCm, GTT 100 GiB (m: ROCm0 8060S 102400 MiB), 128 GB host (a)",            102400, 130198 },
+            { "Linux Strix Halo Vulkan RADV, GTT (existing case: 114540 MiB), 128 GiB host",                114540, 131072 },
+            { "Linux Strix Halo Vulkan RADV, GTT limit at 128 GiB + 512 MiB VRAM heap, MemTotal 123.5 GiB", 131584, 126464 },
+            { "Windows Strix Halo, no carve-out: 512 MiB + half of 130198 MiB shared (a)",                   65611, 130198 },
+            { "Apple M5 Max Metal (m: MTL0 110100 MiB), 128 GiB",                                            110100, 131072 },
+            { "Apple M3 Max Metal (m: MTL0 98304 MiB), 128 GiB",                                              98304, 131072 },
+            { "NVIDIA GB10 / RTX Spark (m: CUDA0 GB10 124544 MiB), host = the same memory",                  124544, 124544 },
+            { "NVIDIA GB10 / RTX Spark, host total 512 MiB below the CUDA total (rounding)",                 124544, 124032 },
+            { "Jetson AGX Orin 64 GB, CUDA total = MemTotal (a)",                                             62841,  62841 },
+            { "Jetson AGX Thor 128 GB, CUDA total = MemTotal (a)",                                           125772, 125772 },
+            { "Jetson Orin Nano 8 GB, CUDA total 1 GiB over MemTotal (a)",                                     8640,   7616 },
+        };
+        for (const uma_case & c : keep) {
+            bool same = true;
+            for (const int64_t used : { int64_t(0), 1*GiB, 20*GiB, 60*GiB, c.dev_total_mib*MiB }) {
+                same = same && common_fit_igpu_host_used(used, c.dev_total_mib*MiB, c.host_total_mib*MiB) == used;
+            }
+            check(same, c.name);
+        }
+        check(common_fit_igpu_host_used(40*GiB, 114507*MiB, 32358*MiB) == 0, "reporter, 31.6 GiB host: 40 GiB fits the carve-out");
+    }
+
     // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
     // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
     const int64_t host_free = 117156*MiB;

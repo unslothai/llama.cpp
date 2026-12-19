@@ -40,7 +40,9 @@ static inline int64_t common_fit_igpu_host_used(int64_t used, int64_t dev_total,
     if (dev_total <= 0 || host_total <= 0) {
         return used;
     }
-    const int64_t dedicated = std::max<int64_t>(dev_total - host_total, 0);
+    // only a clear excess counts (the same rule as common_fit_uma_dedicated): max(4 GiB, host_total / 8)
+    const int64_t excess    = dev_total - host_total;
+    const int64_t dedicated = excess >= std::max<int64_t>(int64_t(4) << 30, host_total / 8) ? excess : 0;
     return used - std::min(used, dedicated);
 }
 
