@@ -597,7 +597,6 @@
     "unslothai#750": "HIP/CUDA graph reuse also keys on the node source types, so a replayed graph never runs a MUL_MAT_ID captured for different src types (GGML_CUDA_GRAPH_SRC_TYPE_CHECK=0 off); correctness only, needs a HIP device and the bf16 MUL_MAT_ID test-backend-ops cases, which the feature matrix does not run; covered by test-backend-ops",
     "unslothai#733": "speculative decoding extends a fully accepted model draft with a prompt lookup continuation, off by default (LLAMA_SPEC_EXTEND=N opt-in); needs a model drafter, which the feature matrix does not run; covered by test-speculative-extend (no model)",
     "unslothai#734": "llama-server draws the token straight from the logits row for a plain dist sampler chain (same expf path and RNG stream as dist, declines for any other chain), on by default (LLAMA_SAMPLER_RAW_DRAW=0 / LLAMA_SAMPLER_RAW_GRAMMAR=0 off); host-side sampling with no feature surface of its own to probe; covered by test-sampling (raw draw equals dist on a 200058-token vocab)",
-    "unslothai#755": "NemoChonk chat template, thinking parts and tool arguments rendered to match mistral_common; host-side templating with no feature surface to probe; covered by test-chat",
     "unslothai#772": "Muse Glimmer 1.5 vision and video projector in mtmd; needs a Glimmer 1.5 mmproj GGUF, which the feature matrix does not build"
   }
 }
