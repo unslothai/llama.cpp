@@ -65,7 +65,7 @@ int main() {
             { "Linux Strix Halo ROCm, GTT 100 GiB (m: ROCm0 8060S 102400 MiB), 128 GB host (a)",            102400, 130198 },
             { "Linux Strix Halo Vulkan RADV, GTT (existing case: 114540 MiB), 128 GiB host",                114540, 131072 },
             { "Linux Strix Halo Vulkan RADV, GTT limit at 128 GiB + 512 MiB VRAM heap, MemTotal 123.5 GiB", 131584, 126464 },
-            { "Windows Strix Halo, no carve-out: 512 MiB + half of 130198 MiB shared (a)",                   65611, 130198 },
+            { "Windows Strix Halo, 512 MiB carve-out (m: AMD CI s05-d05, Vulkan0 104671 MiB, ullTotalPhys 130198 MiB)", 104671, 130198 },
             { "Apple M5 Max Metal (m: MTL0 110100 MiB), 128 GiB",                                            110100, 131072 },
             { "Apple M3 Max Metal (m: MTL0 98304 MiB), 128 GiB",                                              98304, 131072 },
             { "NVIDIA GB10 / RTX Spark (m: CUDA0 GB10 124544 MiB), host = the same memory",                  124544, 124544 },
