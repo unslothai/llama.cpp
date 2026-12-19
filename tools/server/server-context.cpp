@@ -2150,6 +2150,10 @@ private:
             }
             // any other chain reads the logits on the host, with the device argmax parked
 
+            // LLAMA_LOGITS_BSUM=1: decided once per request from the chain, so a chain that cannot draw from the block
+            // sums never gets graphs that compute them (no-op when the switch is unset)
+            common_sampler_attach_logits_bsum(slot.smpl.get(), ctx_tgt, slot.id);
+
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
 
@@ -2161,6 +2165,7 @@ private:
             }
         } else {
             slot.smpl.reset();
+            common_sampler_attach_logits_bsum(nullptr, ctx_tgt, slot.id);
         }
 
         // the per-request limit takes priority over the global one

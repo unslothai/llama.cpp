@@ -1143,6 +1143,79 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
     return best;
 }
 
+// LLAMA_LOGITS_BSUM=1 (default off, read once): draw the token of a plain dist chain from the device's block sums of the row
+// (llama_get_logits_bsum_ith) instead of copying the row; the same token and RNG use as llama_sampler_chain_draw_raw, see
+// llama_sampler_chain_draw_raw_bsum. LLAMA_LOGITS_BSUM_STATS=1 logs how the draws were decided.
+// 2^-12 of the row total covers the device expf (CUDA fast-math __expf is within ~2^-16 relative on [-88, 0]) and the float
+// block sums (2^-18) with margin; a draw that close to a running sum reads the row.
+static constexpr double COMMON_LOGITS_BSUM_REL_ERR = 0x1p-12;
+
+static bool common_logits_bsum_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_LOGITS_BSUM");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    return on;
+}
+
+struct common_logits_bsum_ud {
+    llama_context * ctx;
+    int             idx;
+};
+
+static bool common_logits_bsum_part(void * ud, int32_t j0, int32_t n, float * dst) {
+    auto * d = (common_logits_bsum_ud *) ud;
+    return llama_get_logits_part_ith(d->ctx, d->idx, j0, n, dst);
+}
+
+static const float * common_logits_bsum_row(void * ud) {
+    auto * d = (common_logits_bsum_ud *) ud;
+    return llama_get_logits_ith(d->ctx, d->idx);
+}
+
+static llama_token common_sampler_draw_bsum(llama_sampler * chain, llama_context * ctx, int idx, int n) {
+    if (!common_logits_bsum_enabled()) {
+        return LLAMA_TOKEN_NULL;
+    }
+    float hi = 0.0f;
+    const float * bsum = nullptr;
+    const int32_t nb = llama_get_logits_bsum_ith(ctx, idx, &hi, &bsum);
+    if (nb <= 0) {
+        return LLAMA_TOKEN_NULL;
+    }
+    common_logits_bsum_ud ud = { ctx, idx };
+    int32_t path = 0;
+    const llama_token tok = llama_sampler_chain_draw_raw_bsum(chain, n, hi, bsum, nb, COMMON_LOGITS_BSUM_REL_ERR,
+            common_logits_bsum_part, common_logits_bsum_row, &ud, &path);
+    static std::atomic<uint64_t> n_path[3] = {};
+    const uint64_t count = 1 + n_path[path].fetch_add(1, std::memory_order_relaxed);
+    static const bool stats = getenv("LLAMA_LOGITS_BSUM_STATS") != nullptr;
+    if ((count & (count - 1)) == 0 && (path != 1 || stats || count == 1)) {
+        LOG_INF("logits bsum draw: %llu from the block sums, %llu from the row, %llu declined\n",
+                (unsigned long long) n_path[1].load(), (unsigned long long) n_path[2].load(), (unsigned long long) n_path[0].load());
+    }
+    return tok;
+}
+
+// LLAMA_LOGITS_BSUM=1: the static half of the raw-draw test in common_sampler_sample (what a request fixes when its chain is
+// set up); the dynamic half (grammar_first, a reasoning budget that forces, a token sampled in the graph) only sends a draw
+// to the row, never to a wrong token
+bool common_sampler_attach_logits_bsum(const struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id) {
+    if (!common_logits_bsum_enabled() || !ctx) {
+        return false;
+    }
+    bool want = gsmpl != nullptr && common_sampler_raw_mode(gsmpl->grmr != nullptr) != 0;
+    if (want) {
+        const auto & p = gsmpl->params;
+        want = !p.backend_sampling && !p.n_probs && !p.mirostat &&
+               p.temp == 1.0f && p.top_k <= 0 && p.top_p == 1.0f && p.min_p == 0.0f &&
+               (!gsmpl->grmr || std::strcmp(llama_sampler_name(gsmpl->grmr), "grammar") == 0) &&
+               llama_sampler_chain_draw_raw_ok(gsmpl->chain);
+    }
+    llama_set_logits_bsum_seq(ctx, seq_id, want);
+    return want;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -1160,7 +1233,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                 llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
                 !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
             const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-            const llama_token tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+            // LLAMA_LOGITS_BSUM=1: the same draw from the device block sums and one block of the row, when the decode has them
+            llama_token tok = common_sampler_draw_bsum(gsmpl->chain, ctx, idx, n);
+            if (tok == LLAMA_TOKEN_NULL) {
+                tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+            }
             if (tok != LLAMA_TOKEN_NULL) {
                 // Match the usual draw-then-check path. Accept still runs only in the caller.
                 llama_token_data one = { tok, 1.0f, 0.0f };

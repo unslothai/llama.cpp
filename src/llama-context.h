@@ -87,6 +87,9 @@ struct llama_context {
     // device top-k of small decodes, see llama_set_logits_topk()
     bool    set_logits_topk(int32_t k);
     int32_t get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals);
+    int32_t get_logits_bsum_ith(int32_t i, float * hi, const float ** bsum);
+    bool    get_logits_part_ith(int32_t i, int32_t j0, int32_t n, float * dst);
+    void    set_logits_bsum_seq(llama_seq_id seq_id, bool want); // LLAMA_LOGITS_BSUM, see llama_set_logits_bsum_seq()
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -367,6 +370,12 @@ private:
         std::vector<llama_token> ids;     // [n_outputs][k]
         std::vector<float>       vals;    // [n_outputs][k]
         std::vector<float>       rowsum;  // [n_outputs]
+        int32_t                  nb = 0;  // LLAMA_LOGITS_BSUM: blocks per row (0: none)
+        std::vector<float>       bmax;    // [n_outputs]
+        std::vector<float>       bsum;    // [n_outputs][nb]
+        uint64_t                 n_rows_part = 0; // block reads (LLAMA_LOGITS_BSUM)
+        uint64_t                 n_bsum_on   = 0; // small decodes with / without the block sums (LLAMA_LOGITS_BSUM)
+        uint64_t                 n_bsum_off  = 0;
         uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
         uint64_t                 n_rows_full  = 0;
         uint64_t                 n_rows_topk  = 0;
@@ -377,6 +386,11 @@ private:
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
     bool     logits_topk_reserving = false;
+    // LLAMA_LOGITS_BSUM: the block sums go only into the graphs of ubatches with an output row of a sequence whose host
+    // chain draws from them (declared once per request by llama_set_logits_bsum_seq); every other graph is the one
+    // LLAMA_LOGITS_BSUM unset builds (no ops, no readback)
+    std::vector<uint8_t> logits_bsum_seq; // [n_seq_max], 1: the chain of that sequence draws from the block sums
+    bool     logits_bsum_for(const llama_ubatch & ubatch, uint32_t topk) const;
     void logits_dev_drop() { logits_dev.on = false; logits_dev.t = nullptr; }
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])

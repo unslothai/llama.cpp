@@ -971,6 +971,11 @@ struct llm_graph_params {
             return false;
         }
 
+        // LLAMA_LOGITS_BSUM: the block sums are in the graph or not (logits_bsum_for, per ubatch)
+        if (cparams.logits_bsum != other.cparams.logits_bsum) {
+            return false;
+        }
+
         if (!samplers_equal(samplers, other.samplers)) {
             return false;
         }
@@ -1074,6 +1079,8 @@ public:
     ggml_tensor * t_logits_topk_ids  = nullptr; // I32 [k, n_outputs],    see llama_set_logits_topk()
     ggml_tensor * t_logits_topk_vals = nullptr; // F32 [1, k, n_outputs]
     ggml_tensor * t_logits_rowsum    = nullptr; // F32 [1, n_outputs], not finite when the row holds a NaN or an inf
+    ggml_tensor * t_logits_bmax      = nullptr; // F32 [1, n_outputs],              LLAMA_LOGITS_BSUM: the row max
+    ggml_tensor * t_logits_bsum      = nullptr; // F32 [1, ceil(n_vocab/64)*n_outputs], sums of exp(logit - max) per 64
 
     std::vector<ggml_tensor *> t_layer_inp;
 

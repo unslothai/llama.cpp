@@ -68,6 +68,11 @@ bool common_gpu_argmax_ok(const struct llama_sampler * chain);
 // greedy chains without biases or penalties can take their token from the device argmax (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
 bool common_sampler_gpu_argmax_eligible(const struct common_sampler * gsmpl);
 
+// LLAMA_LOGITS_BSUM=1 (default off): tell ctx whether the chain of seq_id draws from the device block sums (plain temp 1
+// dist chain on the raw draw path), so only its graphs compute them; call once when a request sets its chain up
+// (gsmpl nullptr: no chain). Returns the flag; does nothing and returns false when LLAMA_LOGITS_BSUM is unset.
+bool common_sampler_attach_logits_bsum(const struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id);
+
 // whether the device argmax is on at all (false with GGML_DISABLE_AUTO_GPU_SAMPLE=1)
 bool common_gpu_argmax_enabled();
 

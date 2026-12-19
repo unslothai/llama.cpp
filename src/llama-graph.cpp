@@ -1630,6 +1630,8 @@ void llm_graph_result::reset() {
     t_logits_topk_ids  = nullptr;
     t_logits_topk_vals = nullptr;
     t_logits_rowsum    = nullptr;
+    t_logits_bmax      = nullptr;
+    t_logits_bsum      = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -4733,6 +4735,30 @@ void llm_graph_context::build_logits() const {
         res->t_logits_topk_ids  = ids;
         res->t_logits_topk_vals = vals;
         res->t_logits_rowsum    = sum;
+
+        // LLAMA_LOGITS_BSUM (llama_get_logits_bsum_ith): the row max, read from the top-k (it holds the max), and the sums of
+        // exp(logit - max) over blocks of 64, so a token-only dist draw reads n_vocab/64 floats and one block, not the row
+        // (the last block of a row whose length is not a multiple of 64 is zero padded)
+        if (cparams.logits_bsum) {
+            const int64_t nr = lg->ne[1];
+            const int64_t nb = (lg->ne[0] + 63)/64;
+            ggml_tensor * v  = ggml_reshape_2d(ctx0, vals, k, nr);
+            ggml_tensor * am = ggml_argmax(ctx0, v);
+            ggml_tensor * mx = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, v, 1, k, nr), ggml_reshape_2d(ctx0, am, 1, nr)), 1, nr);
+            ggml_tensor * e  = ggml_exp_inplace(ctx0, ggml_sub(ctx0, lg, mx));
+            if (nb*64 != lg->ne[0]) {
+                e = ggml_pad(ctx0, e, (int) (nb*64 - lg->ne[0]), 0, 0, 0);
+            }
+            ggml_tensor * bs = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, e, 64, nb*nr));
+            ggml_set_name(mx, "logits_bmax");
+            ggml_set_name(bs, "logits_bsum");
+            ggml_set_output(mx);
+            ggml_set_output(bs);
+            ggml_build_forward_expand(gf, mx);
+            ggml_build_forward_expand(gf, bs);
+            res->t_logits_bmax = mx;
+            res->t_logits_bsum = bs;
+        }
     }
 }
 

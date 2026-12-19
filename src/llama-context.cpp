@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-logits-bsum.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -222,6 +223,7 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.logits_topk              = 0;
+    cparams.logits_bsum              = false;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1698,6 +1700,21 @@ bool llama_context::set_logits_topk(int32_t k) {
         sched_need_reserve = true;
     }
     cparams.logits_topk = k_new;
+
+    // LLAMA_LOGITS_BSUM=1 (default off): the graphs that compute the top-k also compute the block sums of exp(logit - max)
+    // that llama_sampler_chain_draw_raw_bsum draws from (read once per process)
+    static const bool bsum_env = [] {
+        const char * e = getenv("LLAMA_LOGITS_BSUM");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    const bool bsum_new = bsum_env && k_new > 0;
+    if (cparams.logits_bsum != bsum_new) {
+        sched_need_reserve = true;
+    }
+    cparams.logits_bsum = bsum_new;
+    if (bsum_env) {
+        LLAMA_LOG_INFO("%s: LLAMA_LOGITS_BSUM=1: device block sums %s\n", __func__, bsum_new ? "on" : "off (no device top-k)");
+    }
     logits_dev_drop();
 
     LLAMA_LOG_INFO("%s: k = %d -> %u\n", __func__, k, k_new);
@@ -1724,6 +1741,51 @@ int32_t llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, 
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
         return 0;
+    }
+}
+
+int32_t llama_context::get_logits_bsum_ith(int32_t i, float * hi, const float ** bsum) {
+    output_reorder();
+
+    if (!logits_dev.on || logits_dev.nb == 0) {
+        return 0;
+    }
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (!std::isfinite(logits_dev.rowsum[j])) {
+            return 0;
+        }
+        *hi   = logits_dev.bmax[j];
+        *bsum = logits_dev.bsum.data() + j*logits_dev.nb;
+        return logits_dev.nb;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return 0;
+    }
+}
+
+bool llama_context::get_logits_part_ith(int32_t i, int32_t j0, int32_t n, float * dst) {
+    output_reorder();
+
+    const int64_t n_vocab = model.vocab.n_tokens();
+    if (!logits_dev.on || logits.data == nullptr || logits_dev.t == nullptr || j0 < 0 || n <= 0 || j0 + n > n_vocab) {
+        return false;
+    }
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        if (logits_dev.have[j]) {
+            memcpy(dst, logits.data + j*n_vocab + j0, n*sizeof(float));
+            return true;
+        }
+        synchronize();
+        ggml_backend_tensor_get(logits_dev.t, dst, (j*n_vocab + j0)*sizeof(float), n*sizeof(float));
+        logits_dev.n_rows_part++;
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return false;
     }
 }
 
@@ -2372,6 +2434,32 @@ uint32_t llama_context::logits_topk_for(const llama_ubatch & ubatch) const {
     return needs_raw_logits(ubatch, sampling.samplers, sampling.parked) ? cparams.logits_topk : 0;
 }
 
+// LLAMA_LOGITS_BSUM: the block sums for a graph that computes the device top-k only when an output row of the ubatch belongs
+// to a sequence whose host chain draws from them, as its owner declared when it set the chain up (llama_set_logits_bsum_seq,
+// once per request, never per step). A greedy, top-k, penalty or backend-sampled chain is never declared, so its graphs are
+// the ones LLAMA_LOGITS_BSUM unset builds from its first decode on (no ops, no readback, no extra graph rebuild). A draw
+// whose decode has no block sums reads the row, the same token as before. The reserve keeps them, so the compute buffers
+// cover the graphs that do compute them.
+bool llama_context::logits_bsum_for(const llama_ubatch & ubatch, uint32_t topk) const {
+    if (!cparams.logits_bsum || topk == 0) {
+        return false;
+    }
+    if (logits_topk_reserving || ubatch.output == nullptr) {
+        return true;
+    }
+    return llama_ubatch_output_seq_any(ubatch, logits_bsum_seq);
+}
+
+void llama_context::set_logits_bsum_seq(llama_seq_id seq_id, bool want) {
+    if (seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
+        return;
+    }
+    if (logits_bsum_seq.size() < cparams.n_seq_max) {
+        logits_bsum_seq.resize(cparams.n_seq_max, 0);
+    }
+    logits_bsum_seq[seq_id] = want ? 1 : 0;
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -2694,6 +2782,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     if (stats && ++n_dec % 256 == 0) {
                         LLAMA_LOG_INFO("%s: logits top-k: %llu rows kept on the device, %llu served from the top-k, %llu copied in full\n", __func__,
                             (unsigned long long) logits_dev.n_rows_kept, (unsigned long long) logits_dev.n_rows_topk, (unsigned long long) logits_dev.n_rows_full);
+                        if (cparams.logits_bsum || logits_dev.n_bsum_on > 0) {
+                            LLAMA_LOG_INFO("%s: logits block sums: %llu block reads, %llu decodes with block sums, %llu without\n", __func__,
+                                (unsigned long long) logits_dev.n_rows_part, (unsigned long long) logits_dev.n_bsum_on, (unsigned long long) logits_dev.n_bsum_off);
+                        }
                     }
                     logits_dev.t  = t_logits;
                     logits_dev.k  = (int32_t) k;
@@ -2704,6 +2796,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_topk_ids),  res->t_logits_topk_ids,  logits_dev.ids.data(),    0, n_outputs*k*sizeof(int32_t));
                     ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_topk_vals), res->t_logits_topk_vals, logits_dev.vals.data(),   0, n_outputs*k*sizeof(float));
                     ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_rowsum),    res->t_logits_rowsum,    logits_dev.rowsum.data(), 0, n_outputs*sizeof(float));
+                    // LLAMA_LOGITS_BSUM: ceil(n_vocab/64) floats per row instead of the row
+                    logits_dev.nb = 0;
+                    if (res->t_logits_bsum != nullptr && res->t_logits_bmax != nullptr && ggml_nelements(res->t_logits_bmax) == n_outputs &&
+                            ggml_nelements(res->t_logits_bsum) == n_outputs*((n_vocab + 63)/64)) {
+                        logits_dev.nb = (int32_t) ((n_vocab + 63)/64);
+                        logits_dev.bmax.resize(n_outputs);
+                        logits_dev.bsum.resize(n_outputs*logits_dev.nb);
+                        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_bmax), res->t_logits_bmax, logits_dev.bmax.data(), 0, n_outputs*sizeof(float));
+                        ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), res->t_logits_bsum), res->t_logits_bsum, logits_dev.bsum.data(), 0, logits_dev.bsum.size()*sizeof(float));
+                    }
+                    if (cparams.logits_bsum) {
+                        (logits_dev.nb > 0 ? logits_dev.n_bsum_on : logits_dev.n_bsum_off)++;
+                    }
                 } else {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 }
@@ -3372,6 +3477,7 @@ llm_graph_params llama_context::graph_params(
     // llama_set_logits_topk: the device top-k goes only into the graphs whose rows a host sampler may read
     llama_cparams cparams_g = cparams;
     cparams_g.logits_topk = logits_topk_for(ubatch);
+    cparams_g.logits_bsum = logits_bsum_for(ubatch, cparams_g.logits_topk);
 
     return {
         /*.model       =*/ &model,
@@ -5020,6 +5126,22 @@ int32_t llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_to
     ctx->synchronize();
 
     return ctx->get_logits_topk_ith(i, ids, vals);
+}
+
+int32_t llama_get_logits_bsum_ith(llama_context * ctx, int32_t i, float * hi, const float ** bsum) {
+    ctx->synchronize();
+
+    return ctx->get_logits_bsum_ith(i, hi, bsum);
+}
+
+bool llama_get_logits_part_ith(llama_context * ctx, int32_t i, int32_t j0, int32_t n, float * dst) {
+    ctx->synchronize();
+
+    return ctx->get_logits_part_ith(i, j0, n, dst);
+}
+
+void llama_set_logits_bsum_seq(llama_context * ctx, llama_seq_id seq_id, bool want) {
+    ctx->set_logits_bsum_seq(seq_id, want);
 }
 
 float * llama_get_embeddings(llama_context * ctx) {

@@ -1725,6 +1725,164 @@ llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * log
     return n - 1;
 }
 
+bool llama_sampler_chain_draw_raw_ok(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// LLAMA_LOGITS_BSUM: see llama-ext.h. The weights are draw_raw's (the same expf), the sums draw_raw's (double, in vocabulary
+// order); only the decision may come from the device block sums, and only when no rounding they carry can change it.
+llama_token llama_sampler_chain_draw_raw_bsum(llama_sampler * smpl, int32_t n, float hi, const float * bsum, int32_t nb,
+        double rel_err, llama_logits_part_fn get_part, llama_logits_row_fn get_row, void * ud, int32_t * path) {
+    constexpr int block = 64;
+    if (path) {
+        *path = 0;
+    }
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || !bsum || !get_part || !get_row || n < 65536 || n > 262144 ||
+            nb != (n + block - 1)/block || !(rel_err > 0.0) || !(rel_err <= 0x1p-8) || !std::isfinite(hi)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return LLAMA_TOKEN_NULL;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
+    // running sums of the device blocks; a non-finite or negative block means a NaN / inf logit (or a bad max): decline,
+    // the caller's draw_raw then declines or draws exactly as before
+    double ends[262144/block];
+    double total = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const float s = bsum[b];
+        if (!std::isfinite(s) || s < 0.0f) {
+            return LLAMA_TOKEN_NULL;
+        }
+        total += s;
+        ends[b] = total;
+    }
+    // the max contributes expf(0) = 1, so the host total is at least 1
+    if (!(total >= 0.5) || !std::isfinite(total)) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+    float p[block];
+#ifdef LLAMA_SAMPLER_EXPF4
+    const bool use_expf4 = llama_sampler_expf4_ok();
+#endif
+    auto weights = [&](const float * x, int count) {
+#ifdef LLAMA_SAMPLER_EXPF4
+        if (use_expf4) {
+            llama_raw_weights4(x, count, hi, p);
+            return;
+        }
+#endif
+        for (int j = 0; j < count; ++j) {
+            p[j] = expf(x[j] - hi);
+        }
+    };
+
+    // the logits are all finite here (finite block sums and max), so draw_raw would draw too: draw exactly as it does
+    auto * dist = (llama_sampler_dist *) chain->samplers.back().ptr->ctx;
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(dist->rng);
+
+    // eps bounds |device running sum - host running sum| at every index and |device target - host target|: the device
+    // error (rel_err of the total), the host's own sequential rounding (< 2^-34 of the total for n <= 2^18) and slack
+    const double eps    = (rel_err + 0x1p-30)*total*1.001 + 1e-30;
+    const double target = total*u;
+
+    int b = int(std::lower_bound(ends, ends + nb, target) - ends);
+    if (b < nb) {
+        float x[block];
+        const int count = std::min(block, n - b*block);
+        if (get_part(ud, b*block, count, x)) {
+            weights(x, count);
+            double acc = b == 0 ? 0.0 : ends[b - 1];
+            for (int j = 0; j < count; ++j) {
+                if (!(p[j] <= 1.0f)) {
+                    break; // a logit above hi: the max was not the row max
+                }
+                const double prev = acc;
+                acc += p[j];
+                if (acc >= target) {
+                    if (acc - target > 2.0*eps && target - prev > 2.0*eps) {
+                        if (path) {
+                            *path = 1;
+                        }
+                        return b*block + j;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // too close to call: draw_raw's sums on the whole row, with the uniform already drawn
+    const float * logits = get_row(ud);
+    if (path) {
+        *path = 2;
+    }
+    if (!logits) {
+        return b < nb ? b*block : n - 1;
+    }
+    float hi_row = -INFINITY;
+    {
+        float maxima[8];
+        std::fill_n(maxima, 8, -INFINITY);
+        int32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            for (int j = 0; j < 8; ++j) {
+                maxima[j] = std::max(maxima[j], logits[i + j]);
+            }
+        }
+        hi_row = *std::max_element(maxima, maxima + 8);
+        for (; i < n; ++i) {
+            hi_row = std::max(hi_row, logits[i]);
+        }
+    }
+    hi = hi_row;
+    double sum = 0.0;
+    for (int bb = 0; bb < nb; ++bb) {
+        const int count = std::min(block, n - bb*block);
+        weights(logits + bb*block, count);
+        for (int j = 0; j < count; ++j) {
+            sum += p[j];
+        }
+        ends[bb] = sum;
+    }
+    const double target_row = sum*u;
+    b = int(std::lower_bound(ends, ends + nb, target_row) - ends);
+    if (b >= nb) {
+        return n - 1;
+    }
+    double acc = b == 0 ? 0.0 : ends[b - 1];
+    const int count = std::min(block, n - b*block);
+    weights(logits + b*block, count);
+    for (int j = 0; j < count; ++j) {
+        acc += p[j];
+        if (acc >= target_row) {
+            return b*block + j;
+        }
+    }
+    return n - 1;
+}
+
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     auto seed_cur = get_rng_seed(seed);
     return llama_sampler_init(
