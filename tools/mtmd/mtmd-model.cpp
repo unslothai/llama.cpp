@@ -4483,6 +4483,14 @@ struct mtmd_model_loader {
 
             // alloc memory and offload data
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (!model.buf) {
+                size_t total_size = 0;
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    total_size += ggml_backend_buft_get_alloc_size(buft, t);
+                }
+                throw mtmd_buffer_alloc_error(mtmd_format("%s: failed to allocate the %s weight buffer (%.2f MiB)",
+                    __func__, ggml_backend_buft_name(buft), total_size / 1024.0 / 1024.0));
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
