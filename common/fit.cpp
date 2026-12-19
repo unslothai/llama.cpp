@@ -121,7 +121,11 @@ int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total) {
     if (dev_total <= 0 || host_total <= 0) {
         return 0;
     }
-    return std::max<int64_t>(dev_total - host_total, 0);
+    // only a clear excess counts: rounding, a small carve-out next to a GTT limit at the RAM size or a driver that reports a little
+    // more than the RAM it maps keep the old cap
+    const int64_t excess = dev_total - host_total;
+    const int64_t min_excess = std::max<int64_t>(int64_t(4) << 30, host_total / 8);
+    return excess >= min_excess ? excess : 0;
 }
 
 int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident) {
