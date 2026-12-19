@@ -301,7 +301,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
         int                  il,
         int64_t              n_upd) {
     if (cparams.rs_replay) {
-        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il, n_upd);
+        // a GDP model (NemoChonk) has ssm_householder_count updates per token, which the recurrent input carries
+        return build_recurrent_attn_replay(inp, ssm_states_all, q, k, v, g, b, s, il, std::max(n_upd, inp->n_upd));
     }
 
     // a rollback replays the kept tokens, the gdn op does not write state snapshots
