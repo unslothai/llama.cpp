@@ -1499,7 +1499,9 @@ static bool mul_mat_vec_q_wpr_launch(
 // NVFP4 rows short enough to leave lanes of the table launch idle: pack 32 / 16 lanes per row so every lane loads.
 // 16 lanes (K = 512..992, e.g. the MoE down projection at an expert width of 512) only drops idle lanes, the sums are bitwise unchanged.
 // 32 lanes (K >= 1024 on the GENERIC table) gives each warp its own row, which changes the summation order.
-// GGML_CUDA_MMVQ_NVFP4_PACK: unset or 1 = both, 0 = off, 16 = only the 16-lane rows, 32 = only the 32-lane rows.
+// GGML_CUDA_MMVQ_NVFP4_PACK: unset or 16 = only the 16-lane rows (default), 1 = both, 0 = off, 32 = only the 32-lane rows.
+// The 32-lane rows are opt-in: on an RTX 5090 (cc 12.0) they cost 4.5-4.9% decode on a dense 30B NVFP4 model
+// (Muse Glimmer 1.5, K = 4096 / 6656 / 19968, every matmul on the 32-lane path) against the table launch.
 template <ggml_type type, int c_lanes>
 static void mul_mat_vec_q_lanes_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -1536,7 +1538,7 @@ static bool mul_mat_vec_q_nvfp4_pack_launch(
         const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const bool small_k, cudaStream_t stream) {
     static const int env = [] {
         const char * e = getenv("GGML_CUDA_MMVQ_NVFP4_PACK");
-        return e != nullptr ? atoi(e) : 1;
+        return e != nullptr ? atoi(e) : 16;
     }();
     if (env == 0 || !GGML_CUDA_CC_IS_NVIDIA(cc) || warp_size != WARP_SIZE) {
         return false;

@@ -13919,6 +13919,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
 
+    // dense NVFP4 mat-vec at Muse Glimmer 1.5 shapes (K = 4096 / 6656 / 19968): the table launch unless GGML_CUDA_MMVQ_NVFP4_PACK opts into 32 lanes
+    for (int64_t k : {4096, 6656, 19968}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_NVFP4, GGML_TYPE_F32, 256, 1, k, {1, 1}, {1, 1}));
+    }
+
     // CUDA lane-packed NVFP4 mat-vec (one column): 16 lanes per row at K = 512..992, 32 lanes from K = 1024
     for (int64_t k : {256, 512, 768, 1024, 2048}) {
         for (int64_t m : {8, 24, 33, 1000}) {
