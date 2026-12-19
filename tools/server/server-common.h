@@ -409,6 +409,9 @@ struct server_chat_params {
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
 
+// prompt of a session with tokenize_by_part(): BOS, then each part with parse_special = !is_input()
+server_tokens tokenize_chat_prompt_parts(const llama_vocab * vocab, const common_chat_session & session);
+
 // used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
