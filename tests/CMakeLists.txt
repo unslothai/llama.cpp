@@ -373,6 +373,10 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+# GGML_CUDA_POOL_CROSS_FLUSH bookkeeping (ggml/src/ggml-cuda/pool-peers.h), header only, no GPU needed
+llama_build_and_test(test-cuda-pool-peers.cpp LABEL "main behavior" LINK Threads::Threads)
+target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
