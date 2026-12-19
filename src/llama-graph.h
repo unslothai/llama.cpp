@@ -1236,6 +1236,16 @@ struct llm_graph_context {
               ggml_tensor * d2t,
               const std::vector<std::pair<int64_t, int64_t>> & runs) const;
 
+    // build_draft_head_view with the LLAMA_MTP_DRAFT_HEAD_EXTRA rows (extra_w, their ids in extra_ids) scattered before the subset
+    ggml_tensor * build_draft_head_view_extra(
+              ggml_tensor * w,
+              ggml_tensor * cur,
+              ggml_tensor * w_s,
+              ggml_tensor * d2t,
+              const std::vector<std::pair<int64_t, int64_t>> & runs,
+              ggml_tensor * extra_w,
+              ggml_tensor * extra_ids) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

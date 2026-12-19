@@ -1927,6 +1927,9 @@ ggml_tensor * llm_graph_context::build_draft_head(
         return nullptr;
     }
     if (!dh->runs.empty()) {
+        if (dh->extra_w != nullptr && dh->extra_ids != nullptr) {
+            return build_draft_head_view_extra(w, cur, w_s, dh->d2t, dh->runs, dh->extra_w, dh->extra_ids);
+        }
         return build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs);
     }
 
@@ -1972,6 +1975,52 @@ ggml_tensor * llm_graph_context::build_draft_head_view(
     const int64_t n_vocab   = w->ne[1];
     GGML_ASSERT(n_sub == d2t->ne[0]);
     ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+    full = ggml_set_rows(ctx0, full,
+            ggml_reshape_3d(ctx0, res, 1,     n_sub, n_outputs),
+            ggml_reshape_3d(ctx0, d2t, n_sub, 1,     1));
+    return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
+}
+
+// LLAMA_MTP_DRAFT_HEAD_EXTRA: build_draft_head_view plus the extra rows, scattered before the subset
+ggml_tensor * llm_graph_context::build_draft_head_view_extra(
+          ggml_tensor * w,
+          ggml_tensor * cur,
+          ggml_tensor * w_s,
+          ggml_tensor * d2t,
+          const std::vector<std::pair<int64_t, int64_t>> & runs,
+          ggml_tensor * extra_w,
+          ggml_tensor * extra_ids) const {
+    ggml_tensor * res = nullptr;
+    for (const auto & [first, n_rows] : runs) {
+        ggml_tensor * rows = ggml_view_2d(ctx0, w, w->ne[0], n_rows, w->nb[1], (size_t) first * w->nb[1]);
+        ggml_tensor * part = ggml_mul_mat_ext(ctx0, rows, cur, w_s, get_input_scale(w));
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(part, GGML_PREC_BF16);
+        }
+        prec_policy.apply(part, w);
+        res = res == nullptr ? part : ggml_concat(ctx0, res, part, 0);
+    }
+    cb(res, "draft_head_logits", -1);
+
+    const int64_t n_sub     = res->ne[0];
+    const int64_t n_outputs = res->ne[1];
+    const int64_t n_vocab   = w->ne[1];
+    GGML_ASSERT(n_sub == d2t->ne[0]);
+    ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_outputs), -INFINITY);
+    if (extra_w != nullptr && extra_ids != nullptr) {
+        // LLAMA_MTP_DRAFT_HEAD_EXTRA: the rows of tokens outside the subset that requests use, scattered first; free slots
+        // point at the first subset token with its row, and the subset's scatter below writes that logit again
+        ggml_tensor * xr = ggml_mul_mat_ext(ctx0, extra_w, cur, w_s, get_input_scale(w));
+        if (w->type == GGML_TYPE_NVFP4) {
+            ggml_prec_set_acc(xr, GGML_PREC_BF16);
+        }
+        prec_policy.apply(xr, w);
+        cb(xr, "draft_head_extra_logits", -1);
+        const int64_t n_extra = xr->ne[0];
+        full = ggml_set_rows(ctx0, full,
+                ggml_reshape_3d(ctx0, xr,        1,       n_extra, n_outputs),
+                ggml_reshape_3d(ctx0, extra_ids, n_extra, 1,       1));
+    }
     full = ggml_set_rows(ctx0, full,
             ggml_reshape_3d(ctx0, res, 1,     n_sub, n_outputs),
             ggml_reshape_3d(ctx0, d2t, n_sub, 1,     1));

@@ -2131,6 +2131,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         if (draft_head_fallback) {
+            if (N > 0 && llama_model_draft_head_n_outside(llama_get_model(ctx_dft), prompt.data(), N) > 0 &&
+                    llama_model_draft_head_n_extra(llama_get_model(ctx_dft)) > 0) {
+                // LLAMA_MTP_DRAFT_HEAD_EXTRA: the prompt's outside tokens join the head first, so the count below is only those
+                // that did not fit (llama_model_draft_head_add updates the membership llama_model_draft_head_n_outside reads)
+                llama_synchronize(ctx_dft);
+                llama_model_draft_head_add(llama_get_model(ctx_dft), prompt.data(), N);
+            }
             const int32_t n_out = N > 0 ? llama_model_draft_head_n_outside(llama_get_model(ctx_dft), prompt.data(), N) : 0;
             const bool full = n_out > 0 && (int64_t) n_out * 8 >= N;
             llama_set_draft_head_full(ctx_dft, seq_id, full);
@@ -2329,6 +2336,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const size_t n_new = toks.size() - gen_seen[seq_id];
                 if (n_new > 0) {
                     gen_out[seq_id] += llama_model_draft_head_n_outside(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
+                    // generated tokens count as outside when they were (they could not be drafted), so a script the subset does
+                    // not cover still falls back; with LLAMA_MTP_DRAFT_HEAD_EXTRA they join the head for their next use
+                    if (llama_model_draft_head_n_outside(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new) > 0 &&
+                            llama_model_draft_head_n_extra(llama_get_model(ctx_dft)) > 0) {
+                        llama_synchronize(ctx_dft);
+                        llama_model_draft_head_add(llama_get_model(ctx_dft), toks.data() + gen_seen[seq_id], (int32_t) n_new);
+                    }
                     gen_seen[seq_id] = toks.size();
                 }
                 const int64_t n_gen = (int64_t) (gen_seen[seq_id] - gen_beg[seq_id]);

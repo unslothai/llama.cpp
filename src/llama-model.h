@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "llama-draft-head-extra.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
@@ -840,6 +841,12 @@ struct llama_model {
         // LLAMA_MTP_DRAFT_HEAD_VIEW: the subset as {first row, rows} ranges of src in d2t order; w is src itself and the draft
         // graph multiplies views of these rows instead of a copy (empty: the copy in w)
         std::vector<std::pair<int64_t, int64_t>> runs;
+        // LLAMA_MTP_DRAFT_HEAD_EXTRA=K (row views only): K rows of src for tokens outside the subset that requests use, and their
+        // ids (llama_draft_head_extra keeps which slot holds which token; free slots repeat the row of the first subset token)
+        ggml_tensor * extra_w   = nullptr;
+        ggml_tensor * extra_ids = nullptr;
+        int64_t       d2t_first = 0; // the first subset token: the id and row of every free extra slot
+        llama_draft_head_extra extra;
     };
     mutable llama_draft_head draft_head;
     mutable bool draft_head_done = false;
@@ -1105,6 +1112,8 @@ struct llama_model {
     void init_draft_head(ggml_tensor * src) const;
     bool init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const;
     int32_t draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const;
+    int32_t draft_head_add(const llama_token * tokens, int32_t n_tokens) const;
+    int32_t draft_head_n_extra() const;
     std::map<ggml_backend_buffer_type_t, size_t> draft_head_memory() const;
 
     // model must define these

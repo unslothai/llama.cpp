@@ -2252,14 +2252,48 @@ static std::vector<llama_token> llama_draft_vocab(const llama_vocab & vocab, int
     return ids;
 }
 
+// LLAMA_MTP_DRAFT_HEAD_NEMOCHONK=1 (default off): the NemoChonk MTP sidecar drafts with the restricted head too. Its draft step
+// reads the whole Q8_0 output.weight (262144 x 3072, 816 MiB) per drafted token, about 9% of a 5090 decode step at MTP n2. The
+// tekken vocabulary is ordered by BPE rank, so the subset is the single id range [0, n_max) and the head is read in place as one
+// view (no copy, no device memory beyond the id map); where views are not possible the full head stays. The target verifies every
+// draft, so the text is the target's; only the draft acceptance changes. Unset or 0: the full head, as before.
+static bool llama_draft_head_nemochonk() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_NEMOCHONK");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_MTP_DRAFT_HEAD_EXTRA=K (default 0: off, at most 4096): see llama-draft-head-extra.h
+static int32_t llama_draft_head_extra_rows() {
+    static const int32_t k = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_EXTRA");
+        return e != nullptr ? std::max(0, std::min(4096, atoi(e))) : 0;
+    }();
+    return k;
+}
+
+static std::mutex & llama_draft_head_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
 // the MTP draft step of these models projects onto the whole vocabulary (248k rows) at every drafted token; a copy of the rows of
 // the most frequent tokens makes it a fraction of that, and the target still verifies every draft. Made on first use, so a target
 // next to a separate drafter holds none; with no_alloc (--fit) it is sized like the weights.
 const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w) const {
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
+    // the extra rows (LLAMA_MTP_DRAFT_HEAD_EXTRA) are updated under the shared mutex only, so the head is also built under it
+    std::lock_guard<std::mutex> lock_shared(llama_draft_head_mutex());
     if (!draft_head_done) {
         ggml_tensor * src = draft_head_source();
+        // a NemoChonk MTP file loaded without its own output.weight drafts with the target's (the graph passes that tensor)
+        if (src == nullptr && w != nullptr && arch == LLM_ARCH_NEMOCHONK && output == nullptr && llama_draft_head_nemochonk() &&
+                hparams.n_layer_nextn > 0) {
+            src = const_cast<ggml_tensor *>(w);
+        }
         if (src == nullptr || src != w) {
             return nullptr;
         }
@@ -2270,6 +2304,16 @@ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_ten
 }
 
 ggml_tensor * llama_model::draft_head_source() const {
+    if (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk()) {
+        // LLAMA_MTP_DRAFT_HEAD_NEMOCHONK: the same source as the archs below
+        ggml_tensor * src = nullptr;
+        for (const auto & layer : layers) {
+            if (layer.nextn.eh_proj) {
+                src = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output;
+            }
+        }
+        return src;
+    }
     if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
         return nullptr;
     }
@@ -2316,6 +2360,12 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
         return;
     }
     if (init_draft_head_view(src, n_max, buft, dev)) {
+        return;
+    }
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        // NemoChonk spills its experts on every consumer card, so a copy would come out of the MoE cache: views or the full head
+        LLAMA_LOG_INFO("%s: keeping the full NemoChonk MTP draft head: its rows cannot be read in place here "
+                "(LLAMA_MTP_DRAFT_HEAD_NEMOCHONK)\n", __func__);
         return;
     }
     // a device copy sits beside the full head, which the target keeps. When some layers of the target run on the CPU, a --fit
@@ -2434,10 +2484,19 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
 bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const {
     static const int mode = [] {
         const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW");
+        // the NemoChonk head (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK) is only ever read in place: mode 1 unless the variable says
+        // otherwise; the other archs keep mode 0 (the copy) when it is unset, see below
+        if (e == nullptr && llama_draft_head_nemochonk()) {
+            return 1;
+        }
         return e != nullptr ? atoi(e) : 0;
     }();
     if (mode <= 0) {
         return false;
+    }
+    static const bool view_env_set = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW") != nullptr;
+    if (!view_env_set && arch != LLM_ARCH_NEMOCHONK) {
+        return false; // LLAMA_MTP_DRAFT_HEAD_VIEW unset: mode 0 for every arch but NemoChonk
     }
     const int32_t n_vocab = (int32_t) vocab.n_tokens();
     if (buft != ggml_backend_cpu_buffer_type()) {
@@ -2479,20 +2538,36 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
         }
     }
 
+    const int32_t n_extra = llama_draft_head_extra_rows();
     ggml_init_params ip = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
         /*.no_alloc   =*/ true,
     };
+    if (n_extra > 0) {
+        ip.mem_size += 2*ggml_tensor_overhead(); // draft_head.extra.weight and draft_head.extra.ids
+    }
     ggml_context_ptr ctx { ggml_init(ip) };
     ggml_tensor * d2t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_sub);
     ggml_set_name(d2t, "draft_head.d2t");
+    ggml_tensor * extra_w   = nullptr;
+    ggml_tensor * extra_ids = nullptr;
+    if (n_extra > 0) {
+        extra_w   = ggml_new_tensor_2d(ctx.get(), src->type, src->ne[0], n_extra);
+        extra_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_extra);
+        ggml_set_name(extra_w,   "draft_head.extra.weight");
+        ggml_set_name(extra_ids, "draft_head.extra.ids");
+    }
 
     ggml_backend_buffer_ptr buf;
     if (no_alloc()) {
         buf.reset(ggml_backend_buft_alloc_buffer(buft, 0)); // sized by memory_breakdown, as the other weights
         if (buf) {
             d2t->buffer = buf.get();
+            if (extra_w != nullptr) {
+                extra_w->buffer   = buf.get();
+                extra_ids->buffer = buf.get();
+            }
         }
     } else {
         buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
@@ -2504,6 +2579,20 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     if (!no_alloc()) {
         const std::vector<int64_t> map(ids.begin(), ids.end());
         ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+        if (extra_w != nullptr) {
+            // free slots hold the row of the first subset token and point at it: the subset's own scatter comes after the
+            // extra one in the draft graph and writes that logit again, so free slots never change a logit
+            const size_t rs = src->nb[1];
+            std::vector<uint8_t> row(rs);
+            ggml_backend_tensor_get(src, row.data(), (size_t) ids[0] * rs, rs);
+            std::vector<uint8_t> rows((size_t) n_extra * rs);
+            for (int32_t s = 0; s < n_extra; ++s) {
+                memcpy(rows.data() + (size_t) s * rs, row.data(), rs);
+            }
+            ggml_backend_tensor_set(extra_w, rows.data(), 0, rows.size());
+            const std::vector<int64_t> pad(n_extra, (int64_t) ids[0]);
+            ggml_backend_tensor_set(extra_ids, pad.data(), 0, pad.size() * sizeof(int64_t));
+        }
     }
     LLAMA_LOG_INFO("%s: MTP draft head restricted to %lld of %d tokens, read in place from %zu row ranges of %s on %s "
             "(%.1f MiB not copied; LLAMA_MTP_DRAFT_HEAD_VIEW=0: copy)\n", __func__, (long long) n_sub, n_vocab, runs.size(),
@@ -2516,6 +2605,14 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     for (const llama_token t : ids) {
         draft_head.in[t] = 1;
     }
+    draft_head.extra_w   = extra_w;
+    draft_head.extra_ids = extra_ids;
+    draft_head.d2t_first = ids[0];
+    draft_head.extra.init(extra_w != nullptr ? n_extra : 0);
+    if (extra_w != nullptr) {
+        LLAMA_LOG_INFO("%s: MTP draft head: %d extra rows for the tokens outside the subset that requests use, %.2f MiB "
+                "(LLAMA_MTP_DRAFT_HEAD_EXTRA)\n", __func__, n_extra, (double) n_extra * src->nb[1] / 1048576.0);
+    }
     pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
     return true;
 }
@@ -2525,6 +2622,11 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
 int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
     ggml_tensor * src = draft_head_source();
     const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
+    if (src == nullptr && arch == LLM_ARCH_NEMOCHONK) {
+        // a head built on the target's output.weight (see get_draft_head) has no source of its own here
+        std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
+        dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
+    }
     if (dh == nullptr || dh->in.empty()) {
         return 0;
     }
@@ -2538,6 +2640,53 @@ int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_
 
 int32_t llama_model_draft_head_n_outside(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
     return model->draft_head_n_outside(tokens, n_tokens);
+}
+
+// the head the draft graphs use, once built (a head built on a borrowed tensor has no draft_head_source())
+static const llama_model::llama_draft_head * llama_draft_head_built(const llama_model::llama_draft_head & dh, bool done) {
+    return done && dh.w != nullptr ? &dh : nullptr;
+}
+
+int32_t llama_model::draft_head_n_extra() const {
+    std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
+    const llama_draft_head * dh = llama_draft_head_built(draft_head, draft_head_done);
+    return dh != nullptr && dh->extra_w != nullptr && !no_alloc() ? dh->extra.size() : 0;
+}
+
+// rows are copied with blocking reads and writes of the head's buffer: the caller makes sure no draft graph is running
+int32_t llama_model::draft_head_add(const llama_token * tokens, int32_t n_tokens) const {
+    {
+        std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
+        llama_draft_head * dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
+        if (dh != nullptr && dh->extra_w != nullptr && !no_alloc() && n_tokens > 0) {
+            int32_t n_left = 0;
+            const auto changed = dh->extra.add(tokens, n_tokens, dh->in, &n_left);
+            if (!changed.empty()) {
+                const size_t rs = dh->src->nb[1];
+                std::vector<uint8_t> row(rs);
+                for (const auto & [slot, tok] : changed) {
+                    ggml_backend_tensor_get(dh->src, row.data(), (size_t) tok * rs, rs);
+                    ggml_backend_tensor_set(dh->extra_w, row.data(), (size_t) slot * rs, rs);
+                }
+                std::vector<int64_t> ids_host(dh->extra.size());
+                for (int32_t s = 0; s < dh->extra.size(); ++s) {
+                    const int32_t t = dh->extra.slot_tok[s];
+                    ids_host[s] = t >= 0 ? (int64_t) t : dh->d2t_first;
+                }
+                ggml_backend_tensor_set(dh->extra_ids, ids_host.data(), 0, ids_host.size() * sizeof(int64_t));
+            }
+            return n_left;
+        }
+    }
+    return draft_head_n_outside(tokens, n_tokens);
+}
+
+int32_t llama_model_draft_head_n_extra(const llama_model * model) {
+    return model->draft_head_n_extra();
+}
+
+int32_t llama_model_draft_head_add(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
+    return model->draft_head_add(tokens, n_tokens);
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

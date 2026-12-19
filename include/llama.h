@@ -1226,6 +1226,13 @@ extern "C" {
     // 0 when it has none
     LLAMA_API int32_t llama_model_draft_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
 
+    // Extra rows of the restricted MTP draft head (LLAMA_MTP_DRAFT_HEAD_EXTRA, row views only): the number of slots, 0 when off
+    LLAMA_API int32_t llama_model_draft_head_n_extra(const struct llama_model * model);
+
+    // Put the tokens outside the subset into the extra rows (oldest first out) and return how many are still outside, as
+    // llama_model_draft_head_n_outside after the call. Copies head rows: synchronize the draft context first.
+    LLAMA_API int32_t llama_model_draft_head_add(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
+
     // Draft seq_id with the full output head instead of the restricted one (MTP contexts), until set back to false
     LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
