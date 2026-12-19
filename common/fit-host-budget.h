@@ -46,6 +46,12 @@ static inline int64_t common_fit_igpu_host_used(int64_t used, int64_t dev_total,
     return used - std::min(used, dedicated);
 }
 
+// weights resident in system memory when they are not mapped: the host weights of the placement less the ones read lazily
+// (TENSOR_READ_LAZY: read on demand from a mapping whatever --load-mode says, never resident; issue 24597)
+static inline int64_t common_fit_host_resident_weights(int64_t host_model, int64_t lazy) {
+    return std::max<int64_t>(0, host_model - std::max<int64_t>(0, lazy));
+}
+
 // whether the placement keeps the floor free; host_free < 0 means unknown (no check)
 static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, int64_t uma_used) {
     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;

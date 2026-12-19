@@ -101,6 +101,25 @@ int main() {
     // the run's measured low point after load: 0.11 GiB available, below the floor
     check(!common_fit_host_fits(int64_t(0.11*GiB), 0, 0), "0.11 GiB available is below the 1 GiB floor");
 
+    // issue 24597: Qwen4-35B-A3B UD-Q6_K_XL on a 24 GB ROCm card, 32 GB of RAM (28811 MiB available), --load-mode none
+    // --lazy-mode on --moe-cache-mib 2048 --ple <BF16 engram table>: the host row of the measured placement is 64964 MiB of
+    // weights (the experts next to the MoE cache plus the 39063 MiB BF16 per-layer table, 128 x 160003584 x 2 bytes, read lazily
+    // from its mapping) and 45 MiB of compute buffers
+    {
+        const int64_t host_free = 28811*MiB;
+        const int64_t model     = 64964*MiB;
+        const int64_t lazy      = int64_t(128)*160003584*2;
+        const int64_t compute   = 45*MiB;
+        check(!common_fit_host_fits(host_free, compute + model, 0), "24597: counting the lazy table as resident refuses (65009 MiB of 28811)");
+        const int64_t need = compute + common_fit_host_resident_weights(model, lazy);
+        check(need/MiB == 25945, "24597: without the lazy table the placement needs 25945 MiB");
+        check(common_fit_host_fits(host_free, need, 0), "24597: and fits 28811 MiB available with the 1 GiB floor (2865 MiB left)");
+        // the refusal stays for what is resident: the same placement with 3000 MiB less available
+        check(!common_fit_host_fits(host_free - 3000*MiB, need, 0), "24597: 25811 MiB available still refuses (resident experts)");
+        check(common_fit_host_resident_weights(10*MiB, 20*MiB) == 0, "lazy bytes above the host weights clamp at 0");
+        check(common_fit_host_resident_weights(10*MiB, -1) == 10*MiB, "a negative lazy count is ignored");
+    }
+
     // the iGPU reserve for the mapped-weight working set, same run: 222180 MiB of weights, the iGPU reports 99436 MiB free and has a
     // target of 17675 MiB (--fit-target 16384 + projector 1291), so at most 81761 MiB of weights fit on it and 140419 MiB stay mapped
     {

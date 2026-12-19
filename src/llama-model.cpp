@@ -2008,6 +2008,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     ml.done_getting_tensors();
+    lazy_bytes = ml.lazy.bytes;
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -4215,6 +4216,10 @@ ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int 
 
 ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model) {
     return model->dev_output();
+}
+
+size_t llama_model_lazy_bytes(const struct llama_model * model) {
+    return model->lazy_bytes;
 }
 
 void llama_model_set_attn_rot(struct llama_model * model, bool value) {

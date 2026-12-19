@@ -41,6 +41,12 @@ struct common_fit_measure_guard {
     int n_uncaught = std::uncaught_exceptions();
     ~common_fit_measure_guard() { g_fit_measure_failed = std::uncaught_exceptions() > n_uncaught; }
 };
+// set around one measurement: receives llama_model_lazy_bytes of the measured model (weights read on demand, never resident)
+static size_t * g_fit_lazy_bytes_out = nullptr;
+struct common_fit_lazy_bytes_scope {
+    explicit common_fit_lazy_bytes_scope(size_t * out) { g_fit_lazy_bytes_out = out; }
+    ~common_fit_lazy_bytes_scope() { g_fit_lazy_bytes_out = nullptr; }
+};
 struct common_fit_impl_guard {
     int n_uncaught = std::uncaught_exceptions();
     common_fit_impl_guard() { g_fit_error = false; g_fit_measure_failed = false; }
@@ -98,6 +104,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_model * model = common_model_load(paths_model, mparams_copy);
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
+    }
+    if (g_fit_lazy_bytes_out != nullptr) {
+        *g_fit_lazy_bytes_out = llama_model_lazy_bytes(model);
     }
 
     llama_context * ctx = llama_init_from_model(model, *cparams);
@@ -1143,16 +1152,29 @@ static void common_params_fit_impl(
             }
         }
         if (id == 0) {
-            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap)
+            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap,
+            // without the weights read lazily: a per-layer embedding table read on demand from its mapping is never resident)
             const int64_t host_free = common_fit_host_free();
             int64_t host_need = -1;
             if (host_free >= 0) {
                 llama_model_params mparams_host = *mparams;
                 set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
-                const dmds_t dmds_host = common_get_device_memory_data_impl(
-                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                size_t host_lazy = 0;
+                dmds_t dmds_host;
+                {
+                    common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
+                    dmds_host = common_get_device_memory_data_impl(
+                        paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                }
+                // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident, as before (issue 24597)
+                static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
-                host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
+                const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
+                host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights);
+                LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
+                    "compute %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
+                    common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
+                    size_t(host.context/MiB), size_t(host.compute/MiB), host_free/MiB);
             }
             // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
             // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
