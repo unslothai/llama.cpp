@@ -89,6 +89,7 @@
         { "kind": "arch", "arch": "diffusion-gemma" }
       ]
     },
+    "muse-glimmer-1.5": { "owner": "unslothai#771", "checks": [ { "kind": "mtmd", "projector": "muse-glimmer-1.5" } ] },
     "muse-spark": { "owner": null, "checks": [ { "kind": "arch", "arch": "muse-spark" }, { "kind": "mtmd", "projector": "muse-spark-audio" } ] },
     "flint": { "owner": null, "checks": [ { "kind": "arch", "arch": "flint" } ] },
     "beam": { "owner": null, "checks": [ { "kind": "arch", "arch": "beam" } ] },
