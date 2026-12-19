@@ -928,6 +928,8 @@ struct mtmd_image_f32 {
         buf = new_buf;
     }
 
+    void resize_bicubic_opencv(const mtmd_image_u8 & img, mtmd_image_size size);
+
     void from_u8(const mtmd_image_u8 & img) {
         auto size = img.get_size();
         nx_ = size.width;
@@ -1293,3 +1295,8 @@ static void print_tensor_data(ggml_tensor * t, uint8_t * data, int64_t n) {
     }
 }
 
+// total size of the compute buffers shared by the subcontexts, used by tests to check that no encode grows them after the warmup
+size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx);
+
+// number of reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
+int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx);

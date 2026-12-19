@@ -196,6 +196,12 @@ json common_chat_msg::to_json_oaicompat(bool concat_typed_text) const {
                         {"type", part.type},
                         {"name", part.name},
                     });
+                } else if (part.type == "thinking") {
+                    parts.push_back({
+                        {"type", part.type},
+                        {"thinking", part.text},
+                        {"closed", false},
+                    });
                 } else {
                     parts.push_back({
                         {"type", part.type},
@@ -415,6 +421,7 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
             }
 
             common_chat_msg msg;
+            bool            closed_thinking = false;
             if (!message.contains("role")) {
                 throw std::invalid_argument("Missing 'role' in message: " + message.dump());
             }
@@ -436,6 +443,15 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                         msg_part.type = type;
                         if (type == "text" || type == "media_marker") {
                             msg_part.text = part.at("text");
+                        } else if (type == "thinking" && msg.role == "assistant") {
+                            const auto & thinking = part.contains("thinking") ? part.at("thinking") : part.at("text");
+                            if (part.value("closed", true)) {
+                                msg.reasoning_content += thinking.get<std::string>();
+                                closed_thinking = true;
+                                continue;
+                            }
+                            // an unclosed block ([THINK] without [/THINK]) has no reasoning_content form
+                            msg_part.text = thinking;
                         } else if (type == "tool_reference") {
                             // names a request tool, the template renders its definition
                             msg_part.name = part.at("name");
@@ -485,8 +501,16 @@ std::vector<common_chat_msg> common_chat_msgs_parse_oaicompat(const json & messa
                     "Expected 'content' or 'tool_calls' (ref: https://github.com/ggml-org/llama.cpp/issues/8367 & "
                     "https://github.com/ggml-org/llama.cpp/issues/12279)");
             }
-            if (message.contains("reasoning_content")) {
-                msg.reasoning_content = message.at("reasoning_content");
+            if (message.contains("reasoning_content") && !message.at("reasoning_content").is_null()) {
+                const std::string reasoning = message.at("reasoning_content");
+                if (!reasoning.empty()) {
+                    // an explicit reasoning_content wins over thinking content parts
+                    msg.reasoning_content = reasoning;
+                }
+            }
+            if (closed_thinking && &message == &messages.back() && msg.content_parts.empty() && msg.tool_calls.empty()) {
+                // a final message of finished reasoning only: a prefill continues after [/THINK], not inside it
+                msg.content_parts.push_back({ "text", "", "" });
             }
             if (message.contains("name")) {
                 msg.tool_name = message.at("name");
@@ -613,6 +637,32 @@ static json render_message_to_json(const std::vector<common_chat_msg> & msgs, co
     json messages = json::array();
     for (const auto & msg : msgs) {
         messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
+    }
+    return messages_inp_normalizer(c).normalize(messages);
+}
+
+// templates that place "media_marker" parts themselves (NemoChonk) get typed parts, not a "\n"-joined string
+static json render_message_to_json_typed_media(const std::vector<common_chat_msg> & msgs, const jinja::caps & c) {
+    json messages = json::array();
+    for (const auto & msg : msgs) {
+        if (!msg.contains_media() || !msg.content.empty()) {
+            messages.push_back(msg.to_json_oaicompat(/* concat_typed_text= */ false));
+            continue;
+        }
+        common_chat_msg typed = msg;
+        for (auto & part : typed.content_parts) {
+            if (part.type == "media_marker") {
+                part.type = "text";
+            }
+        }
+        json jmsg = typed.to_json_oaicompat(/* concat_typed_text= */ false);
+        auto & parts = jmsg.at("content");
+        for (size_t i = 0; i < msg.content_parts.size() && i < parts.size(); i++) {
+            if (msg.content_parts[i].type == "media_marker") {
+                parts[i]["type"] = "media_marker";
+            }
+        }
+        messages.push_back(std::move(jmsg));
     }
     return messages_inp_normalizer(c).normalize(messages);
 }
@@ -1168,6 +1218,72 @@ common_reasoning_format common_reasoning_format_from_name(const std::string & fo
     throw std::runtime_error("Unknown reasoning format: " + format);
 }
 
+static_assert(COMMON_CHAT_MARK_INPUT == jinja::MARK_INPUT, "bit 0 must be the jinja input mark");
+
+// distinct texts of the media_marker parts
+// the caller must use a marker that user text cannot contain, e.g. a random string for each request
+static std::vector<std::string> chat_collect_media_markers(const std::vector<common_chat_msg> & msgs) {
+    std::vector<std::string> markers;
+    for (const auto & msg : msgs) {
+        for (const auto & part : msg.content_parts) {
+            if (part.type == "media_marker" && std::find(markers.begin(), markers.end(), part.text) == markers.end()) {
+                markers.push_back(part.text);
+            }
+        }
+    }
+    return markers;
+}
+
+// split text at each marker, the marker gets COMMON_CHAT_MARK_MEDIA
+static void chat_split_media_markers(const std::string & text, uint32_t mark, const std::vector<std::string> & markers,
+                                     const std::function<void(std::string, uint32_t)> & out) {
+    size_t start = 0;
+    while (true) {
+        size_t pos = std::string::npos;
+        const std::string * hit = nullptr;
+        for (const auto & m : markers) {
+            const size_t p = text.find(m, start);
+            if (p < pos) {
+                pos = p;
+                hit = &m;
+            }
+        }
+        if (hit == nullptr) {
+            break;
+        }
+        if (pos > start) {
+            out(text.substr(start, pos - start), mark);
+        }
+        out(*hit, mark | COMMON_CHAT_MARK_INPUT | COMMON_CHAT_MARK_MEDIA);
+        start = pos + hit->size();
+    }
+    // start == 0: no marker, keep the part as-is (even if empty)
+    if (start == 0 || start < text.size()) {
+        out(text.substr(start), mark);
+    }
+}
+
+static void chat_mark_media(const jinja::value & val, const std::vector<std::string> & markers) {
+    if (jinja::is_val<jinja::value_string>(val)) {
+        auto & str = std::static_pointer_cast<jinja::value_string_t>(val)->val_str;
+        std::vector<jinja::string_part> parts;
+        for (const auto & part : str.parts) {
+            chat_split_media_markers(part.val, part.mark, markers, [&](std::string text, uint32_t mark) {
+                parts.push_back({ mark, std::move(text) });
+            });
+        }
+        str.parts = std::move(parts);
+    } else if (jinja::is_val<jinja::value_array>(val)) {
+        for (const auto & item : val->as_array()) {
+            chat_mark_media(item, markers);
+        }
+    } else if (jinja::is_val<jinja::value_object>(val)) {
+        for (const auto & kv : val->as_ordered_object()) {
+            chat_mark_media(kv.second, markers);
+        }
+    }
+}
+
 common_chat_prompt common_chat_template_direct_apply_impl(
     const common_chat_template & tmpl,
     const autoparser::generation_params & inputs,
@@ -1213,6 +1329,9 @@ common_chat_prompt common_chat_template_direct_apply_impl(
     }
 
     jinja::global_from_json(ctx, inp, inputs.mark_input);
+    if (!inputs.media_markers.empty()) {
+        chat_mark_media(ctx.get_val("messages"), inputs.media_markers);
+    }
 
     // bos/eos come from the model, not from the user
     ctx.set_val("bos_token", jinja::mk_val<jinja::value_string>(tmpl.bos_token()));
@@ -1225,19 +1344,19 @@ common_chat_prompt common_chat_template_direct_apply_impl(
 
     common_chat_prompt result;
     for (auto & part : parts->val_str.parts) {
-        result.parts.push_back({std::move(part.val), part.is_input()});
+        result.parts.push_back({std::move(part.val), part.mark});
     }
 
     // TODO: improve this later
     if (inputs.add_bos && !result.parts.empty()) {
         auto & first = result.parts.front();
-        if (!first.is_input && string_starts_with(first.text, tmpl.bos_token())) {
+        if (!first.is_input() && string_starts_with(first.text, tmpl.bos_token())) {
             first.text.erase(0, tmpl.bos_token().size());
         }
     }
     if (inputs.add_eos && !result.parts.empty()) {
         auto & last = result.parts.back();
-        if (!last.is_input && string_ends_with(last.text, tmpl.eos_token())) {
+        if (!last.is_input() && string_ends_with(last.text, tmpl.eos_token())) {
             last.text.resize(last.text.size() - tmpl.eos_token().size());
         }
     }
@@ -1324,7 +1443,10 @@ static void func_args_not_string(json & messages) {
             for (auto & tool_call : message["tool_calls"]) {
                 if (tool_call.contains("function") && tool_call["function"].contains("arguments")) {
                     auto & args = tool_call["function"]["arguments"];
-                    if (args.is_string()) {
+                    if (args.is_string() && trim_whitespace(args.get<std::string>()).empty()) {
+                        // no arguments: OpenAI clients send "", mistral_common and most templates expect {}
+                        args = json::object();
+                    } else if (args.is_string()) {
                         try {
                             args = json::parse(args.get<std::string>());
                         } catch (const std::exception & e) {
@@ -1616,8 +1738,11 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
         workaround::trim_all_content(trimmed_messages);
         messages_to_render = &trimmed_messages;
     }
+    params.media_markers = chat_collect_media_markers(*messages_to_render);
     params.messages              = src.find("｜DSML｜ calls>") != std::string::npos ?
                                        render_message_to_json_deepseek_v4_1(*messages_to_render, tmpl.original_caps()) :
+                                   src.find("media_marker") != std::string::npos ?
+                                       render_message_to_json_typed_media(*messages_to_render, tmpl.original_caps()) :
                                        render_message_to_json(*messages_to_render, tmpl.original_caps());
     params.tool_choice           = inputs.tool_choice;
     params.reasoning_format      = inputs.reasoning_format;
@@ -1637,6 +1762,14 @@ static common_chat_params common_chat_templates_apply_jinja(const struct common_
             // Render messages[:-1] and store continuation message separately
             params.continue_msg = inputs.messages.back();
             params.messages.erase(params.messages.size() - 1);
+        }
+
+        // a prefill ending in an unclosed thinking part resumes inside the reasoning
+        auto & cparts = params.continue_msg.content_parts;
+        if (cparts.size() == 1 && cparts[0].type == "thinking" && params.continue_msg.content.empty() &&
+            params.continue_msg.reasoning_content.empty()) {
+            params.continue_msg.reasoning_content = cparts[0].text;
+            cparts.clear();
         }
 
         if (params.continue_final_message == COMMON_CHAT_CONTINUATION_AUTO && !inputs.messages.empty()) {
@@ -1753,6 +1886,8 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     std::vector<llama_chat_message> chat;
     std::vector<std::string>        contents;
 
+    const std::vector<std::string> media_markers = chat_collect_media_markers(inputs.messages);
+
     for (const auto & msg : inputs.messages) {
         auto content = msg.content;
         for (const auto & part : msg.content_parts) {
@@ -1803,7 +1938,13 @@ static common_chat_params common_chat_templates_apply_legacy(const struct common
     }
 
     common_chat_params params;
-    params.prompt = common_chat_prompt(std::string(buf.data(), res));
+    if (media_markers.empty()) {
+        params.prompt = common_chat_prompt(std::string(buf.data(), res));
+    } else {
+        chat_split_media_markers(std::string(buf.data(), res), 0, media_markers, [&](std::string text, uint32_t mark) {
+            params.prompt.parts.push_back({ std::move(text), mark });
+        });
+    }
     if (!inputs.json_schema.empty()) {
         params.grammar = json_schema_to_grammar(json::parse(inputs.json_schema));
     } else {
@@ -1835,20 +1976,20 @@ std::string common_chat_prompt::str() const {
     return out;
 }
 
-void common_chat_prompt::append(const std::string & text, bool is_input) {
+void common_chat_prompt::append(const std::string & text, uint32_t mark) {
     if (text.empty()) {
         return;
     }
-    if (!parts.empty() && parts.back().is_input == is_input) {
+    if (!parts.empty() && parts.back().mark == mark) {
         parts.back().text += text;
     } else {
-        parts.push_back({text, is_input});
+        parts.push_back({text, mark});
     }
 }
 
 void common_chat_prompt::replace_last(const std::string & from, const std::string & to) {
     for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
-        if (it->is_input) {
+        if (it->is_input()) {
             continue;
         }
         size_t pos = it->text.rfind(from);
@@ -2003,6 +2144,47 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     return msg;
 }
 
+// Only the template's special tokens stay template parts; its plain text joins the neighbouring input.
+// Part-wise tokenization then keeps BPE merges across part boundaries. False if the split is not exact.
+static bool chat_prompt_join_text(const llama_vocab * vocab, const common_chat_prompt & prompt, common_chat_prompt & result) {
+    result = prompt;
+    common_chat_prompt out;
+    for (const auto & part : prompt.parts) {
+        if (part.mark == COMMON_CHAT_MARK_INPUT) {
+            out.append(part.text, COMMON_CHAT_MARK_INPUT);
+            continue;
+        }
+        if (part.mark != 0) {
+            out.parts.push_back(part);
+            continue;
+        }
+        size_t pos = 0;
+        for (const llama_token tok : common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ true)) {
+            const auto attr = llama_vocab_get_attr(vocab, tok);
+            if (!(attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN))) {
+                continue;
+            }
+            if (attr & (LLAMA_TOKEN_ATTR_LSTRIP | LLAMA_TOKEN_ATTR_RSTRIP)) {
+                return false; // the special token eats neighbouring spaces: keep the template's own split
+            }
+            const std::string piece = common_token_to_piece(vocab, tok, /* special */ true);
+            const size_t      at    = piece.empty() ? std::string::npos : part.text.find(piece, pos);
+            if (at == std::string::npos) {
+                return false;
+            }
+            out.append(part.text.substr(pos, at - pos), COMMON_CHAT_MARK_INPUT);
+            out.append(piece, 0);
+            pos = at + piece.size();
+        }
+        out.append(part.text.substr(pos), COMMON_CHAT_MARK_INPUT);
+    }
+    if (out.str() != prompt.str()) {
+        return false;
+    }
+    result = std::move(out);
+    return true;
+}
+
 common_chat_session::common_chat_session(const common_chat_templates *        tmpls,
                                          const llama_vocab *                  vocab,
                                          const common_chat_templates_inputs & inputs,
@@ -2010,7 +2192,11 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     auto applied = common_chat_templates_apply(tmpls, inputs);
 
     templated    = true;
-    prompt_parts = std::move(applied.prompt);
+    if (vocab && applied.join_text_parts) {
+        by_part      = chat_prompt_join_text(vocab, applied.prompt, prompt_parts);
+    } else {
+        prompt_parts = std::move(applied.prompt);
+    }
     result.role  = "assistant";
 
     grammar_text           = std::move(applied.grammar);
@@ -2019,6 +2205,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
     thinking_ends          = std::move(applied.thinking_end_tags);
+    media_marker_text      = params.media_marker;
 
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
