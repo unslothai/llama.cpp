@@ -109,6 +109,11 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// the bytes of the model's weights in host buffer types that no placement moves (also of a no_alloc measurement): input = the
+// input-layer tensors (token_embd, per_layer_token_embd, ...) not read lazily, lazy = the tensors read on demand from a mapping
+// (TENSOR_READ_LAZY, never resident)
+LLAMA_API void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
