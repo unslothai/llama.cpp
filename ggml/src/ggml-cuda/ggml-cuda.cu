@@ -3620,6 +3620,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    // a prompt graph pauses the keep-alive (GGML_CUDA_KEEPALIVE_PROMPT_PAUSE=1), host-side only
+    ggml_cuda_keepalive_graph(ggml_cuda_get_physical_device(cuda_ctx->device), cgraph);
+
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
     return GGML_STATUS_SUCCESS;
