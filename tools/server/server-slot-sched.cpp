@@ -98,6 +98,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         checkpoints_size += ckpt->size();
     }
 
+    // LLAMA_SERVER_CACHE_CKPT_TRIM: a hybrid/recurrent slot keeps one checkpoint per turn (tens of MiB each), so its
+    // checkpoints alone can exceed the limit and the whole prompt was not cached: the next request on that slot then
+    // re-processed the full prompt. drop the oldest checkpoints from the cached copy instead; the live slot keeps all
+    // of them. restoring the entry is exact (state at its last token); only a later divergence before the newest kept
+    // checkpoint falls back further.
+    size_t n_ckpt_drop = 0;
+    if (ckpt_trim && limit_size > 0 && state_size_tgt + state_size_dft <= limit_size) {
+        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size_tgt + state_size_dft + checkpoints_size > limit_size; ++it) {
+            checkpoints_size -= (*it)->size();
+            n_ckpt_drop++;
+        }
+        if (n_ckpt_drop > 0) {
+            SRV_WRN(" - dropped the %zu oldest of %zu context checkpoints from the cached copy to fit the cache size limit %.3f MiB\n",
+                    n_ckpt_drop, prompt.checkpoints.size(), limit_size / (1024.0 * 1024.0));
+        }
+    }
+
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
@@ -117,6 +134,33 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             it = states.erase(it);
         } else {
             ++it;
+        }
+    }
+
+    // LLAMA_SERVER_CACHE_KEEP_NEXT: make room without evicting `keep`, the entry the next task restores. the loop
+    // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
+    // prompt does, so it is never a prefix of the saved prompt.
+    if (keep != nullptr && limit_size > 0) {
+        while (!states.empty() && size() + state_size_new > limit_size) {
+            auto it = states.begin();
+            if (&*it == keep) {
+                ++it;
+            }
+            if (it == states.end()) {
+                // only `keep` is left: keep whichever of the two costs more to re-process
+                if (keep->prompt.n_tokens() >= prompt.n_tokens()) {
+                    SRV_WRN(" - not caching this prompt (%d tokens, %.3f MiB): it would evict the cached prompt the next task restores (%d tokens)\n",
+                            prompt.n_tokens(), state_size_new / (1024.0 * 1024.0), keep->prompt.n_tokens());
+                    return nullptr;
+                }
+                it = states.begin();
+                keep = nullptr;
+            }
+
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+
+            states.erase(it);
         }
     }
 
@@ -160,6 +204,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.drft =*/ std::move(state_data_dft),
         },
     });
+
+    for (size_t i = 0; i < n_ckpt_drop; ++i) {
+        states.back().prompt.checkpoints.pop_front();
+    }
 
     return &states.back();
 }
