@@ -1074,6 +1074,7 @@ struct llama_model {
 
     uint32_t n_gpu_layers() const;
     llama_split_mode split_mode() const;
+    bool mirror_muse_dflash_head() const;
     llama_load_mode  load_mode()  const;
     bool no_alloc() const;
     bool no_host()  const;

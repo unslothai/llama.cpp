@@ -743,7 +743,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            // Keep an explicit fallback for comparisons with the replicated Muse head.
+            if (is_dsv4 || ud->model->mirror_muse_dflash_head()) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -3290,6 +3291,14 @@ uint32_t llama_model::n_layer_weights() const {
 
 llama_split_mode llama_model::split_mode() const {
     return params.split_mode;
+}
+
+bool llama_model::mirror_muse_dflash_head() const {
+    if (arch != LLM_ARCH_MUSE_GLIMMER || split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    const char * value = std::getenv("LLAMA_MUSE_DFLASH_MIRROR_HEAD");
+    return value && std::strcmp(value, "1") == 0;
 }
 
 llama_load_mode llama_model::load_mode() const {

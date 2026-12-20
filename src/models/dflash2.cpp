@@ -197,10 +197,14 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+    ggml_tensor * candidates;
+    ggml_tensor * unary;
+    if (!ggml_backend_meta_top_k(ctx0, llama_model_dflash::get_lm_head(g, model), res->t_logits, top_k, &candidates, &unary)) {
+        candidates = ggml_top_k(ctx0, res->t_logits, top_k);
+        auto * table = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+        unary = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, table, candidates), top_k, n_tokens);
+    }
+
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
@@ -580,10 +584,13 @@ static void build_dflash2_head_and_selector_fast(
         logits = ggml_scale(ctx0, logits, hparams.f_final_logit_softcapping);
     }
 
-    ggml_tensor * ranked      = ggml_top_k(ctx0, logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_active);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, ranked), top_k, n_active);
+    ggml_tensor * ranked;
+    ggml_tensor * unary;
+    if (!ggml_backend_meta_top_k(ctx0, output, logits, top_k, &ranked, &unary)) {
+        ranked = ggml_top_k(ctx0, logits, top_k);
+        auto * table = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_active);
+        unary = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, table, ranked), top_k, n_active);
+    }
 
     ggml_tensor * candidates = ranked;
     if (d2t_map != nullptr) {
