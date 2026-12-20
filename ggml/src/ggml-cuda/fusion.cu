@@ -4804,6 +4804,78 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    if (ggml_cuda_mmq_few_multi_enabled()) {
+        const auto is_mmq_few_multi_proj = [](const ggml_tensor * t) -> bool {
+            if (t->op != GGML_OP_MUL_MAT || t->type != GGML_TYPE_F32 || t->view_src != nullptr ||
+                    t->src[0] == nullptr || t->src[1] == nullptr) {
+                return false;
+            }
+            const ggml_tensor * w   = t->src[0];
+            const ggml_tensor * act = t->src[1];
+            if (w->op != GGML_OP_NONE || w->view_src != nullptr || !ggml_is_matrix(w) ||
+                    w->ne[0] < 8*QK_K || w->ne[0] % QK_K != 0 ||
+                    (act->type != GGML_TYPE_F32 && act->type != GGML_TYPE_BF16)) {
+                return false;
+            }
+            const ggml_tensor * s = ggml_get_src_scale(t, 0);
+            if (s != nullptr && (s->op != GGML_OP_NONE || !ggml_cuda_mm_weight_scale_fusable(t))) {
+                return false;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (t->src[k] != nullptr && t->src[k] != act && t->src[k]->op != GGML_OP_NONE) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+            const ggml_tensor * base = cgraph->nodes[i];
+            if (!is_mmq_few_multi_proj(base)) {
+                continue;
+            }
+            const ggml_tensor * act      = base->src[1];
+            const ggml_tensor * act_root = ggml_cuda_view_root(act);
+            const ggml_type     w_type   = base->src[0]->type;
+            const int64_t       w_k      = base->src[0]->ne[0];
+            int n_adj = 1;
+            while (i + n_adj < cgraph->n_nodes && n_adj < MMQ_FEW_MULTI_MAX) {
+                const ggml_tensor * t = cgraph->nodes[i + n_adj];
+                if (!is_mmq_few_multi_proj(t) || t->src[1] != act ||
+                        t->src[0]->type != w_type || t->src[0]->ne[0] != w_k) {
+                    break;
+                }
+                ++n_adj;
+            }
+            if (n_adj >= 2 && n_adj < MMQ_FEW_MULTI_MAX) {
+                for (int j = i + n_adj; j < cgraph->n_nodes && j <= i + n_adj + 32 && n_adj < MMQ_FEW_MULTI_MAX; ++j) {
+                    const ggml_tensor * u = cgraph->nodes[j];
+                    if (u->op == GGML_OP_MUL_MAT_ID || u->op == GGML_OP_GATED_DELTA_NET || u->op == GGML_OP_SSM_SCAN) {
+                        break;
+                    }
+                    if (!ggml_cuda_is_view_or_noop(u) && ggml_cuda_view_root(u) == act_root) {
+                        break;
+                    }
+                    if (is_mmq_few_multi_proj(u) && u->src[1] == act &&
+                            u->src[0]->type == w_type && u->src[0]->ne[0] == w_k) {
+                        const ggml_tensor * w_root = ggml_cuda_view_root(u->src[0]);
+                        bool ok = true;
+                        for (int k = i + n_adj; k < j && ok; ++k) {
+                            const ggml_tensor * v = cgraph->nodes[k];
+                            ok = ggml_cuda_is_view_or_noop(v) || ggml_cuda_view_root(v) != w_root;
+                        }
+                        if (ok) {
+                            std::rotate(cgraph->nodes + i + n_adj, cgraph->nodes + j, cgraph->nodes + j + 1);
+                            ++n_adj;
+                        }
+                    }
+                }
+            }
+            if (n_adj >= 2) {
+                add_alloc_deps(i, i + n_adj - 1);
+                i += n_adj - 1;
+            }
+        }
+    }
     // the fused mul_mat_vec_f + ADD reads all of src1 while writing rows: the ADD output must not reuse src1 (GGML_CUDA_MMVF_ADD_ALIAS=1: old placement)
     static const bool mmvf_add_alias = [] {
         const char * e = getenv("GGML_CUDA_MMVF_ADD_ALIAS");

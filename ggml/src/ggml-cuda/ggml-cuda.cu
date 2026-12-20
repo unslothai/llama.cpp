@@ -3816,6 +3816,119 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
     return true;
 }
 
+static bool ggml_cuda_mmq_few_multi_candidate(const ggml_backend_cuda_context * ctx, const ggml_tensor * node, const ggml_tensor ** out_scale) {
+    *out_scale = nullptr;
+    if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->type != GGML_TYPE_F32 ||
+            node->view_src != nullptr || node->data == nullptr || !ggml_is_contiguous(node)) {
+        return false;
+    }
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    const int           cc   = ggml_cuda_info().devices[ctx->device].cc;
+    if (!ggml_cuda_mul_mat_q_few_multi_supported(cc) || src0 == nullptr || src1 == nullptr ||
+            src0->op != GGML_OP_NONE || src0->view_src != nullptr || !ggml_is_matrix(src0) ||
+            src0->buffer == nullptr || !ggml_backend_buft_is_cuda(src0->buffer->buft) ||
+            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+            (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || src1->data == nullptr ||
+            src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return false;
+    }
+    const ggml_tensor * w_scale = ggml_get_src_scale(node, 0);
+    if (w_scale != nullptr) {
+        if ((src0->type != GGML_TYPE_NVFP4 && src0->type != GGML_TYPE_F8_E4M3) ||
+                w_scale->type != GGML_TYPE_F32 || ggml_nelements(w_scale) != 1 || w_scale->data == nullptr) {
+            return false;
+        }
+        *out_scale = w_scale;
+    }
+    const int  warp_size    = ggml_cuda_info().devices[ctx->device].warp_size;
+    const bool f32_pedantic = src0->type == GGML_TYPE_F32 && ggml_prec(node->op_params[0]) == GGML_PREC_F32_PEDANTIC;
+    return !ggml_cuda_op_mul_mat_use_fwht(node) &&
+        (f32_pedantic || src1->type != GGML_TYPE_F32 ||
+            !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false)) &&
+        ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
+}
+
+static bool ggml_cuda_mmq_few_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
+    if (!ggml_cuda_mmq_few_multi_enabled()) {
+        return false;
+    }
+    static constexpr int lookahead = 64;
+
+    std::vector<const ggml_tensor *> & done = ctx->mmvq_multi_done;
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_MUL_MAT || ctx->curr_stream_no != 0 || !ctx->stream_context().concurrent_events.empty()) {
+        return false;
+    }
+
+    const ggml_tensor * act = node->src[1];
+    bool any = false;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + lookahead && !any; ++j) {
+        any = cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->src[1] == act;
+    }
+    const ggml_tensor * scale0 = nullptr;
+    if (!any || !ggml_cuda_mmq_few_multi_candidate(ctx, node, &scale0)) {
+        return false;
+    }
+
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    ggml_tensor *       dst[MMQ_FEW_MULTI_MAX]     = { node };
+    const ggml_tensor * src0[MMQ_FEW_MULTI_MAX]    = { node->src[0] };
+    const ggml_tensor * x_scale[MMQ_FEW_MULTI_MAX] = { scale0 };
+    int n = 1;
+    for (int j = i + 1; j < cgraph->n_nodes && j <= i + lookahead && n < MMQ_FEW_MULTI_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        const ggml_tensor * scale_t = nullptr;
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == act &&
+                std::find(done.begin(), done.end(), t) == done.end() &&
+                !ggml_cuda_internal_async_reads(*ctx, t) &&
+                ggml_cuda_mmq_few_multi_candidate(ctx, t, &scale_t) &&
+                ggml_cuda_mmq_few_multi_same_config(src0[0], node, t->src[0], t, act->ne[1], cc)) {
+            bool ok = !ggml_cuda_mmvq_multi_overlap(act, t);
+            for (int k = i + 1; k < j && ok; ++k) {
+                const ggml_tensor * u = cgraph->nodes[k];
+                ok = !ggml_cuda_mmvq_multi_overlap(u, t) &&
+                    (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0])) &&
+                    (scale_t == nullptr || ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, scale_t));
+                for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
+                    ok = u->src[s] == nullptr || !ggml_cuda_mmvq_multi_overlap(u->src[s], t);
+                }
+            }
+            for (int m = 0; m < n && ok; ++m) {
+                ok = !ggml_cuda_mmvq_multi_overlap(dst[m], t);
+            }
+            if (ok) {
+                dst[n]     = t;
+                src0[n]    = t->src[0];
+                x_scale[n] = scale_t;
+                n++;
+                continue;
+            }
+        }
+        if (!ggml_cuda_is_view_or_noop(t) && ggml_cuda_mmvq_multi_overlap(t, act)) {
+            break;
+        }
+    }
+    if (n < 2) {
+        return false;
+    }
+
+    static std::atomic<bool> logged{ false };
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        GGML_LOG_WARN("%s: GGML_CUDA_MMQ_FEW_MULTI engaged (n=%d, type=%s, K=%lld, ncols=%lld)\n",
+            __func__, n, ggml_type_name(src0[0]->type), (long long) src0[0]->ne[0], (long long) act->ne[1]);
+    }
+
+    ggml_cuda_mul_mat_q_few_multi(*ctx, n, src0, act, dst, x_scale);
+    for (int m = 0; m < n; ++m) {
+        ctx->src1_cache.invalidate_if_written(dst[m]);
+    }
+    ctx->src1_cache.produce = nullptr;
+    ctx->src1_cache.fresh   = false;
+    done.insert(done.end(), dst + 1, dst + n);
+    return true;
+}
+
 #ifdef USE_CUDA_GRAPH
 static bool ggml_cuda_graph_debug_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_GRAPH_DEBUG");
@@ -4521,6 +4634,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
                 if (ggml_cuda_mmvq_multi(cuda_ctx, cgraph, i)) {
+                    continue;
+                }
+                if (ggml_cuda_mmq_few_multi(cuda_ctx, cgraph, i)) {
                     continue;
                 }
 

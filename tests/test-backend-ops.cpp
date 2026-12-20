@@ -9066,6 +9066,70 @@ struct test_mul_mat_vec_f32_multi : public test_case {
     }
 };
 
+// Sibling quantized projections sharing one few-row F32 activation (GGML_CUDA_MMQ_FEW_MULTI).
+// pattern 0: Q/K/V + intervening attention ops + late output gate sharing act;
+// pattern 1: five products (> MMQ_FEW_MULTI_MAX) with non-tile-multiple row counts;
+// pattern 2: mixed tall/short row counts at ncols = 16 (nmt = 2 vs nmt = 1 split).
+struct test_mul_mat_q_few_multi : public test_case {
+    const ggml_type type_a;
+    const int64_t   k;
+    const int64_t   ncols;
+    const int       pattern;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type_a, k, ncols, pattern);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q_FEW_MULTI";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_q_few_multi(ggml_type type_a, int64_t k, int64_t ncols, int pattern)
+        : type_a(type_a), k(k), ncols(ncols), pattern(pattern) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, ncols);
+        ggml_tensor * wn  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_tensor * act = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), wn);
+
+        if (pattern == 0) {
+            ggml_tensor * wq = ggml_new_tensor_2d(ctx, type_a, k, 4096);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, type_a, k, 256);
+            ggml_tensor * wv = ggml_new_tensor_2d(ctx, type_a, k, 256);
+            ggml_tensor * wg = ggml_new_tensor_2d(ctx, type_a, k, 4096);
+
+            ggml_tensor * q = ggml_rms_norm(ctx, ggml_mul_mat(ctx, wq, act), 1e-6f);
+            ggml_tensor * k_out = ggml_rms_norm(ctx, ggml_mul_mat(ctx, wk, act), 1e-6f);
+            ggml_tensor * v_out = ggml_silu(ctx, ggml_mul_mat(ctx, wv, act));
+            ggml_tensor * kv = ggml_add(ctx, k_out, v_out);
+            ggml_tensor * g  = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wg, act));
+            ggml_tensor * qg = ggml_mul(ctx, q, g);
+            ggml_tensor * out = ggml_concat(ctx, qg, kv, 0);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        const std::vector<int64_t> row_list = pattern == 1
+            ? std::vector<int64_t>{ 256, 73, 1024, 256, 512 }
+            : std::vector<int64_t>{ 6144, 256, 256, 6144 };
+        ggml_tensor * out = nullptr;
+        for (int64_t rows : row_list) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k, rows);
+            ggml_tensor * y = ggml_silu(ctx, ggml_mul_mat(ctx, w, act));
+            out = out ? ggml_concat(ctx, out, y, 0) : y;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+};
+
 // GGML_OP_MUL_MAT_ID
 struct test_mul_mat_id : public test_case {
     const ggml_type type_a;
@@ -19614,6 +19678,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_vec_f32_multi(k, 12288, 0));
     }
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t ncols : {6, 8, 16}) {
+            for (int pattern : {0, 1, 2}) {
+                test_cases.emplace_back(new test_mul_mat_q_few_multi(type_a, 2048, ncols, pattern));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_q_few_multi(GGML_TYPE_Q4_K, 6656, 8, 0));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 16, 32, 32, { 1,  1}, {1, 1}, {0, 1, 2, 3}, 64, 3));
     // a thin F32 src0 per src1 channel at a few channels (Inkling 2 loop controllers in a speculative verify batch)
     for (int64_t m : {1, 2, 16}) {
