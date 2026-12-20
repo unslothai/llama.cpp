@@ -83,6 +83,14 @@ static bool llama_moe_cache_is_mapped_file(ggml_backend_buffer_t buf) {
     return buf != nullptr && strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(buf)), "CPU_Mapped") == 0;
 }
 
+static bool llama_moe_cache_ingraph_mapped_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_INGRAPH_MAPPED");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
 static void llama_moe_cache_release_mapped(const void * data, size_t size) {
 #if defined(_WIN32)
     SYSTEM_INFO si;
@@ -1863,6 +1871,7 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_preferred = 0;
+        size_t n_ingraph_mapped = 0;
 
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -1874,6 +1883,9 @@ struct llama_moe_cache::impl {
                 continue;
             }
             if (!in_graph || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                continue;
+            }
+            if (!no_alloc && llama_moe_cache_ingraph_mapped_enabled() && !ensure_group_mapped(model, g, (int32_t) ig)) {
                 continue;
             }
             const int64_t n_expert = g.ref[0]->ne[2];
@@ -1897,6 +1909,9 @@ struct llama_moe_cache::impl {
             device & d = devices[g.id];
             g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
             g.dev.ok  = true;
+            if (group_uses_mapped_host(g)) {
+                n_ingraph_mapped += g.layers.size();
+            }
             if (g.dev_lookup) {
                 g.dev_lookup = false;
                 n_preferred += g.layers.size();
@@ -1916,6 +1931,14 @@ struct llama_moe_cache::impl {
         if (n_preferred > 0 && !no_alloc) {
             LLAMA_LOG_INFO("%s: %zu layers use the lookup within the graph instead of the device lookup (LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 to disable)\n",
                 __func__, n_preferred);
+        }
+        if (n_ingraph_mapped > 0 && !no_alloc) {
+            static bool logged_ingraph_mapped = false;
+            if (!logged_ingraph_mapped) {
+                logged_ingraph_mapped = true;
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 engaged for %zu layers (mapped host experts use in-graph ClassLRU + async fill)\n",
+                    __func__, n_ingraph_mapped);
+            }
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -1977,7 +2000,7 @@ struct llama_moe_cache::impl {
             size_t mapped = 0;
             for (const layer & l : layers) {
                 for (const ggml_tensor * t : l.experts) {
-                    if (pins.has(t)) {
+                    if (pins.has(t) || is_buffer_mapped(t)) {
                         continue;
                     }
                     const uint8_t * data = (const uint8_t *) t->data;
@@ -2144,10 +2167,175 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    void init_device_lookup(const llama_model & model) {
+    // device pointer of each mapped host buffer, per device (the device address of a host buffer may differ between devices)
+    std::map<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>, uint8_t *> dev_base;
+    std::set<int32_t> map_failed_groups;
 
-        // device pointer of each mapped host buffer, per device (the device address of a host buffer may differ between devices)
-        std::map<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>, uint8_t *> dev_base;
+    bool is_buffer_mapped(const ggml_tensor * t) const {
+        if (!llama_moe_cache_ingraph_mapped_enabled() || t == nullptr) {
+            return false;
+        }
+        const ggml_tensor * base_t = llama_moe_cache_weight_of(t);
+        if (base_t->buffer == nullptr) {
+            return false;
+        }
+        for (const auto & kv : dev_base) {
+            if (kv.first.second == base_t->buffer && kv.second != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool group_uses_mapped_host(const group & g) const {
+        ggml_backend_dev_t dev = ggml_backend_get_device(devices[g.id].backend);
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
+        for (int32_t il : g.layers) {
+            for (const ggml_tensor * w : layers[il].experts) {
+                const ggml_tensor * base_w = llama_moe_cache_weight_of(w);
+                if (base_w->buffer != nullptr && ggml_backend_buffer_get_type(base_w->buffer) != buft_host) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool ensure_group_mapped(const llama_model & model, const group & g, int32_t ig) {
+        if (no_alloc || !llama_moe_cache_ingraph_mapped_enabled() || map_failed_groups.count(ig) > 0) {
+            return false;
+        }
+        ggml_backend_t backend = devices[g.id].backend;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
+        if (buft_host == nullptr) {
+            return false;
+        }
+        bool need_map = false;
+        for (int32_t il : g.layers) {
+            for (const ggml_tensor * t : layers[il].experts) {
+                const ggml_tensor * base_t = llama_moe_cache_weight_of(t);
+                if (base_t->buffer == nullptr) {
+                    return false;
+                }
+                if (ggml_backend_buffer_get_type(base_t->buffer) != buft_host) {
+                    const auto it = dev_base.find({ dev, base_t->buffer });
+                    if (it == dev_base.end()) {
+                        need_map = true;
+                    } else if (it->second == nullptr) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!need_map) {
+            return true;
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto host_map   = reg ? (host_map_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_map")   : nullptr;
+        auto host_unmap = reg ? (host_unmap_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_unmap") : nullptr;
+        if (host_map == nullptr || host_unmap == nullptr) {
+            return false;
+        }
+        auto map_missing = [&]() -> bool {
+            const size_t n_mapped = mapped.size();
+            std::vector<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>> added;
+            bool ok = true;
+            for (int32_t il : g.layers) {
+                for (const ggml_tensor * t : layers[il].experts) {
+                    const ggml_tensor * base_t = llama_moe_cache_weight_of(t);
+                    if (ggml_backend_buffer_get_type(base_t->buffer) == buft_host) {
+                        continue;
+                    }
+                    auto it = dev_base.find({ dev, base_t->buffer });
+                    if (it == dev_base.end()) {
+                        void * base = ggml_backend_buffer_get_base(base_t->buffer);
+                        bool registered = false;
+                        void * dev_ptr = host_map(dev, base, ggml_backend_buffer_get_size(base_t->buffer), &registered);
+                        if (registered) {
+                            mapped.emplace_back(host_unmap, base);
+                            added.emplace_back(dev, base_t->buffer);
+                        }
+                        it = dev_base.emplace(std::make_pair(dev, base_t->buffer), (uint8_t *) dev_ptr).first;
+                    }
+                    if (it->second == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    break;
+                }
+            }
+            if (!ok) {
+                for (size_t i = n_mapped; i < mapped.size(); ++i) {
+                    mapped[i].first(mapped[i].second);
+                }
+                mapped.resize(n_mapped);
+                for (const auto & key : added) {
+                    dev_base.erase(key);
+                }
+            }
+            return ok;
+        };
+        if (map_missing()) {
+            return true;
+        }
+        if (materialize_mapped(model, g, backend)) {
+            return map_missing();
+        }
+        return false;
+    }
+
+    bool can_fill_host(int32_t dev_id, const ggml_tensor * w, const void ** addr_out = nullptr) const {
+        if (dev_id < 0 || dev_id >= (int32_t) devices.size() || w == nullptr) {
+            return false;
+        }
+        const ggml_tensor * base_w = llama_moe_cache_weight_of(w);
+        if (base_w->buffer == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(devices[dev_id].backend);
+        ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(dev);
+        if (buft_host == nullptr) {
+            return false;
+        }
+        if (ggml_backend_buffer_get_type(base_w->buffer) == buft_host) {
+            if (addr_out != nullptr) {
+                *addr_out = base_w->data;
+            }
+            return true;
+        }
+        if (!llama_moe_cache_ingraph_mapped_enabled()) {
+            return false;
+        }
+        if (no_alloc && base_w->data == nullptr) {
+            const bool can_map = llama_moe_cache_is_host_weight(base_w) && llama_moe_cache_device_lookup_supported(dev);
+            if (can_map && addr_out != nullptr) {
+                *addr_out = nullptr;
+            }
+            return can_map;
+        }
+        if (base_w->data == nullptr) {
+            return false;
+        }
+        const auto it = dev_base.find({ dev, base_w->buffer });
+        if (it == dev_base.end() || it->second == nullptr) {
+            return false;
+        }
+        const uint8_t * buf_base = (const uint8_t *) ggml_backend_buffer_get_base(base_w->buffer);
+        const size_t    buf_size = ggml_backend_buffer_get_size(base_w->buffer);
+        const uint8_t * ptr      = (const uint8_t *) base_w->data;
+        if (buf_base == nullptr || ptr < buf_base || (size_t) (ptr - buf_base) + ggml_nbytes(base_w) > buf_size) {
+            return false;
+        }
+        if (addr_out != nullptr) {
+            *addr_out = it->second + (ptr - buf_base);
+        }
+        return true;
+    }
+
+    void init_device_lookup(const llama_model & model) {
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -2219,6 +2407,7 @@ struct llama_moe_cache::impl {
                 ok = map_group();
             }
             if (!ok) {
+                map_failed_groups.insert((int32_t) ig);
                 LLAMA_LOG_WARN("%s: %s cannot map the host experts (pageable or memory-mapped), the MoE cache uses host lookups for %zu layers\n",
                     __func__, ggml_backend_name(backend), g.layers.size());
                 continue;
@@ -2338,9 +2527,13 @@ struct llama_moe_cache::impl {
 
     // the device copies the experts that build_assign found missing from the host memory of w to the cached experts of w
     // the result is assign, in place: a matmul that takes its slots from the result follows the copy
-    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign) const {
+    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign, int32_t dev_id = -1) const {
         ggml_tensor * res = ggml_custom_inplace(ctx, assign, &cached, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
-        const int64_t addr = (intptr_t) w->data;
+        const void * host_ptr = w->data;
+        if (dev_id >= 0) {
+            can_fill_host(dev_id, w, &host_ptr);
+        }
+        const int64_t addr = (intptr_t) host_ptr;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
         return res;
@@ -2376,8 +2569,8 @@ struct llama_moe_cache::impl {
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
+                if (!can_fill_host(g.id, w) ||
+                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign, g.id))) {
                     return false;
                 }
             }
@@ -3378,7 +3571,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             if (w == nullptr) {
                 continue;
             }
-            filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w), filled);
+            filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w), filled, pimpl->groups[ig].id);
             ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
         }
 
