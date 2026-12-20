@@ -527,6 +527,12 @@ extern "C" {
     // function to assign split states for statically allocated tensors, compute tensor split states will be assigned to be compatible:
     typedef struct ggml_backend_meta_split_state(*ggml_backend_meta_get_split_state_t)(const struct ggml_tensor * tensor, void * userdata);
 
+    // Build top-k for a row-sharded projection. Equal partitions exchange only candidates.
+    // Returns false if the projection is not sharded across vocabulary rows.
+    GGML_API bool ggml_backend_meta_top_k(
+            struct ggml_context * ctx, const struct ggml_tensor * weight, struct ggml_tensor * logits,
+            int k, struct ggml_tensor ** ids, struct ggml_tensor ** scores);
+
     // create a new meta device from "simple" devices, meta buffer type/buffer/backend is then derived from this:
     // TODO: this looks a bit strange - a backend API creates a device. I think we should try
     //       express this as a backend registry functionality instead
