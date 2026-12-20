@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 // ref: deepseek-ai/DeepSeek-V4.1-Flash-1017 inference/model.py, engram.py
 // LLAMA_DSV41_SPARSE=0 disables the sparse attention path (see build_attention41)
@@ -18,6 +19,70 @@ static constexpr int64_t DSV41_ENGRAM_DEAD = -1;
 static bool dsv41_env_on(const char * name) {
     const char * v = getenv(name);
     return !v || atoi(v) != 0;
+}
+
+// LLAMA_DSV41_BOS_SINK_GUARD=1 (default off: the reference model.py has no such rule) routes the 1214
+// "BOS-sink" experts only at position 0 and gives them a -1e4 selection bias everywhere else (omlx a95da1d,
+// HF deepseek-ai/DeepSeek-V4.1-Flash-1214 discussions #26/#27). 1 = only on a model named *1214*, 2 = any.
+// LLAMA_DSV41_BOS_SINK_TABLE="15:355;29:18/243" replaces the built-in omlx table (layer:expert[/expert];...),
+// for other sink tables (the 36-pair set of discussion #27) and the tiny-model CPU test.
+struct dsv41_bos_sink_table {
+    std::vector<std::vector<int>> layers;
+    bool builtin = true;
+};
+
+static const dsv41_bos_sink_table & dsv41_bos_sink_table_get() {
+    static const dsv41_bos_sink_table tab = [] {
+        dsv41_bos_sink_table t;
+        const char * v = getenv("LLAMA_DSV41_BOS_SINK_TABLE");
+        if (v && *v) {
+            t.builtin = false;
+            std::string s(v);
+            size_t i = 0;
+            while (i < s.size()) {
+                size_t j = s.find(';', i);
+                if (j == std::string::npos) {
+                    j = s.size();
+                }
+                const std::string item = s.substr(i, j - i);
+                const size_t c = item.find(':');
+                if (c != std::string::npos) {
+                    const int il = atoi(item.substr(0, c).c_str());
+                    if (il >= 0 && il < 4096) {
+                        if ((int) t.layers.size() <= il) {
+                            t.layers.resize(il + 1);
+                        }
+                        size_t k = c + 1;
+                        while (k < item.size()) {
+                            size_t m = item.find('/', k);
+                            if (m == std::string::npos) {
+                                m = item.size();
+                            }
+                            if (m > k) {
+                                t.layers[il].push_back(atoi(item.substr(k, m - k).c_str()));
+                            }
+                            k = m + 1;
+                        }
+                    }
+                }
+                i = j + 1;
+            }
+            return t;
+        }
+        t.layers.resize(40);
+        t.layers[15] = {355}; t.layers[16] = {3};   t.layers[18] = {147}; t.layers[20] = {180}; t.layers[21] = {320};
+        t.layers[22] = {121}; t.layers[23] = {268}; t.layers[24] = {339}; t.layers[25] = {244}; t.layers[26] = {170};
+        t.layers[27] = {223}; t.layers[28] = {7};   t.layers[29] = {18, 243}; t.layers[30] = {50}; t.layers[31] = {370};
+        t.layers[33] = {332}; t.layers[34] = {344}; t.layers[35] = {282, 316, 364}; t.layers[37] = {290};
+        return t;
+    }();
+    return tab;
+}
+
+static const std::vector<int> & dsv41_bos_sinks(int il) {
+    static const std::vector<int> none;
+    const auto & t = dsv41_bos_sink_table_get().layers;
+    return il >= 0 && il < (int) t.size() ? t[il] : none;
 }
 
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
@@ -953,6 +1018,40 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
     static const bool sparse_env = dsv41_env_on("LLAMA_DSV41_SPARSE");
     sparse = sparse_env;
 
+    static const int bos_sink_env = [] {
+        const char * v = getenv("LLAMA_DSV41_BOS_SINK_GUARD");
+        return v ? atoi(v) : 0;
+    }();
+    bool bos_sink_guard = false;
+    if (bos_sink_env == 1 || bos_sink_env == 2) {
+        const dsv41_bos_sink_table & tab = dsv41_bos_sink_table_get();
+        const bool name_ok = bos_sink_env == 2 || model.name.find("1214") != std::string::npos;
+        // the built-in table indexes the 1214 checkpoint's 384 experts; a user table only needs in-range ids
+        bool ids_ok = !tab.builtin || n_expert == 384;
+        int n_pairs = 0, n_layers_on = 0;
+        for (int il = 0; il < (int) tab.layers.size() && il < n_layer; ++il) {
+            for (int e : tab.layers[il]) {
+                ids_ok = ids_ok && e >= 0 && e < n_expert;
+            }
+            n_pairs     += (int) tab.layers[il].size();
+            n_layers_on += tab.layers[il].empty() ? 0 : 1;
+        }
+        bos_sink_guard = name_ok && ids_ok && n_pairs > 0 && !hparams.router_bias_on_logits
+                && hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS;
+        // a no_alloc model is the --fit memory probe, which demotes INFO to DEBUG: log on the real load
+        static bool logged = false;
+        if (!logged && !model.no_alloc()) {
+            logged = true;
+            if (bos_sink_guard) {
+                LLAMA_LOG_INFO("%s: dsv41 BOS-sink guard ON (mode %d, %s table, %d pairs in %d layers, n_expert %d)\n",
+                        __func__, bos_sink_env, tab.builtin ? "built-in" : "LLAMA_DSV41_BOS_SINK_TABLE", n_pairs, n_layers_on, (int) n_expert);
+            } else {
+                LLAMA_LOG_WARN("%s: dsv41 BOS-sink guard requested (mode %d) but inactive: name '%s' %s, ids %s, pairs %d\n",
+                        __func__, bos_sink_env, model.name.c_str(), name_ok ? "ok" : "lacks 1214", ids_ok ? "ok" : "out of range / not 384 experts", n_pairs);
+            }
+        }
+    }
+
     topk_of.assign(n_layer, nullptr);
     comp_row_of.assign(n_layer, nullptr);
 
@@ -1196,18 +1295,41 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 
+        // BOS-sink guard: select with probs + bias - 1e4 * [pos > 0] on the sink experts; the weights still
+        // come from the unbiased probs inside build_moe_ffn. A 2-D bias must not reach the fused top-k
+        // matchers (they read bias[expert]), so the selection is built here and passed in.
+        ggml_tensor * sel_experts = nullptr;
+        const std::vector<int> & sinks = dsv41_bos_sinks(il);
+        if (bos_sink_guard && !sinks.empty()) {
+            ggml_tensor * ar  = ggml_arange(ctx0, 0.0f, (float) n_expert, 1.0f); // [n_expert]
+            ggml_tensor * pen = nullptr;
+            for (int e : sinks) {
+                // |i - e| clamped to [0, 1] is 0 at e and 1 elsewhere: -1e4 at e, 0 elsewhere
+                ggml_tensor * p = ggml_clamp(ctx0, ggml_abs(ctx0, ggml_scale_bias(ctx0, ar, 1.0f, -(float) e)), 0.0f, 1.0f);
+                p   = ggml_scale_bias(ctx0, p, 1e4f, -1e4f);
+                pen = pen ? ggml_add(ctx0, pen, p) : p;
+            }
+            ggml_tensor * not_first = ggml_clamp(ctx0, ggml_cast(ctx0, inp_pos, GGML_TYPE_F32), 0.0f, 1.0f);
+            not_first = ggml_reshape_2d(ctx0, not_first, 1, logits->ne[1]);                       // [1, n_rows]
+            pen = ggml_mul(ctx0, ggml_repeat(ctx0, ggml_reshape_2d(ctx0, pen, n_expert, 1), logits), not_first);
+            ggml_tensor * probs = ggml_sqrt(ctx0, ggml_softplus(ctx0, logits));
+            ggml_tensor * sel   = ggml_add(ctx0, ggml_add(ctx0, pen, probs), exp_probs_b);
+            cb(sel, "ffn_moe_probs_bos_guard", il);
+            sel_experts = ggml_argsort_top_k(ctx0, sel, hparams.n_expert_used());
+        }
+
         // the reference normalizes only when it routes to more than one expert
         ggml_tensor * moe_out = build_moe_ffn(cur,
                 layer.ffn_gate_inp,
                 layer.ffn_up_exps,
                 layer.ffn_gate_exps,
                 layer.ffn_down_exps,
-                exp_probs_b,
+                sel_experts ? nullptr : exp_probs_b,
                 n_expert, hparams.n_expert_used(),
                 LLM_FFN_SILU, hparams.expert_weights_norm && hparams.n_expert_used() > 1,
                 hparams.expert_weights_scale,
                 (llama_expert_gating_func_type) hparams.expert_gating_func,
-                il, logits);
+                il, logits, /* gate_up_exps */ nullptr, sel_experts);
         cb(moe_out, "ffn_moe_out", il);
 
         ggml_tensor * ffn_shexp = build_ffn(cur,
