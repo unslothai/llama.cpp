@@ -423,13 +423,8 @@ struct ggml_backend_meta_simple_tensor_container {
 };
 
 struct ggml_backend_meta_buffer_context {
-    // FIXME
-    // Most tensors can simply be stored statically in their own buffer.
-    // Externally created views however also need a mapping to simple tensors but they use the buffer of the view source.
-    // If external views are simply using that buffer they will slowly deplete its memory.
-    // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
-    // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
-    //     currently not possible due to graph-external operations in the backend scheduler.
+    // Static tensors live with the buffer. Scratch tensors rotate on rebuild.
+    // Views allocated by a graph have their own lifetime, see ggml_meta_views.
     ggml_backend_meta_simple_tensor_container stc_static;
     ggml_backend_meta_simple_tensor_container stc_compute[2];
     int stc_compute_index      = 0;
@@ -489,6 +484,10 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     GGML_ASSERT(index < buf_ctx->bufs.size());
+
+    if (tensor->view_src && tensor->extra) {
+        return static_cast<ggml_tensor *>(tensor->extra) + index;
+    }
 
     ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
     auto it = stc.simple_tensors.find(tensor);
@@ -1370,7 +1369,8 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     return (void *) 0x1000000000000000; // FIXME
 }
 
-static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
+static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
+        ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor, ggml_tensor * slices = nullptr) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
@@ -1384,7 +1384,6 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     std::vector<ggml_tensor *> simple_tensors;
     simple_tensors.reserve(n_simple_bufs);
     for (size_t j = 0; j < n_simple_bufs; j++) {
-        ggml_context          * simple_ctx = stc.ctxs[j].get();
         ggml_backend_buffer_t   simple_buf = buf_ctx->bufs[j].get();
 
         int64_t ne[GGML_MAX_DIMS];
@@ -1413,7 +1412,15 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
             }
         }
 
-        ggml_tensor * t_ij = ggml_new_tensor(simple_ctx, tensor->type, GGML_MAX_DIMS, ne);
+        ggml_tensor * t_ij;
+        if (slices) {
+            t_ij = &slices[j];
+            *t_ij = *tensor;
+            t_ij->extra = nullptr;
+            memcpy(t_ij->ne, ne, sizeof(ne));
+        } else {
+            t_ij = ggml_new_tensor(stc.ctxs[j].get(), tensor->type, GGML_MAX_DIMS, ne);
+        }
         t_ij->op = tensor->op;
         for (int i = 0; i < GGML_MAX_DIMS; i++) {
             t_ij->nb[i] = nb[i];
@@ -1520,9 +1527,43 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
     }
 
-    stc.simple_tensors[tensor] = simple_tensors;
+    if (!slices) {
+        stc.simple_tensors[tensor] = std::move(simple_tensors);
+    }
 
     return GGML_STATUS_SUCCESS;
+}
+
+// Two graph allocators may retain independent plans referencing the same KV buffer.
+// Keep view descriptors with the allocator, not in the rotating scratch space of
+// the source buffer. The previous generation may still be in flight.
+struct ggml_meta_views {
+    std::vector<std::unique_ptr<ggml_tensor[]>> current, previous;
+};
+
+void ggml_meta_views_init(ggml_meta_views ** views, ggml_tensor * tensor) {
+    if (!*views) {
+        *views = new ggml_meta_views;
+    }
+    GGML_ASSERT(tensor->view_src->data != nullptr);
+    tensor->buffer = tensor->view_src->buffer;
+    tensor->data = (char *) tensor->view_src->data + tensor->view_offs;
+    auto * ctx = static_cast<ggml_backend_meta_buffer_context *>(tensor->buffer->context);
+    auto * slices = (*views)->current.emplace_back(new ggml_tensor[ctx->bufs.size()]).get();
+    // Set extra before split-state lookup: the cache compares the tensor header.
+    tensor->extra = slices;
+    ggml_backend_meta_buffer_init_tensor_impl(ctx->get_simple_tensor_container(tensor), tensor, slices);
+}
+
+void ggml_meta_views_reset(ggml_meta_views * views) {
+    if (views) {
+        views->previous.clear();
+        views->previous.swap(views->current);
+    }
+}
+
+void ggml_meta_views_free(ggml_meta_views * views) {
+    delete views;
 }
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {

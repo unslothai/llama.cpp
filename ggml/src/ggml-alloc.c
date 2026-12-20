@@ -540,6 +540,7 @@ static bool ggml_gallocr_buf_pool_detach(struct ggml_gallocr_buf_pool * pool) {
 }
 
 struct ggml_gallocr {
+    struct ggml_meta_views * meta_views;
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_gallocr_buf_pool * pool; // buffers is pool->buffers
@@ -702,6 +703,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    ggml_meta_views_free(galloc->meta_views);
     free(galloc->view_parent_reuse);
     free(galloc);
 }
@@ -1255,7 +1257,11 @@ static void ggml_gallocr_init_tensor(ggml_gallocr_t galloc, struct ggml_tensor *
                 // this tensor was allocated without ggml-backend
                 return;
             }
-            ggml_backend_view_init(tensor);
+            if (ggml_backend_buffer_is_meta(tensor->view_src->buffer)) {
+                ggml_meta_views_init(&galloc->meta_views, tensor);
+            } else {
+                ggml_backend_view_init(tensor);
+            }
         }
     } else {
         if (tensor->data == NULL) {
@@ -1393,6 +1399,8 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
         }
     }
     galloc->alloc_gen = galloc->pool->gen;
+
+    ggml_meta_views_reset(galloc->meta_views);
 
     // allocate the graph tensors from the previous assignments
     // leafs

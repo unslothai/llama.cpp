@@ -438,6 +438,7 @@ llama_build_and_test(test-cpu-expert-pool.cpp LINK ggml)
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
+llama_build_and_test(test-meta-reuse.cpp LINK ggml)
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
 llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)
