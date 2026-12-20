@@ -1,4 +1,5 @@
 #include "fusion.cuh"
+#include "hc-prompt-gate.h"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2655,6 +2656,32 @@ static bool ggml_cuda_hc_prompt_fuse_enabled() {
     return enabled;
 }
 
+// GGML_HIP_HC_PROMPT_FUSE=1: the same fused prompt hyper-connection path on HIP RDNA3 / RDNA3.5 / RDNA4 (see
+// hc-prompt-gate.h). Default off; read once per process; always off in non-HIP builds.
+static bool ggml_hip_hc_prompt_fuse_enabled() {
+#ifdef GGML_USE_HIP
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_HIP_HC_PROMPT_FUSE");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif // GGML_USE_HIP
+}
+
+// HIP side of the device gate (hc-prompt-gate.h): GGML_HIP_HC_PROMPT_FUSE=1 and an RDNA WMMA device with 32-lane waves and
+// >= 48 KiB shared memory. Never true for an NVIDIA device or in a non-HIP build.
+static bool ggml_hip_hc_prompt_device_ok(const int device) {
+    if (!ggml_hip_hc_prompt_fuse_enabled()) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return ggml_cuda_hc_prompt_arch_ok(false, true, GGML_CUDA_CC_IS_NVIDIA(cc), turing_mma_available(cc),
+                                       GGML_CUDA_CC_IS_AMD(cc) && amd_wmma_available(cc),
+                                       ggml_cuda_info().devices[device].warp_size, ggml_cuda_info().devices[device].smpbo);
+}
+
 struct ggml_cuda_hc_prompt_match {
     const ggml_tensor * sc_in    = nullptr;
     const ggml_tensor * sc_out   = nullptr;
@@ -2703,14 +2730,20 @@ static bool ggml_cuda_hc_prompt_mmq_type_supported(const ggml_tensor * mm, const
 //   -> MUL_MAT(mm_down) -> SCALE -> [VIEW ->] SILU -> MUL_MAT(mm_up) -> RESHAPE(g3) -> DSV4_HC_PRE(gated)
 static bool ggml_cuda_match_hc_prompt(
         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
-    if (!ggml_cuda_hc_prompt_fuse_enabled()) {
-        return false;
+    // GGML_HIP_HC_PROMPT_FUSE on a HIP RDNA WMMA device; otherwise the NVIDIA-only checks below decide, unchanged
+    const bool hip_ok = ggml_hip_hc_prompt_device_ok(device);
+    if (!hip_ok) {
+        if (!ggml_cuda_hc_prompt_fuse_enabled()) {
+            return false;
+        }
     }
 
     const int    cc    = ggml_cuda_info().devices[device].cc;
     const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
-        return false;
+    if (!hip_ok) {
+        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
+            return false;
+        }
     }
 
     m = {};
@@ -3009,7 +3042,11 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
     {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
-            GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_CUDA_HC_PROMPT_FUSE=1)\n", __func__);
+            if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_CUDA_HC_PROMPT_FUSE=1)\n", __func__);
+            } else {
+                GGML_LOG_INFO("%s: fusing the prompt hyper-connection post, norm and q8_1 quantization (GGML_HIP_HC_PROMPT_FUSE=1)\n", __func__);
+            }
         }
     }
 
