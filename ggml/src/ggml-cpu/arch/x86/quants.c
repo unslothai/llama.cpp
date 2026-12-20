@@ -1221,6 +1221,150 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+#if defined(__AVX2__)
+static inline void ggml_vec_dot_nvfp4_q8_0_rows4_impl(
+        int n,
+        float * GGML_RESTRICT s,
+        const void * GGML_RESTRICT vx,
+        size_t bx,
+        const void * GGML_RESTRICT vy,
+        const int use_zmm) {
+    assert(n % QK_NVFP4 == 0);
+    (void) use_zmm;
+
+    const block_nvfp4 * GGML_RESTRICT x0 = (const block_nvfp4 *) ((const char *) vx + 0 * bx);
+    const block_nvfp4 * GGML_RESTRICT x1 = (const block_nvfp4 *) ((const char *) vx + 1 * bx);
+    const block_nvfp4 * GGML_RESTRICT x2 = (const block_nvfp4 *) ((const char *) vx + 2 * bx);
+    const block_nvfp4 * GGML_RESTRICT x3 = (const block_nvfp4 *) ((const char *) vx + 3 * bx);
+    const block_q8_0  * GGML_RESTRICT y  = (const block_q8_0  *) vy;
+
+    const int nb = n / QK_NVFP4;
+
+    const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i *) kvalues_fp4), _mm_set1_epi8(12));
+    const __m256i lut256 = _mm256_broadcastsi128_si256(lut128);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+    if (use_zmm) {
+    const __m512i lut512   = _mm512_inserti64x4(_mm512_castsi256_si512(lut256), lut256, 1);
+    const __m512i m4b512   = _mm512_set1_epi8(0x0f);
+    const __m512i c12_512  = _mm512_set1_epi8(12);
+    const __m512i zero512  = _mm512_setzero_si512();
+    const __m512i perm_q   = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
+    const __mmask32 hi_msk = (__mmask32) 0xF0F0F0F0u;
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i q8_lo = _mm256_loadu_si256((const __m256i *) y[2 * ib + 0].qs);
+        const __m256i q8_hi = _mm256_loadu_si256((const __m256i *) y[2 * ib + 1].qs);
+        const __m512i q8    = _mm512_inserti64x4(_mm512_castsi256_si512(q8_lo), q8_hi, 1);
+        const __m512i nbias = _mm512_sub_epi32(zero512, _mm512_dpbusd_epi32(zero512, c12_512, q8));
+        const float dy0     = GGML_CPU_FP16_TO_FP32(y[2 * ib + 0].d);
+        const float dy1     = GGML_CPU_FP16_TO_FP32(y[2 * ib + 1].d);
+
+        #define NVFP4_ROW_STEP_512(xr, accr) do { \
+            const __m256i raw256 = _mm256_loadu_si256((const __m256i *) (xr)[ib].qs); \
+            __m512i raw = _mm512_permutexvar_epi64(perm_q, _mm512_castsi256_si512(raw256)); \
+            raw = _mm512_mask_srli_epi16(raw, hi_msk, raw, 4); \
+            const __m512i u4  = _mm512_shuffle_epi8(lut512, _mm512_and_si512(raw, m4b512)); \
+            const __m512i p   = _mm512_dpbusd_epi32(nbias, u4, q8); \
+            const __m256i p_1 = _mm512_castsi512_si256(p); \
+            const __m256i p_2 = _mm512_extracti64x4_epi64(p, 1); \
+            const float s0 = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[0]) * dy0; \
+            const float s1 = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[1]) * dy0; \
+            const float s2 = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[2]) * dy1; \
+            const float s3 = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[3]) * dy1; \
+            const __m256 sc01 = _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0)); \
+            const __m256 sc23 = _mm256_set_m128(_mm_set1_ps(s3), _mm_set1_ps(s2)); \
+            (accr) = _mm256_fmadd_ps(sc01, _mm256_cvtepi32_ps(p_1), (accr)); \
+            (accr) = _mm256_fmadd_ps(sc23, _mm256_cvtepi32_ps(p_2), (accr)); \
+        } while (0)
+
+        NVFP4_ROW_STEP_512(x0, acc0);
+        NVFP4_ROW_STEP_512(x1, acc1);
+        NVFP4_ROW_STEP_512(x2, acc2);
+        NVFP4_ROW_STEP_512(x3, acc3);
+
+        #undef NVFP4_ROW_STEP_512
+    }
+    } else
+#endif
+    {
+    const __m256i m4b256  = _mm256_set1_epi8(0x0f);
+    const __m256i c12_256 = _mm256_set1_epi8(12);
+    const __m256i zero256 = _mm256_setzero_si256();
+#if !((defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__))
+    const __m256i mone    = _mm256_set1_epi16(1);
+#endif
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m256i q8_01 = _mm256_loadu_si256((const __m256i *) y[2 * ib + 0].qs);
+        const __m256i q8_23 = _mm256_loadu_si256((const __m256i *) y[2 * ib + 1].qs);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+        const __m256i nb01 = _mm256_sub_epi32(zero256, _mm256_dpbusd_epi32(zero256, c12_256, q8_01));
+        const __m256i nb23 = _mm256_sub_epi32(zero256, _mm256_dpbusd_epi32(zero256, c12_256, q8_23));
+        #define NVFP4_DOT_256(nbias, u4, q8) _mm256_dpbusd_epi32((nbias), (u4), (q8))
+#elif defined(__AVXVNNI__)
+        const __m256i nb01 = _mm256_sub_epi32(zero256, _mm256_dpbusd_avx_epi32(zero256, c12_256, q8_01));
+        const __m256i nb23 = _mm256_sub_epi32(zero256, _mm256_dpbusd_avx_epi32(zero256, c12_256, q8_23));
+        #define NVFP4_DOT_256(nbias, u4, q8) _mm256_dpbusd_avx_epi32((nbias), (u4), (q8))
+#else
+        const __m256i nb01 = _mm256_sub_epi32(zero256, _mm256_madd_epi16(_mm256_maddubs_epi16(c12_256, q8_01), mone));
+        const __m256i nb23 = _mm256_sub_epi32(zero256, _mm256_madd_epi16(_mm256_maddubs_epi16(c12_256, q8_23), mone));
+        #define NVFP4_DOT_256(nbias, u4, q8) _mm256_add_epi32((nbias), _mm256_madd_epi16(_mm256_maddubs_epi16((u4), (q8)), mone))
+#endif
+        const float dy0 = GGML_CPU_FP16_TO_FP32(y[2 * ib + 0].d);
+        const float dy1 = GGML_CPU_FP16_TO_FP32(y[2 * ib + 1].d);
+
+        #define NVFP4_ROW_STEP_256(xr, accr) do { \
+            const __m128i qb01  = _mm_loadu_si128((const __m128i *) ((xr)[ib].qs +  0)); \
+            const __m128i qb23  = _mm_loadu_si128((const __m128i *) ((xr)[ib].qs + 16)); \
+            __m256i raw01       = _mm256_permute4x64_epi64(_mm256_castsi128_si256(qb01), 0x50); \
+            __m256i raw23       = _mm256_permute4x64_epi64(_mm256_castsi128_si256(qb23), 0x50); \
+            raw01               = _mm256_blend_epi32(raw01, _mm256_srli_epi16(raw01, 4), 0xCC); \
+            raw23               = _mm256_blend_epi32(raw23, _mm256_srli_epi16(raw23, 4), 0xCC); \
+            const __m256i u4_01 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(raw01, m4b256)); \
+            const __m256i u4_23 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(raw23, m4b256)); \
+            const __m256i p_1   = NVFP4_DOT_256(nb01, u4_01, q8_01); \
+            const __m256i p_2   = NVFP4_DOT_256(nb23, u4_23, q8_23); \
+            const float s0      = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[0]) * dy0; \
+            const float s1      = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[1]) * dy0; \
+            const float s2      = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[2]) * dy1; \
+            const float s3      = GGML_CPU_UE4M3_TO_FP32((xr)[ib].d[3]) * dy1; \
+            const __m256 sc01   = _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0)); \
+            const __m256 sc23   = _mm256_set_m128(_mm_set1_ps(s3), _mm_set1_ps(s2)); \
+            (accr) = _mm256_fmadd_ps(sc01, _mm256_cvtepi32_ps(p_1), (accr)); \
+            (accr) = _mm256_fmadd_ps(sc23, _mm256_cvtepi32_ps(p_2), (accr)); \
+        } while (0)
+
+        NVFP4_ROW_STEP_256(x0, acc0);
+        NVFP4_ROW_STEP_256(x1, acc1);
+        NVFP4_ROW_STEP_256(x2, acc2);
+        NVFP4_ROW_STEP_256(x3, acc3);
+
+        #undef NVFP4_ROW_STEP_256
+        #undef NVFP4_DOT_256
+    }
+    }
+
+    s[0] = hsum_float_8(acc0);
+    s[1] = hsum_float_8(acc1);
+    s[2] = hsum_float_8(acc2);
+    s[3] = hsum_float_8(acc3);
+}
+void ggml_vec_dot_nvfp4_q8_0_rows4(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    ggml_vec_dot_nvfp4_q8_0_rows4_impl(n, s, vx, bx, vy, 1);
+}
+
+// the 256-bit body on every AVX2+ build (GGML_CPU_FP4_ROWS4=3 / 4 on AVX-512 VNNI builds)
+void ggml_vec_dot_nvfp4_q8_0_rows4_ymm(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy) {
+    ggml_vec_dot_nvfp4_q8_0_rows4_impl(n, s, vx, bx, vy, 0);
+}
+#endif
+
 void ggml_vec_dot_f8_e4m3_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);

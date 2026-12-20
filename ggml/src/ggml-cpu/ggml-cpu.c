@@ -1199,6 +1199,70 @@ static inline void ggml_deinterleave_f32(
 
 // ggml_compute_forward_mul_mat
 
+#if defined(__AVX2__) || defined(__ARM_NEON)
+// GGML_CPU_FP4_ROWS4: 4-row FP4 x Q8_0 dot that loads each activation block once for 4 weight rows
+// (NVFP4 on x86 AVX2 and newer; NVFP4 and MXFP4 on ARM NEON). Read once per process, off by default.
+//   0 / unset: off
+//   1: every MUL_MAT / MUL_MAT_ID with the native body (512-bit on AVX-512 VNNI + BW builds)
+//   2: as 1, except that AVX-512 VNNI + BW builds skip single-column (decode) ops
+//   3: every op with the 256-bit body (x86; ARM as 1)
+//   4: single-column ops with the 256-bit body, the others with the native body (x86; ARM as 1)
+//   any other value: 1
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__)
+#define GGML_CPU_FP4_ROWS4_HAS_ZMM 1
+#else
+#define GGML_CPU_FP4_ROWS4_HAS_ZMM 0
+#endif
+static int ggml_cpu_fp4_rows4_state = -1;
+
+// 0 = keep the 1-row dot, 1 = 4-row native body, 2 = 4-row 256-bit body
+static int ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) {
+#if defined(__ARM_NEON)
+    const bool type_ok = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4);
+#else
+    const bool type_ok = (type == GGML_TYPE_NVFP4);
+#endif
+    if (!type_ok) {
+        return 0;
+    }
+    int st = ggml_cpu_fp4_rows4_state;
+    if (st < 0) {
+        const char * env = getenv("GGML_CPU_FP4_ROWS4");
+        st = env != NULL ? atoi(env) : 0;
+        if (st < 0 || st > 4) {
+            st = 1;
+        }
+        ggml_cpu_fp4_rows4_state = st;
+    }
+    switch (st) {
+        case 0: return 0;
+        case 2: return (GGML_CPU_FP4_ROWS4_HAS_ZMM && single_col) ? 0 : 1;
+#if defined(__AVX2__)
+        case 3: return type == GGML_TYPE_NVFP4 ? 2 : 1;
+        case 4: return (type == GGML_TYPE_NVFP4 && single_col) ? 2 : 1;
+#endif
+        default: return 1;
+    }
+}
+
+static inline void ggml_cpu_fp4_rows4_dot(int body, enum ggml_type type, int64_t n, float * s, const char * x, size_t bx, const void * y) {
+#if defined(__ARM_NEON)
+    if (type == GGML_TYPE_MXFP4) {
+        ggml_vec_dot_mxfp4_q8_0_rows4(n, s, x, bx, y);
+        return;
+    }
+#endif
+#if defined(__AVX2__)
+    if (body == 2) {
+        ggml_vec_dot_nvfp4_q8_0_rows4_ymm(n, s, x, bx, y);
+        return;
+    }
+#endif
+    (void) body; (void) type;
+    ggml_vec_dot_nvfp4_q8_0_rows4(n, s, x, bx, y);
+}
+#endif
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -1253,6 +1317,12 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const int64_t ir0_end_split = ir0_start + nr0_split;
     const int64_t blck_0_split = blck_0 / num_rows_per_vec_dot;
 
+#if defined(__AVX2__) || defined(__ARM_NEON)
+    // GGML_CPU_FP4_ROWS4 (off by default): 0 = the 1-row dot below, else the 4-row body to use
+    const int fp4_rows4 = !params->use_ref && num_rows_per_vec_dot == 1 && vec_dot_type == GGML_TYPE_Q8_0
+        ? ggml_cpu_fp4_rows4_mode(type, ne11 * ne12 * ne13 == 1) : 0;
+#endif
+
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end_split; iir0 += blck_0_split) {
             for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
@@ -1284,7 +1354,16 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
+                const int64_t ir0_lim = MIN(iir0 + blck_0_split, ir0_end_split);
+                int64_t ir0 = iir0;
+#if defined(__AVX2__) || defined(__ARM_NEON)
+                if (fp4_rows4) {
+                    for (; ir0 + 3 < ir0_lim; ir0 += 4) {
+                        ggml_cpu_fp4_rows4_dot(fp4_rows4, type, ne00, &tmp[ir0 - iir0], src0_row + ir0 * nb01, nb01, src1_col);
+                    }
+                }
+#endif
+                for (; ir0 < ir0_lim; ++ir0) {
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
@@ -1667,6 +1746,72 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+#if defined(__AVX2__) || defined(__ARM_NEON)
+// ggml_compute_forward_mul_mat_id_one_chunk with the GGML_CPU_FP4_ROWS4 4-row dot (body from ggml_cpu_fp4_rows4_mode)
+static void ggml_compute_forward_mul_mat_id_one_chunk_fp4_rows4(
+    struct ggml_tensor * dst,
+    const struct ggml_tensor * src0,
+    const struct ggml_tensor * src1,
+    const struct ggml_tensor * ids,
+    const int64_t cur_a,
+    const int64_t ir0_start,
+    const int64_t ir0_end,
+    const int64_t ir1_start,
+    const int64_t ir1_end,
+    const char * src0_cur,
+    const struct mmid_row_mapping * matrix_rows,
+    const size_t row_size,
+    const bool src1_cont,
+    const void * wdata,
+    const int body) {
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const enum ggml_type type = src0->type;
+
+    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
+    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
+    ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+
+    const int64_t blck_0 = 16;
+    const int64_t blck_1 = 16;
+
+    float tmp[16];
+
+    GGML_UNUSED(ids);
+
+    for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int64_t ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ++ir1) {
+                struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
+                const int id       = row_mapping.i1; // selected expert index
+
+                const int64_t  i11 = id % ne11;
+                const int64_t  i12 = row_mapping.i2; // row index in src1
+
+                const char * src1_col = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+
+                char * dst_col = (char *) dst->data + (id*nb1 + i12*nb2);
+
+                const int64_t ir0_lim = MIN(iir0 + blck_0, ir0_end);
+                int64_t ir0 = iir0;
+                for (; ir0 + 3 < ir0_lim; ir0 += 4) {
+                    ggml_cpu_fp4_rows4_dot(body, type, ne00, &tmp[ir0 - iir0], src0_cur + ir0*nb01, nb01, src1_col);
+                }
+                for (; ir0 < ir0_lim; ++ir0) {
+                    vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
+                }
+
+                from_float_dst(tmp, dst_col + iir0*nb0, ir0_lim - iir0);
+            }
+        }
+    }
+}
+#endif
+
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 
     void * ptr = *p;
@@ -1875,6 +2020,10 @@ static void ggml_compute_forward_mul_mat_id(
         const char * src0_cur = (const char *) src0->data + cur_a * nb02;
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+#if defined(__AVX2__) || defined(__ARM_NEON)
+        // GGML_CPU_FP4_ROWS4 (off by default): 0 = the chunk loop below, else the 4-row body to use
+        const int fp4_rows4 = params->use_ref || vec_dot_type != GGML_TYPE_Q8_0 ? 0 : ggml_cpu_fp4_rows4_mode(type, ids->ne[1] == 1);
+#endif
 
         const int64_t nr0 = ne01;
         const int64_t nr1 = cne1;
@@ -1912,6 +2061,15 @@ static void ggml_compute_forward_mul_mat_id(
             const int64_t ir1_start = dr1 * ith1;
             const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
 
+#if defined(__AVX2__) || defined(__ARM_NEON)
+            if (fp4_rows4) {
+                ggml_compute_forward_mul_mat_id_one_chunk_fp4_rows4(
+                    dst, src0, src1, ids, cur_a,
+                    ir0_start, ir0_end, ir1_start, ir1_end,
+                    src0_cur, matrix_rows, row_size, src1_cont, wdata, fp4_rows4
+                );
+            } else
+#endif
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
