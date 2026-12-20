@@ -3552,6 +3552,22 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
             }
             graph->disable_due_to_gpu_arch = true;
         }
+#if defined(GGML_USE_HIP)
+        // HIP graph replay over managed allocations (GGML_CUDA_ENABLE_UNIFIED_MEMORY=1) corrupts small-batch graphs on gfx1151:
+        // the KV write (SET_ROWS) of a replayed 2..16-token graph goes wrong and llama-perplexity -ub 8 returns NaN, MTP verify
+        // text degenerates; GGML_CUDA_DISABLE_GRAPHS=1 restores the exact non-managed result. Graphs stay off under managed
+        // memory on HIP unless GGML_HIP_UMA_GRAPHS=1.
+        static const bool hip_uma_graphs_off = ggml_cuda_unified_memory_enabled() && !ggml_cuda_env_flag("GGML_HIP_UMA_GRAPHS");
+        if (!graph->disable_due_to_uma && hip_uma_graphs_off) {
+            // logged on the first compute, so it is never swallowed by the silent --fit probe (which does not compute)
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_WARN("%s: HIP graphs off: GGML_CUDA_ENABLE_UNIFIED_MEMORY is set (managed-memory graph replay is wrong "
+                              "on small batches); GGML_HIP_UMA_GRAPHS=1 keeps them\n", __func__);
+            }
+            graph->disable_due_to_uma = true;
+        }
+#endif // defined(GGML_USE_HIP)
     }
 
     return graph->is_enabled();
