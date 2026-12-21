@@ -307,7 +307,57 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
+    // KV-tail lending (LLAMA_KV_LEND=<initial cells>): whether this context allocated fewer KV cells than its context
+    // and lent the rest to its MoE cache; the KV is made again (larger) when the context reaches the allocated cells
+    bool     kv_lend_on()    const { return kv_lend.active; }
+    uint32_t kv_lend_cells() const { return kv_lend.active ? kv_lend.n_phys : 0; }
+    int      kv_lend_grows() const { return kv_lend.n_grow; }
+
 private:
+    // see kv_lend_on(), llama-context.cpp "KV-tail lending"
+    struct kv_lend_info {
+        bool     active      = false;
+        uint32_t n_logical   = 0; // cparams.n_ctx
+        uint32_t n_phys      = 0; // cells allocated now
+        size_t   budget      = 0; // device bytes of the MoE cache + KV + compute buffers, fixed at init
+        size_t   compute_max = 0; // device compute bytes the budget keeps for the logical size
+        size_t   lent_kv     = 0;
+        size_t   lent_compute = 0;
+        size_t   lent_deps   = 0; // compute buffers of the dependent contexts at their lent size
+        int      n_grow      = 0;
+        double   t_grow_ms   = 0.0;
+        llama_memory_params mem_params = {};
+        std::unique_ptr<llama_memory_i> mem_log; // the logical memory without allocation (no device memory), for the compute measurements
+        std::vector<llama_context *> deps; // contexts whose memory views this context's KV (Gemma4 assistant)
+    };
+    kv_lend_info kv_lend;
+
+    // a context whose memory views the KV of a lending context (kv_lend.deps of kv_lend_src)
+    llama_context *     kv_lend_src = nullptr;
+    llama_memory_params kv_lend_dep_params = {};
+
+    // bumped when this context's memory module is replaced, so batches that captured the old one are pointed at the new one
+    uint32_t mem_epoch = 0;
+
+    bool     kv_lend_init(const llama_memory_params & params_mem);
+    void     kv_lend_measure_compute();
+    size_t   kv_lend_measure(llama_memory_i * mem);
+    void     kv_lend_dep_measure();
+    void     kv_lend_take_dep(size_t delta);
+    void     kv_lend_set_budget();
+    uint32_t kv_lend_used() const;
+    bool     kv_lend_grow(uint32_t need, const char * why);
+    void     kv_lend_rebind();
+    size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;
+    size_t   kv_lend_dev_compute() const;
+
+    // the state reads without the KV lend retry (a sequence longer than the allocated cells grows the KV and is read again)
+    size_t state_set_data_once    (const uint8_t * src, size_t size);
+    size_t state_seq_set_data_once(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+    bool   state_load_file_once    (const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
+    size_t state_seq_load_file_once(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
+    bool   kv_lend_restore_retry(const char * what);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_result * gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);

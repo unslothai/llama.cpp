@@ -50,6 +50,10 @@ struct llama_kv_cache_global_rows_scope {
 // their cache for it before creating it)
 bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
 
+// cells a failed state read of this thread wanted (a sequence longer than the cache, or no free slot), 0 if none
+// the context uses it to grow a lent KV (LLAMA_KV_LEND) and read the state again
+extern thread_local uint32_t llama_kv_cache_restore_need;
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {

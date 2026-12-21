@@ -210,6 +210,9 @@ bool llama_mtp_verify_kv_enabled() {
     return mtp_verify_kv_requested() && mtp_verify_kv_allowed.load();
 }
 
+// see llama-kv-cache.h
+thread_local uint32_t llama_kv_cache_restore_need = 0;
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -3490,6 +3493,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         // single sequence
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            llama_kv_cache_restore_need = cell_count;
             return false;
         }
 
@@ -3574,6 +3578,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo = find_slot(ubatch, false);
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
+                llama_kv_cache_restore_need = cell_count;
                 return false;
             }
         }
@@ -3606,6 +3611,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            llama_kv_cache_restore_need = cell_count;
             return false;
         }
 
@@ -3698,6 +3704,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     if (cell_count > cells.size()) {
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+        llama_kv_cache_restore_need = cell_count;
         return false;
     }
 
