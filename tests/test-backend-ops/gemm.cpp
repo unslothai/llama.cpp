@@ -2236,6 +2236,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+
+    // the multi-matrix mat-vec (fusion.cpp) matches these bitwise: the unrolled K loop (few rows, long K) and the rows per block
+    // of a short K (rows a multiple of 4 or not)
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_0 }) {
+        for (int64_t m : { 1, 3, 8 }) {
+            for (int64_t rows : { 67, 320, 1000 }) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, rows, m, 10240, {1, 1}, {1, 1}));
+            }
+            for (int64_t rows : { 1024, 1023 }) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, rows, m, type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 ? 320 : 256, {1, 1}, {1, 1}));
+            }
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
