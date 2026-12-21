@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
 // Scope and diagnostic switches of the early-resident MoE cache lookup (LLAMA_MOE_CACHE_EARLY_RESIDENT=1, default off).
