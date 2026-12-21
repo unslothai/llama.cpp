@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // GGML_CUDA_MOE_SCALE_REDUCE (default off, see moe-scale-reduce.cuh): the expert reduction of a MUL_MAT_ID output whose
 // weight scale was not applied yet; scale/ids/strides as in ggml_cuda_op_mul_mat_scale (scale strides in bytes).
