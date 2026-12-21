@@ -1,5 +1,6 @@
 #pragma once
 
+#include "quantize.cuh"
 #include "vecdotq.cuh"
 
 // One block per vocabulary row, as in both original four-warp Q8_0 MMVQs.
