@@ -511,6 +511,10 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 endif()
 
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-conv-fuse calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-dflash2-conv-fuse.cpp  LABEL "model behavior"  LINK ggml)
+endif() # test-dflash2-conv-fuse
+
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
