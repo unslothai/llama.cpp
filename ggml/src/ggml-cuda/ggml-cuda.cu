@@ -3546,7 +3546,14 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->instances.empty()) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+        // Upstream gates graphs at Volta on a 2024 regression measured on a P40 (sm_61).
+        // Enable only sm_60 (P100); keep sm_61 and all other pre-Volta devices disabled.
+        // Original 2x-P100 measurements: MoE -sm tensor decode +12.5% (78.33 vs 69.65 t/s),
+        // prefill flat (-0.15%), dense -sm tensor decode -0.9%, MoE -sm layer decode -3.5%.
+        // Wikitext-2 PPL was unchanged to 4 decimals. Escape hatch:
+        // GGML_CUDA_DISABLE_GRAPHS=1, upstream's own, no rebuild needed.
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (cc < GGML_CUDA_CC_VOLTA && cc != GGML_CUDA_CC_PASCAL) {
             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
             }
