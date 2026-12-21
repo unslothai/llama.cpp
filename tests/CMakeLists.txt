@@ -313,6 +313,7 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+llama_build_and_test(test-fit-fine.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)

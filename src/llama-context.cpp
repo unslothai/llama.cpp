@@ -7310,3 +7310,7 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
 }
+
+void llama_sched_reserve(struct llama_context * ctx) {
+    ctx->sched_reserve();
+}
