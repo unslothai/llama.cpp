@@ -131,6 +131,14 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over what does not follow the cell count as it is: the
+    // recurrent states, the k-pool layout (stream local cell indices, valid while the attention and indexer cells are
+    // copied to the same indices), the k-pool scratch tags and the stale positions
+    void lend_swap_state(llama_memory_hybrid_idx & other);
+
+    // KV lend: the cells were read back packed (state API), so every pool is grouped and pooled again from its raw keys
+    void lend_stale_all() { if (mem_idx) { mem_idx_stale_set(-1, 0); } }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore

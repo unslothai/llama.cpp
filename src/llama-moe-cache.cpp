@@ -3869,6 +3869,194 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // LLAMA_KV_LEND_CARRY: see llama_moe_cache::carry_export
+    llama_moe_cache_carry carry_export() {
+        llama_moe_cache_carry res;
+        if (no_alloc) {
+            return res;
+        }
+        for (group & g : groups) {
+            auto & cg = res.groups.emplace_back();
+            cg.layers = g.layers;
+            if (g.n_slots == 0) {
+                continue;
+            }
+            // the host must hold the newest state: a layer being seeded is committed, the lookups of the device read back
+            seed_end(g);
+            if (g.dev_newer) {
+                download_lookup(g);
+            }
+            download(g);
+            const moe_cache_lru & lru = g.lru;
+            cg.n_expert = lru.n_expert;
+            cg.crf      = lru.crf;
+            cg.last_use = lru.last_use;
+            cg.clock    = lru.clock;
+            // the order of victim(): the greatest age/2^class goes first, so the least goes last
+            std::vector<std::pair<double, int32_t>> order;
+            for (int32_t s = 0; s < lru.n_slots; ++s) {
+                const int32_t key = lru.key_of[s];
+                if (key < 0) {
+                    continue;
+                }
+                const int64_t age = lru.clock[lru.key_layer(key)] - lru.last_use[key];
+                order.emplace_back(std::ldexp((double) age, -lru.list_of[s]), s);
+            }
+            std::sort(order.begin(), order.end());
+            for (const auto & [score, s] : order) {
+                cg.keys.emplace_back(lru.key_of[s], lru.list_of[s]);
+            }
+        }
+        return res;
+    }
+
+    // LLAMA_KV_LEND_CARRY: see llama_moe_cache::carry_import
+    size_t carry_import(const llama_moe_cache_carry & carry, size_t & n_carried, size_t & n_dropped) {
+        n_carried = 0;
+        n_dropped = carry.n_keys();
+        // with direct I/O the host experts are read from the files, not from memory
+        if (no_alloc || reader) {
+            return 0;
+        }
+        static const bool verify = [] {
+            const char * e = getenv("LLAMA_KV_LEND_CARRY_VERIFY");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        size_t bytes = 0;
+        std::vector<std::pair<int32_t, int32_t>> placed; // (group, slot), for the check
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            moe_cache_lru & lru = g.lru;
+            if (g.n_slots == 0 || lru.n_filled > 0) {
+                continue;
+            }
+            // the old groups whose layers this group holds: the group that borrowed the compute buffer of the old context is not made
+            // again before the first reserve, so its layers come back to the group they were moved from
+            std::vector<const llama_moe_cache_carry::group *> src;
+            for (const auto & cg : carry.groups) {
+                if (!cg.keys.empty() && !cg.layers.empty() && cg.n_expert == lru.n_expert && cg.crf.size() == lru.crf.size() &&
+                        cg.last_use.size() == lru.last_use.size() && cg.clock.size() == lru.clock.size() &&
+                        std::all_of(cg.layers.begin(), cg.layers.end(), [&](int32_t il) {
+                            return std::find(g.layers.begin(), g.layers.end(), il) != g.layers.end();
+                        })) {
+                    src.push_back(&cg);
+                }
+            }
+            if (src.empty()) {
+                continue;
+            }
+            // one order over the old groups: the one victim() would evict last first
+            std::vector<std::pair<double, std::pair<int32_t, int8_t>>> merged;
+            for (const auto * cg : src) {
+                for (const auto & [key, cls] : cg->keys) {
+                    const int64_t age = cg->clock[lru.key_layer(key)] - cg->last_use[key];
+                    merged.push_back({ std::ldexp((double) age, -cls), { key, cls } });
+                }
+            }
+            std::stable_sort(merged.begin(), merged.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+            // the experts the new slots hold: the first of the old order that a layer of this group owns
+            std::vector<std::pair<int32_t, int8_t>> keep;
+            for (const auto & [score, kc] : merged) {
+                const auto & [key, cls] = kc;
+                if ((int32_t) keep.size() >= g.n_slots) {
+                    break;
+                }
+                const int32_t il = lru.key_layer(key);
+                if (il < 0 || (size_t) il >= layers.size() || layers[il].ig != (int32_t) ig || layers[il].phys_il != il ||
+                        lru.slot_map[il] == nullptr || layers[il].experts.size() != g.banks.size() || cls < 0 || cls >= moe_cache_lru::n_class) {
+                    continue;
+                }
+                keep.emplace_back(key, cls);
+            }
+            if (keep.empty()) {
+                continue;
+            }
+            const int32_t n_exp = lru.n_expert;
+            for (const auto * cg : src) {
+                for (int32_t il : cg->layers) {
+                    std::copy_n(cg->crf.begin()      + (size_t) il*n_exp, n_exp, lru.crf.begin()      + (size_t) il*n_exp);
+                    std::copy_n(cg->last_use.begin() + (size_t) il*n_exp, n_exp, lru.last_use.begin() + (size_t) il*n_exp);
+                    lru.clock[il] = cg->clock[il];
+                }
+            }
+            // slots in key order, so a run of experts of a layer goes up as one copy per bank; the LRU lists are linked below
+            std::sort(keep.begin(), keep.end());
+            ggml_backend_t backend = devices[g.id].backend;
+            for (size_t i = 0; i < keep.size(); ) {
+                const int32_t il = lru.key_layer(keep[i].first);
+                const int32_t e0 = lru.key_expert(keep[i].first);
+                size_t n = 1;
+                while (i + n < keep.size() && keep[i + n].first == keep[i].first + (int32_t) n && lru.key_layer(keep[i + n].first) == il) {
+                    n++;
+                }
+                const int32_t s0 = (int32_t) i;
+                const layer & ly = layers[il];
+                for (size_t ip = 0; ip < ly.experts.size(); ++ip) {
+                    const ggml_tensor * wt   = ly.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t es = wt->nb[2];
+                    GGML_ASSERT(bank->nb[2] == es);
+                    ggml_backend_tensor_set_async(backend, bank, (const uint8_t *) wt->data + (size_t) e0*es, (size_t) s0*es, n*es);
+                    bytes += n*es;
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows*sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank, ly.scales[ip][k].data() + (size_t) e0*rows, (size_t) s0*scale_size, n*scale_size);
+                        }
+                    }
+                }
+                for (size_t j = 0; j < n; ++j) {
+                    const int32_t s = s0 + (int32_t) j;
+                    lru.slot_map[il][e0 + (int32_t) j] = s;
+                    lru.key_of[s] = keep[i + j].first;
+                    lru.n_filled++;
+                    if (verify) {
+                        placed.emplace_back((int32_t) ig, s);
+                    }
+                }
+                i += n;
+            }
+            // each class list ends with its most recently used slot, as after use()
+            std::vector<int32_t> by_use(keep.size());
+            for (size_t i = 0; i < keep.size(); ++i) {
+                by_use[i] = (int32_t) i;
+            }
+            std::stable_sort(by_use.begin(), by_use.end(), [&](int32_t a, int32_t b) {
+                return lru.last_use[keep[a].first] < lru.last_use[keep[b].first];
+            });
+            for (int32_t s : by_use) {
+                lru.move(s, keep[s].second);
+            }
+            n_carried += keep.size();
+            g.gen++;
+            g.dev.host_newer = true; // the lookups of the device read the carried state
+        }
+        n_dropped -= n_carried;
+        for (const device & d : devices) {
+            ggml_backend_synchronize(d.backend);
+        }
+        if (verify) {
+            // every carried slot of every bank holds the bytes of its host expert
+            size_t n_bad = 0;
+            std::vector<uint8_t> buf;
+            for (const auto & [ig, s] : placed) {
+                const group & g = groups[ig];
+                const int32_t key = g.lru.key_of[s];
+                const layer & ly = layers[g.lru.key_layer(key)];
+                const int32_t e = g.lru.key_expert(key);
+                for (size_t ip = 0; ip < ly.experts.size(); ++ip) {
+                    const size_t es = ly.experts[ip]->nb[2];
+                    buf.resize(es);
+                    ggml_backend_tensor_get(g.banks[ip], buf.data(), (size_t) s*es, es);
+                    n_bad += memcmp(buf.data(), (const uint8_t *) ly.experts[ip]->data + (size_t) e*es, es) != 0;
+                }
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: carry check: %zu experts, %zu bank copies differ from the host experts\n", placed.size(), n_bad);
+        }
+        return bytes;
+    }
+
     // call only after the seeding ubatch has completed on the devices
     void seed_verify() {
         if (seed_committed.empty()) {
@@ -4685,6 +4873,14 @@ void llama_moe_cache::seed_verify() {
 
 void llama_moe_cache::warm() {
     pimpl->warm();
+}
+
+llama_moe_cache_carry llama_moe_cache::carry_export() {
+    return pimpl->carry_export();
+}
+
+size_t llama_moe_cache::carry_import(const llama_moe_cache_carry & carry, size_t & n_carried, size_t & n_dropped) {
+    return pimpl->carry_import(carry, n_carried, n_dropped);
 }
 
 void llama_moe_cache::seed_end() {
