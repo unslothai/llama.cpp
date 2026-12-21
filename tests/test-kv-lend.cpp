@@ -1,5 +1,9 @@
 // KV-tail lending (LLAMA_KV_LEND): the logits of a context that allocates fewer KV cells than its context and grows
 // them on demand (state save, make the memory again, state restore) must be bit-identical to a plain context.
+// With a qwen4exp model (llama_memory_hybrid_idx: recurrent states, attention KV and a QSA indexer cache whose k-pool
+// layout names cells) the mid-sequence edit script removes a cell inside the sequence before every decode, so every
+// growth carries a pending regrouping over (a pool that is not pooled again keeps a stale pooled key, which changes the
+// top-k selection and the logits); the rollback script does the same with speculative-decoding rollbacks at the end.
 //
 // usage: test-kv-lend <model.gguf> [swa_override] [n_ctx] [lend]
 // runs on the CPU with LLAMA_KV_LEND_ANY_DEVICE=1 (no GPU / MoE cache needed for the growth path)
@@ -41,6 +45,7 @@ struct cfg {
     uint32_t    n_seq    = 1;
     bool        fa       = true;
     long        lend     = 256;
+    uint32_t    n_rs_seq = 0; // recurrent-state snapshots for rollbacks (hybrid models refuse a partial seq_rm without them)
 };
 
 struct rng {
@@ -53,6 +58,7 @@ struct result {
     int n_grow = 0;
     int n_on   = 0;
     bool ok    = true;
+    bool na    = false; // the script does not apply to this model
 };
 
 static llama_model * load(const cfg & c, std::vector<llama_model_kv_override> & ov) {
@@ -90,6 +96,7 @@ static llama_context * make_ctx(llama_model * model, const cfg & c, bool lend) {
     cp.n_batch         = 128;
     cp.n_ubatch        = 128;
     cp.n_seq_max       = c.n_seq;
+    cp.n_rs_seq        = c.n_rs_seq;
     cp.kv_unified      = true;
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
@@ -191,6 +198,78 @@ static result script_two(llama_model * model, const cfg & c, bool lend, int n_ea
     return r;
 }
 
+// script D: speculative-decoding rollbacks: 4 tokens decoded, the last 1-3 removed again (a rejected draft), the
+// accepted ones decoded again, so the decode that grows the KV follows a sequence edit
+static result script_rollback(llama_model * model, const cfg & c, bool lend, int n_total) {
+    result r;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    rng g = {4242};
+    std::vector<llama_token> toks(n_total + 8);
+    for (auto & t : toks) {
+        t = (llama_token) (g.next() % (uint32_t) n_vocab);
+    }
+    const int on0 = g_n_on, gr0 = g_n_grow;
+    llama_context * ctx = make_ctx(model, c, lend);
+    if (!ctx) {
+        r.ok = false;
+        return r;
+    }
+    if ((llama_model_is_recurrent(model) || llama_model_is_hybrid(model)) && llama_n_rs_seq(ctx) == 0) {
+        // the architecture has no recurrent rollback: nothing to compare
+        r.na = true;
+        llama_free(ctx);
+        return r;
+    }
+    llama_pos pos = 0;
+    bool ok = feed(ctx, toks, 0, 250, 0, pos, 128, n_vocab, r.rows);
+    int i = 250;
+    while (ok && i + 4 <= n_total) {
+        std::vector<std::vector<float>> draft_rows; // the rejected tokens' rows are not compared
+        llama_pos p = pos;
+        ok = feed(ctx, toks, i, i + 4, 0, p, 4, n_vocab, draft_rows);
+        const int n_acc = 1 + (int) (g.next() % 3);
+        ok = ok && llama_memory_seq_rm(llama_get_memory(ctx), 0, pos + n_acc, -1);
+        ok = ok && feed(ctx, toks, i + n_acc, i + n_acc + 1, 0, p = pos + n_acc, 1, n_vocab, r.rows);
+        pos = p;
+        i  += n_acc + 1;
+    }
+    r.ok = ok;
+    llama_free(ctx);
+    r.n_on   = g_n_on - on0;
+    r.n_grow = g_n_grow - gr0;
+    return r;
+}
+
+// script E: one cell inside the sequence removed before every 4-token decode (k-pools from there on regroup), so the
+// decodes that grow the KV follow a sequence edit
+static result script_midedit(llama_model * model, const cfg & c, bool lend, int n_total) {
+    result r;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    rng g = {777};
+    std::vector<llama_token> toks(n_total + 8);
+    for (auto & t : toks) {
+        t = (llama_token) (g.next() % (uint32_t) n_vocab);
+    }
+    const int on0 = g_n_on, gr0 = g_n_grow;
+    llama_context * ctx = make_ctx(model, c, lend);
+    if (!ctx) {
+        r.ok = false;
+        return r;
+    }
+    llama_pos pos = 0;
+    bool ok = feed(ctx, toks, 0, 250, 0, pos, 128, n_vocab, r.rows);
+    for (int i = 250; ok && i + 4 <= n_total; i += 4) {
+        const llama_pos k = 16 + (llama_pos) (g.next() % (uint32_t) (pos - 64));
+        ok = llama_memory_seq_rm(llama_get_memory(ctx), 0, k, k + 1) &&
+             feed(ctx, toks, i, i + 4, 0, pos, 4, n_vocab, r.rows);
+    }
+    r.ok = ok;
+    llama_free(ctx);
+    r.n_on   = g_n_on - on0;
+    r.n_grow = g_n_grow - gr0;
+    return r;
+}
+
 // script C: a sequence state saved from a plain context and restored into this one (longer than the lent cells), then decode
 static result script_restore(llama_model * model, const cfg & c, bool lend, const std::vector<uint8_t> & state, const std::vector<llama_token> & toks, int n_saved) {
     result r;
@@ -218,6 +297,11 @@ static result script_restore(llama_model * model, const cfg & c, bool lend, cons
 }
 
 static bool compare(const char * name, const result & a, const result & b, int min_grow) {
+    if (a.na && b.na) {
+        printf("%-34s N/A: the model refuses partial recurrent rollbacks (llama_n_rs_seq = 0)\n", name);
+        fflush(stdout);
+        return true;
+    }
     bool ok = a.ok && b.ok && a.rows.size() == b.rows.size();
     size_t n_diff = 0, first = SIZE_MAX;
     double max_abs = 0.0;
@@ -296,6 +380,17 @@ int main(int argc, char ** argv) {
             cc.n_seq = 2;
             mix(script_two(model, cc, false, ((int) c.n_ctx - 400)/2));
         }
+        {
+            cfg cc = c;
+            cc.fa       = true;
+            cc.n_rs_seq = 3;
+            mix(script_rollback(model, cc, false, n_total));
+        }
+        {
+            cfg cc = c;
+            cc.fa = true;
+            mix(script_midedit(model, cc, false, n_total));
+        }
         printf("plain logits: %zu rows, fnv1a64 %016llx\n", n_rows, (unsigned long long) h);
         llama_model_free(model);
         llama_backend_free();
@@ -317,6 +412,21 @@ int main(int argc, char ** argv) {
         const result a = script_two(model, cc, false, n_each);
         const result b = script_two(model, cc, true,  n_each);
         all &= compare("two seqs unified + holes, FA on", a, b, 3);
+    }
+    {
+        cfg cc = c;
+        cc.fa       = true;
+        cc.n_rs_seq = 3;
+        const result a = script_rollback(model, cc, false, n_total);
+        const result b = script_rollback(model, cc, true,  n_total);
+        all &= compare("draft rollbacks across growths, FA on", a, b, 3);
+    }
+    {
+        cfg cc = c;
+        cc.fa = true;
+        const result a = script_midedit(model, cc, false, n_total);
+        const result b = script_midedit(model, cc, true,  n_total);
+        all &= compare("mid-sequence edits across growths", a, b, 3);
     }
     {
         // the saved state comes from a plain context
