@@ -1506,6 +1506,8 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    std::vector<ggml_backend_buffer_ptr> adopted_bufs;
+
     // views of host weights shared between layers, for the later layers (see llama_model_shared_host_views)
     ggml_context_ptr ctx_shared_views;
 
@@ -2831,6 +2833,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             }
         }
     }
+    for (const auto & buf : pimpl->adopted_bufs) {
+        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+    }
     return ret;
 }
 
@@ -3071,6 +3076,12 @@ void llama_model::print_info() const {
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
+}
+
+void llama_model::adopt_buffer(ggml_backend_buffer_ptr buf) const {
+    if (buf) {
+        pimpl->adopted_bufs.push_back(std::move(buf));
+    }
 }
 
 ggml_backend_dev_t llama_model::dev_output() const {
