@@ -11,6 +11,7 @@
 #include "mmvf.cuh"
 #include "mmid-gemm.cuh"
 #include "mmvq.cuh"
+#include "moe-weighted-reduction.cuh"
 #include "mmvq-f32.cuh"
 
 #include <cctype>
@@ -991,6 +992,15 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+// GGML_CUDA_MOE_SCALE_REDUCE (fusion.cu): the fused expert reduction runs the MUL_MAT_ID itself and skips the scale pass
+bool ggml_cuda_moe_scale_reduce_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_id(ctx, dst);
+}
+
+void ggml_cuda_moe_scale_reduce_apply_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_op_mul_mat_scale(ctx, dst);
 }
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
