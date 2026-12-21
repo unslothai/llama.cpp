@@ -1431,6 +1431,9 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
     GGML_ASSERT(!use_weights || ctx_weights);
 
+    // as in eval: build_graph may expand nodes into gf
+    gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+
     ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
     current_op_name               = op_desc(out);
     if (!matches_filter(out, op_names_filter)) {
@@ -1473,7 +1476,6 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     }
 
     // build graph
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
     ggml_build_forward_expand(gf, out);
 
     // warmup run

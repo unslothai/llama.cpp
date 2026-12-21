@@ -296,6 +296,15 @@ const char * test_group_name(test_group group);
 // then update the count
 static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT changed: check the group of the new op in test_op_group()");
 
+// the qwen4exp graph signature of the Metal fusions (ggml_metal_fusion_graph_is_qwen4exp); only SIG_QWEN4EXP fuses
+enum test_qwen4exp_sig {
+    SIG_NONE         = 0,
+    SIG_QWEN4EXP     = 1, // gated DSV4_HC_PRE + GATED_DELTA_NET
+    SIG_HC_ONLY      = 2, // gated DSV4_HC_PRE only
+    SIG_GDN_ONLY     = 3, // GATED_DELTA_NET only (qwen3next / qwen35)
+    SIG_PLAIN_HC_GDN = 4, // plain DSV4_HC_PRE + GATED_DELTA_NET (other hyper-connection models)
+};
+
 test_group test_op_group(ggml_op op);
 
 struct test_case {
@@ -387,6 +396,50 @@ struct test_case {
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
+
+    // tiny signature nodes (test_qwen4exp_sig), independent of the compared outputs
+    void add_qwen4exp_signature(ggml_context * ctx, int sig) {
+        if (sig == SIG_NONE) {
+            return;
+        }
+        GGML_ASSERT(gf != nullptr && "the qwen4exp signature needs the graph");
+
+        if (sig == SIG_QWEN4EXP || sig == SIG_HC_ONLY || sig == SIG_PLAIN_HC_GDN) {
+            const bool gated = sig != SIG_PLAIN_HC_GDN;
+            ggml_tensor * hc_x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 4, 1);
+            ggml_tensor * hc_w = gated ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 4, 1) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+            ggml_set_name(hc_x, "sig_hc_x");
+            ggml_set_name(hc_w, "sig_hc_w");
+            ggml_build_forward_expand(gf, gated ? ggml_dsv4_hc_pre_gated(ctx, hc_x, hc_w, 0.25f) : ggml_dsv4_hc_pre(ctx, hc_x, hc_w));
+        }
+
+        if (sig == SIG_QWEN4EXP || sig == SIG_GDN_ONLY || sig == SIG_PLAIN_HC_GDN) {
+            const int64_t S = 32; // Metal needs a multiple of 32
+            ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, 1, 1, 1);
+            ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+            ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, 1);
+            ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, 1, 1);
+            ggml_set_name(q,     "sig_gdn_q");
+            ggml_set_name(k,     "sig_gdn_k");
+            ggml_set_name(v,     "sig_gdn_v");
+            ggml_set_name(g,     "sig_gdn_g");
+            ggml_set_name(beta,  "sig_gdn_beta");
+            ggml_set_name(state, "sig_gdn_state");
+            ggml_build_forward_expand(gf, ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false));
+        }
+    }
+
+    static std::string sig_vars(int sig) {
+        switch (sig) {
+            case SIG_NONE:         return ",sig=0";
+            case SIG_HC_ONLY:      return ",sig=hc_only";
+            case SIG_GDN_ONLY:     return ",sig=gdn_only";
+            case SIG_PLAIN_HC_GDN: return ",sig=plain_hc_gdn";
+            default:               return "";
+        }
+    }
 
     // the group whose file registered this test, set by make_test_cases_eval/perf
     test_group registered_group = TEST_GROUP_COUNT;
