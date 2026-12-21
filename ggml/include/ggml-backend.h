@@ -427,6 +427,28 @@ extern "C" {
     // The caller owns the event and must wait immediately if the request is declined.
     GGML_API bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event);
 
+    // From a copy callback only: skip nodes [0, i) of this split when their effect is already satisfied.
+    GGML_API bool ggml_backend_sched_set_split_offset(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i);
+
+    // Optional callback queried before a split runs when the next split on the same backend copies a host weight:
+    // if true, runs [start, *node_after), asynchronously reads *src to *dst and records *event on backend, then runs [*node_after, end),
+    // and skips synchronizing backend before the next split's weight copy callback (which must wait on *event itself).
+    typedef bool (*ggml_backend_sched_early_readback_callback)(
+            ggml_backend_t backend,
+            const struct ggml_cgraph * split_graph,
+            const struct ggml_cgraph * next_graph,
+            const struct ggml_tensor * next_weight,
+            const struct ggml_tensor * next_weight_cpy,
+            int * node_after,
+            const struct ggml_tensor ** src,
+            void ** dst,
+            ggml_backend_event_t * event,
+            void * user_data);
+    GGML_API void ggml_backend_sched_set_early_readback_callback(
+            ggml_backend_sched_t sched,
+            ggml_backend_sched_early_readback_callback callback,
+            void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 

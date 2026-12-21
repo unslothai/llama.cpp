@@ -1219,9 +1219,15 @@ struct ggml_backend_sched_split {
     struct ggml_backend_sched_split_input * inputs;
     int n_inputs;
     int inputs_capacity;
-    // Graph identities for the two views on a deferred copy. Reset at every re-split.
+    // Graph identities for sliced views (deferred copy, zero-miss skip, early readback). Reset at every re-split.
     int wait_at;
     uint64_t prefix_uid, suffix_uid;
+    struct {
+        int s;
+        int e;
+        uint64_t uid;
+    } view_uids[6];
+    int n_view_uids;
     // graph view of this split
     struct ggml_cgraph graph;
     // host weight prefetch: index among the prefetched splits of its backend (-1 if none), the copies use staging slot pf_ordinal % depth
@@ -1310,6 +1316,16 @@ struct ggml_backend_sched {
     struct ggml_cgraph * copy_graph;
     ggml_backend_event_t copy_ready;
     int copy_before;
+    int split_start;
+
+    ggml_backend_sched_early_readback_callback callback_early_readback;
+    void * callback_early_readback_user_data;
+    int early_split;
+    const struct ggml_tensor * early_weight;
+    int early_after;
+    const struct ggml_tensor * early_src;
+    void * early_dst;
+    ggml_backend_event_t early_event;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -2233,6 +2249,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
         sched->splits[i].wait_at = 0;
+        sched->splits[i].n_view_uids = 0;
     }
 }
 
@@ -2862,16 +2879,33 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // wait for the split backend to finish using the input before overwriting it
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
-        ggml_backend_synchronize(split_backend);
+    const bool skip_early_sync = sched->early_split >= 0 &&
+        split == &sched->splits[sched->early_split] &&
+        input == sched->early_weight &&
+        sched->events[split_backend_id][sched->cur_copy] == NULL &&
+        sched->callback_copy != NULL &&
+        ggml_backend_sched_is_host_weight(input);
+    if (!skip_early_sync) {
+        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+            ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(split_backend);
+        }
     }
 
     sched->copy_graph = &split->graph;
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        if (skip_early_sync) {
+            sched->early_split  = -1;
+            sched->early_weight = NULL;
+        }
         return false;
+    }
+    if (skip_early_sync) {
+        sched->early_split  = -1;
+        sched->early_weight = NULL;
+        ggml_backend_synchronize(split_backend);
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -2951,7 +2985,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 
 bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event) {
     if (!sched || !graph || sched->copy_graph != graph || sched->n_copies != 1 || sched->callback_eval ||
-            sched->copy_ready || !event || i <= 0 || i >= graph->n_nodes) {
+            sched->copy_ready || !event || i <= 0 || i <= sched->split_start || i >= graph->n_nodes) {
         return false;
     }
     sched->copy_ready = event;
@@ -2959,31 +2993,110 @@ bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cg
     return true;
 }
 
+bool ggml_backend_sched_set_split_offset(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i) {
+    if (!sched || !graph || sched->copy_graph != graph || sched->n_copies != 1 || sched->callback_eval ||
+            sched->copy_ready || sched->split_start != 0 || i <= 0 || i > graph->n_nodes) {
+        return false;
+    }
+    sched->split_start = i;
+    return true;
+}
+
+void ggml_backend_sched_set_early_readback_callback(
+        ggml_backend_sched_t sched,
+        ggml_backend_sched_early_readback_callback callback,
+        void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_early_readback           = callback;
+    sched->callback_early_readback_user_data = user_data;
+}
+
+static struct ggml_cgraph ggml_backend_sched_graph_slice(
+        struct ggml_backend_sched_split * split,
+        struct ggml_cgraph * graph,
+        int s,
+        int e) {
+    if (s == 0 && e == graph->n_nodes) {
+        return *graph;
+    }
+    struct ggml_cgraph view = ggml_graph_view(graph, s, e);
+    // Graph views normally have uid 0. Keep separate reusable identities for each
+    // fixed range, never the uid of the unsliced graph.
+    if (graph->uid != 0) {
+        for (int i = 0; i < split->n_view_uids; ++i) {
+            if (split->view_uids[i].s == s && split->view_uids[i].e == e) {
+                view.uid = split->view_uids[i].uid;
+                return view;
+            }
+        }
+        if (split->n_view_uids < 6) {
+            const uint64_t uid = ggml_graph_next_uid();
+            split->view_uids[split->n_view_uids++] = { s, e, uid };
+            view.uid = uid;
+        }
+    }
+    return view;
+}
+
 static enum ggml_status ggml_backend_sched_run_split(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_backend_sched_split * split) {
     struct ggml_cgraph * graph = &split->graph;
     GGML_ASSERT(!sched->copy_ready || graph == sched->copy_graph);
     sched->copy_graph = NULL;
-    if (!sched->copy_ready) {
+
+    const int start_at  = sched->split_start;
+    const int early_at  = sched->early_after;
+    sched->split_start  = 0;
+    sched->early_after  = 0;
+
+    ggml_backend_event_t wait_ev = sched->copy_ready;
+    const int            wait_at = wait_ev ? sched->copy_before : 0;
+    sched->copy_ready = NULL;
+
+    if (start_at == 0 && !wait_ev && early_at == 0) {
         return ggml_backend_graph_compute_async(backend, graph);
     }
-    struct ggml_cgraph first = ggml_graph_view(graph, 0, sched->copy_before);
-    struct ggml_cgraph rest  = ggml_graph_view(graph, sched->copy_before, graph->n_nodes);
-    // Graph views normally have uid 0. Keep separate reusable identities for these
-    // two fixed ranges, never the uid of the unsliced graph used on a cache hit.
-    if (graph->uid != 0) {
-        if (split->wait_at != sched->copy_before) {
-            split->wait_at = sched->copy_before;
-            split->prefix_uid = ggml_graph_next_uid();
-            split->suffix_uid = ggml_graph_next_uid();
+
+    int cur = start_at;
+    enum ggml_status ec = GGML_STATUS_SUCCESS;
+
+    if (wait_ev) {
+        if (cur < wait_at) {
+            struct ggml_cgraph first = ggml_backend_sched_graph_slice(split, graph, cur, wait_at);
+            ec = ggml_backend_graph_compute_async(backend, &first);
+            cur = wait_at;
         }
-        first.uid = split->prefix_uid;
-        rest.uid  = split->suffix_uid;
+        // Retire the external transfer even if submitting the first view failed.
+        ggml_backend_event_wait(backend, wait_ev);
+        if (ec != GGML_STATUS_SUCCESS) {
+            sched->early_split  = -1;
+            sched->early_weight = NULL;
+            return ec;
+        }
     }
-    // Retire the external transfer even if submitting the first view failed.
-    enum ggml_status ec = ggml_backend_graph_compute_async(backend, &first);
-    ggml_backend_event_wait(backend, sched->copy_ready);
-    sched->copy_ready = NULL;
-    return ec == GGML_STATUS_SUCCESS ? ggml_backend_graph_compute_async(backend, &rest) : ec;
+
+    if (early_at > cur) {
+        struct ggml_cgraph mid = ggml_backend_sched_graph_slice(split, graph, cur, early_at);
+        ec = ggml_backend_graph_compute_async(backend, &mid);
+        if (ec != GGML_STATUS_SUCCESS) {
+            sched->early_split  = -1;
+            sched->early_weight = NULL;
+            return ec;
+        }
+        ggml_backend_tensor_get_async(backend, sched->early_src, sched->early_dst, 0, ggml_nbytes(sched->early_src));
+        ggml_backend_event_record(sched->early_event, backend);
+        cur = early_at;
+    }
+
+    if (cur < graph->n_nodes) {
+        struct ggml_cgraph rest = ggml_backend_sched_graph_slice(split, graph, cur, graph->n_nodes);
+        ec = ggml_backend_graph_compute_async(backend, &rest);
+        if (ec != GGML_STATUS_SUCCESS && sched->early_split >= 0) {
+            ggml_backend_synchronize(backend);
+            sched->early_split  = -1;
+            sched->early_weight = NULL;
+        }
+    }
+    return ec;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
@@ -2991,6 +3104,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+
+    sched->copy_ready   = NULL;
+    sched->copy_graph   = NULL;
+    sched->split_start  = 0;
+    sched->early_split  = -1;
+    sched->early_weight = NULL;
+    sched->early_after  = 0;
 
     for (int b = 0; b < sched->n_backends; b++) {
         struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
@@ -3060,6 +3180,46 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!sched->callback_eval) {
+            sched->early_after = 0;
+            if (sched->callback_early_readback != NULL && sched->n_copies == 1 &&
+                    split_id + 1 < sched->n_splits && split_backend->iface.get_tensor_async != NULL &&
+                    split_backend->iface.event_record != NULL) {
+                struct ggml_backend_sched_split * next = &splits[split_id + 1];
+                if (next->backend_id == split_backend_id && !next->pf_async &&
+                        sched->events[split_backend_id][sched->cur_copy] == NULL) {
+                    const struct ggml_tensor * next_w     = NULL;
+                    const struct ggml_tensor * next_w_cpy = NULL;
+                    int n_host_weights = 0;
+                    for (int j = 0; j < next->n_inputs; j++) {
+                        struct ggml_tensor * in = next->inputs[j].tensor;
+                        if (ggml_backend_sched_is_host_weight(in) &&
+                                ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[j])) {
+                            next_w     = in;
+                            next_w_cpy = ggml_backend_sched_split_input_copy(sched, next, j);
+                            n_host_weights++;
+                        }
+                    }
+                    int node_after = 0;
+                    const struct ggml_tensor * rd_src = NULL;
+                    void * rd_dst = NULL;
+                    ggml_backend_event_t rd_ev = NULL;
+                    if (n_host_weights == 1 &&
+                            sched->callback_early_readback(split_backend, &split->graph, &next->graph,
+                                next_w, next_w_cpy, &node_after, &rd_src, &rd_dst, &rd_ev,
+                                sched->callback_early_readback_user_data)) {
+                        const int min_after = sched->copy_ready ? sched->copy_before : sched->split_start;
+                        if (node_after > min_after && node_after < split->graph.n_nodes &&
+                                rd_src != NULL && rd_dst != NULL && rd_ev != NULL) {
+                            sched->early_split  = split_id + 1;
+                            sched->early_weight = next_w;
+                            sched->early_after  = node_after;
+                            sched->early_src    = rd_src;
+                            sched->early_dst    = rd_dst;
+                            sched->early_event  = rd_ev;
+                        }
+                    }
+                }
+            }
             enum ggml_status ec = ggml_backend_sched_run_split(sched, split_backend, split);
             if (ec != GGML_STATUS_SUCCESS) {
                 ggml_backend_sched_prefetch_drain(sched);
