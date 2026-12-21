@@ -22,6 +22,7 @@
 //   LLAMA_MOE_CACHE_EARLY_VERIFY=1    per lookup, check the host shadow row against the LRU before the plan (no sync)
 //   LLAMA_MOE_CACHE_EARLY_VERIFY=2    also read the device map row back (synchronizes) and check what Pass A consumed
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -76,4 +77,15 @@ static inline bool llama_moe_early_scope_ok(bool scope_all, bool exports_layer_i
         return false;
     }
     return true;
+}
+
+// LLAMA_MOE_CACHE_EARLY_MAX_TOKENS=N (1..32, default 32): the early two-pass lookup only for ubatches of at most N tokens. N = 8 keeps
+// it on the CUDA MMVQ MUL_MAT_ID path (decode / MTP / DSpark verify), whose rows do not depend on the column count; above 8 tokens MMQ
+// stream-k splits K by the column count, so Pass A + Pass B can differ in the last bits from the stock single pass
+static inline int64_t llama_moe_early_max_tokens() {
+    static const int64_t n = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_EARLY_MAX_TOKENS");
+        return e != nullptr ? std::clamp<int64_t>(atoll(e), 1, 32) : (int64_t) 32;
+    }();
+    return n;
 }

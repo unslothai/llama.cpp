@@ -1513,10 +1513,6 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    bool device_lookup = false;
-    bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
-    std::vector<std::pair<void (*)(void *), void *>> mapped;
-
     struct early_state {
         bool enabled     = false;
         bool queue_tried = false;
@@ -1618,6 +1614,10 @@ struct llama_moe_cache::impl {
         ggml_backend_sched_t sched;
         bool exports;
     };
+
+    bool device_lookup = false;
+    bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
+    std::vector<std::pair<void (*)(void *), void *>> mapped;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
@@ -2108,10 +2108,6 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph\n", __func__, g.layers.size(), (int) max_in_graph);
         }
 
-        if (early.enabled && devices.size() == 1 && n_zero == 0 && trace == nullptr && model.hdmd.rot.empty()) {
-            init_early_resident(buft_host);
-        }
-
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
             if (d.buf) {
@@ -2119,6 +2115,11 @@ struct llama_moe_cache::impl {
             }
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        // the early-resident lookup sets the usage of its own buffers
+        if (early.enabled && devices.size() == 1 && n_zero == 0 && trace == nullptr && model.hdmd.rot.empty()) {
+            init_early_resident(buft_host);
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
@@ -4323,17 +4324,6 @@ ggml_tensor * llama_moe_cache::build_seed_ids(const llm_graph_context & g, const
     return res;
 }
 
-// LLAMA_MOE_CACHE_EARLY_MAX_TOKENS=N (1..32, default 32): the early two-pass lookup only for ubatches of at most N tokens. N = 8 keeps
-// it on the CUDA MMVQ MUL_MAT_ID path (decode / MTP / DSpark verify), whose rows do not depend on the column count; above 8 tokens MMQ
-// stream-k splits K by the column count, so Pass A + Pass B can differ in the last bits from the stock single pass
-static int64_t early_max_tokens() {
-    static const int64_t n = [] {
-        const char * e = getenv("LLAMA_MOE_CACHE_EARLY_MAX_TOKENS");
-        return e != nullptr ? std::clamp<int64_t>(atoll(e), 1, 32) : (int64_t) 32;
-    }();
-    return n;
-}
-
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -4463,7 +4453,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     if (!dev && !in_graph && ig >= 0 && pimpl->groups[ig].early.ok && early_scope &&
             slot_map != nullptr && cpu_map == nullptr && !layer.biases && g.loras->empty() &&
-            g.cparams.cb_eval == nullptr && selected_experts->ne[1] >= 1 && selected_experts->ne[1] <= early_max_tokens()) {
+            g.cparams.cb_eval == nullptr && selected_experts->ne[1] >= 1 && selected_experts->ne[1] <= llama_moe_early_max_tokens()) {
         const int32_t pil = pimpl->layers[il].owner;
         ggml_tensor * dev_map_view = pimpl->layers[pil].dev_slot_map;
         if (dev_map_view != nullptr) {
