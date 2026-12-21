@@ -836,6 +836,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+#endif
+#if defined(GGML_CUDA_INTERNAL_CACHE_OPS) || defined(GGML_USE_HIP)
+    // the CPU expert pool on the device lookup; on HIP only with GGML_HIP_CPU_EXPERTS=1 (see ggml_cuda_cpu_experts_enabled)
     { "ggml_internal_moe_cache_lookup_cpu", ggml_cuda_internal_moe_cache_lookup_cpu_supported, ggml_cuda_internal_moe_cache_lookup_cpu },
     { "ggml_internal_cpu_experts_send",     ggml_cuda_internal_cpu_experts_send_supported,     ggml_cuda_internal_cpu_experts_send     },
     { "ggml_internal_cpu_experts_recv",     ggml_cuda_internal_cpu_experts_recv_supported,     ggml_cuda_internal_cpu_experts_recv     },

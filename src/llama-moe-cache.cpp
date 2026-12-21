@@ -1550,6 +1550,7 @@ struct llama_moe_cache::impl {
     char *  pool_mb        = nullptr; // host address of the mailbox
     char *  pool_mb_dev    = nullptr; // its device address
     void (*pool_unmap)(void *) = nullptr;
+    void (*pool_mb_free)(void *) = nullptr; // set when the backend allocated a coherent mailbox (HIP, GGML_HIP_CPU_EXPERTS=1)
     int64_t pool_n_embd    = 0;
     int32_t pool_n_ids_max = 0;
     int32_t pool_n_tok_max = 0;
@@ -2672,17 +2673,34 @@ struct llama_moe_cache::impl {
             }
         }
         const size_t size = ggml_cpu_expert_mb_size(pool_n_embd, pool_n_ids_max, pool_n_tok_max);
-        pool_mb_buf = ggml_backend_buft_alloc_buffer(host_buft, size);
-        if (pool_mb_buf == nullptr) {
-            off("cannot allocate the mailbox");
-            return;
-        }
-        pool_mb = (char *) ggml_backend_buffer_get_base(pool_mb_buf);
-        memset(pool_mb, 0, size);
-        bool registered = false;
-        pool_mb_dev = (char *) host_map(dev, pool_mb, size, &registered);
-        if (registered) {
-            pool_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_unmap");
+        // a backend whose host buffers may be coherent only at kernel boundaries (HIP) hands out a coherent mailbox instead
+        using host_alloc_coherent_t = void * (*)(ggml_backend_dev_t, size_t, void **);
+        auto alloc_coherent = (host_alloc_coherent_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_alloc_coherent");
+        auto free_coherent  = (host_unmap_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_free_coherent");
+        if (alloc_coherent != nullptr && free_coherent != nullptr) {
+            void * mb_dev = nullptr;
+            pool_mb = (char *) alloc_coherent(dev, size, &mb_dev);
+            if (pool_mb == nullptr) {
+                off("cannot allocate the coherent mailbox");
+                return;
+            }
+            pool_mb_free = free_coherent;
+            memset(pool_mb, 0, size);
+            pool_mb_dev = (char *) mb_dev;
+            LLAMA_LOG_INFO("%s: CPU expert pool: coherent mailbox of %zu bytes\n", __func__, size);
+        } else {
+            pool_mb_buf = ggml_backend_buft_alloc_buffer(host_buft, size);
+            if (pool_mb_buf == nullptr) {
+                off("cannot allocate the mailbox");
+                return;
+            }
+            pool_mb = (char *) ggml_backend_buffer_get_base(pool_mb_buf);
+            memset(pool_mb, 0, size);
+            bool registered = false;
+            pool_mb_dev = (char *) host_map(dev, pool_mb, size, &registered);
+            if (registered) {
+                pool_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_host_unmap");
+            }
         }
         if (pool_mb_dev == nullptr) {
             free_pool();
@@ -2745,6 +2763,12 @@ struct llama_moe_cache::impl {
         if (pool_mb_buf != nullptr) {
             ggml_backend_buffer_free(pool_mb_buf);
             pool_mb_buf = nullptr;
+        }
+        if (pool_mb_free != nullptr) {
+            pool_mb_free(pool_mb);
+            pool_mb_free = nullptr;
+            pool_mb = nullptr;
+            pool_mb_dev = nullptr;
         }
     }
 

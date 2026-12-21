@@ -2,6 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 #include "moe-cache.cuh"
+#include "cpu-experts.cuh"
 #include <cstring>
 
 // device-side lookup of the MoE expert cache, see ggml_moe_cache_lookup and llama-moe-cache.cpp
@@ -421,6 +422,9 @@ void ggml_cuda_op_moe_cache_lookup(ggml_backend_cuda_context & ctx, ggml_tensor 
 // op params il, n_banks, cpu share (1/65536), then the address of the n_banks host addresses of the banks' experts, then 1 if the
 // fetch of the copied misses is left to ggml_internal_cpu_experts_send (which launches it after the job for the host)
 bool ggml_cuda_internal_moe_cache_lookup_cpu_supported(const ggml_tensor * op) {
+    if (!ggml_cuda_cpu_experts_enabled()) {
+        return false; // HIP without GGML_HIP_CPU_EXPERTS=1: a CPU share keeps the host lookups
+    }
     const int n_banks = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
     const int cpu_q   = op->op_params[GGML_INTERNAL_OP_PARAMS + 2];
     const int defer   = op->op_params[GGML_INTERNAL_OP_PARAMS + 5];

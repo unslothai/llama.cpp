@@ -38,6 +38,7 @@
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/cpu-experts.cuh"
 #include "ggml-cuda/moe-weighted-reduction.cuh"
 #include "ggml-cuda/keepalive.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -5602,6 +5603,35 @@ static void * ggml_backend_cuda_host_map(ggml_backend_dev_t dev, void * buffer, 
     return ggml_cuda_host_map(ctx->device, buffer, size, registered);
 }
 
+#if defined(GGML_USE_HIP)
+// GGML_HIP_CPU_EXPERTS=1: host memory for a device <-> host mailbox (the CPU expert pool), fine-grained so that a running kernel and
+// the host see each other's system-scope atomics; hipHostMalloc's default may be coarse-grained (HIP_HOST_COHERENT), coherent
+// only at kernel boundaries. Returns the host address and sets *dev_ptr, nullptr on failure; free with ggml_backend_host_free_coherent.
+static void * ggml_backend_cuda_host_alloc_coherent(ggml_backend_dev_t dev, size_t size, void ** dev_ptr) {
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+    ggml_cuda_set_device(ctx->device);
+    void * ptr = nullptr;
+    if (hipHostMalloc(&ptr, size, hipHostMallocCoherent | hipHostMallocMapped | hipHostMallocPortable) != hipSuccess || ptr == nullptr) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    void * dptr = nullptr;
+    if (hipHostGetDevicePointer(&dptr, ptr, 0) != hipSuccess || dptr == nullptr) {
+        (void)hipGetLastError();
+        (void)hipHostFree(ptr);
+        return nullptr;
+    }
+    *dev_ptr = dptr;
+    return ptr;
+}
+
+static void ggml_backend_cuda_host_free_coherent(void * ptr) {
+    if (ptr != nullptr) {
+        (void)hipHostFree(ptr);
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -6776,6 +6806,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_unmap") == 0) {
         return (void *)ggml_backend_cuda_host_unmap;
     }
+#if defined(GGML_USE_HIP)
+    // only while GGML_HIP_CPU_EXPERTS=1, so that the switch off leaves the mailbox where it was (a host buffer)
+    if (strcmp(name, "ggml_backend_host_alloc_coherent") == 0) {
+        return ggml_cuda_cpu_experts_enabled() ? (void *)ggml_backend_cuda_host_alloc_coherent : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_host_free_coherent") == 0) {
+        return ggml_cuda_cpu_experts_enabled() ? (void *)ggml_backend_cuda_host_free_coherent : nullptr;
+    }
+#endif
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }

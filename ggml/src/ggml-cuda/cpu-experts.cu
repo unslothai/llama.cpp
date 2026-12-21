@@ -3,6 +3,9 @@
 #include "ggml-cpu-experts.h"
 #include "moe-cache.cuh"
 
+#include <atomic>
+#include <cstdlib>
+
 // send: ggml_internal_cpu_experts_send(cur, lookup[, banks]) -> I32 [2 + n_ids] = the sequence number of the job (0: no CPU
 //   slot, no job), then a copy of the slots (the first plane of lookup), for the device's experts: reading them from here orders
 //   those experts after this op
@@ -17,12 +20,35 @@
 // The mailbox is pinned host memory, read and written at its host address. The device raises req_seq with a release store
 // after the job, the host raises done_seq with a release store after the rows, and recv reads them after an acquire load.
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GGML_HIP_CPU_EXPERTS=1 (HIP only, default off, read once): the ops below on HIP. The mailbox must then be fine-grained (coherent)
+// host memory, which the HIP backend hands out through "ggml_backend_host_alloc_coherent" only while the switch is on.
+bool ggml_cuda_cpu_experts_enabled() {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * e = getenv("GGML_HIP_CPU_EXPERTS");
+        const bool v = e != nullptr && atoi(e) > 0;
+        if (v) {
+            GGML_LOG_INFO("%s: GGML_HIP_CPU_EXPERTS=1: CPU expert send / receive and the CPU-share device lookup run on HIP\n", __func__);
+        }
+        return v;
+    }();
+    return on;
+#elif defined(GGML_USE_MUSA)
+    return false;
+#else
+    return true;
+#endif
+}
+
+#if !defined(GGML_USE_MUSA)
 
 #define CUDA_CPU_EXPERTS_BLOCK 256
 
+// HIP: system-scope atomics on the fine-grained mailbox (the AMDGPU memory model makes them coherent with the host over PCIe)
 static __device__ __forceinline__ void cpx_store_release_sys(int64_t * p, int64_t v) {
-#if __CUDA_ARCH__ >= 700
+#if defined(GGML_USE_HIP)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif __CUDA_ARCH__ >= 700
     asm volatile("st.release.sys.s64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 #else
     __threadfence_system();
@@ -32,13 +58,32 @@ static __device__ __forceinline__ void cpx_store_release_sys(int64_t * p, int64_
 
 static __device__ __forceinline__ int64_t cpx_load_acquire_sys(const int64_t * p) {
     int64_t v;
-#if __CUDA_ARCH__ >= 700
+#if defined(GGML_USE_HIP)
+    v = __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#elif __CUDA_ARCH__ >= 700
     asm volatile("ld.acquire.sys.s64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
 #else
     v = *(const volatile int64_t *) p;
     __threadfence_system();
 #endif
     return v;
+}
+
+// a row the host wrote after the acquire above: read past the device caches
+static __device__ __forceinline__ float cpx_load_host_row(const float * p) {
+#if defined(GGML_USE_HIP)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return __ldcv(p);
+#endif
+}
+
+static __device__ __forceinline__ void cpx_backoff() {
+#if defined(GGML_USE_HIP)
+    __builtin_amdgcn_s_sleep(2);
+#elif __CUDA_ARCH__ >= 700
+    __nanosleep(100);
+#endif
 }
 
 static __global__ void cpu_experts_send(
@@ -103,9 +148,7 @@ static __global__ void cpu_experts_recv(
         if (tid == 0) {
             const int64_t * done = (const int64_t *) (mb + GGML_CPU_EXPERT_MB_DONE_SEQ);
             while (cpx_load_acquire_sys(done) < seq) {
-#if __CUDA_ARCH__ >= 700
-                __nanosleep(100);
-#endif
+                cpx_backoff();
             }
         }
         __syncthreads();
@@ -117,7 +160,7 @@ static __global__ void cpu_experts_recv(
         const bool on_cpu = seq > 0 && cpu[t*n_ids + k] >= 0;
         const float * yk = y + ((int64_t) t*n_ids + k)*n_embd;
         for (int i = tid; i < n_embd; i += blockDim.x) {
-            d[i] = on_cpu ? s[i] + __ldcv(yk + i) : s[i];
+            d[i] = on_cpu ? s[i] + cpx_load_host_row(yk + i) : s[i];
         }
     }
 }
@@ -129,6 +172,9 @@ static int64_t cpx_op_addr(const ggml_tensor * op) {
 }
 
 bool ggml_cuda_internal_cpu_experts_send_supported(const ggml_tensor * op) {
+    if (!ggml_cuda_cpu_experts_enabled()) {
+        return false;
+    }
     const ggml_tensor * x  = op->src[0];
     const ggml_tensor * lk = op->src[1];
     const int n_ids_max = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
@@ -163,6 +209,12 @@ void ggml_cuda_internal_cpu_experts_send(ggml_backend_cuda_context & ctx, ggml_t
     const int n_embd    = (int) x->ne[0];
     const int n_tokens  = (int) ggml_nrows(x);
     const int n_ids     = (int) lk->ne[0];
+#if defined(GGML_USE_HIP)
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: GGML_HIP_CPU_EXPERTS: CPU expert send engaged (mailbox %p, %d ids x %d tokens max)\n", __func__, (void *) mb, n_ids_max, n_tok_max);
+    }
+#endif
     cpu_experts_send<<<1, CUDA_CPU_EXPERTS_BLOCK, 0, ctx.stream()>>>(
         (const char *) x->data, x->nb[1], (const int32_t *) lk->data + cpu_off, mb, (int64_t *) dst->data,
         n_embd, n_ids, n_tokens, layer, ggml_cpu_expert_mb_ids(n_embd, n_ids_max, n_tok_max), ggml_cpu_expert_mb_x(n_embd, n_ids_max, n_tok_max),
@@ -183,6 +235,9 @@ void ggml_cuda_internal_cpu_experts_send(ggml_backend_cuda_context & ctx, ggml_t
 }
 
 bool ggml_cuda_internal_cpu_experts_recv_supported(const ggml_tensor * op) {
+    if (!ggml_cuda_cpu_experts_enabled()) {
+        return false;
+    }
     const ggml_tensor * e  = op->src[0];
     const ggml_tensor * sq = op->src[1];
     const ggml_tensor * lk = op->src[2];
