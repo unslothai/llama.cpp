@@ -6387,6 +6387,32 @@ struct test_pending_kvg : public test_case {
     }
 };
 
+// Compare the retained residual and normalized output independently.
+struct test_vk_hc_post_norm : public test_case {
+    const int n;
+    const int pitch;
+    ggml_tensor * hp = nullptr;
+    ggml_tensor * y = nullptr;
+
+    test_vk_hc_post_norm(int n, int pitch) : n(n), pitch(pitch) {}
+    std::string vars() override { return VARS_TO_STR2(n, pitch); }
+    std::string op_desc(ggml_tensor *) override { return "VK_HC_POST_NORM"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, y }; }
+    double max_nmse_err() override { return 1e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, pitch, n);
+        auto * p = ggml_view_2d(ctx, lo, 4, n, lo->nb[1], 256 * sizeof(float));
+        hp = ggml_dsv4_hc_post(ctx, x, r, ggml_scale(ctx, ggml_sigmoid(ctx, p), 2.0f), nullptr);
+        y = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
+        return ggml_concat(ctx, y, hp, 0);
+    }
+};
+
 // Qwen4 recurrent Q/K: two 128-wide RMS norms over strided views of one row, then the same scale on both.
 // Built in rms, rms, scale, scale order (the order the model graph reaches the Vulkan backend); n = 5 is the
 // unfused control.
@@ -7447,6 +7473,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_pending_kvg(n, 8192));
     }
     test_cases.emplace_back(new test_pending_kvg(3, 4096));
+
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_vk_hc_post_norm(n, 260));
+    }
+    test_cases.emplace_back(new test_vk_hc_post_norm(2, 264));
     for (int n : {1, 2, 3, 4, 5}) {
         test_cases.emplace_back(new test_qk_rms_pair(n));
     }
