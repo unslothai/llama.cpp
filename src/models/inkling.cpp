@@ -186,6 +186,16 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+llama_model::memory_layers llama_model_inkling::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    // all layers have both an attention KV cache and a recurrent (conv) state
+    res.attn = [](uint32_t) { return true; };
+    res.recr = [](uint32_t) { return true; };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(*this, params);
 }

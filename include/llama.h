@@ -164,6 +164,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ1_XXS       = 65, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ1_XXXS      = 66, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -465,6 +466,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -491,6 +498,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -602,6 +610,16 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+
+    // Split the next batch that holds the token of seq_id at position pos (not as its first token) into ubatches as if it had
+    // been submitted as two batches, the first one ending before pos. Used by a caller that merges two decode calls into one
+    // (e.g. a prompt piece cut only for a context checkpoint) and wants the ubatches, and so the outputs, of the two calls.
+    // Applies to batches of one sequence set; consumed by that batch, dropped once a batch holds seq_id at pos or later.
+    // pos < 0 clears it. [EXPERIMENTAL]
+    LLAMA_API void llama_set_ubatch_cut(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+    // true when prompts are decoded layer-major (one sweep over the host MoE experts for the ubatches of a batch) [EXPERIMENTAL]
+    LLAMA_API bool llama_layer_major_prompts(const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
@@ -665,6 +683,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     // repeating layers that hold weights, the unit of n_gpu_layers (excludes nextn layers)
@@ -1318,7 +1338,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -1853,11 +1873,6 @@ extern "C" {
         int32_t n_reused;   // number of times a ggml compute graph had been reused
         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
-
-        // MoE cache lookups (--moe-cache-mib), 0 if the cache is not used
-        uint64_t n_moe_cache_hits;
-        uint64_t n_moe_cache_misses;
-        uint64_t moe_cache_bytes;    // uploaded on misses
     };
 
     struct llama_perf_sampler_data {

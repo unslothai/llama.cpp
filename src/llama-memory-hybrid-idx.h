@@ -107,6 +107,15 @@ public:
 
     kpool_scratch & kpool_scratch_get() { return kpool_scr; }
 
+    // Most pools the layout can hold, the graph reserve is made for it.
+    // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
+    // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
+    uint32_t kpool_n_max() const;
+
+    // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
+    bool kpool_reserve_stale() const { return kpool_stale; }
+    void kpool_reserve_done() { kpool_stale = false; }
+
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -121,6 +130,14 @@ public:
 
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over what does not follow the cell count as it is: the
+    // recurrent states, the k-pool layout (stream local cell indices, valid while the attention and indexer cells are
+    // copied to the same indices), the k-pool scratch tags and the stale positions
+    void lend_swap_state(llama_memory_hybrid_idx & other);
+
+    // KV lend: the cells were read back packed (state API), so every pool is grouped and pooled again from its raw keys
+    void lend_stale_all() { if (mem_idx) { mem_idx_stale_set(-1, 0); } }
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -145,6 +162,12 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    // true when the sequences pass the pool bound of unshared cells with these ubatches, kpool_n_max() grows then
+    bool kpool_shared_update(const std::vector<llama_ubatch> & ubatches);
+
+    bool kpool_shared = false; // kpool_n_max() is per sequence
+    bool kpool_stale  = false;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -195,6 +218,8 @@ public:
     bool next()  override;
     bool apply() override;
 
+    llama_memory_status get_status() const override;
+
     //
     // llama_memory_hybrid_idx_context specific API
     //
@@ -230,6 +255,9 @@ private:
 
     // null unless the model has an indexer
     const llama_memory_context_ptr ctx_idx;
+
+    // update context only: the pool bound grew, see llama_memory_hybrid_idx::kpool_reserve_stale
+    const bool reserve_stale = false;
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;

@@ -12,11 +12,20 @@
 #include "arch-fallback.h"
 
 #include <cmath>
+#include <atomic>
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
+#include <cstdlib>
+#include <atomic>
+#include <algorithm>
 
 #include "repack.h"
+#include <cstdlib>
+#include <type_traits>
+#if defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -94,7 +103,6 @@ void ggml_quantize_mat_q8_K_4x1_generic(const float * GGML_RESTRICT x, void * GG
 
     block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
 
-    const int blck_size_interleave = 1;
     float srcv[4][QK_K];
     float iscale[4];
 
@@ -4547,14 +4555,151 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+static bool q4k_route4_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("GGML_CPU_Q4K_ROUTE4");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Unpack one 12-byte header from make_block_q4_Kx8. Duplicate each scale and
+// each minimum so a word multiply-add combines both halves of one output.
+static inline void q4k_route4_scales(const uint8_t * p, __m256i & scale, __m256i & minv) {
+    uint32_t u[3];
+    memcpy(u, p, sizeof(u));
+    const __m128i sm = _mm_set_epi32(
+            ((u[2] >> 4) & 0x0f0f0f0f) | ((u[1] >> 2) & 0x30303030), u[1] & 0x3f3f3f3f,
+            (u[2] & 0x0f0f0f0f) | ((u[0] >> 2) & 0x30303030), u[0] & 0x3f3f3f3f);
+    scale = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(sm, sm));
+    minv  = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(sm, sm));
+}
+
+static inline __m512i q4k_route4_broadcast(const int8_t * q) {
+    int64_t bits;
+    memcpy(&bits, q, sizeof(bits));
+    return _mm512_set1_epi64(bits);
+}
+
+// Four arbitrary routes to the same expert, eight output channels. Keep
+// GEMV's two FP32 chains in K order and write straight to the routed rows.
+static void q4k_route4(int64_t nb, int64_t nc, const block_q4_Kx8 * w, const block_q8_K * const a[4], float * const out[4]) {
+    {
+        static std::atomic<uint64_t> calls{0};
+        const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            GGML_LOG_WARN("CPU: Q4_K repacked expert groups of four (GGML_CPU_Q4K_ROUTE4=1) engaged groups=%llu nc=%lld\n",
+                (unsigned long long) n, (long long) nc);
+        }
+    }
+    const __m512i nibble = _mm512_set1_epi8(15);
+    for (int64_t x = 0; x < nc; x += 8) {
+        __m256 acc[4] = {}, bias[4] = {};
+        for (int64_t b = 0; b < nb; ++b, ++w) {
+            __m256i dot[4] = {}, mins[4] = {};
+            for (int j = 0; j < 4; ++j) {
+                __m512i lo[4] = {}, hi[4] = {};
+                for (int k = 0; k < 4; ++k) {
+                    const __m512i q = _mm512_loadu_si512(w->qs + 256*j + 64*k);
+                    const __m512i l = _mm512_and_si512(q, nibble);
+                    const __m512i h = _mm512_and_si512(_mm512_srli_epi16(q, 4), nibble);
+                    for (int r = 0; r < 4; ++r) {
+                        const int8_t * v = a[r][b].qs + 64*j + 8*k;
+                        lo[r] = _mm512_dpbusd_epi32(lo[r], l, q4k_route4_broadcast(v));
+                        hi[r] = _mm512_dpbusd_epi32(hi[r], h, q4k_route4_broadcast(v + 32));
+                    }
+                }
+                __m256i s0, m0, s1, m1;
+                q4k_route4_scales(w->scales + 24*j,      s0, m0);
+                q4k_route4_scales(w->scales + 24*j + 12, s1, m1);
+                const __m256i m = _mm256_blend_epi16(m0, m1, 0xaa);
+                for (int r = 0; r < 4; ++r) {
+                    // Each lane sums 16 products, at most 16*15*128 = 30720 in magnitude.
+                    const __m256i d0 = _mm256_madd_epi16(_mm512_maskz_cvtepi32_epi16(0xffff, lo[r]), s0);
+                    const __m256i d1 = _mm256_madd_epi16(_mm512_maskz_cvtepi32_epi16(0xffff, hi[r]), s1);
+                    dot[r] = _mm256_add_epi32(dot[r], _mm256_add_epi32(d0, d1));
+                    const int16_t * p = a[r][b].bsums + 4*j;
+                    const __m128i sums = _mm_loadl_epi64((const __m128i *) p);
+                    const __m256i pair = _mm256_broadcastd_epi32(_mm_hadd_epi16(sums, sums));
+                    mins[r] = _mm256_add_epi32(mins[r], _mm256_madd_epi16(m, pair));
+                }
+            }
+            const __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) w->d));
+            const __m256 dm = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) w->dmin));
+            for (int r = 0; r < 4; ++r) {
+                const __m256 ad = _mm256_set1_ps(a[r][b].d);
+                acc[r]  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot[r]),  _mm256_mul_ps(d,  ad), acc[r]);
+                bias[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mins[r]), _mm256_mul_ps(dm, ad), bias[r]);
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            _mm256_storeu_ps(out[r] + x, _mm256_sub_ps(acc[r], bias[r]));
+        }
+    }
+}
+#endif
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
+// Width-routed MUL_MAT_ID (GGML_CPU_REPACK_MMID_GEMM=1): at prompt widths, run each expert's routed
+// rows through the repacked gemm kernel (4-row interleaved activations) instead of one gemv per
+// row. The activations are the same row-quantized src1 blocks the gemv path reads (from_float);
+// they are only re-interleaved (a byte shuffle), never re-quantized.
+//   GGML_CPU_REPACK_MMID_GEMM=1        : q8_0-activation layouts only (q4_0, iq4_nl, mxfp4, q8_0, q1_0): their gemm
+//                                        and gemv accumulate identically, so the result is bit-identical to stock
+//   unset or any other value           : off (stock: gemv for every routed row). q8_K-activation layouts
+//                                        (q4_K, q2_K, ...) are never routed: their gemm and gemv accumulate in a
+//                                        different order, so routing them would change results.
+//   GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS : route experts with >= N routed rows (default 9: gemv kept for n_tok <= 8; min 4)
+static bool ggml_repack_mmid_gemm_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CPU_REPACK_MMID_GEMM");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return v;
+}
+
+static int64_t ggml_repack_mmid_gemm_min_rows() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS");
+        const long n = (e != nullptr && *e != '\0') ? strtol(e, nullptr, 10) : 9;
+        return (int64_t) std::max(4L, n);
+    }();
+    return v;
+}
+
+// rows per gemm call (multiple of 16 so 16-row x86 gemm blocking stays full)
+static constexpr int64_t GGML_REPACK_MMID_GEMM_ROWS = 32;
+
+// re-interleave 4 row-quantized rows into the 4-row layout the repacked gemm reads
+// (same layout as ggml_quantize_mat_q8_0_4x{4,8}_generic)
+template <int64_t B>
+static void ggml_repack_interleave_rows_x4(const block_q8_0 * const * rows, block_q8_0x4 * out, int64_t nb) {
+    for (int64_t b = 0; b < nb; ++b) {
+        block_q8_0x4 & o = out[b];
+        for (int r = 0; r < 4; ++r) {
+            o.d[r] = rows[r][b].d;
+        }
+        for (int64_t c = 0; c < QK8_0 / B; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                memcpy(o.qs + (c * 4 + r) * B, rows[r][b].qs + c * B, B);
+            }
+        }
+    }
+}
+
+template <int64_t INTER_SIZE, ggml_type PARAM_TYPE>
+static constexpr bool ggml_repack_mmid_gemm_supported() {
+    return (INTER_SIZE == 4 || INTER_SIZE == 8) && PARAM_TYPE == GGML_TYPE_Q8_0;
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
         // not realy a GGML_TYPE_Q8_0 but same size.
         switch (op->op) {
             case GGML_OP_MUL_MAT:
@@ -4573,6 +4718,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                     const size_t sizeof_mmid_row_mapping = sizeof(int64_t);
 
                     size += sizeof_mmid_row_mapping*ne02*(ne12 + 1);
+
+                    if (ggml_repack_mmid_gemm_supported<INTER_SIZE, PARAM_TYPE>() && ggml_repack_mmid_gemm_enabled()) {
+                        // 64 B alignment slack + shared output tile [ROWS][ne01] + per-thread interleaved activations
+                        const size_t nbw1 = ggml_row_size(PARAM_TYPE, op->src[1]->ne[0]);
+                        size += 64;
+                        size += GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * op->src[0]->ne[1] * sizeof(float), 64);
+                        size += (size_t) std::max(n_threads, 1) * GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * nbw1, 64);
+                    }
 
                     return true;
                 }
@@ -4870,6 +5023,24 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 
         ggml_barrier(params->threadpool);
 
+        // width-routed gemm scratch (GGML_CPU_REPACK_MMID_GEMM), laid out after the row mapping
+        int64_t gemm_min_rows = 0;
+        float * gemm_out      = nullptr;
+        char *  gemm_act      = nullptr;
+        if constexpr (ggml_repack_mmid_gemm_supported<INTER_SIZE, PARAM_TYPE>()) {
+            if (ggml_repack_mmid_gemm_enabled()) {
+                gemm_min_rows = ggml_repack_mmid_gemm_min_rows();
+                char * base = (char *) (matrix_rows + n_as * ne12);
+                base = (char *) GGML_PAD((uintptr_t) base, 64);
+                gemm_out = (float *) base;
+                base += GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * ne01 * sizeof(float), 64);
+                gemm_act = base + (size_t) ith * GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * nbw1, 64);
+                GGML_ASSERT(gemm_act + GGML_REPACK_MMID_GEMM_ROWS * nbw1 <= (char *) params->wdata + params->wsize);
+            }
+        }
+        GGML_UNUSED(gemm_out);
+        GGML_UNUSED(gemm_act);
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
@@ -4896,11 +5067,78 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             if (src0_cur_start >= src0_cur_end) {
                 return;
             }
+            int64_t ir1_first_gemv = 0;
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            if constexpr (ggml_repack_mmid_gemm_supported<INTER_SIZE, PARAM_TYPE>()) {
+                if (gemm_min_rows > 0 && cne1 >= gemm_min_rows) {
+                    using row_block_t = block_q8_0;
+                    using x4_block_t  = block_q8_0x4;
+
+                    const int64_t nb_row = ne10 / QK8_0;
+                    const int64_t ncols  = src0_cur_end - src0_cur_start;
+                    const int64_t n_gemm = cne1 - cne1 % 4;
+
+                    for (int64_t r0 = 0; r0 < n_gemm; r0 += GGML_REPACK_MMID_GEMM_ROWS) {
+                        const int64_t nr = std::min<int64_t>(GGML_REPACK_MMID_GEMM_ROWS, n_gemm - r0);
+
+                        for (int64_t g = 0; g < nr; g += 4) {
+                            const row_block_t * rows[4];
+                            for (int r = 0; r < 4; ++r) {
+                                const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + g + r);
+                                rows[r] = (const row_block_t *) ((const char *) wdata + ((rm.i1 % ne11) * nbw1 + rm.i2 * nbw2));
+                            }
+                            ggml_repack_interleave_rows_x4<INTER_SIZE>(rows, (x4_block_t *) (gemm_act + g * nbw1), nb_row);
+                        }
+
+                        gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                            ne00, gemm_out + src0_cur_start, ne01,
+                            src0_cur + src0_cur_start * nb01, gemm_act, nr, ncols);
+
+                        for (int64_t r = 0; r < nr; ++r) {
+                            const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + r);
+                            memcpy((float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2)) + src0_cur_start,
+                                   gemm_out + r * ne01 + src0_cur_start, ncols * sizeof(float));
+                        }
+                    }
+
+                    ir1_first_gemv = n_gemm;
+
+                    if (ith == 0 && n_gemm > 0) {
+                        static std::atomic<int> logged{0};  // once per repack layout (template instance)
+                        if (logged.exchange(1, std::memory_order_relaxed) == 0) {
+                            GGML_LOG_INFO("%s: GGML_CPU_REPACK_MMID_GEMM engaged: level 1, %s %dx%d via %s, min rows %d, first expert rows %d (gemm %d)\n",
+                                          __func__, ggml_type_name(src0->type), (int) NB_COLS, (int) INTER_SIZE,
+                                          ggml_type_name(PARAM_TYPE), (int) gemm_min_rows, (int) cne1, (int) n_gemm);
+                        }
+                    }
+                }
+            }
+
+            int64_t ir1 = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+            if (std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                    PARAM_TYPE == GGML_TYPE_Q8_K && ne11 == 1 && ne12 >= 16 && n_ids == 8 && nr1 >= 4 &&
+                    ((ne00 == 2816 && ne01 == 1408) || (ne00 == 2048 && ne01 == 512)) && q4k_route4_enabled()) {
+                for (; ir1 + 4 <= nr1; ir1 += 4) {
+                    const block_q8_K * a[4];
+                    float * out[4];
+                    for (int r = 0; r < 4; ++r) {
+                        const auto row = MMID_MATRIX_ROW(cur_a, ir1 + r);
+                        a[r] = (const block_q8_K *) (wdata + row.i2*nbw2);
+                        out[r] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + src0_cur_start;
+                    }
+                    q4k_route4(ne00/QK_K, src0_cur_end - src0_cur_start,
+                            (const block_q4_Kx8 *) (src0_cur + src0_cur_start*nb01), a, out);
+                }
+            }
+#endif
+            for (; ir1 < nr1; ++ir1) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
                 const int id = row_mapping.i1;  // selected expert index
+                if (ir1 < ir1_first_gemv) {
+                    continue;  // computed by the width-routed gemm above
+                }
 
                 const int64_t i11 = id % ne11;
                 const int64_t i12 = row_mapping.i2;  // row index in src1
@@ -5221,7 +5459,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            if (op->src[1]->type == GGML_TYPE_F32) {
+            if (op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
                 return true;
             }
             //if (op->src[1]->type == GGML_TYPE_Q8_0) {
@@ -5237,7 +5475,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                 return false;
             }
-            if (op->src[1]->type == GGML_TYPE_F32) {
+            if (op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
                 return true;
             }
             //if (op->src[1]->type == GGML_TYPE_Q8_0) {

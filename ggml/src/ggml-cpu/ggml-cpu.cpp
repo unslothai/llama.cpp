@@ -1,7 +1,6 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
-#include "ggml-cpu-experts.h"
 #include "repack.h"
 #include "traits.h"
 #include "ggml-impl.h"
@@ -240,8 +239,6 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
     return true;
 }
 
-extern "C" int ggml_cpu_expert_pool_graph_threads(int n_threads);
-
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -252,8 +249,6 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
             n_threads = 1;
         }
     }
-    // GGML_CPU_EXPERT_OWN_CORES (expert-pool.cpp): leave the cores of a spinning CPU expert pool alone
-    n_threads = ggml_cpu_expert_pool_graph_threads(n_threads);
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, cpu_ctx->threadpool);
 
@@ -557,6 +552,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ1_XXXS &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
                 // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
@@ -568,6 +566,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
         case GGML_OP_MUL_MAT_ID:
+            if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                return false;
+            }
             // src1 is converted to vec_dot_type from F32 or BF16 only
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
@@ -603,7 +604,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_IM2COL:
             // the result type picks the kernel, and only the F16 one reads an F16 input
             return (op->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) ||
-                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16));
+                   (op->type == GGML_TYPE_F16 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16)) ||
+                   (op->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32);
         case GGML_OP_IM2COL_3D:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && src1->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
@@ -622,6 +624,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             return src1->type != GGML_TYPE_BF16 || (src0->type == GGML_TYPE_BF16 && op->type == GGML_TYPE_BF16);
         case GGML_OP_RMS_NORM:
             return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type;
+        case GGML_OP_SSM_CONV:
+            return (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) && op->type == src0->type &&
+                   src1->type == GGML_TYPE_F32;
         case GGML_OP_SOFT_MAX:
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
@@ -660,7 +665,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
         case GGML_OP_RMS_NORM_BACK:
-        case GGML_OP_SSM_CONV:
         case GGML_OP_CROSS_ENTROPY_LOSS:
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
@@ -848,8 +852,6 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
-extern "C" const struct ggml_cpu_expert_pool_i * ggml_cpu_expert_pool_api(int32_t version);
-
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -873,9 +875,6 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
-    }
-    if (strcmp(name, "ggml_cpu_expert_pool_api") == 0) {
-        return (void *)ggml_cpu_expert_pool_api;
     }
 
     // threadpool - TODO:  move to ggml-base

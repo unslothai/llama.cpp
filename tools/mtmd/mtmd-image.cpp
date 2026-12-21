@@ -177,6 +177,16 @@ struct img_tool {
         bool round_half_even = false; // Python round() instead of std::round
     };
 
+    // the short edge of a very thin image is raised to align_size, so the area can be above max_pixels: cut the long edge
+    static mtmd_image_size limit_long_edge(mtmd_image_size size, int align_size, int max_pixels) {
+        if ((int64_t) size.width * size.height > max_pixels) {
+            int & long_edge  = size.width > size.height ? size.width  : size.height;
+            int & short_edge = size.width > size.height ? size.height : size.width;
+            long_edge = std::max(align_size, max_pixels / short_edge / align_size * align_size);
+        }
+        return size;
+    }
+
     // calculate the size of the **resized** image, while preserving the aspect ratio and
     // aligning to the nearest multiple of align_size ("smart_resize" in transformers code)
     static mtmd_image_size calc_size_preserved_ratio(const mtmd_image_size & inp_size, const calc_size_opt & opts) {
@@ -216,6 +226,9 @@ struct img_tool {
             w_bar = ceil_by_factor(width * beta);
         }
 
+        if (opts.max_pixels > 0) {
+            return limit_long_edge({w_bar, h_bar}, opts.align_size, opts.max_pixels);
+        }
         return {w_bar, h_bar};
     }
 
@@ -811,7 +824,7 @@ mtmd_image_size mtmd_image_preprocessor_llava_uhd::get_best_resize(const mtmd_im
     mtmd_image_size res;
     res.width  = ensure_divide(width,  patch_size);
     res.height = ensure_divide(height, patch_size);
-    return res;
+    return img_tool::limit_long_edge(res, patch_size, mtmd_hparams::uhd_max_pixels(scale_resolution, patch_size));
 }
 
 mtmd_image_size mtmd_image_preprocessor_llava_uhd::resize_maintain_aspect_ratio(const mtmd_image_size & orig, const mtmd_image_size & target_max) const {
@@ -1031,8 +1044,7 @@ mtmd_image_preproc_out mtmd_image_preprocessor_dyn_size::preprocess(const mtmd_i
 
 mtmd_image_preproc_out mtmd_image_preprocessor_kimik25::preprocess(const mtmd_image_u8 & img) const {
     GGML_ASSERT(hparams.image_max_pixels > 0);
-    // patch_limit_on_one_side from the preprocessor config, same for K2.5 and K3.1
-    const int     side_limit     = 512;
+    const int     side_limit     = hparams.kimik25_side_limit;
     const int     ps             = hparams.patch_size;
     const int64_t in_patch_limit = hparams.image_max_pixels / (ps * ps);
     const int     width          = img.get_size().width;
@@ -1125,6 +1137,18 @@ mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::resize_to(const mtmd_ima
 //
 // mtmd_image_preprocessor_lfm3vl
 //
+
+mtmd_image_preproc_out mtmd_image_preprocessor_lfm3vl::preprocess(const mtmd_image_u8 & img) const {
+    const auto size = img.get_size();
+    const int64_t n_pixels = (int64_t) size.width * size.height;
+    if (hparams.image_input_max_pixels <= 0 || n_pixels <= hparams.image_input_max_pixels) {
+        return mtmd_image_preprocessor_qwen3vl::preprocess(img);
+    }
+    const double scale = std::sqrt((double) hparams.image_input_max_pixels / n_pixels);
+    mtmd_image_u8 capped;
+    img_tool::resize(img, capped, {std::max(1, (int) (size.width * scale)), std::max(1, (int) (size.height * scale))}, RESIZE_ALGO_BICUBIC, PAD_NONE);
+    return mtmd_image_preprocessor_qwen3vl::preprocess(capped);
+}
 
 mtmd_image_size mtmd_image_preprocessor_lfm3vl::target_size(const mtmd_image_size & original_size) const {
     return smart_resize(original_size.width, original_size.height, hparams.patch_size * hparams.n_merge,
@@ -1328,7 +1352,7 @@ mtmd_image_size mtmd_image_preprocessor_lfm2::smart_resize(
         w_bar = static_cast<int>(std::ceil(width  * beta / align_size)) * align_size;
     }
 
-    return {w_bar, h_bar};
+    return img_tool::limit_long_edge({w_bar, h_bar}, align_size, hparams.image_max_pixels);
 }
 
 mtmd_image_preprocessor_llava_uhd::slice_instructions mtmd_image_preprocessor_lfm2::get_slice_instructions(const mtmd_image_size & original_size) const {
@@ -2363,6 +2387,26 @@ mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess(const mt
     mtmd_image_preproc_out output;
     output.append(hparams, resized_image, true);
     return output;
+}
+
+mtmd_image_preproc_out mtmd_image_preprocessor_muse_glimmer::preprocess_video_frame(const mtmd_image_u8 & img) const {
+    const int patch_hw   = hparams.patch_size * hparams.n_merge * hparams.video_pool_factor;
+    const int max_tokens = hparams.video_max_frame_tokens;
+
+    const mtmd_image_size original_size = img.get_size();
+    const mtmd_image_size target_size   = muse_glimmer_grid_size(
+        original_size.width, original_size.height, patch_hw, max_tokens);
+
+    mtmd_image_u8 resized_image;
+    img_tool::resize(img, resized_image, target_size, hparams.image_resize_algo, PAD_NONE);
+
+    mtmd_image_preproc_out output;
+    output.append(hparams, resized_image, true);
+    return output;
+}
+
+int mtmd_image_preprocessor_muse_glimmer::get_video_max_frames() const {
+    return hparams.video_max_frames;
 }
 
 //

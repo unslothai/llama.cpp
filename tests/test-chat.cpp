@@ -8737,6 +8737,182 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+// NemoChonk: prompts and parsing must match mistral_common (tokenizer v15), the model's reference encoder
+static void test_nemochonk_mistral_common() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string M = get_media_marker();
+    const std::string S = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, read_file("models/templates/mistralai-NemoChonk.jinja"), "<s>", "</s>"));
+
+    auto user = [&](const std::vector<std::string> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & text : parts) {
+            msg.content_parts.push_back({ /* .type = */ text == M ? "media_marker" : "text", /* .text = */ text, /* .name = */ "" });
+        }
+        return msg;
+    };
+    auto msg = [](const std::string & role, const std::string & content, const std::string & reasoning = "") {
+        common_chat_msg m;
+        m.role              = role;
+        m.content           = content;
+        m.reasoning_content = reasoning;
+        return m;
+    };
+    auto render = [&](const std::vector<common_chat_msg> & msgs, const std::string & schema = "") {
+        common_chat_templates_inputs inputs;
+        inputs.messages    = msgs;
+        inputs.json_schema = schema;
+        if (msgs.back().role == "assistant") {
+            inputs.add_generation_prompt  = false;
+            inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    assert_equals(S + "[INST]" + M + "ab[/INST]", render({ user({ "a", "b", M }) }));
+    assert_equals(S + "[INST]a" + M + "b[/INST]", render({ user({ "a", M, "b" }) }));
+    assert_equals(S + "[INST]" + M + "a" + M + "[/INST]", render({ user({ M, "a", M }) }));
+    assert_equals(S + "[INST]" + M + "a[/INST]", render({ msg("user", "a"), user({ M }) }));
+    assert_equals(S + "[INST]a\n\nb[/INST]", render({ msg("user", "a"), msg("user", "b") }));
+    // a plain-text assistant turn loses its trailing spaces, one with reasoning keeps them
+    assert_equals(S + "[INST]q[/INST]answer</s>[INST]n[/INST]",
+                  render({ msg("user", "q"), msg("assistant", "answer  "), msg("user", "n") }));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]answer  </s>[INST]n[/INST]",
+                  render({ msg("user", "q"), msg("assistant", "answer  ", "r"), msg("user", "n") }));
+    assert_equals(S + "[INST]q[/INST]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ") }));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ", "r") }));
+    assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
+                  render({ msg("user", "q") }, R"({"type": "object"})"));
+
+    auto render_oai = [&](const char * messages, const char * tools = nullptr) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages));
+        if (tools) {
+            inputs.tools = common_chat_tools_parse_oaicompat(json::parse(tools));
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}, {"type": "text", "text": "a"}]},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a", "reasoning_content": "r"},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]unfinishedtail</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "unfinished", "closed": false}, {"type": "text", "text": "tail"}]},
+                                 {"role": "user", "content": "n"}])"));
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "partial", "closed": false}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]partial", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "done"}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]done[/THINK]", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
+        const char * tools_json = R"([{"type": "function", "function": {"name": "now", "description": "time", "parameters": {"type": "object", "properties": {}}}}])";
+        const std::string out = render_oai(R"([{"role": "user", "content": "q"},
+                                               {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}],
+                                                "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": "now", "arguments": ""}}]},
+                                               {"role": "tool", "tool_call_id": "abcdefghi", "content": "12:00"}])", tools_json);
+        const std::string tail = "[INST]q[/INST][THINK]r[/THINK][TOOL_CALLS]now[ARGS]{}</s>[TOOL_RESULTS]12:00[/TOOL_RESULTS]";
+        assert_equals(true, string_ends_with(out, tail));
+    }
+
+    auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", false);
+    const char * schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}})";
+    tst.test(R"([THINK]Need JSON[/THINK]{"amount": 1.5})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .json_schema(schema)
+        .expect_reasoning("Need JSON")
+        .expect_content(R"({"amount": 1.5})")
+        .run();
+    tst.test(R"({"amount": 1.5})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .json_schema(schema)
+        .expect_content(R"({"amount": 1.5})")
+        .run();
+    tst.test("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect(message_assist_thoughts)
+        .run();
+    tst.test("[THINK]r[/THINK]   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_reasoning("r")
+        .expect_content("   leading spaces")
+        .run();
+    tst.test("   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_content("   leading spaces")
+        .run();
+    {
+        common_chat_msg prefill;
+        prefill.role    = "assistant";
+        prefill.content = "Partial answer:";
+        tst.test(" 42")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("Partial answer: 42")
+            .run();
+        prefill.content = "\"hel";
+        tst.test("lo\"")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(R"({"type": "string"})")
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("\"hello\"")
+            .run();
+    }
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg("user", "q"), msg("assistant", "\"hel") };
+        inputs.json_schema            = R"({"type": "string"})";
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(true, common_chat_templates_apply(tmpls.get(), inputs).grammar.find("root ::= space string") != std::string::npos);
+    }
+    {
+        common_chat_msg prefill;
+        prefill.role = "assistant";
+        prefill.content_parts.push_back({ /* .type = */ "thinking", /* .text = */ "partial", /* .name = */ "" });
+        tst.test(" more[/THINK]answer")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect_reasoning("partial more")
+            .expect_content("answer")
+            .run();
+    }
+    tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"
+             R"([TOOL_CALLS]special_function_with_opt[ARGS]{"arg1": 1, "arg2": 2})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .parallel_tool_calls(true)
+        .tools({ special_function_tool, special_function_tool_with_optional_param })
+        .expect_tool_calls({
+            { "special_function", R"({"arg1": 1})", {} },
+            { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+        })
+        .run();
+}
+
 // Inkling 2: each media marker moves out of the text block into its own message block
 static void test_inkling2_media_blocks() {
     LOG_DBG("%s\n", __func__);
@@ -10294,6 +10470,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_1_shipped_template_fields();
         test_inkling2_media_blocks();
         test_media_marker_marks();
+        test_nemochonk_mistral_common();
         test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();

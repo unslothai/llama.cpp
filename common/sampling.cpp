@@ -5,6 +5,7 @@
 #include "log.h"
 #include "sampling-penalty.h"
 #include "reasoning-budget.h"
+#include "sampling-nucleus.h"
 #include "sampling-grammar-tiles.h"
 
 #include "ggml.h"
@@ -16,7 +17,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -405,7 +405,12 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        chain_start_idx = 0;
+
         if (set_logits_dev_topk(ctx, idx)) {
+            return;
+        }
+        if (common_nucleus_set_logits_dev_topk(ctx, idx, params, chain, grmr, rbudget, cur, cur_p, chain_start_idx)) {
             return;
         }
 
@@ -444,6 +449,12 @@ struct common_sampler {
                 }
                 g_topk_scan_n_full.fetch_add(1, std::memory_order_relaxed);
             }
+            if (common_nucleus_mode() != 0 && !grammar_should_apply(this) && !common_reasoning_budget_is_forcing(rbudget) &&
+                    llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+                if (common_nucleus_scan_host(logits, n_vocab, params, chain, vocab, cur, cur_p, chain_start_idx)) {
+                    return;
+                }
+            }
             cur.resize(n_vocab);
             if (common_penalty_scan_enabled() && !grmr && !params.backend_sampling &&
                     (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
@@ -473,6 +484,19 @@ struct common_sampler {
     bool     gpu_argmax_eligible = false;
     bool     gpu_argmax_on       = false; // the device argmax of this sampler's sequence is attached and live
     uint64_t n_gpu_argmax        = 0;
+
+    int32_t  chain_start_idx     = 0;
+
+    void apply_chain() {
+        if (chain_start_idx <= 0) {
+            llama_sampler_apply(chain, &cur_p);
+            return;
+        }
+        const int32_t n_chain = llama_sampler_chain_n(chain);
+        for (int32_t si = chain_start_idx; si < n_chain; ++si) {
+            llama_sampler_apply(llama_sampler_chain_get(chain, si), &cur_p);
+        }
+    }
 };
 
 std::string common_params_sampling::print() const {
@@ -1014,6 +1038,12 @@ void common_sampler_free(struct common_sampler * gsmpl) {
         LOG_INF("%s: top-k scan: %llu rows from the scan, %llu fell back to the full vocabulary\n", __func__,
                 (unsigned long long) g_topk_scan_n_fast.load(), (unsigned long long) g_topk_scan_n_full.load());
     }
+    if (common_nucleus_mode() == 2 || getenv("LLAMA_DEV_TOPK_NUCLEUS_STATS")) {
+        LOG_INF("%s: nucleus shortlist: %llu dev_topk, %llu host_scan, %llu full fallback\n", __func__,
+                (unsigned long long) g_nucleus_n_dev_topk.load(),
+                (unsigned long long) g_nucleus_n_host_scan.load(),
+                (unsigned long long) g_nucleus_n_full.load());
+    }
 
     delete gsmpl;
 }
@@ -1114,6 +1144,21 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->greedy     = src->greedy;
 }
 
+bool common_sampler_copy_keep_rng(const common_sampler * src, common_sampler * dst) {
+    if (!src || !dst || src == dst) {
+        return false;
+    }
+
+    const std::mt19937 rng = dst->rng;
+    const bool moved = rng != src->rng;
+
+    common_sampler_copy(src, dst);
+
+    dst->rng = rng;
+
+    return moved;
+}
+
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
     // TODO: measure grammar performance
 
@@ -1155,12 +1200,6 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         LOG_INF("%s: unaccounted time = %10.2f ms / %5.1f %%      (total - sampling - prompt eval - eval) / (total)\n", __func__, t_unacc_ms, t_unacc_pc);
         LOG_INF("%s:    graphs reused = %10d\n", __func__, data.n_reused);
         LOG_INF("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
-
-        const uint64_t n_moe = data.n_moe_cache_hits + data.n_moe_cache_misses;
-        if (n_moe > 0) {
-            LOG_INF("%s:   MoE cache hits = %10.2f %% (%" PRIu64 " / %" PRIu64 " experts, %.2f MiB uploaded)\n",
-                    __func__, 100.0*data.n_moe_cache_hits/n_moe, data.n_moe_cache_hits, n_moe, data.moe_cache_bytes/1024.0/1024.0);
-        }
 
         common_memory_breakdown_print(ctx);
     }
@@ -1463,6 +1502,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx) &&
         tiles.init(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+    gsmpl->chain_start_idx = 0;
     if (!ranked || !tiles.select(chain, nullptr, gsmpl->cur, cur_p)) {
         gsmpl->set_logits(ctx, idx);
     }
@@ -1496,7 +1536,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    gsmpl->apply_chain();
 
     id = cur_p.data[cur_p.selected].id;
 
