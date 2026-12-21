@@ -88,6 +88,9 @@ GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
 // free the device buffers (the generation changes); the next ggml_gallocr_alloc_graph / reserve allocates them again at the size it needs.
 // CPU and pinned host buffers are kept for the next reserve (GGML_GALLOCR_RELEASE_HOST=1 frees them too)
 GGML_API void ggml_gallocr_release(ggml_gallocr_t galloc);
+// after ggml_gallocr_release: allocate buffer_id again as one chunk of size bytes (e.g. the size of the first reserve), so that
+// the next graphs that fit in it are planned without reallocating; false if the buffer is in use, chunked, or the allocation failed
+GGML_API bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t size);
 
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
