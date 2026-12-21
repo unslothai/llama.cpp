@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cfloat>
+#include <cstdlib>
+#include <cstring>
 #include <cmath>
 
 // ggml_compute_forward_dup
@@ -9205,6 +9207,49 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+#if defined(__AVX2__) && defined(__F16C__)
+// Transpose eight half rows in registers before widening. The caller has
+// already resolved each KV row, including repeated or permuted row indices.
+static void ggml_cpu_fa_pack_k8(float * out, const ggml_fp16_t * const rows[8], int width) {
+    constexpr int stride = ggml_fa_tile_config::KV;
+    for (int d = 0; d < width; d += 8) {
+        __m128i a[8], b[8], c[8];
+        __m128i max_abs = _mm_setzero_si128();
+        for (int i = 0; i < 8; ++i) {
+            a[i] = _mm_loadu_si128((const __m128i *) (rows[i] + d));
+            max_abs = _mm_max_epu16(max_abs, _mm_slli_epi16(a[i], 1));
+        }
+        // Preserve the scalar table's NaN bits and avoid raising invalid for
+        // a signaling NaN. The sign was shifted out before the unsigned max.
+        const __m128i inf = _mm_set1_epi16(-2048); // 0xf800
+        if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(max_abs, inf), inf))) {
+            for (int j = 0; j < 8; ++j) {
+                for (int i = 0; i < 8; ++i) {
+                    out[(d + j)*stride + i] = GGML_CPU_FP16_TO_FP32(rows[i][d + j]);
+                }
+            }
+            continue;
+        }
+        for (int i = 0; i < 8; i += 2) {
+            b[i]   = _mm_unpacklo_epi16(a[i], a[i + 1]);
+            b[i+1] = _mm_unpackhi_epi16(a[i], a[i + 1]);
+        }
+        for (int i = 0; i < 8; i += 4) {
+            c[i]   = _mm_unpacklo_epi32(b[i],   b[i + 2]);
+            c[i+1] = _mm_unpackhi_epi32(b[i],   b[i + 2]);
+            c[i+2] = _mm_unpacklo_epi32(b[i+1], b[i + 3]);
+            c[i+3] = _mm_unpackhi_epi32(b[i+1], b[i + 3]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const __m128i lo = _mm_unpacklo_epi64(c[i], c[i + 4]);
+            const __m128i hi = _mm_unpackhi_epi64(c[i], c[i + 4]);
+            _mm256_storeu_ps(out + (d + 2*i    )*stride, _mm256_cvtph_ps(lo));
+            _mm256_storeu_ps(out + (d + 2*i + 1)*stride, _mm256_cvtph_ps(hi));
+        }
+    }
+}
+#endif
+
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9281,6 +9326,15 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
     static constexpr int Q_TILE_SZ  = ggml_fa_tile_config::Q;
     static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
+#if defined(__AVX2__) && defined(__F16C__)
+    static const int pack_mode = [] {
+        const char * s = std::getenv("GGML_CPU_FA_PACK_K8");
+        return s && !std::strcmp(s, "trace") ? 2 : s && !std::strcmp(s, "1") ? 1 : 0;
+    }();
+    const bool pack_k = pack_mode && (DK == 256 || DK == 512);
+    const ggml_fp16_t * k8[8];
+    bool report_pack = pack_mode == 2 && ith == 0;
+#endif
 
     // with kv_rows the loop runs over the mask columns and reads K/V rows through kv_rows
     const ggml_tensor * kv_rows = dst->src[5];
@@ -9398,6 +9452,20 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (kv_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
+#if defined(__AVX2__) && defined(__F16C__)
+                    // Leave an incomplete group on the scalar path. Never read padding.
+                    if (pack_k && tk < (kv_tile & ~7)) {
+                        k8[tk & 7] = k_f16;
+                        if ((tk & 7) == 7) {
+                            ggml_cpu_fa_pack_k8(K_f32 + (tk - 7), k8, (int) DK);
+                            if (report_pack) {
+                                GGML_LOG_INFO("GGML_CPU_FA_PACK_K8 D=%d Q=%d KV=%d\n", (int) DK, (int) neq1, kv_tile);
+                                report_pack = false;
+                            }
+                        }
+                        continue;
+                    }
+#endif
                     for (int64_t dk = 0; dk < DK; dk++) {
                         K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
                     }
