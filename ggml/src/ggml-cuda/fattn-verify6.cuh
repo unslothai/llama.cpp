@@ -254,7 +254,7 @@ static bool try_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             (const half *) mask->data, parts, meta, nk, int(q->nb[1]/4), int(q->nb[2]/4), params[0]);
     CUDA_CHECK(cudaGetLastError());
     const ggml_cuda_kernel_launch_params combine(dim3(n, 24), dim3(256), ns*sizeof(float2), ctx.stream());
-    ggml_cuda_kernel_launch(flash_attn_combine_results<256>, combine, parts, meta, (float *) dst->data, ns);
+    launch_fattn_combine_results<256>(combine, parts, meta, (float *) dst->data, ns);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
