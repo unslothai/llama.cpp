@@ -234,12 +234,28 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // split a batch of one sequence set as if it had been submitted in two pieces, [0, n_cut) and [n_cut, n_tokens)
+    // (0 = off); init() resets it. The ubatches, n_keep_tail included, are those the two batches gave one by one, so a
+    // caller that merges two batches into one decode keeps their ubatch boundaries and outputs bit-identical
+    // (llama_set_ubatch_cut, LLAMA_SERVER_LM_TAIL_MERGE). Batches of several sequence sets are not changed.
+    void     set_ubatch_cut(uint32_t n_cut) { ubatch_cut = n_cut; }
+    uint32_t get_ubatch_cut() const { return ubatch_cut; }
+
+    // the batch index of the token of seq_id at position pos when the batch holds one sequence set and that token is
+    // not its first one, else 0; passed is set when the batch holds seq_id at pos or later
+    uint32_t find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const;
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
 
 private:
     void clear();
+
+    // with a cut: the n_ubatch and n_keep_tail that give the next ubatch of the first piece (false: the cut does not apply)
+    bool cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
+
+    uint32_t ubatch_cut = 0;
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed

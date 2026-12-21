@@ -729,7 +729,62 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
+uint32_t llama_batch_allocr::find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const {
+    passed = false;
+    if (seq_id < 0 || pos < 0 || batch.n_tokens <= 1) {
+        return 0;
+    }
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        for (int32_t s = 0; s < batch.n_seq_id[i]; ++s) {
+            if (batch.seq_id[i][s] == seq_id && batch.pos[i] >= pos) {
+                passed = true;
+            }
+        }
+    }
+    // one sequence set only: its tokens are used in batch order, so the pieces are [0, n_cut) and [n_cut, n_tokens)
+    if (seq_set_map.size() != 1) {
+        return 0;
+    }
+    for (int32_t i = 1; i < batch.n_tokens; ++i) {
+        if (batch.pos[i] == pos && batch.n_seq_id[i] == 1 && batch.seq_id[i][0] == seq_id && batch.pos[i - 1] == pos - 1) {
+            return (uint32_t) i;
+        }
+    }
+    return 0;
+}
+
+bool llama_batch_allocr::cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
+    if (ubatch_cut == 0 || seq_set_map.size() != 1 || used.size() <= ubatch_cut) {
+        return false;
+    }
+    uint32_t cur = 0;
+    while (cur < used.size() && used[cur]) {
+        ++cur;
+    }
+    if (cur >= ubatch_cut) {
+        // the second piece: the plain split of the rest is the one its own batch gave (n_keep_tail at the batch end)
+        return false;
+    }
+    const uint32_t r = ubatch_cut - cur;
+    uint32_t m = std::min(n_ubatch, r);
+    if (n_keep_tail > 0) {
+        GGML_ASSERT(n_ubatch > n_keep_tail);
+        // as split_equal at the end of the first piece: its last n_keep_tail tokens are not split
+        if (r > n_ubatch && r - n_ubatch < n_keep_tail) {
+            m = r - n_keep_tail;
+        }
+    }
+    n_ubatch    = m;
+    n_keep_tail = 0;
+    return true;
+}
+
 llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
+    {
+        uint32_t n_keep_tail = 0;
+        cut_limit(n_ubatch, n_keep_tail);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -764,6 +819,8 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
 }
 
 llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail) {
+    cut_limit(n_ubatch, n_keep_tail);
+
     if (sequential && has_cpl) {
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
@@ -935,6 +992,11 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
 }
 
 llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
+    {
+        uint32_t n_keep_tail = 0;
+        cut_limit(n_ubatch, n_keep_tail);
+    }
+
     // find the first unused token
     uint32_t cur_idx = 0;
     while (cur_idx < used.size() && used[cur_idx]) {
@@ -978,6 +1040,8 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
 
 void llama_batch_allocr::clear() {
     n_outputs = 0;
+
+    ubatch_cut = 0;
 
     batch = {};
     embd_tensor = nullptr;
