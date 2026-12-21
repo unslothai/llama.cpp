@@ -9,6 +9,8 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <cfloat>
 #include <cmath>
 
@@ -9706,6 +9708,48 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t f32_epr = GGML_F32_EPR;
 #endif
         use_tiled &= (DV % f32_epr == 0);
+#endif
+#if defined(__AVX2__)
+        // A worker boundary inside a head can turn one 64-row FA tile into two
+        // full GEMMs and two packs of the same K/V. Hand out whole query tiles.
+        if (use_tiled && !disable_chunking && nth > 1 && neq3 == 1 && neq1 <= 2048 &&
+                neq2 <= 64 && (DK == 256 || DK == 512) && DV == DK &&
+                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                dst->op == GGML_OP_FLASH_ATTN_EXT && !dst->src[6]) {
+            static const int query_tiles = [] {
+                const char * s = std::getenv("GGML_CPU_FA_QUERY_TILES");
+                return s && std::strcmp(s, "trace") == 0 ? 2 : s && std::strcmp(s, "1") == 0 ? 1 : 0;
+            }();
+            if (query_tiles) {
+                const int per_head = (neq1 + Q_TILE_SZ - 1)/Q_TILE_SZ;
+                const int jobs = per_head*neq2;
+                // Count the actual head/chunk intersections. Charge the new
+                // schedule for idle workers in its last wave before opting in.
+                int old_tiles = 0;
+                for (int64_t row = 0; row < nr; ) {
+                    const int64_t n = std::min(dr - row%dr, neq1 - row%neq1);
+                    old_tiles += (n + Q_TILE_SZ - 1)/Q_TILE_SZ;
+                    row += n;
+                }
+                const int slots = ((jobs + nth - 1)/nth)*nth;
+                if (jobs >= nth && 8*old_tiles >= 9*slots) {
+                    if (ith == 0 && query_tiles == 2) {
+                        GGML_LOG_INFO("GGML_CPU_FA_QUERY_TILES Q=%d H=%d D=%d nth=%d tiles=%d->%d\n",
+                                (int) neq1, (int) neq2, (int) DK, nth, old_tiles, jobs);
+                    }
+                    // Later causal queries usually have more visible keys.
+                    // The existing barrier has initialized the shared counter to nth.
+                    for (int j = ith; j < jobs; j = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                        const int head = j%neq2;
+                        const int offset = (per_head - 1 - j/neq2)*Q_TILE_SZ;
+                        const int begin = head*neq1 + offset;
+                        const int end = begin + std::min<int>(Q_TILE_SZ, neq1 - offset);
+                        ggml_compute_forward_flash_attn_ext_tiled(params, dst, begin, end);
+                    }
+                    return;
+                }
+            }
+        }
 #endif
         int current_chunk = ith;
 
