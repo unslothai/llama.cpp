@@ -3275,6 +3275,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const uint32_t n_cut = balloc->find_cut(ubatch_cut_seq, ubatch_cut_pos, passed);
         if (n_cut > 0) {
             balloc->set_ubatch_cut(n_cut);
+            {
+                // LLAMA_BATCH_CUTS_BALANCE ("0" off, "2" also without layer-major prompts, for tests; default on with layer-major
+                // prompts): the first piece does not end in a ubatch too short for the layer-major group (halves instead)
+                static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 1;
+                const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
+                const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
+                    std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
+                balloc->set_ubatch_cut_min_piece(n_min);
+                if (n_min > 0 && cparams.n_ubatch >= 2*n_min && n_cut > cparams.n_ubatch && n_cut % cparams.n_ubatch != 0 &&
+                        n_cut % cparams.n_ubatch < n_min) {
+                    LLAMA_LOG_INFO("%s: ubatch cut at token %u: the first piece ends in halves instead of a ubatch of %u tokens (LLAMA_BATCH_CUTS_BALANCE)\n",
+                        __func__, n_cut, n_cut % cparams.n_ubatch);
+                }
+            }
             const int64_t k = ++n_ubatch_cuts;
             // logged at powers of two
             if ((k & (k - 1)) == 0) {

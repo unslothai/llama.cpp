@@ -1714,6 +1714,7 @@ private:
     // n_ubatch tokens. When on, that rest stays in the batch and llama_set_ubatch_cut keeps the ubatches of the two
     // calls (the outputs stay bit-identical); the checkpoint 4 tokens before the end is still created, the one at the
     // cut is not. Only for one slot's tokens per batch, no draft or an MTP draft (whose mirror gets the same cut).
+    int64_t n_lm_tail_room  = 0;     // tail merges refused for room in the batch (logged, LLAMA_SERVER_LM_TAIL_MERGE)
     bool lm_tail_merge      = false;
     bool lm_tail_merge_any  = false; // "2": also without layer-major prompts (CPU tests of the exactness, no speed gain)
     bool lm_tail_merge_spec = false; // the speculative types read the prompt batch as the target does
@@ -6928,6 +6929,17 @@ private:
                                                     (int) pos_cut, (int) batch.size(), offset - 4, k);
                                         }
                                         continue;
+                                    }
+                                    if (lm_tail_merge && lm_tail_merge_spec && offset == 4 + n_ubatch && n_last == offset &&
+                                            n_tokens_prev == 0 && !has_mtmd && batch.size() + (offset - 4) > n_batch &&
+                                            (lm_tail_merge_any || llama_layer_major_prompts(ctx_tgt))) {
+                                        // the rest does not fit next to this batch: the prompt needs this call at this n_batch
+                                        // (every split of it into n_batch calls has as many), a larger -b keeps the tail merged
+                                        const int64_t k = ++n_lm_tail_room;
+                                        if ((k & (k - 1)) == 0) {
+                                            SLT_INF(slot, "checkpoint cut at pos %d not kept in this batch: %d + %d tokens > n_batch %d (LLAMA_SERVER_LM_TAIL_MERGE, %" PRId64 ")\n",
+                                                    (int) slot.prompt.tokens.pos_next(), (int) batch.size(), offset - 4, n_batch, k);
+                                        }
                                     }
                                     should_break = true;
                                     break;

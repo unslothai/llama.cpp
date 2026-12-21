@@ -223,6 +223,9 @@ public:
     // caller that merges two batches into one decode keeps their ubatch boundaries and outputs bit-identical
     // (llama_set_ubatch_cut, LLAMA_SERVER_LM_TAIL_MERGE). Batches of several sequence sets are not changed.
     void     set_ubatch_cut(uint32_t n_cut) { ubatch_cut = n_cut; }
+    // LLAMA_BATCH_CUTS_BALANCE: with n > 0 the first piece of the cut ends without a ubatch of fewer than n tokens after a
+    // full one (its last two ubatches in halves instead), so the piece does not leave a layer-major group; 0 = the two-batch split
+    void     set_ubatch_cut_min_piece(uint32_t n) { ubatch_cut_min_piece = n; }
     uint32_t get_ubatch_cut() const { return ubatch_cut; }
 
     // the batch index of the token of seq_id at position pos when the batch holds one sequence set and that token is
@@ -240,6 +243,7 @@ private:
     bool cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
 
     uint32_t ubatch_cut = 0;
+    uint32_t ubatch_cut_min_piece = 0; // see set_ubatch_cut_min_piece()
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed

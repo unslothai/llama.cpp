@@ -725,7 +725,12 @@ bool llama_batch_allocr::cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) 
     }
     const uint32_t r = ubatch_cut - cur;
     uint32_t m = std::min(n_ubatch, r);
-    if (n_keep_tail > 0) {
+    if (ubatch_cut_min_piece > 0 && n_ubatch >= 2*ubatch_cut_min_piece && r > n_ubatch && r - n_ubatch < ubatch_cut_min_piece &&
+            used.size() - cur > n_ubatch + ubatch_cut_min_piece) {
+        // LLAMA_BATCH_CUTS_BALANCE: the last two ubatches of the first piece in halves, both at least ubatch_cut_min_piece
+        // (only with more than n_ubatch + ubatch_cut_min_piece tokens left, as in cuts_balance)
+        m = (r + 1)/2;
+    } else if (n_keep_tail > 0) {
         GGML_ASSERT(n_ubatch > n_keep_tail);
         // as split_equal at the end of the first piece: its last n_keep_tail tokens are not split
         if (r > n_ubatch && r - n_ubatch < n_keep_tail) {
