@@ -4085,7 +4085,7 @@ ggml_tensor * llama_moe_cache::get_resident(const ggml_tensor * t) const {
     return pimpl->get_resident(t);
 }
 
-// smallest budget that gives every group of host-resident expert layers on dev the slots for the experts of one token
+// smallest budget that gives every group of CPU-resident expert layers on dev the slots for the experts of one token
 static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backend_dev_t dev) {
     const int32_t n_expert_used = model.hparams.n_expert_used_max();
     const size_t  alignment     = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
@@ -4099,7 +4099,7 @@ static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backe
     for (size_t il = 0; il < model.layers.size(); ++il) {
         auto experts = llama_moe_cache_layer_experts(model.layers[il]);
         if (experts.empty() || model.dev_layer(il) != dev ||
-            !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_cpu_weight)) {
             continue;
         }
         auto it = std::find_if(refs.begin(), refs.end(), [&](const std::vector<ggml_tensor *> & ref) { return llama_moe_cache_same_layout(ref, experts); });
