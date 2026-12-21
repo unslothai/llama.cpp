@@ -1552,6 +1552,7 @@ struct llama_moe_cache::impl {
         int64_t             armed_n_elem   = 0;
 
         ggml_backend_sched_t bound_sched = nullptr;
+        ggml_backend_sched_t copy_sched  = nullptr; // set by llama_moe_cache::copy for the copy in progress
         std::vector<int32_t> prev_key_of;
         std::vector<uint8_t> hit_slot_next;
 
@@ -2825,7 +2826,7 @@ struct llama_moe_cache::impl {
         return n;
     }
 
-    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched = nullptr) {
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
             return false;
@@ -2837,7 +2838,7 @@ struct llama_moe_cache::impl {
 
         if (!has_cpu && g.early.ok) {
             if (early_lookup_in_graph(graph, dst)) {
-                return copy_early_resident(il, l.owner, l, g, backend, src, dst, graph, sched);
+                return copy_early_resident(il, l.owner, l, g, backend, src, dst, graph, early.copy_sched);
             }
             // the graph builder declined the two-pass lookup of this layer (LoRA adapters, an eval callback, biases, op not
             // supported), so the graph reads the stock single-pass map: fill it the stock way below. The stock plan bumps g.gen, so the
@@ -4541,7 +4542,8 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched) {
-    const bool handled = pimpl->copy(backend, src, dst, graph, sched);
+    pimpl->early.copy_sched = sched; // the scheduler of this copy, for the early-resident lookup
+    const bool handled = pimpl->copy(backend, src, dst, graph);
     if (pimpl->dma.count) {
         pimpl->dma.submit(backend, graph, sched);
     }

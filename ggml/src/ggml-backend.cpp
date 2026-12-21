@@ -2984,8 +2984,12 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
 }
 
 bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event) {
+    // the copy must wait inside the part of the split that runs (see ggml_backend_sched_set_split_offset)
+    if (sched != nullptr && i <= sched->split_start) {
+        return false;
+    }
     if (!sched || !graph || sched->copy_graph != graph || sched->n_copies != 1 || sched->callback_eval ||
-            sched->copy_ready || !event || i <= 0 || i <= sched->split_start || i >= graph->n_nodes) {
+            sched->copy_ready || !event || i <= 0 || i >= graph->n_nodes) {
         return false;
     }
     sched->copy_ready = event;
