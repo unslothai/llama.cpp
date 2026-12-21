@@ -4461,6 +4461,23 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ctx_m.reset(ggml_init(ip));
         ggml_cgraph * g = ggml_new_graph_custom(ctx_m.get(), size, false);
         const size_t n_pieces = order.size();
+        // In a NemoChonk pair the shortcut routes independently of the attention
+        // write. Finish the write before the two up products and the down bank
+        // overlap, so the attention inputs and recurrent output can be reused.
+        static const bool mix_env = [] {
+            const char * e = getenv("LLAMA_NEMOCHONK_LM_MIX");
+            return e && strcmp(e, "1") == 0;
+        }();
+        const auto reg = mix_env && model.n_devices() == 1 && model.devices[0].dev ?
+                ggml_backend_dev_backend_reg(model.devices[0].dev) : nullptr;
+        const bool early_mix = reg && ggml_backend_reg_dev_count(reg) == 1 && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 &&
+                b - a == 2 && n_pieces == 1 + 2*28 && lm_sync_mode && lm_union_ok &&
+                !cparams.embeddings_nextn && !cparams.embeddings_nextn_dev && !cparams.cb_eval &&
+                cparams.moe_cache_cpu_share == 0 && loras->empty() &&
+                strcmp(llm_arch_name(model.arch), "nemochonk") == 0 &&
+                group[a].n_outputs == 0 && group[a + 1].n_outputs == 0 &&
+                group[a].ub->n_tokens == 2048 && group[a + 1].ub->n_tokens == 2048 && cw[a] == cw[a + 1];
+        int mixed = 0;
         std::vector<size_t> next(group.size(), 0);
         for (size_t s = 0; s < n_pieces; ++s) {
             for (size_t k = a; k < b; ++k) {
@@ -4475,8 +4492,32 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 for (int i = i0; i < i1; ++i) {
                     ggml_build_forward_order(g, ggml_graph_node(gf, i));
                 }
+                if (early_mix && j + 2 < cuts[k].size()) {
+                    const auto * up   = ggml_graph_node(gf, cuts[k][j + 1]);
+                    const auto * down = ggml_graph_node(gf, cuts[k][j + 2]);
+                    if (up->op == GGML_OP_MUL_MAT_ID && down->op == GGML_OP_MUL_MAT_ID &&
+                            up->ne[0] == 4096 && up->ne[1] == 10 && up->ne[2] == 2048 &&
+                            up->src[0]->type == GGML_TYPE_MXFP4 && down->ne[0] == 768) {
+                        // The attention mix is emitted in the down piece by the
+                        // normal DFS. Order visits only its missing ancestors and
+                        // preserves the compute flags and all operand edges.
+                        const int end = j + 3 < cuts[k].size() ? cuts[k][j + 3] : ggml_graph_n_nodes(gf);
+                        for (int i = cuts[k][j + 2]; i < end; ++i) {
+                            auto * t = ggml_graph_node(gf, i);
+                            if (t->op == GGML_OP_ADD && t->ne[0] == 3 && t->ne[1] == 3072*2048 &&
+                                    t->src[0]->op == GGML_OP_MUL_MAT && strstr(t->src[0]->src[0]->name, ".hc_attn_mix.weight")) {
+                                ggml_build_forward_order(g, t);
+                                ++mixed;
+                                break;
+                            }
+                        }
+                    }
+                }
                 next[k]++;
             }
+        }
+        if (early_mix && lm_verbose) {
+            LLAMA_LOG_INFO("LLAMA_NEMOCHONK_LM_MIX: ordered %d attention writes before expert pairs\n", mixed);
         }
         size_t n_nodes_sum = 0;
         for (size_t k = a; k < b; ++k) {
