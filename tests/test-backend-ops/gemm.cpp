@@ -1692,6 +1692,11 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
         for (int n : {1, 8, 16}) {
+            // n = 16 takes MMQ on CUDA, which re-quantizes IQ2_XS and IQ2_S weights to q8_0 on load (upstream #35243, #35307):
+            // that path is close but no longer exact, so the exact check covers the MMVQ batch sizes for those two types
+            if (n == 16 && (type_a == GGML_TYPE_IQ2_XS || type_a == GGML_TYPE_IQ2_S)) {
+                continue;
+            }
             test_cases.emplace_back(new test_mul_mat_iq_exact(type_a, n));
         }
     }
