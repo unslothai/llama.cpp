@@ -3276,9 +3276,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (n_cut > 0) {
             balloc->set_ubatch_cut(n_cut);
             {
-                // LLAMA_BATCH_CUTS_BALANCE ("0" off, "2" also without layer-major prompts, for tests; default on with layer-major
-                // prompts): the first piece does not end in a ubatch too short for the layer-major group (halves instead)
-                static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 1;
+                // LLAMA_BATCH_CUTS_BALANCE (off by default and with "0", the split stays bit-identical; "1" with layer-major prompts, "2" also
+                // without them, for tests): the first piece does not end in a ubatch too short for the layer-major group (halves instead)
+                static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 0;
                 const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
                 const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
                     std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
