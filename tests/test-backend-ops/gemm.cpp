@@ -2313,6 +2313,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
 
+    // iq4_nl mat-vec: m > 8192 takes the small-workgroup path on Intel, and m = 9218
+    // leaves a short last row group (m % 4 != 0). n spans both TPB branches.
+    // Only f32 activations are checked: the CPU reference does not support
+    // iq4_nl weights with f16 src1.
+    for (int64_t m : {9216, 9218}) {
+        for (int64_t n : {1, 5, 8}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, m, n, 2560, {1, 1}, {1, 1}));
+        }
+    }
+
     // the multi-matrix mat-vec (fusion.cpp) matches these bitwise: the unrolled K loop (few rows, long K) and the rows per block
     // of a short K (rows a multiple of 4 or not)
     for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_Q4_0 }) {
