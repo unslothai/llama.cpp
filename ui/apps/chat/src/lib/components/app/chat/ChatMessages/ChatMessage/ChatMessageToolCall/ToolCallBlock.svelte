@@ -8,7 +8,6 @@
 	// Components supply only their `meta`, a title snippet, and a body
 	// snippet - everything around them is this single source of truth.
 
-	import { describeToolCall } from './parsers/tool-call-phrasing';
 	import { useToolCallElapsed } from './tool-call-elapsed';
 	import ToolCallElapsed from './ToolCallElapsed.svelte';
 	import {
@@ -21,6 +20,7 @@
 	import { settingsStore } from '#lib/stores/index.ts';
 	import type { AgenticSection } from '#lib/types/index.ts';
 	import { imageExtras, toolCallShownArg } from '#lib/utils/index.ts';
+	import { describeToolCall } from '#lib/utils/tool-call-phrasing.ts';
 	import type { Snippet } from 'svelte';
 	import { fade } from 'svelte/transition';
 
@@ -124,9 +124,9 @@
 
 <CollapsibleContentBlock
 	class="my-2"
-	inlineChevron
 	{onToggle}
 	{open}
+	pinnedChevron
 	shimmerTitle={showSpinner}
 	{subtitle}
 >
@@ -138,11 +138,13 @@
 		{/if}
 	{/snippet}
 
-	{#snippet titleSuffix()}
+	{#snippet trailing()}
 		{#if elapsedStart !== null}
 			<ToolCallElapsed startedAt={elapsedStart} />
 		{/if}
+	{/snippet}
 
+	{#snippet titleSuffix()}
 		{#if images.length > 0 && !open}
 			<span
 				transition:fade={{ duration: 150 }}
