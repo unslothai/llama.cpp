@@ -506,6 +506,8 @@ def test_two_generations_that_do_not_fit_together_both_finish(knob):
 def test_a_request_that_cannot_be_helped_gets_the_context_error_and_the_server_lives(knob):
     if knob == "ram-0":
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "0"
+        # upstream's pause and recompute would help this pair, turn it off to get the error path
+        server.no_kv_unified_preempt = True
     else:
         os.environ["LLAMA_SERVER_PREEMPT_PLANNER"] = "off"
     _start(n_ctx=256)
@@ -529,18 +531,27 @@ def test_a_request_that_cannot_be_helped_gets_the_context_error_and_the_server_l
     assert after.body["timings"]["predicted_n"] == 8
 
 
-def test_a_server_that_never_asked_for_parking_behaves_as_upstream():
-    """--preempt-ram defaults to 0, so a unified-cache server started without it parks nothing."""
+@pytest.mark.parametrize("kv_unified_preempt", [True, False])
+def test_a_server_that_never_asked_for_parking_behaves_as_upstream(kv_unified_preempt):
+    """--preempt-ram defaults to 0, so a unified-cache server started without it parks nothing: a full cache is left to
+    upstream's --kv-unified-preempt (pause and recompute, on by default), or fails the requests with --no-kv-unified-preempt."""
     os.environ.pop("LLAMA_ARG_PREEMPT_RAM", None)
+    server.no_kv_unified_preempt = not kv_unified_preempt
     _start(n_ctx=256)
 
     text = _log()
     assert "preemption:" not in text, "a server that did not ask for parking announced it"
 
-    assert _complete_together(110, (120, 60)).status_code != 200
+    response = _complete_together(110, (120, 60))
 
     text = _log()
-    assert "Context size has been exceeded" in text
+    if kv_unified_preempt:
+        assert response.status_code == 200, response.body
+        assert "Context size has been exceeded" not in text
+        assert "recomputed" in text and "resuming the request" in text
+    else:
+        assert response.status_code != 200
+        assert "Context size has been exceeded" in text
     _assert_nothing_parked(text)
     assert "last resort" not in text, "the retry ladder consulted the planner"
     assert "GGML_ASSERT" not in text
@@ -548,6 +559,7 @@ def test_a_server_that_never_asked_for_parking_behaves_as_upstream():
     metrics = _metrics()
     assert metrics["n_preempt_total"] == 0
     assert metrics["preempt_ram_bytes"] == 0
+    assert (metrics["kv_preemptions_total"] >= 1) == kv_unified_preempt
 
     after = _complete(8)
     assert after.status_code == 200
@@ -1100,7 +1112,7 @@ def test_a_swap_park_is_not_reported_as_a_recompute():
 
 
 def _stream_responses(n_predict: int, prompt: str) -> dict:
-    """One streaming /v1/responses request: the data of its response.completed event."""
+    """One streaming /v1/responses request: the data of its final event (response.incomplete when max_output_tokens ends it)."""
     url = f"http://{server.server_host}:{server.server_port}/v1/responses"
     res = requests.post(url, json={
         "model": "test", "input": prompt, "max_output_tokens": n_predict,
@@ -1112,9 +1124,9 @@ def _stream_responses(n_predict: int, prompt: str) -> dict:
         line = raw.decode("utf-8")
         if line.startswith("data: "):
             data = json.loads(line[6:])
-            if data.get("type") == "response.completed":
+            if data.get("type") in ("response.completed", "response.incomplete"):
                 completed = data
-    assert completed is not None, "the stream never reached response.completed"
+    assert completed is not None, "the stream never reached response.completed or response.incomplete"
     return completed
 
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // ADD(a, MUL(x, UNARY(g))) with one gate value per row of x (a shared expert gate added to the routed experts) in one kernel.
 // Returns the number of nodes to skip after node i, 0 when the pattern does not match.
