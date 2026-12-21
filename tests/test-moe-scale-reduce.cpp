@@ -28,8 +28,14 @@ static void ref_scale_pass(std::vector<float> & e, const char * scale, const int
     }
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#    define TEST_NOINLINE __declspec(noinline)
+#else
+#    define TEST_NOINLINE __attribute__((noinline))
+#endif
+
 // pass 2, as moe_weighted_reduction_col with expert_scale == nullptr (the scale is a runtime 1.0f there)
-__attribute__((noinline)) static float ref_reduce_col(const float * experts, const float * expert_scale, const float * weights,
+TEST_NOINLINE static float ref_reduce_col(const float * experts, const float * expert_scale, const float * weights,
                                                       int64_t n_embd, int n_expert_used, int64_t token, int64_t col) {
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
