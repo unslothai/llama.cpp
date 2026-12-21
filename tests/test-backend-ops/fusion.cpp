@@ -6351,6 +6351,43 @@ struct test_rms_norm_join : public test_case {
 #pragma optimize("", off)
 #endif
 
+struct test_vk_hc_up_pre : public test_case {
+    const int64_t n_embd;
+    const int64_t K;
+    const int64_t n_tokens;
+
+    test_vk_hc_up_pre(int64_t n_embd = 2048, int64_t K = 256, int64_t n_tokens = 1)
+        : n_embd(n_embd), K(K), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "VK_HC_UP_PRE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, K, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, K, 4 * n_embd);
+        ggml_tensor * lo   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  K, n_tokens);
+        ggml_tensor * xn3  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, 4, n_tokens);
+        ggml_set_name(w_up, "w_up");
+        ggml_set_name(lo,   "lo");
+        ggml_set_name(xn3,  "xn3");
+
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * g3   = ggml_reshape_3d(ctx, gate, n_embd, 4, n_tokens);
+        ggml_tensor * out  = ggml_dsv4_hc_pre_gated(ctx, xn3, g3, 0.25f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // Vulkan replay stores. Expand the strided value view before the three
 // CPYs, matching the order after graph optimization. Check every output.
 struct test_pending_kvg : public test_case {
@@ -7468,6 +7505,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+    for (int64_t n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_vk_hc_up_pre(2048, 256, n));
+    }
+    test_cases.emplace_back(new test_vk_hc_up_pre(64, 64, 2));
+    test_cases.emplace_back(new test_vk_hc_up_pre(64, 512, 3));
 
     for (int n : { 1, 2, 3, 4, 5 }) {
         test_cases.emplace_back(new test_pending_kvg(n, 8192));
