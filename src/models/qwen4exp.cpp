@@ -365,7 +365,17 @@ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_m
         res.attn = [this](uint32_t il) { return il >= hparams.n_layer(); };
         res.recr = [](uint32_t)        { return false; };
         if (res.idx) {
-            res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+            // an MTP block with no QSA layer (nextn compress ratio 0) never touches the indexer cache
+            static const bool idx_dense = getenv("LLAMA_MTP_IDX_DENSE") != nullptr && atoi(getenv("LLAMA_MTP_IDX_DENSE")) != 0;
+            bool mtp_qsa = false;
+            for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all && il < LLAMA_MAX_LAYERS; ++il) {
+                mtp_qsa = mtp_qsa || hparams.dsv4_compress_ratios[il] > 0;
+            }
+            if (mtp_qsa || idx_dense) {
+                res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+            } else {
+                res.idx = nullptr;
+            }
         }
     }
 
