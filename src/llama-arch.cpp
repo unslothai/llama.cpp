@@ -3,6 +3,7 @@
 #include "llama-ext.h"
 #include "llama-impl.h"
 
+#include <cstdlib>
 #include <map>
 #include <vector>
 
@@ -1567,6 +1568,15 @@ bool llm_arch_is_diffusion(const llm_arch & arch) {
 }
 
 bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        // the GDP layers roll back by the recurrent replay; LLAMA_NEMOCHONK_RS_ROLLBACK=0 keeps the speculative
+        // checkpoint (save before each verify, restore and replay the accepted tokens on a rejected draft)
+        static const bool enabled = [] {
+            const char * e = getenv("LLAMA_NEMOCHONK_RS_ROLLBACK");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        return enabled;
+    }
     switch (arch) {
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
