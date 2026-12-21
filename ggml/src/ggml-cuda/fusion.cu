@@ -1159,7 +1159,7 @@ static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml
     const int warp   = ggml_cuda_info().devices[device].warp_size;
     if (ggml_get_src_scale(mm, 0) != nullptr || ggml_cuda_op_mul_mat_use_fwht(mm) ||
             ggml_cuda_should_use_mmq_few(gate_w, x, nullptr, mm, cc) ||
-            !ggml_cuda_should_use_mmvf(gate_w, x->type, cc, warp, n_tokens, /*mul_mat_id =*/ false) ||
+            !ggml_cuda_should_use_mmvf(gate_w, x->type, mm->type, cc, warp, n_tokens, /*mul_mat_id =*/ false) ||
             ggml_cuda_moe_tail_block_size(device, n_embd) == 0) {
         return false;
     }
