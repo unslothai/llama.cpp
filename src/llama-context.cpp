@@ -816,6 +816,20 @@ void llama_context::sched_select(int kind) {
     }
     sched_kind = kind;
 
+    // a meta backend (-sm tensor) maps the tensors of a graph to its per-device tensors when the graph is allocated, and the
+    // graphs of the other kinds allocated and computed since then rotated these maps for the buffers they share with it
+    // (the views of the KV cache): the graph kept for this kind would compute with nodes that are no longer mapped
+    // (GGML_ASSERT(bcj.nodes[i]) in ggml_backend_meta_graph_compute), it is built and allocated again
+    if (gf_res_prev_active != nullptr) {
+        for (ggml_backend_t backend : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            if (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+                gf_res_prev_active = nullptr;
+                break;
+            }
+        }
+    }
+
     if (!sched) {
         const auto & params = sched_params_cur;
 
