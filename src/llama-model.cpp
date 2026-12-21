@@ -2530,6 +2530,9 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
     if (!plain) {
         return;
     }
+    if (init_draft_head_view(src, n_max, buft, dev)) {
+        return;
+    }
     // a device copy sits beside the full head, which the target keeps. When some layers of the target run on the CPU, a --fit
     // load pays for the copy with target layers, and each layer moved to the CPU costs more per token than the smaller draft
     // projection saves (a dense 27B on a 12-16 GB card: 51 instead of 53 of 66 layers on the GPU, decode 4-9% slower). So the
@@ -2670,6 +2673,101 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
         draft_head.in[t] = 1;
     }
     pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+}
+
+// LLAMA_MTP_DRAFT_HEAD_VIEW=1: the subset of these vocabularies is a few ranges of consecutive ids (Qwen3.6 / Qwen3.8 / Qwen4:
+// ids 0..98270, as BPE ids follow the merge rank, and the 33 control tokens 248044..248076), so the draft graph can read those
+// rows of the full head in place. That drops the copy (157.5 MiB at n_embd 2048, 394 MiB at 5120, Q6_K) and gives the same
+// draft logits; --fit counts only the id map, so a spilled MoE target gets the memory back as expert cache. =1 keeps the full
+// head where the copy would not be made either (a layer on the CPU, LLAMA_MTP_DRAFT_HEAD_PARTIAL); =2 also uses the views
+// there, since they cost no target layers. Unset or 0: the copy as before. Returns false to fall back to the copy path.
+bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const {
+    static const int mode = [] {
+        const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW");
+        return e != nullptr ? atoi(e) : 0;
+    }();
+    if (mode <= 0) {
+        return false;
+    }
+    const int32_t n_vocab = (int32_t) vocab.n_tokens();
+    if (buft != ggml_backend_cpu_buffer_type()) {
+        // CUDA / ROCm / MUSA kernels read quantized rows at any row offset; Vulkan binds views at an aligned offset, keep the copy
+        const std::string reg = dev != nullptr ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
+        if (reg != "CUDA" && reg != "ROCm" && reg != "MUSA") {
+            return false;
+        }
+        if (mode == 1) {
+            static const bool keep_partial_view = [] {
+                const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_PARTIAL");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            for (int il = 0; !keep_partial_view && il < (int) hparams.n_layer_all; ++il) {
+                ggml_backend_dev_t dl = dev_layer(il);
+                if (dl == nullptr || ggml_backend_dev_type(dl) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    return false; // the copy path keeps the full head and says why
+                }
+            }
+        }
+    }
+    const std::vector<llama_token> ids = llama_draft_vocab(vocab, n_max);
+    const int64_t n_sub = (int64_t) ids.size();
+    if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
+        return false;
+    }
+    // each range costs one more matrix-vector product per drafted token
+    const size_t max_runs = 8;
+    std::vector<std::pair<int64_t, int64_t>> runs;
+    for (const llama_token t : ids) {
+        if (!runs.empty() && runs.back().first + runs.back().second == (int64_t) t) {
+            runs.back().second++;
+        } else {
+            runs.emplace_back((int64_t) t, (int64_t) 1);
+            if (runs.size() > max_runs) {
+                LLAMA_LOG_INFO("%s: the draft subset is not a few id ranges, copying its rows (LLAMA_MTP_DRAFT_HEAD_VIEW)\n", __func__);
+                return false;
+            }
+        }
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    ggml_tensor * d2t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_sub);
+    ggml_set_name(d2t, "draft_head.d2t");
+
+    ggml_backend_buffer_ptr buf;
+    if (no_alloc()) {
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, 0)); // sized by memory_breakdown, as the other weights
+        if (buf) {
+            d2t->buffer = buf.get();
+        }
+    } else {
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    }
+    if (!buf) {
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!no_alloc()) {
+        const std::vector<int64_t> map(ids.begin(), ids.end());
+        ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+    }
+    LLAMA_LOG_INFO("%s: MTP draft head restricted to %lld of %d tokens, read in place from %zu row ranges of %s on %s "
+            "(%.1f MiB not copied; LLAMA_MTP_DRAFT_HEAD_VIEW=0: copy)\n", __func__, (long long) n_sub, n_vocab, runs.size(),
+            ggml_get_name(src), ggml_backend_buft_name(buft), (double) n_sub * src->nb[1] / 1048576.0);
+    draft_head.src  = src;
+    draft_head.w    = src;
+    draft_head.d2t  = d2t;
+    draft_head.runs = std::move(runs);
+    draft_head.in.assign(n_vocab, 0);
+    for (const llama_token t : ids) {
+        draft_head.in[t] = 1;
+    }
+    pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+    return true;
 }
 
 // tokens outside the subset the restricted head really carries (its membership bitmap, not an id cutoff); builds the head on
