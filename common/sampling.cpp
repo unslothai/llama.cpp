@@ -1113,6 +1113,21 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->greedy     = src->greedy;
 }
 
+bool common_sampler_copy_keep_rng(const common_sampler * src, common_sampler * dst) {
+    if (!src || !dst || src == dst) {
+        return false;
+    }
+
+    const std::mt19937 rng = dst->rng;
+    const bool moved = rng != src->rng;
+
+    common_sampler_copy(src, dst);
+
+    dst->rng = rng;
+
+    return moved;
+}
+
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
     // TODO: measure grammar performance
 

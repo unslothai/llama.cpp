@@ -179,6 +179,17 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
+// LLAMA_SPEC_REJECT_RNG_CARRY=1: a checkpoint restore after a partly rejected draft keeps the verifier's
+// rejection stream where the verify left it. Unset or 0 (default): the restore rewinds it with the rest of
+// the sampler, the replay draws nothing from it, so the next draft reuses the same uniforms (old behaviour).
+static bool server_spec_reject_rng_carry() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SPEC_REJECT_RNG_CARRY");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // a stop inside an accepted draft block leaves the draft tokens after it in the slot's cache; a hybrid or recurrent model
 // cannot drop them when the next request continues the conversation, so it evaluates the whole history again
 // LLAMA_SPEC_STOP_TRIM=0 keeps them
@@ -8138,7 +8149,19 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        if (server_spec_reject_rng_carry()) {
+                            // the rejection test drew from the sampler's stream; the replay re-emits those decisions
+                            // without drawing, so rewinding the stream would replay the same uniforms next draft
+                            static int64_t n_carried = 0;
+                            if (common_sampler_copy_keep_rng(smpl_save.get(), slot.smpl.get())) {
+                                n_carried++;
+                                if ((n_carried & (n_carried - 1)) == 0) {
+                                    SLT_INF(slot, "LLAMA_SPEC_REJECT_RNG_CARRY: rejection stream carried across %lld checkpoint restores\n", (long long) n_carried);
+                                }
+                            }
+                        } else {
+                            common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        }
 
                         return;
                     }
