@@ -4005,7 +4005,6 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
     }
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
-
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21));
