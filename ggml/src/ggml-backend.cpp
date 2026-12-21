@@ -2913,7 +2913,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
 // The next copy normally reuses storage from this split. Only issue it early
 // when it misses every operand and result, including the in-place GLU inputs.
-static bool ggml_sched_disjoint_up(const ggml_cgraph * up, const ggml_cgraph * next, const ggml_tensor * dst) {
+static bool ggml_sched_disjoint_up(const ggml_cgraph * up, const ggml_cgraph * next, const ggml_tensor * dst, bool hip) {
+    if (hip && up->n_nodes < 4) {
+        return false;
+    }
     if (!dst->data || dst->view_src || !ggml_is_contiguous(dst) || next->n_nodes == 0 ||
             up->n_nodes < 2 || up->n_nodes > 8 || up->n_nodes % 2 != 0) {
         return false;
@@ -2931,7 +2934,8 @@ static bool ggml_sched_disjoint_up(const ggml_cgraph * up, const ggml_cgraph * n
         const ggml_tensor * mm = up->nodes[i];
         const ggml_tensor * glu = up->nodes[i+1];
         if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[0] != up->nodes[0]->src[0] ||
-                mm->ne[0] != 512 || mm->ne[1] != 8 || mm->ne[2] != 1024 || mm->ne[3] != 1 ||
+                mm->ne[0] != 512 || mm->ne[1] != 8 || mm->ne[3] != 1 ||
+                (mm->ne[2] != 1024 && !(hip && i + 2 == up->n_nodes && mm->ne[2] >= 1008 && mm->ne[2] < 1024)) ||
                 glu->op != GGML_OP_GLU || glu->src[1] != mm) {
             return false;
         }
@@ -2971,8 +2975,10 @@ ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, g
     }
     auto dev = backend->device;
     auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool hip = reg && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
     if (!reg || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
-            strcmp(ggml_backend_reg_name(reg), "CUDA") || ggml_backend_reg_dev_count(reg) != 1) {
+            (!hip && strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) ||
+            ggml_backend_reg_dev_count(reg) != 1) {
         return nullptr;
     }
     const int i = sched->expert_split;
@@ -2997,10 +3003,12 @@ ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, g
 #endif
     *next = &down->graph;
     if (!*src || !(*src)->buffer || (*src)->view_src || !*dst || (*next)->nodes[0]->src[0] != *dst || !ggml_backend_sched_is_host_weight(*src) ||
-            !(*src)->data || strcmp(ggml_backend_buffer_name((*src)->buffer), "CUDA_Host") ||
+            !(*src)->data || (hip ? (strcmp(ggml_backend_buffer_name((*src)->buffer), "ROCm_Host") &&
+                                      strcmp(ggml_backend_buffer_name((*src)->buffer), "CPU_Mapped")) :
+                                     strcmp(ggml_backend_buffer_name((*src)->buffer), "CUDA_Host")) ||
             (*src)->ne[0] != 512 || (*src)->ne[1] != 2048 || (*src)->ne[2] != 256 || (*src)->ne[3] != 1 ||
             ((*src)->type != GGML_TYPE_Q5_K && (*src)->type != GGML_TYPE_Q6_K) ||
-            !ggml_sched_disjoint_up(graph, *next, *dst)) {
+            !ggml_sched_disjoint_up(graph, *next, *dst, hip)) {
         return nullptr;
     }
     if (!sched->expert_tried) {

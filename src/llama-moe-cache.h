@@ -103,6 +103,7 @@ public:
 
     // true if upload_experts reads with direct I/O
     bool direct_io() const;
+    bool has_device_mapping(const ggml_tensor * w) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
