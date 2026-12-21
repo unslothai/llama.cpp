@@ -4179,6 +4179,39 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         inp_size += align;
+        static const bool lm_host_fast = []() {
+            const char * v = getenv("LLAMA_LM_HOST_FAST");
+            const bool on = v != nullptr && std::strcmp(v, "1") == 0;
+            if (on) {
+                LLAMA_LOG_INFO("decode_layer_major: LLAMA_LM_HOST_FAST=1 active (growth-aware warm lm_arena, direct host get_rows, wrapped-ring SWA mask fill)\n");
+            }
+            return on;
+        }();
+        // LLAMA_LM_HOST_FAST=1: size a new arena for the ubatches the group can still take plus the growth of their masks,
+        // so a group allocates it once; the arena then fits and the usual sizing below is skipped
+        if (lm_host_fast && (!lm_arena || lm_arena_used + inp_size > ggml_backend_buffer_get_size(lm_arena.get()))) {
+            const size_t rem = (size_t) std::max<int>(1, std::min(lm_ub_max, ub_max) - (int) k);
+            size_t growth_extra = 0;
+            if (rem > 1) {
+                const size_t mask_elem = (cparams.flash_attn ? sizeof(ggml_fp16_t) : sizeof(float)) * (model.hparams.is_swa_any() ? 2u : 1u);
+                growth_extra = (rem * (rem - 1) / 2) * (size_t) ub.n_tokens * (size_t) ub.n_tokens * mask_elem;
+            }
+            const size_t want_fast = std::max<size_t>(inp_size*rem + growth_extra, lm_arena ? ggml_backend_buffer_get_size(lm_arena.get())*3/2 : 0);
+            if (lm_arena) {
+                lm_arena_old.push_back(std::move(lm_arena));
+            }
+            lm_arena.reset(ggml_backend_buft_alloc_buffer(inp_buft, want_fast));
+            lm_arena_used = 0;
+            if (!lm_arena) {
+                LLAMA_LOG_ERROR("%s: failed to allocate %.2f MiB of inputs\n", __func__, want_fast/1048576.0);
+                lm_rollback(&ub);
+                ret = -2;
+                return -1;
+            }
+            if (lm_verbose) {
+                LLAMA_LOG_INFO("%s: input arena of %.2f MiB\n", __func__, want_fast/1048576.0);
+            }
+        }
         // a group that outgrows the arena starts a larger one, the earlier members keep the old one until the group is computed
         if (!lm_arena || lm_arena_used + inp_size > ggml_backend_buffer_get_size(lm_arena.get())) {
             const size_t want = std::max<size_t>(inp_size*(size_t) (lm_ub_max - k), lm_arena ? ggml_backend_buffer_get_size(lm_arena.get())*3/2 : 0);
@@ -4845,14 +4878,26 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_release && buf_after > buf_before + (16u << 20)) {
             ggml_backend_sched_release_buffers(sched.get());
         }
-        lm_arena.reset();
+        static const bool lm_host_fast_keep = []() {
+            const char * v = getenv("LLAMA_LM_HOST_FAST");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
         lm_arena_old.clear();
         lm_arena_used = 0;
-        lm_res.clear();
+        if (lm_host_fast_keep && lm_arena && ggml_backend_buffer_get_size(lm_arena.get()) <= (256u << 20)) {
+            for (auto & r : lm_res) {
+                if (r) {
+                    r->reset();
+                }
+            }
+        } else {
+            lm_arena.reset();
+            lm_res.clear();
 #if defined(__GLIBC__)
-        // glibc keeps the large metadata blocks otherwise
-        malloc_trim(0);
+            // glibc keeps the large metadata blocks otherwise
+            malloc_trim(0);
 #endif
+        }
     }
 
     return (int) group.size();
