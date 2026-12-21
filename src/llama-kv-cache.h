@@ -211,6 +211,11 @@ public:
     // largest over the streams of max(head, last used cell + 1)
     uint32_t lend_extent() const;
 
+    // KV lend: a copy of the cells and setting them back; a cache made to share these cells (a Gemma4 assistant's view)
+    // resets them in its constructor, which is harmless only while they are empty
+    llama_kv_cells_vec lend_cells() const { return v_cells; }
+    void lend_set_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
+
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 

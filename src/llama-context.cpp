@@ -7636,8 +7636,21 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     kv_lend.n_phys = n_new;
     mem_epoch++;
 
-    for (llama_context * d : kv_lend.deps) {
-        d->kv_lend_rebind();
+    // the views of the dependents share the cells of the attention caches and reset them when they are made: keep the cells
+    if (!kv_lend.deps.empty()) {
+        std::vector<std::pair<llama_kv_cache *, llama_kv_cells_vec>> cells;
+        llama_kv_cache_iswa * iswa = llama_kv_lend_iswa(memory.get());
+        for (llama_kv_cache * kv : { iswa ? iswa->get_base() : llama_kv_lend_attn(memory.get()), iswa ? iswa->get_swa() : nullptr }) {
+            if (kv != nullptr) {
+                cells.emplace_back(kv, kv->lend_cells());
+            }
+        }
+        for (llama_context * d : kv_lend.deps) {
+            d->kv_lend_rebind();
+        }
+        for (auto & [kv, c] : cells) {
+            kv->lend_set_cells(c);
+        }
     }
 
     // 4. the MoE cache gets what is left of the budget; the compute buffers keep their size at the logical context
