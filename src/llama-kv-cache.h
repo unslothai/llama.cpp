@@ -207,6 +207,10 @@ public:
     // false if the caches differ in a way the copy does not handle
     bool lend_copy_from(const llama_kv_cache & src);
 
+    // KV lend: whether lend_copy_from(src) would copy (it changes nothing when it would not), so a memory that grows
+    // two caches together (llama_memory_hybrid_idx: attention KV and indexer) can copy both or neither
+    bool lend_can_copy_from(const llama_kv_cache & src) const;
+
     // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
     // largest over the streams of max(head, last used cell + 1)
     uint32_t lend_extent() const;

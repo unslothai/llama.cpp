@@ -13,6 +13,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 //
 // llama_memory_hybrid_idx
@@ -317,6 +318,13 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
+}
+
+void llama_memory_hybrid_idx::lend_swap_state(llama_memory_hybrid_idx & other) {
+    lend_swap_recr(other);
+    std::swap(kpool_lay,     other.kpool_lay);
+    std::swap(kpool_scr,     other.kpool_scr);
+    std::swap(mem_idx_stale, other.mem_idx_stale);
 }
 
 //

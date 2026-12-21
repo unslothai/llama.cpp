@@ -1755,7 +1755,7 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
-bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
+bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
     const uint32_t n_src = src.get_size();
     const uint32_t n_dst = get_size();
     if (n_src > n_dst || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
@@ -1771,13 +1771,26 @@ bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
     for (size_t il = 0; il < layers.size(); ++il) {
         const kv_layer & a = src.layers[il];
         const kv_layer & b = layers[il];
+        // the K/V scales are model tensors (<layer>.attn_k.k_scale, F32 {1}, e.g. qwen4exp), not cache state: the rows hold
+        // K/V divided by them, so a verbatim copy stays valid while both caches use the same ones
         if (a.il != b.il || (a.k == nullptr) != (b.k == nullptr) || (a.v == nullptr) != (b.v == nullptr) ||
-                a.k_scale != nullptr || a.v_scale != nullptr || b.k_scale != nullptr || b.v_scale != nullptr ||
+                a.k_scale != b.k_scale || a.v_scale != b.v_scale ||
                 (a.k && a.k->type != b.k->type) || (a.v && a.v->type != b.v->type) ||
                 a.k_stream.size() != n_stream || a.v_stream.size() != n_stream) {
             return false;
         }
     }
+
+    return true;
+}
+
+bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
+    if (!lend_can_copy_from(src)) {
+        return false;
+    }
+
+    const uint32_t n_src = src.get_size();
+    const uint32_t n_dst = get_size();
 
     std::vector<uint8_t> buf;
     for (size_t il = 0; il < layers.size(); ++il) {
