@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "elem-fuse.cuh"
 #include "reduce_rows.cuh"
+#include "common-context.cuh"
 
 #include <cstring>
 
