@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <iterator>
 #include <thread>
 
 #define QUE_INF(fmt, ...) LOG_INF("que  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -35,6 +37,7 @@ int server_queue::post(server_task && task, bool front) {
     const int  task_id     = task.id;
     const bool reset_timer = task_resets_idle_timer(task.type);
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
+    worker_wake_if_yielding(task);
     if (front) {
         queue_tasks.push_front(std::move(task));
     } else {
@@ -60,6 +63,7 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         }
         reset_timer |= task_resets_idle_timer(task.type);
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
+        worker_wake_if_yielding(task);
         if (front) {
             queue_tasks.push_front(std::move(task));
         } else {
@@ -87,27 +91,26 @@ int server_queue::get_new_id() {
     return new_id;
 }
 
-void server_queue::pop_deferred_task(int id_slot) {
+void server_queue::pop_deferred_tasks(int id_slot) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (!queue_tasks_deferred.empty()) {
-        // try to find a task that uses the specified slot
-        bool found = false;
-        for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id_slot == id_slot) {
-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
-                queue_tasks.emplace_front(std::move(*it));
-                queue_tasks_deferred.erase(it);
-                found = true;
-                break;
-            }
-        }
-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
-        if (!found) {
-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
-            queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
-            queue_tasks_deferred.pop_front();
-        }
+    QUE_DBG("pop %zu deferred tasks, id_slot = %d\n", queue_tasks_deferred.size(), id_slot);
+
+    const auto it = std::find_if(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), [&](const server_task & task) {
+        return task.id_slot == id_slot;
+    });
+    if (it != queue_tasks_deferred.end()) {
+        std::rotate(queue_tasks_deferred.begin(), it, std::next(it));
     }
+
+    for (const auto & task : queue_tasks_deferred) {
+        worker_wake_if_yielding(task);
+    }
+
+    queue_tasks.insert(queue_tasks.begin(),
+            std::make_move_iterator(queue_tasks_deferred.begin()),
+            std::make_move_iterator(queue_tasks_deferred.end()));
+    queue_tasks_deferred.clear();
+
     time_last_task = ggml_time_ms();
     condition_tasks.notify_one();
 }
@@ -224,6 +227,14 @@ void server_queue::worker_stop() {
     worker.thread.join();
 }
 
+void server_queue::worker_wake_if_yielding(const server_task & task) {
+    if (worker.yielding && !worker.busy && yield_accepts(task)) {
+        worker.busy = true;
+        worker.n_wake++;
+        worker.cv.notify_one();
+    }
+}
+
 void server_queue::yield_to_queue(std::function<void()> && work) {
     GGML_ASSERT(worker.thread.joinable() && "yield_to_queue() requires start_loop() to be running");
 
@@ -232,10 +243,21 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
-        worker.busy     = true;
         worker.yielding = true;
+        worker.n_yield++;
+        // with the lazy wake, a worker with nothing to do stays asleep: waking it costs two thread wake-ups per
+        // yield (it wakes, finds no task it may serve, then the end of the yield waits for it), between GPU steps
+        // a task queued later in the yield wakes it from post()
+        bool wake = !worker.lazy;
+        for (size_t i = 0; !wake && i < queue_tasks.size(); i++) {
+            wake = yield_accepts(queue_tasks[i]);
+        }
+        if (wake) {
+            worker.busy = true;
+            worker.n_wake++;
+            worker.cv.notify_one();
+        }
     }
-    worker.cv.notify_one();
 
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
@@ -250,10 +272,12 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
         // the yield is over, wait for the worker to finish its current task
         worker.yielding = false;
-        condition_tasks.notify_all();
-        condition_tasks.wait(lock, [&]{
-            return !worker.busy;
-        });
+        if (worker.busy) {
+            condition_tasks.notify_all();
+            condition_tasks.wait(lock, [&]{
+                return !worker.busy;
+            });
+        }
 
         // put the declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {
@@ -288,6 +312,13 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     worker.stop     = false;
     worker.busy     = false;
     worker.yielding = false;
+    {
+        const char * env = getenv("LLAMA_SERVER_LAZY_YIELD");
+        worker.lazy = !(env && atoi(env) == 0);
+        if (!worker.lazy) {
+            QUE_INF("%s", "lazy yield wake disabled (LLAMA_SERVER_LAZY_YIELD=0)\n");
+        }
+    }
     worker.thread = std::thread([this]() { worker_loop(); });
 
     constexpr auto max_wait_time = std::chrono::seconds(1);
@@ -366,6 +397,11 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         }
     }
 
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        QUE_INF("yield to queue: %lld yields, %lld woke the worker (lazy wake %s)\n",
+                (long long) worker.n_yield, (long long) worker.n_wake, worker.lazy ? "on" : "off");
+    }
     worker_stop();
 }
 

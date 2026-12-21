@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +34,21 @@ struct llama_kv_resident_scope {
 //
 // llama_kv_cache
 //
+
+// while one is alive, the caches created on this thread are written with global row ids, one SET_ROWS across all streams of
+// a layer (DSV4): their ctor keeps a layer whose merged write the device cannot run in system memory.
+// kv_unified_requested: --kv-unified was given but these caches keep a stream per sequence (for the messages)
+// per_stream_ok: the writer switches to per-stream ids when the cache turns per-stream writes on, so only a layer whose single
+// stream the device cannot write either is kept in system memory
+struct llama_kv_cache_global_rows_scope {
+    llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok = false);
+    ~llama_kv_cache_global_rows_scope();
+};
+
+// whether a cache layer of n_stream x [n_embd, kv_size] on dev will be written per stream: above UINT32_MAX bytes, where dev
+// cannot write all streams at once but can write one, or as LLAMA_KV_SET_ROWS_PER_STREAM says (for writers that must size
+// their cache for it before creating it)
+bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -211,6 +227,9 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
+    uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
+
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
     // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
@@ -226,6 +245,10 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // for callers that build their own global row ids instead of using set_input_k_idxs / set_input_v_idxs
+    // kv_unified_requested: --kv-unified was given but this cache keeps a stream per sequence (for the error hint)
+    void disable_set_rows_per_stream(bool kv_unified_requested = false);
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -276,6 +299,10 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
+    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
@@ -325,6 +352,13 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+
+    // one SET_ROWS per stream: Vulkan without 64-bit indexing cannot run a merged write over a layer tensor > 4 GiB
+    // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
+    bool set_rows_per_stream = false;
+
+    // a layer's device cannot run one SET_ROWS over all its streams but can per stream: write per stream
+    bool merged_write_unsupported = false;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -436,6 +470,7 @@ private:
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
+    friend struct llama_kv_row_pack;
 public:
     // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
@@ -478,7 +513,9 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_size() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -517,15 +554,18 @@ public:
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const; // inkling
+
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv = nullptr;
+    llama_context * lctx = nullptr;
 
     //
     // update context
@@ -541,6 +581,11 @@ private:
 
     // the index of the cur ubatch to process
     size_t i_cur = 0;
+
+    // get_n_kv_pos_contiguous() of ubatch i_cur once applied: the check scans the cells of the sequence, and the
+    // graph build or reuse check and set_input each ask for it
+    mutable size_t   i_pos_contiguous = SIZE_MAX;
+    mutable uint32_t n_pos_contiguous = 0;
 
     slot_info_vec_t sinfos;
 

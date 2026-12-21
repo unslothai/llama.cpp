@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# LLAMA_QSA_COMPACT_INDEXER=1 must not change a single logit: run test-qsa-compact-indexer with the switch unset and =1,
+# compare the logit hashes, and check that =1 really scored ubatches in chunks.
+#
+# usage: tests/test-qsa-compact-indexer.sh <path/to/test-qsa-compact-indexer> <qwen4exp model.gguf>
+# A tiny qwen4exp model works (test-llama-archs -a qwen4exp -o <dir> saves one).
+set -u
+bin=${1:?test binary}
+model=${2:?model}
+
+out_off=$(env -u LLAMA_QSA_COMPACT_INDEXER "$bin" "$model" 2>&1) || { echo "FAIL: unset run failed"; echo "$out_off" | tail -20; exit 1; }
+out_on=$(env LLAMA_QSA_COMPACT_INDEXER=1 "$bin" "$model" 2>&1)   || { echo "FAIL: =1 run failed";    echo "$out_on"  | tail -20; exit 1; }
+
+h_off=$(echo "$out_off" | grep '^qsa-compact-indexer-test:')
+h_on=$(echo "$out_on"   | grep '^qsa-compact-indexer-test:')
+eng_on=$(echo "$out_on" | grep -c 'compact QSA indexer: chunked ubatch')
+eng_off=$(echo "$out_off" | grep -c 'compact QSA indexer')
+
+echo "unset: $h_off"
+echo "=1:    $h_on (chunked-ubatch log lines: $eng_on)"
+echo "$out_on" | grep 'compact QSA indexer' | head -4
+
+[ -n "$h_off" ] || { echo "FAIL: no hash"; exit 1; }
+[ "$h_off" = "$h_on" ] || { echo "FAIL: =1 changed the logits"; exit 1; }
+[ "$eng_off" = "0" ]   || { echo "FAIL: the unset run used the compact indexer"; exit 1; }
+[ "$eng_on" -gt 0 ]    || { echo "FAIL: =1 never scored a ubatch in chunks (path not engaged)"; exit 1; }
+echo "PASS"

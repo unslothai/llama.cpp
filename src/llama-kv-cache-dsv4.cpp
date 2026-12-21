@@ -84,7 +84,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         return ubatch;
     }
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd) {
+    if (ubatch.has_embd()) {
         throw std::runtime_error("DSV4 coupled embedding ubatches are not supported");
     }
 
@@ -1247,6 +1247,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_rs_seq(n_rs_seq),
     rs_idx(n_seq_max, 0),
     rs_max(n_seq_max, 0) {
+    // every cache below is written with global row ids (disable_set_rows_per_stream at the end)
+    llama_kv_cache_global_rows_scope global_rows(unified);
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1394,6 +1396,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
+
+    // DSV4 writes these caches with global row ids (compression plans, per-stream fan-out)
+    for (llama_kv_cache * kv : { kv_raw->get_base(), kv_raw->get_swa(), kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+        kv->disable_set_rows_per_stream(unified);
+    }
 
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 
@@ -1727,7 +1734,7 @@ void llama_kv_cache_dsv4::state_write(llama_io_write_i & io, llama_seq_id seq_id
     kv_raw->state_write(io, seq_id, flags);
 
     if (!partial_only) {
-        const llama_pos pos_max = seq_id >= 0 ? kv_raw->seq_pos_max(seq_id) : -1;
+        const llama_pos pos_max = seq_id >= 0 && !io.layout_only() ? kv_raw->seq_pos_max(seq_id) : -1;
 
         //FIXME : note that we conflate token positions with rows, which is not true for multi-modal case.
         const uint32_t n_rows_csa = seq_id >= 0 ?
