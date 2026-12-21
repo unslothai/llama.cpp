@@ -1,20 +1,22 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "convert.cuh"
 
 // one output element of the expert reduction: sum over the experts in order of (expert * scale) * router weight
 // (shared by moe_weighted_reduction_f32 and the fused MoE tail, so both round alike)
-static __device__ __forceinline__ float moe_weighted_reduction_col(const float * GGML_CUDA_RESTRICT experts,
+template <typename T>
+static __device__ __forceinline__ float moe_weighted_reduction_col(const T *     GGML_CUDA_RESTRICT experts,
                                                                    const float * GGML_CUDA_RESTRICT expert_scale,
                                                                    const float * GGML_CUDA_RESTRICT weights,
                                                                    const int64_t n_embd, const int n_expert_used,
                                                                    const int64_t token, const int64_t col) {
     const uint64_t first_row   = (uint64_t) token * n_expert_used;
     const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
 
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
         const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
+        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
     }
     return sum;
 }
