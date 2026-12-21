@@ -1758,6 +1758,44 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+struct test_vk_shexp_gate_add : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const bool    swap_add;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "VK_SHEXP_GATE_ADD";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_tokens, swap_add);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_vk_shexp_gate_add(int64_t n_embd = 2048, int64_t n_tokens = 1, bool swap_add = false)
+        : n_embd(n_embd), n_tokens(n_tokens), swap_add(swap_add) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gate_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        ggml_tensor * x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * shexp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * moe    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(gate_w, "gate_w");
+        ggml_set_name(x,      "x");
+        ggml_set_name(shexp,  "shexp");
+        ggml_set_name(moe,    "moe");
+
+        ggml_tensor * mm  = ggml_mul_mat(ctx, gate_w, x);
+        ggml_tensor * sig = ggml_sigmoid(ctx, mm);
+        ggml_tensor * mul = ggml_mul(ctx, shexp, sig);
+        ggml_tensor * out = swap_add ? ggml_add(ctx, mul, moe) : ggml_add(ctx, moe, mul);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_snake_fuse : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;   // [T, C, D2, D3]
@@ -7957,6 +7995,12 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     // SNAKE activation fusion at BigVGAN scale (T=7680 = 24 kHz x 320 ms, C=192)
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32,  {7680, 192, 1, 1}));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 1, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 3, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 5, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(2048, 16, true));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(128, 4, false));
+    test_cases.emplace_back(new test_vk_shexp_gate_add(130, 4, false));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F16,  {7680, 192, 1, 1}));
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_BF16, {7680, 192, 1, 1}));
 
