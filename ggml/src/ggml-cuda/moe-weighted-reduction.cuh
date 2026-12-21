@@ -1,4 +1,25 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "convert.cuh"
+
+// one output element of the expert reduction: sum over the experts in order of (expert * scale) * router weight
+// (shared by moe_weighted_reduction_f32 and the fused MoE tail, so both round alike)
+template <typename T>
+static __device__ __forceinline__ float moe_weighted_reduction_col(const T *     GGML_CUDA_RESTRICT experts,
+                                                                   const float * GGML_CUDA_RESTRICT expert_scale,
+                                                                   const float * GGML_CUDA_RESTRICT weights,
+                                                                   const int64_t n_embd, const int n_expert_used,
+                                                                   const int64_t token, const int64_t col) {
+    const uint64_t first_row   = (uint64_t) token * n_expert_used;
+    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+    float          sum         = (ggml_cuda_cast<float>(experts[first_row * n_embd + col]) * first_scale) * weights[first_row];
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const uint64_t row   = first_row + expert;
+        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        sum += (ggml_cuda_cast<float>(experts[row * n_embd + col]) * scale) * weights[row];
+    }
+    return sum;
+}
 
 // GGML_CUDA_MOE_SCALE_REDUCE (default off, see moe-scale-reduce.cuh): the expert reduction of a MUL_MAT_ID output whose
 // weight scale was not applied yet; scale/ids/strides as in ggml_cuda_op_mul_mat_scale (scale strides in bytes).
@@ -20,25 +41,6 @@ int64_t ggml_cuda_moe_scale_reduce_count_diff(ggml_backend_cuda_context & ctx, c
 // and the separate weight-scale pass that the fusion replaces
 bool ggml_cuda_moe_scale_reduce_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_moe_scale_reduce_apply_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-
-// one output element of the expert reduction: sum over the experts in order of (expert * scale) * router weight
-// (shared by moe_weighted_reduction_f32 and the fused MoE tail, so both round alike)
-static __device__ __forceinline__ float moe_weighted_reduction_col(const float * GGML_CUDA_RESTRICT experts,
-                                                                   const float * GGML_CUDA_RESTRICT expert_scale,
-                                                                   const float * GGML_CUDA_RESTRICT weights,
-                                                                   const int64_t n_embd, const int n_expert_used,
-                                                                   const int64_t token, const int64_t col) {
-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
-
-    for (int expert = 1; expert < n_expert_used; ++expert) {
-        const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
-    }
-    return sum;
-}
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,

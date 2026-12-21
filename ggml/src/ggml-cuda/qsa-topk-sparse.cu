@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "qsa-topk-sparse.cuh"
 #include "graph.cuh"
+#include "common-launch.cuh"
 
 #include <cstdlib>
 #include <unordered_map>
