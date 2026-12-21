@@ -80,6 +80,7 @@
 #include "ggml-cuda/tri.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
+#include "ggml-cuda/kv-resident.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/input-batch.cuh"
@@ -5309,6 +5310,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 }
 
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    if (ggml_backend_buft_is_cuda_kv_resident(buft)) {
+        return buft->device == dev;
+    }
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
     return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) ||
@@ -5714,6 +5718,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_kv_resident_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_kv_resident_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_kv_resident_set_hot") == 0) {
+        return (void *)ggml_backend_cuda_kv_resident_set_hot;
+    }
+    if (strcmp(name, "ggml_backend_kv_resident_stats") == 0) {
+        return (void *)ggml_backend_cuda_kv_resident_stats;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
