@@ -194,6 +194,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // a graph was computed with this instance (a copy-only instance, e.g. the scheduler copy queue, is not a compute instance)
+    bool computes = false;
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
