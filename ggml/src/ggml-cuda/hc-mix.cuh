@@ -2,6 +2,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-backend-impl.h"
 
 // The qwen4exp hyper-connection mixer of a decode step in one cooperative launch (Qwen4-35B-A3B shape only).

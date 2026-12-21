@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // grouped F16/BF16 MUL_MAT_ID GEMM, fully on the device (no stream sync, CUDA graph safe)
 

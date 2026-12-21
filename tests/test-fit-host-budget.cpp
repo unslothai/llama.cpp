@@ -36,6 +36,54 @@ int main() {
     // unknown host memory: no check
     check(common_fit_host_fits(-1, 100*GiB, 100*GiB), "unknown host memory is not a refusal");
 
+    // issue 24472: Strix Halo with a 96 GB BIOS carve-out, Windows sees ~32 GB (32 GiB here) and has ~22156 MiB free; Vulkan reports
+    // 114507 MiB for the iGPU (carve-out heap + shared heap). All of a 33.8 GB MoE on the iGPU (~36000 MiB with KV and compute)
+    {
+        const int64_t host_total = 32*GiB;
+        const int64_t host_free  = 22156*MiB;
+        const int64_t vk_total   = 114507*MiB;
+        const int64_t on_gpu     = 36000*MiB;
+        const int64_t host_need  = 600*MiB;
+        const bool before = common_fit_host_fits(host_free, host_need, on_gpu);
+        const bool after  = common_fit_host_fits(host_free, host_need, common_fit_igpu_host_used(on_gpu, vk_total, host_total));
+        printf("issue 24472 host check, all layers on the iGPU: before %s, after %s\n", before ? "fits" : "refused", after ? "fits" : "refused");
+        check(!before, "before: the carve-out counted as system memory refuses the full GPU placement");
+        check(after, "after: what fits the carve-out is not system memory");
+        check(common_fit_igpu_host_used(on_gpu, vk_total, host_total) == 0, "36000 MiB fits a ~81 GB carve-out entirely");
+        check(common_fit_igpu_host_used(100*GiB, vk_total, host_total) == 100*GiB - (vk_total - host_total), "beyond the carve-out counts");
+        check(common_fit_igpu_host_used(on_gpu, 114540*MiB, 128*GiB) == on_gpu, "no carve-out (shared memory only): all of it, as before");
+        check(common_fit_igpu_host_used(on_gpu, -1, host_total) == on_gpu, "unknown totals: all of it");
+    }
+
+    {
+
+        // every other unified-memory device keeps the exact old decision: a heap sum over the host total by a clear margin is the only
+        // trigger. dev = the GPU's reported total (llama-server device line), host = ggml's CPU total (Windows ullTotalPhys, Linux
+        // _SC_PHYS_PAGES). (m) = measured device line from our logs, (a) = assumed / derived host total
+        struct uma_case { const char * name; int64_t dev_total_mib; int64_t host_total_mib; };
+        const uma_case keep[] = {
+            { "Linux Strix Halo ROCm, GTT 100 GiB (m: ROCm0 8060S 102400 MiB), 128 GB host (a)",            102400, 130198 },
+            { "Linux Strix Halo Vulkan RADV, GTT (existing case: 114540 MiB), 128 GiB host",                114540, 131072 },
+            { "Linux Strix Halo Vulkan RADV, GTT limit at 128 GiB + 512 MiB VRAM heap, MemTotal 123.5 GiB", 131584, 126464 },
+            { "Windows Strix Halo, 512 MiB carve-out (m: AMD CI s05-d05, Vulkan0 104671 MiB, ullTotalPhys 130198 MiB)", 104671, 130198 },
+            { "Apple M5 Max Metal (m: MTL0 110100 MiB), 128 GiB",                                            110100, 131072 },
+            { "Apple M3 Max Metal (m: MTL0 98304 MiB), 128 GiB",                                              98304, 131072 },
+            { "NVIDIA GB10 / RTX Spark (m: CUDA0 GB10 124544 MiB), host = the same memory",                  124544, 124544 },
+            { "NVIDIA GB10 / RTX Spark, host total 512 MiB below the CUDA total (rounding)",                 124544, 124032 },
+            { "Jetson AGX Orin 64 GB, CUDA total = MemTotal (a)",                                             62841,  62841 },
+            { "Jetson AGX Thor 128 GB, CUDA total = MemTotal (a)",                                           125772, 125772 },
+            { "Jetson Orin Nano 8 GB, CUDA total 1 GiB over MemTotal (a)",                                     8640,   7616 },
+        };
+        for (const uma_case & c : keep) {
+            bool same = true;
+            for (const int64_t used : { int64_t(0), 1*GiB, 20*GiB, 60*GiB, c.dev_total_mib*MiB }) {
+                same = same && common_fit_igpu_host_used(used, c.dev_total_mib*MiB, c.host_total_mib*MiB) == used;
+            }
+            check(same, c.name);
+        }
+        check(common_fit_igpu_host_used(40*GiB, 114507*MiB, 32358*MiB) == 0, "reporter, 31.6 GiB host: 40 GiB fits the carve-out");
+    }
+
     // Strix Halo (Radeon 8060S iGPU, Vulkan, Windows, 130198 MiB RAM), DeepSeek-V4.1 UD-IQ1_S with Studio defaults: at fit time the
     // host reported 117156 MiB free, the fit put 81638 MiB on the iGPU and left 58 MiB compute + 55 MiB KV in host buffers, experts mapped
     const int64_t host_free = 117156*MiB;
@@ -52,6 +100,25 @@ int main() {
 
     // the run's measured low point after load: 0.11 GiB available, below the floor
     check(!common_fit_host_fits(int64_t(0.11*GiB), 0, 0), "0.11 GiB available is below the 1 GiB floor");
+
+    // issue 24597: Qwen4-35B-A3B UD-Q6_K_XL on a 24 GB ROCm card, 32 GB of RAM (28811 MiB available), --load-mode none
+    // --lazy-mode on --moe-cache-mib 2048 --ple <BF16 engram table>: the host row of the measured placement is 64964 MiB of
+    // weights (the experts next to the MoE cache plus the 39063 MiB BF16 per-layer table, 128 x 160003584 x 2 bytes, read lazily
+    // from its mapping) and 45 MiB of compute buffers
+    {
+        const int64_t host_free = 28811*MiB;
+        const int64_t model     = 64964*MiB;
+        const int64_t lazy      = int64_t(128)*160003584*2;
+        const int64_t compute   = 45*MiB;
+        check(!common_fit_host_fits(host_free, compute + model, 0), "24597: counting the lazy table as resident refuses (65009 MiB of 28811)");
+        const int64_t need = compute + common_fit_host_resident_weights(model, lazy);
+        check(need/MiB == 25945, "24597: without the lazy table the placement needs 25945 MiB");
+        check(common_fit_host_fits(host_free, need, 0), "24597: and fits 28811 MiB available with the 1 GiB floor (2865 MiB left)");
+        // the refusal stays for what is resident: the same placement with 3000 MiB less available
+        check(!common_fit_host_fits(host_free - 3000*MiB, need, 0), "24597: 25811 MiB available still refuses (resident experts)");
+        check(common_fit_host_resident_weights(10*MiB, 20*MiB) == 0, "lazy bytes above the host weights clamp at 0");
+        check(common_fit_host_resident_weights(10*MiB, -1) == 10*MiB, "a negative lazy count is ignored");
+    }
 
     // the iGPU reserve for the mapped-weight working set, same run: 222180 MiB of weights, the iGPU reports 99436 MiB free and has a
     // target of 17675 MiB (--fit-target 16384 + projector 1291), so at most 81761 MiB of weights fit on it and 140419 MiB stay mapped
