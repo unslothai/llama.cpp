@@ -6,9 +6,11 @@
 #include "log.h"
 
 #include "../src/llama-ext.h"
+#include "fit-fine.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
@@ -109,6 +111,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    ret.back().model_lazy = llama_model_lazy_size(model);
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = llama_get_compute_shareable(ctx);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -282,6 +292,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -334,6 +348,102 @@ struct common_fit_draft_target {
             }
             cparams_dft->samplers   = configs.data();
             cparams_dft->n_samplers = configs.size();
+        }
+    }
+
+    // what add_hookup measured with the extra model of the current fit
+    static inline thread_local std::vector<llama_device_memory_data> hookup;
+
+    // what the speculative decoder adds to the target once the draft is attached (common_speculative_impl_draft_dflash and
+    // eagle3): extraction of the target layers the draft reads grows the target's compute buffers, and DFlash/DSpark decoders
+    // read them from a device buffer of n_layers x n_embd x n_batch floats on the target's output device
+    // (llama_context::layer_inp_dev_alloc); added to dmds_extra (laid out on devs, host last). LLAMA_FIT_DRAFT_HOOKUP=0: off
+    void add_hookup(const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs,
+            std::vector<llama_device_memory_data> & dmds_extra, ggml_log_level log_level) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_FIT_DRAFT_HOOKUP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || ctx == nullptr || dmds_extra.size() != devs.size() + 1) {
+            return;
+        }
+
+        std::vector<int32_t> ids;
+        char arch[64] = {0};
+        {
+            struct user_data_t {
+                ggml_log_callback callback;
+                void * user_data;
+                ggml_log_level min_level;
+            } ud;
+            llama_log_get(&ud.callback, &ud.user_data);
+            ud.min_level = log_level;
+            llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                const user_data_t * ud = (const user_data_t *) user_data;
+                ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+            }, &ud);
+            llama_model_params mp = *extra->mparams;
+            mp.no_alloc  = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model * dft = common_model_load(extra->paths_model, mp);
+            llama_log_set(ud.callback, ud.user_data);
+            if (dft == nullptr) {
+                return;
+            }
+            const int32_t * p = llama_model_target_layer_ids(dft);
+            ids.assign(p, p + llama_model_target_layer_ids_n(dft));
+            llama_model_meta_val_str(dft, "general.architecture", arch, sizeof(arch));
+            llama_model_free(dft);
+        }
+        if (ids.empty()) {
+            return;
+        }
+
+        auto dev_index = [&](ggml_backend_dev_t dev) {
+            for (size_t id = 0; id < devs.size(); id++) {
+                if (devs[id] == dev) {
+                    return id;
+                }
+            }
+            return devs.size(); // host
+        };
+
+        const llama_memory_breakdown before = llama_get_memory_breakdown(ctx);
+        const int32_t n_layer = llama_model_n_layer(model);
+        uint32_t n_inp     = 0;
+        bool     ascending = true;
+        for (size_t k = 0; k < ids.size(); k++) {
+            ascending = ascending && (k == 0 || ids[k] > ids[k - 1]);
+            if (ids[k] >= 0 && ids[k] < n_layer) {
+                llama_set_embeddings_layer_inp(ctx, (uint32_t) ids[k], true);
+                n_inp++;
+            }
+        }
+        llama_sched_reserve(ctx);
+        const llama_memory_breakdown after = llama_get_memory_breakdown(ctx);
+
+        std::vector<int64_t> added(devs.size() + 1, 0);
+        for (const auto & [buft, mb] : after) {
+            const auto it = before.find(buft);
+            const int64_t grown = int64_t(mb.compute) - (it == before.end() ? 0 : int64_t(it->second.compute));
+            if (grown > 0) {
+                added[dev_index(ggml_backend_buft_get_device(buft))] += grown;
+            }
+        }
+
+        const char * dev_env = getenv("LLAMA_DFLASH_DEV");
+        if (strcmp(arch, "dflash") == 0 && ascending && n_inp > 0 && (dev_env == nullptr || atoi(dev_env) != 0)) {
+            const int64_t bytes = int64_t(n_inp) * llama_model_n_embd(model) * llama_n_batch(ctx) * int64_t(sizeof(float));
+            ggml_backend_dev_t dev = llama_model_get_dev_output(model);
+            added[dev == nullptr ? devs.size() : dev_index(dev)] += bytes;
+        }
+
+        for (size_t id = 0; id < added.size(); id++) {
+            if (added[id] > 0) {
+                dmds_extra[id].mb.context += added[id];
+                LOG_TRC("%s: the draft's hookup on the target adds %" PRId64 " MiB on %s\n", __func__, added[id]/(1024*1024),
+                    id < devs.size() ? ggml_backend_dev_name(devs[id]) : "the host");
+            }
         }
     }
 
@@ -396,6 +506,12 @@ static void common_params_fit_impl(
                 draft_target.reset(new common_fit_draft_target(
                     paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
             }
+            // at the placement the extra model is measured with, once per context size: a later placement with fewer target
+            // layers on a device usually costs less there, so this errs toward over-pricing
+            common_fit_draft_target::hookup = dmds_t(devs.size() + 1);
+            if (draft_target) {
+                draft_target->add_hookup(extra, devs, common_fit_draft_target::hookup, log_level);
+            }
 
             dmds_t measured;
             try {
@@ -426,14 +542,22 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
             n_ctx_extra = cparams->n_ctx;
         }
 
+        for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
+            dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
+        }
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 
@@ -849,6 +973,9 @@ static void common_params_fit_impl(
         // for the first partial layer varying parts can overflow, all further layers use LAYER_FRACTION_MOE:
         common_layer_fraction_t overflow_type = LAYER_FRACTION_MOE;
 
+        // fine overflow: number of partial layers after the first one that use LAYER_FRACTION_ATTN instead of MOE
+        uint32_t n_attn = 0;
+
         uint32_t n_full() const {
             assert(n_layer >= n_part);
             return n_layer - n_part;
@@ -905,6 +1032,11 @@ static void common_params_fit_impl(
                 }
                 tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
                 tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                if (il > il0 && il - il0 <= ngl_per_device[id].n_attn) {
+                    // same block as the MOE pattern just set (blk\.<block>\....), its shared experts and router overflow too
+                    const size_t block = strtoul(tensor_buft_overrides[itbo].pattern + strlen("blk\\."), nullptr, 10);
+                    tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, LAYER_FRACTION_ATTN);
+                }
                 itbo++;
             }
             il0 += ngl_per_device[id].n_part;
@@ -1275,6 +1407,7 @@ static void common_params_fit_impl(
             } else {
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                const int64_t mem_up = mem_test[id];
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
@@ -1283,6 +1416,32 @@ static void common_params_fit_impl(
                     id_dense_start = id_dense_start_test;
                     LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type)=(%" PRIu32 ", %" PRIu32 ", ATTN), id_dense_start=%zu\n",
                         __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
+                }
+
+                // UP missed by a little: keep UP and move the dense FFN tensors of the next layers off instead
+                if (common_fit_fine_overflow_enabled()) {
+                    std::vector<ngl_t> ngl_per_device_fine = ngl_per_device_test;
+                    ngl_per_device_fine[id].overflow_type = LAYER_FRACTION_UP;
+                    std::vector<int64_t> mem_fine;
+                    auto measure = [&](uint32_t n_attn) -> int64_t {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP and %" PRIu32 " more layers ATTN\n",
+                            __func__, n_attn);
+                        mem_fine = get_memory_for_layers(__func__, ngl_per_device_fine, overflow_bufts_test);
+                        return id + 1 == nd || mem_fine[id + 1] < targets[id + 1] ? mem_fine[id] : INT64_MAX;
+                    };
+                    int64_t mem_fine_id = 0;
+                    const uint32_t n_attn = common_fit_fine_overflow(targets[id], mem_up, mem[id],
+                        ngl_per_device_fine[id].n_part - 1, measure, mem_fine_id);
+                    if (n_attn > 0) {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        ngl_per_device = ngl_per_device_fine;
+                        overflow_bufts = overflow_bufts_test;
+                        mem            = mem_fine;
+                        id_dense_start = id_dense_start_test;
+                        LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type, n_attn)=(%" PRIu32 ", %" PRIu32 ", UP, %" PRIu32 "), id_dense_start=%zu\n",
+                            __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, n_attn, id_dense_start);
+                    }
                 }
             }
         }
