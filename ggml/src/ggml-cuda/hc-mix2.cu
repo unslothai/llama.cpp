@@ -22,6 +22,8 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "common-reduce.cuh"
+#include "common-launch.cuh"
+#include "common-arch.cuh"
 #endif // defined(GGML_USE_HIP)
 
 static constexpr int HC_MIX2_HC         = 4;
