@@ -18,8 +18,16 @@
 #include <regex>
 #include <unordered_set>
 
-#ifdef __linux__
-#include <unistd.h>
+#if defined(_WIN32)
+#    define WIN32_LEAN_AND_MEAN
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#elif defined(__APPLE__)
+#    include <mach/mach.h>
+#elif defined(__linux__)
+#    include <unistd.h>
 #endif
 
 static const size_t kiB = 1024;
@@ -1949,9 +1957,26 @@ static int64_t llama_read_int64_file(const std::string & path) {
 }
 #endif
 
-// MemAvailable in bytes (Linux), capped by the room left under the process's cgroup memory limits, -1 when unknown
+// RAM the OS can hand out without swapping, in bytes, -1 when unknown.
+// Linux: MemAvailable capped by the process's cgroup limits; Windows: available physical; macOS: free + inactive pages
 static int64_t llama_host_mem_available() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) {
+        return -1;
+    }
+    return (int64_t) status.ullAvailPhys;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) != KERN_SUCCESS ||
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    return (int64_t) (vm.free_count + vm.inactive_count) * (int64_t) page_size;
+#elif defined(__linux__)
     int64_t avail = -1;
     FILE * f = fopen("/proc/meminfo", "r");
     if (f != nullptr) {
@@ -2133,7 +2158,7 @@ bool llama_model_loader::load_all_data(
             if (dev_bytes == 0) {
                 return nullptr;
             }
-            // unknown available RAM (e.g. Windows) stages: the safe path
+            // unknown available RAM stages: the safe path
             const int64_t avail = llama_host_mem_available();
             if (avail >= 0 && (size_t) avail >= dev_bytes + ((size_t) 2 << 30)) {
                 LLAMA_LOG_INFO("%s: %s: mapped device tensors %.2f GiB, available RAM %.2f GiB: direct uploads\n", func,
