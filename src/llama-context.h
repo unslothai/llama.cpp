@@ -342,6 +342,8 @@ private:
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
+    static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+            ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
 
@@ -517,8 +519,10 @@ private:
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
 
+    size_t n_prompt_down = 0;
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
+        ggml_tensor * early = nullptr;
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
@@ -530,6 +534,7 @@ private:
 
         void reset() {
             ids = nullptr;
+            early = nullptr;
             ids_data.clear();
             used.clear();
             counts.clear();
