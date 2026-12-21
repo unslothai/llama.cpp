@@ -1,4 +1,5 @@
 #include "common-context.cuh"
+#include "common-launch.cuh"
 #include "fill.cuh"
 #include "convert.cuh"
 
