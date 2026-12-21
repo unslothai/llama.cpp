@@ -2846,10 +2846,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
-    const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
-        if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
-            concurrent_event = &stream_ctx.concurrent_events[node];
-
+    const auto try_launch_concurrent_event = [&](int i_node) {
+        concurrent_event = stream_ctx.fork_at(cgraph->nodes[i_node]);
+        // an eval callback can end the evaluated view inside a region: fork only if the join is in this view
+        ggml_tensor ** end = cgraph->nodes + cgraph->n_nodes;
+        if (concurrent_event != nullptr && std::find(cgraph->nodes + i_node + 1, end, concurrent_event->join_node) == end) {
+            concurrent_event = nullptr;
+        }
+        if (concurrent_event != nullptr) {
+            const ggml_tensor * node = cgraph->nodes[i_node];
             is_concurrent_event_active = true;
 
             GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
@@ -2863,6 +2868,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 CUDA_CHECK(cudaStreamWaitEvent(stream, concurrent_event->fork_event));
             }
         }
+    };
+
+    // the scheduler's allocation dependency nodes are not part of a region, they launch nothing
+    const auto set_concurrent_stream = [&](const ggml_tensor * node) {
+        const auto it = concurrent_event->stream_mapping.find(node);
+        if (it == concurrent_event->stream_mapping.end()) {
+            GGML_ASSERT(ggml_cuda_is_view_or_noop(node));
+            return;
+        }
+        cuda_ctx->curr_stream_no = it->second;
+        GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
     };
 
     while (!graph_evaluated_or_captured) {
@@ -2965,18 +2981,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         is_concurrent_event_active = false;
                         concurrent_event           = nullptr;
                     } else {
-                        GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
-                        GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
+                        set_concurrent_stream(node);
                     }
                 } else if (i - prev_i > 1) {
                     //the previous node was fused
-                    const ggml_tensor * prev_node = cgraph->nodes[i - 1];
-                    try_launch_concurrent_event(prev_node);
+                    try_launch_concurrent_event(i - 1);
 
                     if (is_concurrent_event_active) {
-                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
-                        GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
+                        set_concurrent_stream(node);
                     }
                 }
 
@@ -3057,7 +3069,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_ASSERT(ok);
 
                 if (!is_concurrent_event_active) {
-                    try_launch_concurrent_event(node);
+                    try_launch_concurrent_event(i);
                }
             }
             src1_cache.release();
@@ -3210,6 +3222,111 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// Move the MoE shared expert (it reads only the FFN input x) before the routed experts and keep it allocated until they
+// finish, so a CUDA graph can run it on a second stream beside them. Same kernels, same values.
+static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+                                        ggml_backend_graph_optimize_params * params, bool use_cuda_graph) {
+    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SHEXP_STREAM");
+    if (disabled) {
+        return;
+    }
+    // Only plan decode-sized graphs: neither the second stream nor the fused MoE tail takes more than MMVQ_MAX_BATCH_SIZE /
+    // MMVF_MAX_BATCH_SIZE tokens. In a prompt ubatch the plan can still match the last layer, cropped to the output rows,
+    // and its alloc deps then give the ubatch that returns logits a different node count than the reserved prompt graph,
+    // so the scheduler re-reserves it and every later prompt ubatch (sync plus full re-plan each). The token count is the
+    // largest MUL_MAT_ID batch, the routed experts the plan needs. GGML_CUDA_SHEXP_PLAN_ALL_BATCHES=1 plans every graph.
+    static const bool all_batches = ggml_cuda_env_flag("GGML_CUDA_SHEXP_PLAN_ALL_BATCHES");
+    if (!all_batches) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT_ID && n->src[2] != nullptr &&
+                    n->src[2]->ne[1] > std::max(MMVQ_MAX_BATCH_SIZE, MMVF_MAX_BATCH_SIZE)) {
+                return;
+            }
+        }
+    }
+    ggml_tensor ** nodes = cgraph->nodes;
+    for (int id = 3; id + 1 < cgraph->n_nodes; ++id) {
+        ggml_tensor * d = nodes[id];
+        ggml_tensor * g = d->src[1];
+        if (d->op != GGML_OP_MUL_MAT || g == nullptr || g->op != GGML_OP_GLU || nodes[id - 1] != g ||
+                g->src[0] == nullptr || g->src[0]->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        ggml_tensor * a = g->src[0];
+        ggml_tensor * b = g->src[1];
+        ggml_tensor * x = a->src[1];
+        int s = id - 2;
+        if (b != nullptr) {
+            if (b->op != GGML_OP_MUL_MAT || b->src[1] != x ||
+                    !((nodes[id - 3] == a && nodes[id - 2] == b) || (nodes[id - 3] == b && nodes[id - 2] == a))) {
+                continue;
+            }
+            s = id - 3;
+        } else if (nodes[id - 2] != a) {
+            continue;
+        }
+        int p = s - 1;
+        while (p >= 0 && nodes[p] != x) {
+            --p;
+        }
+        if (p < 0 || p + 1 == s || ggml_cuda_is_view_or_noop(x)) {
+            continue;
+        }
+        const auto in_main = [&](const ggml_tensor * t) {
+            for (int j = p + 1; j < s; ++j) {
+                if (nodes[j] == t) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        // routed part must not write x; neither the shared expert nor the join node may read it (no fusion across the join)
+        bool routed = false;
+        bool ok     = true;
+        for (int j = p + 1; j < s && ok; ++j) {
+            routed = routed || nodes[j]->op == GGML_OP_MUL_MAT_ID;
+            ok     = nodes[j]->view_src != x || ggml_cuda_is_view_or_noop(nodes[j]);
+        }
+        for (int j = s; j <= id + 1 && ok; ++j) {
+            for (int k = 0; k < GGML_MAX_SRC && ok; ++k) {
+                ok = nodes[j]->src[k] == nullptr || !in_main(nodes[j]->src[k]);
+            }
+        }
+        if (!routed || !ok) {
+            continue;
+        }
+
+        const int n_shexp = id - s + 1;
+        std::rotate(nodes + p + 1, nodes + s, nodes + id + 1);
+        params->add_alloc_dep(params->user_data, x, nodes[id]);
+        for (int j = p + 1; j <= p + n_shexp; ++j) {
+            params->add_alloc_dep(params->user_data, nodes[j], nodes[id]);
+        }
+
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+        // the second stream is CUDA only: HIP / MUSA keep the node order and allocation change
+        GGML_UNUSED(cuda_ctx);
+        GGML_UNUSED(use_cuda_graph);
+#else
+        if (use_cuda_graph && ggml_nrows(x) <= MMVQ_MAX_BATCH_SIZE) {
+            ggml_cuda_set_device(cuda_ctx->device);
+            ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+            ggml_cuda_concurrent_event event;
+            event.n_streams   = 1;
+            event.fork_event  = stream_ctx.take_event();
+            event.join_events = { stream_ctx.take_event() };
+            event.join_node   = nodes[id + 1];
+            for (int j = p + 1; j <= id; ++j) {
+                event.stream_mapping[nodes[j]] = j <= p + n_shexp ? 1 : 0;
+            }
+            stream_ctx.shexp_events.emplace(nodes[p], std::move(event));
+        }
+#endif
+        ++id;
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -3239,12 +3356,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
+    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
+    stream_context.reset();
+
+    ggml_cuda_shexp_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
+
     if (!enable_graph_optimization) {
         return;
     }
-
-    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
-    stream_context.reset();
 
     if (!use_cuda_graph) {
         return;
