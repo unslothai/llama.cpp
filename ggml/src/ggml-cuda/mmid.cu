@@ -830,6 +830,8 @@ void ggml_cuda_launch_mm_ids_helper(
         }
         CUDA_CHECK(cudaGetLastError());
         return;
+    }
+
     switch (type_dst) {
         case GGML_TYPE_F32:
             launch_mm_ids_helper_switch_n_expert_used<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec,
