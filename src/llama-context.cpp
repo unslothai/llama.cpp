@@ -7560,6 +7560,16 @@ static bool llama_kv_lend_compact() {
     return env != nullptr && atoi(env) != 0;
 }
 
+// LLAMA_KV_LEND_CARRY=1 (default off): a growth fills the MoE cache it makes again with the experts the old one held (the ones
+// it would have evicted last first) and its ClassLRU state, instead of starting it empty; read once per process
+static bool llama_kv_lend_carry() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_KV_LEND_CARRY");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 uint32_t llama_context::kv_lend_used() const {
     llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
     if (kv == nullptr) {
@@ -7890,6 +7900,11 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     const size_t kv_old    = kv_lend_dev_bytes(memory.get());
     const bool   had_cache = moe_cache != nullptr;
     const size_t cache_old = had_cache ? cparams.moe_cache_size : 0;
+    // LLAMA_KV_LEND_CARRY: what the cache holds, taken before it is freed (host memory only: the experts are not copied)
+    llama_moe_cache_carry carry;
+    if (had_cache && llama_kv_lend_carry()) {
+        carry = moe_cache->carry_export();
+    }
 
     // 2. free the views of the dependent contexts and the MoE cache
     for (llama_context * d : kv_lend.deps) {
@@ -7984,6 +7999,17 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
 
     sched_need_reserve = true;
     sched_reserve();
+
+    // after the reserve: it makes the group that borrows the compute buffer, which needs the cache still empty
+    if (moe_cache && !carry.groups.empty()) {
+        const int64_t t_carry_us = ggml_time_us();
+        size_t n_carried = 0;
+        size_t n_dropped = 0;
+        const size_t carried = moe_cache->carry_import(carry, n_carried, n_dropped);
+        LLAMA_LOG_INFO("%s: KV lend: %zu cached experts (%.2f MiB) carried into the new MoE cache, %zu dropped, %.1f ms (LLAMA_KV_LEND_CARRY)\n",
+            __func__, n_carried, carried/1048576.0, n_dropped, (ggml_time_us() - t_carry_us)/1000.0);
+        carry = {};
+    }
 
     lm_buf_normal = 0;
     lm_buf_normal_dev.clear();

@@ -3,8 +3,10 @@
 #include "ggml-backend.h"
 #include "llama.h"
 
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 struct llama_model;
@@ -41,6 +43,28 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
     LLAMA_MOE_CACHE_SCALE_INPUT,
     LLAMA_MOE_CACHE_SCALE_COUNT,
+};
+
+// LLAMA_KV_LEND_CARRY=1 (see llama_context::kv_lend_grow): what a cache held, to fill a new cache of the same model and devices
+// that is made for another budget, so it does not start empty (see llama_moe_cache::carry_export / carry_import)
+struct llama_moe_cache_carry {
+    struct group {
+        std::vector<int32_t> layers;
+        int32_t n_expert = 0;
+        std::vector<float>   crf;      // the ClassLRU state of the group, see moe_cache_lru
+        std::vector<int64_t> last_use;
+        std::vector<int64_t> clock;
+        std::vector<std::pair<int32_t, int8_t>> keys; // (key, class list) of the cached experts, the one evicted last first
+    };
+    std::vector<group> groups;
+
+    size_t n_keys() const {
+        size_t n = 0;
+        for (const auto & g : groups) {
+            n += g.keys.size();
+        }
+        return n;
+    }
 };
 
 // keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
@@ -112,6 +136,14 @@ public:
 
     // fills the empty cache at load (LLAMA_MOE_CACHE_WARM=0 disables)
     void warm();
+
+    // the cached experts and the ClassLRU state of every group (the device state is read back first); empty if nothing is cached
+    llama_moe_cache_carry carry_export();
+
+    // fill this cache, still empty, with the experts of carry (a cache of the same model and devices), the ones the old cache
+    // would have evicted last first, as many as its groups hold, and take over their ClassLRU state; the uploads are queued on
+    // the cache's backends and waited for. Returns the bytes uploaded; n_carried / n_dropped count the experts
+    size_t carry_import(const llama_moe_cache_carry & carry, size_t & n_carried, size_t & n_dropped);
 
     bool seed_check() const;
     void seed_verify();
