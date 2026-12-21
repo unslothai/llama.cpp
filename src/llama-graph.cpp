@@ -1195,6 +1195,38 @@ static void dsv4_set_kq_mask(
     GGML_ASSERT((int64_t) plan.n_visible.size() == (int64_t) n_tokens);
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
+    if (plan.pool) {
+        // unified compressed cache: a token sees the rows its sequence maps for its first n_visible blocks
+        GGML_ASSERT(n_stream == 1 && plan.seq.size() == n_tokens);
+
+        const int64_t n_kv = dst->ne[0];
+        const int64_t ps   = plan.pool->get_page_size();
+
+        const auto fill = [&](auto * data, auto zero, auto ninf) {
+            for (int64_t i = 0; i < (int64_t) n_tokens; ++i) {
+                auto * row = data + i*n_kv;
+                std::fill(row, row + n_kv, ninf);
+
+                const int64_t n_visible = plan.n_visible[i];
+                const auto & table = plan.pool->get_table(plan.seq[i]);
+                for (int64_t lp = 0; lp*ps < n_visible; ++lp) {
+                    GGML_ASSERT(lp < (int64_t) table.size() && table[lp] >= 0);
+                    const int64_t r0 = (int64_t) table[lp]*ps;
+                    const int64_t n  = std::min(ps, n_visible - lp*ps);
+                    GGML_ASSERT(r0 + n <= n_kv);
+                    std::fill(row + r0, row + r0 + n, zero);
+                }
+            }
+        };
+
+        if (dst->type == GGML_TYPE_F32) {
+            fill((float *) dst->data, 0.0f, -INFINITY);
+        } else {
+            fill((ggml_fp16_t *) dst->data, llama_cast<ggml_fp16_t>(0.0f), llama_cast<ggml_fp16_t>(-INFINITY));
+        }
+        return;
+    }
+
     if (dst->type == GGML_TYPE_F32) {
         float * data = (float *) dst->data;
 
