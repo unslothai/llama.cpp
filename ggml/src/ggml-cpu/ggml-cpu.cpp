@@ -240,6 +240,8 @@ static bool ggml_cpu_graph_small(struct ggml_cgraph * cgraph, int64_t max_elems)
     return true;
 }
 
+extern "C" int ggml_cpu_expert_pool_graph_threads(int n_threads);
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -250,6 +252,8 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
             n_threads = 1;
         }
     }
+    // GGML_CPU_EXPERT_OWN_CORES (expert-pool.cpp): leave the cores of a spinning CPU expert pool alone
+    n_threads = ggml_cpu_expert_pool_graph_threads(n_threads);
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, n_threads, cpu_ctx->threadpool);
 

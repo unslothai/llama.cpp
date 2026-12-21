@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define GGML_CPU_EXPERT_POOL_VERSION 1
+#define GGML_CPU_EXPERT_POOL_VERSION 2
 
 // the experts of one MoE layer in host memory (the tensors are read through their data pointers)
 struct ggml_cpu_expert_layer {
@@ -29,8 +29,13 @@ struct ggml_cpu_expert_layer {
     const struct ggml_tensor * up;      // [n_embd, n_ff,   n_expert], or NULL with gate_up
     const struct ggml_tensor * gate_up; // [n_embd, 2*n_ff, n_expert] (gate rows first), or NULL
     const struct ggml_tensor * down;    // [n_ff,   n_embd, n_expert]
-    int32_t                    glu_op;  // enum ggml_glu_op: GGML_GLU_OP_SWIGLU or GGML_GLU_OP_GEGLU
+    int32_t                    glu_op;  // enum ggml_glu_op: GGML_GLU_OP_SWIGLU or GGML_GLU_OP_GEGLU, or GGML_CPU_EXPERT_ACT_RELU_SQR
+    float                      act_limit; // GGML_CPU_EXPERT_ACT_RELU_SQR: > 0 clamps the up output to limit*tanh(x/limit) before the relu
 };
+
+// glu_op of ungated experts (up, relu(x)^2, down; gate and gate_up NULL), e.g. NemoChonk. The rows of a layer are the width of its
+// experts (gate/up ne[0] = down ne[1]), which is the n_embd of the channel: for a latent MoE that is the latent size, not the model's.
+#define GGML_CPU_EXPERT_ACT_RELU_SQR 1000
 
 // mailbox layout (offsets in bytes); the header has one cache line per writer
 #define GGML_CPU_EXPERT_MB_REQ_SEQ   0   // int64, written by the device after the job
@@ -58,6 +63,28 @@ static inline size_t ggml_cpu_expert_mb_y(int64_t n_embd, int32_t n_ids_max, int
 }
 static inline size_t ggml_cpu_expert_mb_size(int64_t n_embd, int32_t n_ids_max, int32_t n_tokens_max) {
     return ggml_cpu_expert_mb_pad(ggml_cpu_expert_mb_y(n_embd, n_ids_max, n_tokens_max) + sizeof(float)*(size_t) n_embd*n_ids_max*n_tokens_max);
+}
+
+// GGML_CPU_EXPERT_PLAN=1 (default off): the default worker count. The workers spin and the kernel is DRAM bound, so they stay on the
+// cores of the package (NUMA node) of the thread that acquires the pool (a remote package reads the experts over the interconnect),
+// one per physical core but that thread's own, at most cap (past the memory system's width the per-layer barrier only waits for more
+// threads), and within a container quota two CPUs stay free for the thread that feeds the device and the server / driver threads.
+//   host_cores: physical cores of the host package in the affinity mask, the acquiring thread's own core included
+//   quota:      CPUs the cgroup quota allows (0: none)
+// Returns at least 1. Pure, so that tests can call it on mock topologies.
+#define GGML_CPU_EXPERT_PLAN_CAP 32
+static inline int ggml_cpu_expert_plan_workers(int host_cores, double quota, int cap) {
+    int n = host_cores - 1;
+    if (cap > 0 && n > cap) {
+        n = cap;
+    }
+    if (quota > 0.0) {
+        const int q = (int) quota - 2;
+        if (n > q) {
+            n = q;
+        }
+    }
+    return n < 1 ? 1 : n;
 }
 
 struct ggml_cpu_expert_pool_stats {

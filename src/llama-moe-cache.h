@@ -20,7 +20,12 @@ struct llama_moe_cache_layer {
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
     mutable int32_t glu = -1;        // ggml_glu_op of a plain gated FFN of the experts (gate/up GLU, then down), -1 otherwise
+                                     // LLAMA_MOE_CACHE_ACT_RELU_SQR: ungated experts, up, relu(x)^2 (clamped by act_limit), down
+    mutable float   act_limit = 0.0f;
 };
+
+// = GGML_CPU_EXPERT_ACT_RELU_SQR (ggml-cpu-experts.h)
+#define LLAMA_MOE_CACHE_ACT_RELU_SQR 1000
 
 struct llama_moe_cache_lookup {
     int32_t       il      = -1;

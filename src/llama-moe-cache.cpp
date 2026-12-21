@@ -1530,6 +1530,18 @@ struct llama_moe_cache::impl {
     int64_t pool_n_prepare = 0;
     bool pool_warned_layer = false;
     bool pool_overlap = true; // LLAMA_MOE_CPU_POOL_OVERLAP=0: the lookup copies its misses before the job for the CPU is sent
+    // LLAMA_MOE_CPU_MISS=1 (default off): the Strata-style CPU miss path, one switch for: the pool with a CPU share of 1 (unless
+    // --moe-cache-cpu-share sets one), promotion of the CPU-served misses that recur (LLAMA_MOE_CPU_POOL_PROMOTE, default 1.5 here),
+    // software prefetch in the pool (GGML_CPU_EXPERT_PREFETCH=1), the shared expert forked after the job is sent
+    // (GGML_CUDA_SHEXP_LATE_FORK=1), and experts whose rows are not n_embd wide (latent MoE) or ungated relu^2 (NemoChonk).
+    // An explicit value of any of those variables wins.
+    bool cpu_miss = false;
+    bool cpu_miss_share = false;  // LLAMA_MOE_CPU_MISS set the CPU share (no explicit --moe-cache-cpu-share)
+    bool promote_default = false; // LLAMA_MOE_CPU_MISS without an explicit LLAMA_MOE_CPU_POOL_PROMOTE: the threshold follows the cache size
+    // LLAMA_MOE_CPU_POOL_PROMOTE=X (X > 0, default off): with the CPU expert pool, once the cache is full a miss of a small ubatch is
+    // copied to the device only if its CRF (decayed use count, half-life 128 tokens, this use included) is at least X; the CPU computes
+    // the others, so an expert is promoted on its second use within about a half-life for X = 1.5 (Strata: promote after 2 CPU misses)
+    float pool_promote = 0.0f;
     const ggml_cpu_expert_pool_i * pool_api = nullptr;
     ggml_cpu_expert_pool * pool = nullptr;
     int32_t pool_channel   = -1;
@@ -1546,6 +1558,36 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        if (const char * env = getenv("LLAMA_MOE_CPU_MISS"); env != nullptr && atoi(env) > 0) {
+            cpu_miss = true;
+            if (this->cpu_share <= 0.0f) {
+                this->cpu_share = 1.0f;
+                cpu_miss_share = true;
+            }
+            cpu_share = this->cpu_share; // the body below reads the parameter
+            // defaults of the parts, read later (the pool, the cache and the CUDA backend read them on first use); explicit values win
+            auto set_default = [](const char * name, const char * value) {
+                if (getenv(name) == nullptr) {
+#if defined(_WIN32)
+                    _putenv_s(name, value);
+#else
+                    setenv(name, value, 0);
+#endif
+                }
+            };
+            set_default("LLAMA_MOE_CPU_POOL", "1");
+            promote_default = getenv("LLAMA_MOE_CPU_POOL_PROMOTE") == nullptr;
+            set_default("GGML_CPU_EXPERT_PREFETCH", "1");
+            set_default("GGML_CUDA_SHEXP_LATE_FORK", "1");
+            // v2: the pool's workers claim their work (no static split + full barrier), and the CPU backend's graphs keep off the
+            // workers' cores while they spin (an OpenMP team would otherwise keep spinning there after each graph)
+            set_default("GGML_CPU_EXPERT_CLAIM", "1");
+            set_default("GGML_CPU_EXPERT_OWN_CORES", "1");
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS=1: CPU share %.2f, LLAMA_MOE_CPU_POOL_PROMOTE=%s, GGML_CPU_EXPERT_PREFETCH=%s, GGML_CUDA_SHEXP_LATE_FORK=%s, "
+                "GGML_CPU_EXPERT_CLAIM=%s, GGML_CPU_EXPERT_OWN_CORES=%s\n",
+                __func__, (double) this->cpu_share, promote_default ? "auto" : getenv("LLAMA_MOE_CPU_POOL_PROMOTE"), getenv("GGML_CPU_EXPERT_PREFETCH"),
+                getenv("GGML_CUDA_SHEXP_LATE_FORK"), getenv("GGML_CPU_EXPERT_CLAIM"), getenv("GGML_CPU_EXPERT_OWN_CORES"));
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1717,7 +1759,14 @@ struct llama_moe_cache::impl {
                 }
             }
             if (pool_mode && why != nullptr) {
-                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL: the CPU expert pool is not used (%s), the CPU share uses the split path\n", __func__, why);
+                if (cpu_miss_share) {
+                    // LLAMA_MOE_CPU_MISS only wants the pool: without it the misses are copied as with the switch off (the split path of a
+                    // CPU share loses to copying, e.g. 0.58-0.66x on Gemma-4-26B, whose experts have scales)
+                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_MISS: the CPU expert pool is not used (%s), the misses are copied as without the switch\n", __func__, why);
+                    cpu_share = this->cpu_share = 0.0f;
+                } else {
+                    LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL: the CPU expert pool is not used (%s), the CPU share uses the split path\n", __func__, why);
+                }
                 pool_mode = false;
             }
         }
@@ -1770,6 +1819,15 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
+        if (const char * env = getenv("LLAMA_MOE_CPU_POOL_PROMOTE"); env != nullptr && atof(env) > 0.0) {
+            if (pool_mode) {
+                pool_promote = (float) atof(env);
+                LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_POOL_PROMOTE=%.2f: once the cache is full, a miss is copied only at a CRF >= %.2f, the CPU computes the others\n",
+                    __func__, (double) pool_promote, (double) pool_promote);
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL_PROMOTE is ignored without the CPU expert pool (LLAMA_MOE_CPU_POOL=1 and --moe-cache-cpu-share > 0)\n", __func__);
+            }
+        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -2578,7 +2636,24 @@ struct llama_moe_cache::impl {
             off("the device has no host memory that it reads");
             return;
         }
+        // the rows the pool reads and writes are the width of the experts: n_embd, or the latent size of a latent MoE (NemoChonk);
+        // LLAMA_MOE_CPU_MISS=1 takes it from the experts, stock keeps n_embd (and so stays off for latent experts)
         pool_n_embd    = model.hparams.n_embd;
+        if (cpu_miss) {
+            int64_t w = 0;
+            for (const group & g : groups) {
+                if (g.n_slots > 0 && g.dev_lookup && !g.ref.empty()) {
+                    // llama_moe_cache_layer_experts: the gate / up tensors first [w, n_ff, n_expert], down last [n_ff, w, n_expert]
+                    if (g.ref[0]->ne[0] == g.ref.back()->ne[1]) {
+                        w = g.ref[0]->ne[0];
+                    }
+                    break;
+                }
+            }
+            if (w > 0) {
+                pool_n_embd = w;
+            }
+        }
         pool_n_ids_max = n_expert_used;
         {
             const char * env = getenv("LLAMA_MOE_CPU_POOL_MAX_TOKENS");
@@ -2587,7 +2662,7 @@ struct llama_moe_cache::impl {
         for (const group & g : groups) {
             if (g.n_slots > 0 && g.dev_lookup) {
                 for (const ggml_tensor * t : g.ref) {
-                    // the input and output rows of the experts are n_embd wide
+                    // the input and output rows of the experts are pool_n_embd wide
                     if (t->ne[0] != pool_n_embd && t->ne[1] != pool_n_embd) {
                         off("experts whose rows are not n_embd wide");
                         return;
@@ -2623,6 +2698,26 @@ struct llama_moe_cache::impl {
         }
         pool_dev = id;
         pool_layers.assign(layers.size(), -2);
+        if (cpu_miss && promote_default) {
+            // LLAMA_MOE_CPU_MISS: the promotion threshold follows the share of the experts the cache holds. A small cache (a 12 GB card) keeps
+            // its slots for experts that recur often (each copy evicts one), a large cache promotes on the second use (Strata: 2-3 CPU misses).
+            // LLAMA_MOE_CPU_MISS_PROMOTE_SMALL (default 4, measured on a 12 GB RTX 5070 with Qwen4-35B-A3B at 31.5%): the threshold at a
+            // share of 30% or less; 1.5 at 60% or more; linear in between.
+            size_t n_slots = 0, n_experts = 0;
+            for (const group & g : groups) {
+                if (g.n_slots > 0 && g.dev_lookup) {
+                    n_slots   += (size_t) g.n_slots;
+                    n_experts += (size_t) g.n_owners*g.ref[0]->ne[2];
+                }
+            }
+            const char * env_small = getenv("LLAMA_MOE_CPU_MISS_PROMOTE_SMALL");
+            const double p_small = env_small != nullptr && atof(env_small) > 0.0 ? atof(env_small) : 4.0;
+            const double share   = n_experts > 0 ? (double) n_slots/n_experts : 1.0;
+            const double t       = std::clamp((share - 0.30)/(0.60 - 0.30), 0.0, 1.0);
+            pool_promote = (float) (p_small + t*(1.5 - p_small));
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS: the cache holds %.1f%% of the experts, a miss is copied at a CRF >= %.2f (LLAMA_MOE_CPU_POOL_PROMOTE)\n",
+                __func__, 100.0*share, (double) pool_promote);
+        }
         LLAMA_LOG_INFO("%s: CPU expert pool: %.0f%% of the misses of batches of up to %d tokens are computed on the CPU once the cache is full\n",
             __func__, 100.0*cpu_share, pool_n_tok_max);
     }
@@ -2674,11 +2769,13 @@ struct llama_moe_cache::impl {
             }
         }
         if (pool_layers[il] == -2) {
-            const ggml_cpu_expert_layer pl = { layer.gate_exps, layer.up_exps, layer.gate_up_exps, layer.down_exps, layer.glu };
+            static_assert(LLAMA_MOE_CACHE_ACT_RELU_SQR == GGML_CPU_EXPERT_ACT_RELU_SQR, "activation codes differ");
+            const ggml_cpu_expert_layer pl = { layer.gate_exps, layer.up_exps, layer.gate_up_exps, layer.down_exps, layer.glu, layer.act_limit };
             pool_layers[il] = pool_api->add_layer(pool, pool_channel, &pl);
             if (pool_layers[il] < 0) {
                 LLAMA_LOG_WARN("%s: the CPU expert pool cannot compute the experts of layer %d (types %s/%s), their misses are copied\n", __func__, il,
-                    ggml_type_name((layer.gate_up_exps ? layer.gate_up_exps : layer.gate_exps)->type), ggml_type_name(layer.down_exps->type));
+                    ggml_type_name((layer.gate_up_exps ? layer.gate_up_exps : layer.gate_exps ? layer.gate_exps : layer.up_exps)->type),
+                    ggml_type_name(layer.down_exps->type));
             }
         }
         return pool_layers[il];
@@ -2852,6 +2949,10 @@ struct llama_moe_cache::impl {
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = cpu_q >= 0 ? std::min<int32_t>(cpu_q, 65536) + 1 : 0;
+        if (cpu_q >= 0 && pool_promote > 0.0f) {
+            // param 4: the CRF a miss needs to be copied once the cache is full (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+            memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 4], &pool_promote, sizeof(float));
+        }
         return res;
     }
 

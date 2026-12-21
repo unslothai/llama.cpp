@@ -3008,6 +3008,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else if (type_op == LLM_FFN_GELU) {
             cache_layer.glu = GGML_GLU_OP_GEGLU;
         }
+    } else if (up_exps != nullptr && type_op == LLM_FFN_RELU_SQR) {
+        // ungated relu^2 experts (NemoChonk): the CPU expert pool computes build_relu_clamp + ggml_sqr like below
+        cache_layer.glu       = LLAMA_MOE_CACHE_ACT_RELU_SQR;
+        cache_layer.act_limit = hparams.relu_clamp;
     }
     if (moe_cache != nullptr) {
         selected_experts = moe_cache->build_seed_ids(*this, cache_layer, selected_experts);
