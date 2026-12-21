@@ -2213,6 +2213,79 @@ static void test_convert_responses_to_chatcmpl() {
     }
 }
 
+// Qwen3-ASR expects conditioning text in the system turn, not next to the audio
+static void test_convert_transcriptions_to_chatcmpl() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/Qwen3-ASR.jinja");
+
+    json input = json::parse(R"({
+        "model": "qwen3-asr",
+        "prompt": "previous segment transcript"
+    })");
+
+    std::map<std::string, uploaded_file> in_files;
+    uploaded_file file;
+    file.data = raw_buffer{ 1, 2, 3 };
+    in_files["file"] = file;
+
+    std::vector<raw_buffer> out_files;
+    json result = convert_transcriptions_to_chatcmpl(input, tmpls.get(), in_files, out_files);
+
+    const auto & messages = result.at("messages");
+    assert_equals((size_t)2, messages.size());
+
+    assert_equals(std::string("system"), messages[0].at("role").get<std::string>());
+    assert_equals(std::string("previous segment transcript"), messages[0].at("content").get<std::string>());
+
+    assert_equals(std::string("user"), messages[1].at("role").get<std::string>());
+    // the audio marker must be a media_marker part, so the server can splice the media in
+    auto assert_media_only = [](const json & content) {
+        assert_equals((size_t)1, content.size());
+        assert_equals(std::string("media_marker"), content[0].at("type").get<std::string>());
+        assert_equals(std::string(get_media_marker()), content[0].at("text").get<std::string>());
+    };
+    auto content_text = [](const json & content) {
+        std::string text;
+        for (const auto & part : content) {
+            text += part.at("text").get<std::string>();
+        }
+        return text;
+    };
+    assert_not_contains(content_text(messages[1].at("content")), "previous segment transcript");
+    assert_media_only(messages[1].at("content"));
+
+    assert_equals((size_t)1, out_files.size());
+
+    // a supplied language must not be appended back into the user turn
+    {
+        json input_lang = json::parse(R"({
+            "model": "qwen3-asr",
+            "prompt": "previous segment transcript",
+            "language": "ja"
+        })");
+        std::vector<raw_buffer> out_files_lang;
+        json result_lang = convert_transcriptions_to_chatcmpl(input_lang, tmpls.get(), in_files, out_files_lang);
+        const auto & messages_lang = result_lang.at("messages");
+        assert_equals((size_t)2, messages_lang.size());
+        assert_equals(std::string("previous segment transcript"), messages_lang[0].at("content").get<std::string>());
+        const auto user_lang = content_text(messages_lang[1].at("content"));
+        assert_not_contains(user_lang, "previous segment transcript");
+        assert_not_contains(user_lang, "language");
+    }
+
+    // no prompt means no system message and an audio-only user turn
+    {
+        json input_empty = json::parse(R"({ "model": "qwen3-asr" })");
+        std::vector<raw_buffer> out_files_empty;
+        json result_empty = convert_transcriptions_to_chatcmpl(input_empty, tmpls.get(), in_files, out_files_empty);
+        const auto & messages_empty = result_empty.at("messages");
+        assert_equals((size_t)1, messages_empty.size());
+        assert_equals(std::string("user"), messages_empty[0].at("role").get<std::string>());
+        assert_media_only(messages_empty[0].at("content"));
+    }
+}
+
 // Shared LFM2 parser cases - all variants use one output format and parser
 static void test_lfm2_parser(const std::string & template_path, bool detailed_debug) {
     auto tst = peg_tester(template_path, detailed_debug);
@@ -2839,6 +2912,110 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                 })
                 .run();
         }
+    }
+
+    {
+        // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
+        auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
+        tst.specials(qwen3_coder_specials);
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<think>I'm\nthinking</think>Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test("Hello, world!\nWhat's up?")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist)
+            .run();
+
+        tst.test(
+               "I'm\nthinking</think>"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>"
+               "<tool_call>\n"
+               "<function=special_function_with_opt>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "<parameter=arg2>\n2\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .parallel_tool_calls(true)
+            .tools({
+                special_function_tool, special_function_tool_with_optional_param
+        })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+
+        // empty string value with a single newline must not consume the next parameter
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+               "<parameter=newString>\n</parameter>\n"
+               "<parameter=oldString>\nfoo\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})", {} },
+            })
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\nfoo.cpp\n</parameter>\n"
+               "<parameter=newString>\n\n</parameter>\n"
+               "<parameter=oldString>\nfoo\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit", R"({"filename": "foo.cpp", "newString": "", "oldString": "foo"})", {} },
+            })
+            .run();
+
+        tst.test(
+               "I need to output the invoice details in JSON</think>"
+               R"({"amount": 123.45, "date": "2025-12-03"})")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need to output the invoice details in JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
     }
 
     {
@@ -4256,6 +4433,215 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
     {
+        // Raon-1 mini: ChatML turns, an explicit <think> envelope on every assistant turn and Qwen3-Coder style XML tool calls
+        auto tst = peg_tester("models/templates/KRAFTON-Raon-1-mini-preview.jinja", detailed_debug);
+
+        // reasoning on: the generation prompt opens "<think>\n"
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("I'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .enable_thinking(true)
+            .expect_content("<think>\nI'm\nthinking\n</think>\n\nHello, world!\nWhat's up?")
+            .run();
+
+        // reasoning off: the generation prompt already closes the envelope
+        tst.test("Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .expect(message_assist)
+            .run();
+
+        // typed arguments: integer
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_rules({ "tool-0", "tool-0-arg-0" })
+            .run();
+
+        tst.test(
+               "I'm\nthinking\n</think>\n\n"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        // typed arguments: string and integer, optional arguments out of order
+        tst.test(
+               "<tool_call>\n"
+               "<function=tool_2req_4opt>\n"
+               "<parameter=req1>\nhello\n</parameter>\n"
+               "<parameter=req2>\n42\n</parameter>\n"
+               "<parameter=opt4>\n100\n</parameter>\n"
+               "<parameter=opt1>\nworld\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ tool_2req_4opt })
+            .expect_tool_calls({
+                { "tool_2req_4opt", R"({"req1": "hello", "req2": 42, "opt4": 100, "opt1": "world"})", {} },
+            })
+            .run();
+
+        // typed arguments: boolean, object and array values stay JSON
+        tst.test(
+               "<tool_call>\n"
+               "<function=toggle>\n"
+               "<parameter=enabled>\ntrue\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>\n"
+               "<tool_call>\n"
+               "<function=set_config>\n"
+               "<parameter=config>\n{\"mode\": \"fast\", \"level\": 2}\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>\n"
+               "<tool_call>\n"
+               "<function=todo_list>\n"
+               "<parameter=todos>\n[{\"item\": \"Check stuff\", \"selected\": false}]\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .parallel_tool_calls(true)
+            .tools({ toggle_tool, config_tool, todo_list })
+            .expect_tool_calls({
+                { "toggle", R"({"enabled": true})", {} },
+                { "set_config", R"({"config": {"mode": "fast", "level": 2}})", {} },
+                { "todo_list", R"({"todos": [{"item": "Check stuff", "selected": false}]})", {} },
+            })
+            .run();
+
+        // a string argument that looks like a number stays a string
+        tst.test(
+               "<tool_call>\n"
+               "<function=edit>\n"
+               "<parameter=filename>\n2024.c\n</parameter>\n"
+               "<parameter=oldString>\n1\n</parameter>\n"
+               "<parameter=newString>\n2\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ edit_tool })
+            .expect_tool_calls({
+                { "edit", R"({"filename": "2024.c", "oldString": "1", "newString": "2"})", {} },
+            })
+            .run();
+
+        // nullable arguments
+        tst.test(
+               "<tool_call>\n"
+               "<function=set_nullable_str>\n"
+               "<parameter=name>\nnull\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ nullable_string_tool })
+            .expect_tool_calls({
+                { "set_nullable_str", R"({"name": null})", {} },
+            })
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=set_nullable_str>\n"
+               "<parameter=name>\nhello world\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ nullable_string_tool })
+            .expect_tool_calls({
+                { "set_nullable_str", R"({"name": "hello world"})", {} },
+            })
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=set_nullable_int>\n"
+               "<parameter=count>\nnull\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ nullable_int_tool })
+            .expect_tool_calls({
+                { "set_nullable_int", R"({"count": null})", {} },
+            })
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=set_nullable_int>\n"
+               "<parameter=count>\n42\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .tools({ nullable_int_tool })
+            .expect_tool_calls({
+                { "set_nullable_int", R"({"count": 42})", {} },
+            })
+            .run();
+
+        // content before the call, then reasoning + parallel calls
+        tst.test(
+               "I'm\nthinking\n</think>\n\n"
+               "Hello, world!\nWhat's up?\n\n"
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts_content)
+            .run();
+
+        tst.test(
+               "<tool_call>\n"
+               "<function=special_function>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>\n"
+               "<tool_call>\n"
+               "<function=special_function_with_opt>\n"
+               "<parameter=arg1>\n1\n</parameter>\n"
+               "<parameter=arg2>\n2\n</parameter>\n"
+               "</function>\n"
+               "</tool_call>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(false)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .run();
+    }
+
+    {
         auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V3.1.jinja", detailed_debug);
         tst.test(
                "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>get_time<｜tool▁sep｜>{\"city\": "
@@ -5392,6 +5778,22 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist_call_thoughts)
             .run();
 
+        // The models sometimes open the tool call section without closing the reasoning at all
+        for (const char * effort : { R"("medium")", R"("high")" }) {
+            tst.test(
+                   "I'm\nthinking<ifm|tool_calls>\n"
+                   "<ifm|tool_call>special_function\n"
+                   "<ifm|arg_key>arg1</ifm|arg_key>\n"
+                   "<ifm|arg_value>1</ifm|arg_value>\n"
+                   "</ifm|tool_call>\n"
+                   "</ifm|tool_calls>")
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .tools({ special_function_tool })
+                .chat_template_kwargs({ { "reasoning_effort", effort } })
+                .expect(message_assist_call_thoughts)
+                .run();
+        }
+
         tst.test(
                "I'm\nthinking</ifm|think><ifm|tool_calls>\n"
                "<ifm|tool_call>{\"name\": \"special_function\", \"arguments\": {\"arg1\": 1}}</ifm|tool_call>\n"
@@ -6347,6 +6749,113 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .add_generation_prompt(false)
             .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
             .expect_content("Hello, world!\nWhat's up?")
+            .run();
+    }
+
+    // Apertus v1.5 tests - reasoning and FUNC_NAME_AS_KEY tool calls
+    {
+        auto tst = peg_tester("models/templates/swiss-ai-Apertus-v1.5.jinja", detailed_debug);
+
+        tst.test(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .expect_content(R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)")
+            .run();
+
+        tst.test(R"(<|inner_prefix|>Explain <|tools_prefix|> literally.<|inner_suffix|>Done.)")
+            .tools({ special_function_tool })
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Explain <|tools_prefix|> literally.")
+            .expect_content("Done.")
+            .expect_reconstruction()
+            .run();
+
+        for (const auto choice : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED }) {
+            tst.test(R"(<|tools_prefix|>[{"special_function":{"arg1":1}},{"special_function_with_opt":{"arg1":2}}]<|tools_suffix|>)")
+                .tools({ special_function_tool, special_function_tool_with_optional_param })
+                .parallel_tool_calls(true)
+                .tool_choice(choice)
+                .expect_tool_calls({
+                    { "special_function", R"({"arg1":1})", "" },
+                    { "special_function_with_opt", R"({"arg1":2})", "" },
+                })
+                .run();
+        }
+
+        tst.test("Hello, world!\nWhat's up?")
+            .expect(message_assist)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("<|inner_prefix|>I'm\nthinking<|inner_suffix|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}]<|tools_suffix|>")
+            .tools({ special_function_tool })
+            .expect(message_assist_call)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}, "
+                 "{\"python\": {\"code\": \"print(1)\"}}]<|tools_suffix|>")
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, python_tool })
+            .expect_tool_calls({
+                { "special_function", "{\"arg1\":1}", "" },
+                { "python", "{\"code\":\"print(1)\"}", "" },
+            })
+            .run();
+
+        tst.test("Calling a tool.<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}]<|tools_suffix|>")
+            .tools({ special_function_tool })
+            .expect(message_with_content_and_tool_call("Calling a tool.", "special_function", "{\"arg1\":1}"))
+            .expect_reconstruction()
+            .run();
+
+        // Recover complete tool-call JSON when the closing marker is missing.
+        tst.test("<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}]")
+            .tools({ special_function_tool })
+            .is_partial(true)
+            .expect(message_assist_call)
+            .run();
+
+        tst.test("<|tools_prefix|>[{\"special_function\": {\"arg1\": ")
+            .tools({ special_function_tool })
+            .is_partial(true)
+            .expect(simple_assist_msg("", "", "special_function", "{\"arg1\": "))
+            .run();
+
+        tst.test("<|inner_prefix|>Check the schema.<|inner_suffix|>{\"response\":\"ok\"}")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .json_schema(R"({"type":"object","properties":{"response":{"type":"string"}},"required":["response"]})")
+            .expect_reasoning("Check the schema.")
+            .expect_content("{\"response\":\"ok\"}")
+            .run();
+
+        tst.test("world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_content })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect(simple_assist_msg("Hello, world!\nWhat's up?", "I'm thinking"))
+            .run();
+
+        // A reasoning-only assistant prefill is valid and remains reasoning while incomplete.
+        tst.test(" thinking")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .enable_thinking(true)
+            .messages({ message_user, message_assist_prefill_reasoning })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_REASONING)
+            .is_partial(true)
+            .expect_reasoning("I'm thinking")
             .run();
     }
 
@@ -7401,6 +7910,63 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Olala format tests
+    {
+        auto tst = peg_tester("models/templates/OVHaiLLM-Olala-v1.0-mini.jinja", detailed_debug);
+        tst.specials({ "<|im_start|>", "<|channel_start|>", "<|channel_end|>", "<|content|>" });
+
+        // The generation prompt opens the analysis channel, the answer follows in the final channel
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // Without reasoning extraction the analysis channel stays in the content
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|>Hello, world!\nWhat's up?<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_NONE)
+            .expect_content("<|channel_start|>analysis<|content|>I'm\nthinking<|channel_end|>Hello, world!\nWhat's up?")
+            .run();
+
+        // A tool call after an empty answer, its id is kept
+        tst.test("I'm\nthinking<|channel_end|><|channel_start|>final<|content|><|channel_end|>"
+                 "<|channel_start|>tools<|content|><toolcalls><call id=\"call_0\"><name>special_function</name>"
+                 "<arguments>{\"arg1\": 1}</arguments></call></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_tool_calls({ { "special_function", R"({"arg1": 1})", "call_0" } })
+            .run();
+
+        // Parallel calls, written over several lines
+        tst.test("<|channel_end|><|channel_start|>tools<|content|><toolcalls>\n"
+                 "    <call id=\"call_1\">\n        <name>special_function</name>\n        <arguments>{\"arg1\": 1}</arguments>\n    </call>\n"
+                 "    <call id=\"call_2\">\n        <name>special_function_with_opt</name>\n        <arguments>{\"arg1\": 1, \"arg2\": 2}</arguments>\n    </call>\n"
+                 "</toolcalls><|channel_end|>")
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .parallel_tool_calls(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", "call_1" },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", "call_2" },
+            })
+            .run();
+
+        // Tool markup in the answer is content, not a call
+        tst.test("<|channel_end|><|channel_start|>final<|content|>Call it like <toolcalls></toolcalls><|channel_end|>")
+            .tools({ special_function_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Call it like <toolcalls></toolcalls>")
+            .run();
+
+        // Structured output
+        tst.test("I need JSON<|channel_end|><|channel_start|>final<|content|>" R"({"amount": 123.45, "date": "2025-12-03"})" "<|channel_end|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(invoice_schema)
+            .expect_reasoning("I need JSON")
+            .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
     // Muse Spark format tests
     {
         auto tst = peg_tester("models/templates/muse-spark.jinja", detailed_debug);
@@ -7528,6 +8094,13 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ special_function_tool })
             .tool_choice(COMMON_CHAT_TOOL_CHOICE_REQUIRED)
             .expect(message_assist_call_thoughts)
+            .run();
+
+        // Tool with an array param that has no "items" (#30781)
+        tst.test(" to=functions.todo_list<|channel|>analysis<|message|>{\"todos\": [\"buy milk\"]}")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ todo_list })
+            .expect(simple_assist_msg("", "", "todo_list", "{\"todos\": [\"buy milk\"]}"))
             .run();
 
         // Tool call with recipient in channel header: "<|channel|>analysis to=functions.NAME<|message|>JSON"
@@ -8122,6 +8695,48 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// only the text of media_marker parts gets COMMON_CHAT_MARK_MEDIA, another marker typed in user text stays normal input
+static void test_media_marker_marks() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string M    = "<__media_req__>";
+    const std::string FAKE = "<__media__>";
+    const char * src = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+                       "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, src));
+
+    common_chat_msg msg;
+    msg.role = "user";
+    msg.content_parts = {
+        { "text",         "fake " + FAKE + " here", "" },
+        { "media_marker", M,                        "" },
+        { "media_marker", M,                        "" },
+        { "text",         "end",                    "" },
+    };
+
+    for (bool use_jinja : { true, false }) {
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { msg };
+        inputs.use_jinja             = use_jinja;
+        inputs.add_generation_prompt = true;
+        const auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+
+        std::string media;
+        bool fake_is_text = false;
+        for (const auto & part : prompt.parts) {
+            if (part.is_media()) {
+                assert_equals(true, part.is_input());
+                media += part.text;
+            } else if (part.text.find("fake " + FAKE) != std::string::npos) {
+                fake_is_text = true;
+            }
+        }
+        assert_equals(M + M, media);
+        assert_equals(true, fake_is_text);
+        assert_contains(prompt.str(), "fake " + FAKE + " here");
+    }
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -8182,7 +8797,176 @@ static void test_template_generation_prompt() {
     };
 
     {
+        auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>");
+        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>I'm thinking</think>Hello, ");
+        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>I'm");
+    }
+
+    {
         auto tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+        check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
+        check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
+        check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/swiss-ai-Apertus-v1.5.jinja");
+        common_chat_templates_inputs tool_inputs;
+        tool_inputs.messages = { message_user };
+        tool_inputs.tools = { special_function_tool, special_function_tool_with_optional_param };
+        tool_inputs.add_generation_prompt = true;
+        tool_inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        auto tool_parser = common_chat_templates_apply(tmpls.get(), tool_inputs);
+        assert_equals(false, tool_parser.grammar_lazy);
+        assert_equals(true, tool_parser.grammar_triggers.empty());
+        const std::string complete_call = R"(<|tools_prefix|>[{"special_function":{"arg1":1}}]<|tools_suffix|>)";
+        auto accepts_grammar = [&](const std::string & output) {
+            auto grammar = build_grammar(tool_parser.grammar);
+            return match_string_detailed(fake_tokenize({}, tool_parser.generation_prompt + output), grammar.get()).success;
+        };
+        assert_equals(true, accepts_grammar(complete_call));
+        assert_equals(false, accepts_grammar("No tool needed."));
+        const std::string no_suffix = R"(<|tools_prefix|>[{"special_function":{"arg1":1}}])";
+        assert_equals(true, accepts_grammar(no_suffix));
+        assert_equals(false, accepts_grammar(R"(<|tools_prefix|>[{"special_function":{"arg1":1}})"));
+        assert_msg_equals(message_assist_call, common_chat_peg_parse(tool_parser.parser, common_chat_input(no_suffix), false, common_chat_parser_params(tool_parser)), true);
+
+        for (const auto & malformed : {
+                R"(<|tools_prefix|>[{"unknown":{"arg1":1}}]<|tools_suffix|>)",
+                R"(<|tools_prefix|>[{"special_function" {"arg1":1}}]<|tools_suffix|>)",
+                R"(<|tools_prefix|>[{"special_function":{"arg1":1},"special_function":{"arg1":2}}]<|tools_suffix|>)" }) {
+            assert_equals(false, accepts_grammar(malformed));
+            for (auto choice : { COMMON_CHAT_TOOL_CHOICE_AUTO, COMMON_CHAT_TOOL_CHOICE_REQUIRED }) {
+                auto inputs = tool_inputs;
+                inputs.tool_choice = choice;
+                auto parser = common_chat_templates_apply(tmpls.get(), inputs);
+                bool has_calls = false;
+                try {
+                    has_calls = !common_chat_peg_parse(parser.parser, common_chat_input(malformed), false, common_chat_parser_params(parser)).tool_calls.empty();
+                } catch (const std::runtime_error &) {
+                    // Invalid complete envelopes may fail parsing instead of becoming content.
+                }
+                assert_equals(false, has_calls);
+            }
+        }
+
+        check(tmpls, basic(),                  "<|assistant_start|>");
+        check(tmpls, continuation_content(),   "<|assistant_start|><|inner_prefix|>I'm thinking<|inner_suffix|>Hello, ");
+        check(tmpls, continuation_reasoning(), "<|assistant_start|><|inner_prefix|>I'm");
+
+        common_chat_templates_inputs thinking_inputs;
+        thinking_inputs.messages = { system_msg, message_user };
+        thinking_inputs.enable_thinking = true;
+        auto thinking_params = common_chat_templates_apply(tmpls.get(), thinking_inputs);
+        assert_contains(thinking_params.prompt.str(), "<|developer_start|>Deliberation: enabled\n");
+        assert_equals(true, thinking_params.supports_thinking);
+        assert_equals(std::string("<|inner_prefix|>"), thinking_params.thinking_start_tag);
+        assert_equals(size_t(1), thinking_params.thinking_end_tags.size());
+        assert_equals(std::string("<|inner_suffix|>"), thinking_params.thinking_end_tags[0]);
+        bool has_tool_delimiter = false;
+        for (const auto & delimiter : thinking_params.message_delimiters.delimiters) {
+            if (delimiter.role == COMMON_CHAT_ROLE_TOOL && delimiter.delimiter == "<|tool_output_start|>") {
+                has_tool_delimiter = true;
+            }
+        }
+        assert_equals(true, has_tool_delimiter);
+
+        auto no_thinking_inputs = thinking_inputs;
+        no_thinking_inputs.enable_thinking = false;
+        auto no_thinking_params = common_chat_templates_apply(tmpls.get(), no_thinking_inputs);
+        assert_contains(no_thinking_params.prompt.str(), "<|developer_start|>Deliberation: disabled\n");
+
+        common_chat_msg assistant_history = simple_assist_msg("Previous answer", "Previous reasoning");
+        common_chat_msg user_followup;
+        user_followup.role = "user";
+        user_followup.content = "Follow up";
+
+        common_chat_templates_inputs history_inputs;
+        history_inputs.messages = { system_msg, message_user, assistant_history, user_followup };
+        auto history_params = common_chat_templates_apply(tmpls.get(), history_inputs);
+        assert_contains(
+            history_params.prompt.str(),
+            "<|assistant_start|><|inner_prefix|>Previous reasoning<|inner_suffix|>Previous answer"
+            "<|assistant_end|><|user_start|>Follow up<|user_end|><|assistant_start|>");
+
+        common_chat_templates_inputs tool_history_inputs;
+        tool_history_inputs.messages = { system_msg, message_user, tool_call_msg, tool_msg, user_followup };
+        tool_history_inputs.tools = { special_function_tool };
+        auto tool_history_params = common_chat_templates_apply(tmpls.get(), tool_history_inputs);
+        assert_contains(
+            tool_history_params.prompt.str(),
+            "<|assistant_start|><|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}]"
+            "<|tools_suffix|><|tool_output_start|>Sunny<|tool_output_end|><|assistant_end|>"
+            "<|user_start|>Follow up<|user_end|><|assistant_start|>");
+
+        common_chat_msg multi_tool_call = message_with_reasoning_content_and_multiple_tool_calls(
+            "Need tool results", "Calling tools",
+            {
+                { "special_function", "{\"arg1\": 1}" },
+                { "special_function_with_opt", "{\"arg1\": 2, \"arg2\": 3}" },
+            });
+
+        common_chat_msg second_tool_msg;
+        second_tool_msg.role = "tool";
+        second_tool_msg.tool_name = "special_function_with_opt";
+        second_tool_msg.tool_call_id = "call1";
+        second_tool_msg.content = "Rainy";
+
+        common_chat_msg final_after_tools = simple_assist_msg("Weather checked.");
+
+        common_chat_templates_inputs multi_tool_history_inputs;
+        multi_tool_history_inputs.messages = {
+            system_msg, message_user, multi_tool_call, tool_msg, second_tool_msg, final_after_tools, user_followup
+        };
+        multi_tool_history_inputs.tools = { special_function_tool, special_function_tool_with_optional_param };
+        auto multi_tool_history_params = common_chat_templates_apply(tmpls.get(), multi_tool_history_inputs);
+        assert_contains(
+            multi_tool_history_params.prompt.str(),
+            "<|assistant_start|><|inner_prefix|>Need tool results<|inner_suffix|>Calling tools"
+            "<|tools_prefix|>[{\"special_function\": {\"arg1\": 1}}, "
+            "{\"special_function_with_opt\": {\"arg1\": 2, \"arg2\": 3}}]<|tools_suffix|>"
+            "<|tool_output_start|>Sunny, Rainy<|tool_output_end|>Weather checked.<|assistant_end|>"
+            "<|user_start|>Follow up<|user_end|><|assistant_start|>");
+
+        common_chat_msg media_user;
+        media_user.role = "user";
+        media_user.content_parts = {
+            { "text", "Describe this image: ", "" },
+            { "media_marker", "<|image|>", "" },
+            { "text", " and transcribe this audio: ", "" },
+            { "media_marker", "<|audio|>", "" },
+        };
+
+        common_chat_templates_inputs media_inputs;
+        media_inputs.messages = { system_msg, media_user };
+        auto media_params = common_chat_templates_apply(tmpls.get(), media_inputs);
+        assert_contains(
+            media_params.prompt.str(),
+            "<|user_start|>Describe this image: <|image|> and transcribe this audio: <|audio|><|user_end|>");
+
+        common_chat_msg reserved_user;
+        reserved_user.role = "user";
+        reserved_user.content = "Explain <|assistant_start|> and <|tools_prefix|> literally.";
+        common_chat_templates_inputs reserved_inputs;
+        reserved_inputs.messages = { system_msg, reserved_user };
+        auto reserved_params = common_chat_templates_apply(tmpls.get(), reserved_inputs);
+        assert_contains(
+            reserved_params.prompt.str(),
+            "<|user_start|>Explain <|assistant_start|> and <|tools_prefix|> literally.<|user_end|>");
+
+        // Apertus uses enable_thinking; reasoning_effort kwargs do not select a level.
+        auto low_inputs = thinking_inputs;
+        low_inputs.chat_template_kwargs["reasoning_effort"] = R"("low")";
+        auto max_inputs = thinking_inputs;
+        max_inputs.chat_template_kwargs["reasoning_effort"] = R"("max")";
+        assert_equals(
+            common_chat_templates_apply(tmpls.get(), low_inputs).prompt.str(),
+            common_chat_templates_apply(tmpls.get(), max_inputs).prompt.str());
+    }
+
+    {
+        auto tmpls = read_templates("models/templates/KRAFTON-Raon-1-mini-preview.jinja");
         check(tmpls, basic(),                  "<|im_start|>assistant\n<think>\n");
         check(tmpls, continuation_content(),   "<|im_start|>assistant\n<think>\nI'm thinking\n</think>\n\nHello, ");
         check(tmpls, continuation_reasoning(), "<|im_start|>assistant\n<think>\nI'm");
@@ -8698,6 +9482,179 @@ static void test_deepseek_v4_1_message_fields() {
     }
 }
 
+// Raon-1 mini template (models/templates/KRAFTON-Raon-1-mini-preview.jinja) prompt rendering
+static void test_raon_prompt() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/KRAFTON-Raon-1-mini-preview.jinja");
+
+    common_chat_msg developer_msg;
+    developer_msg.role    = "developer";
+    developer_msg.content = "You are RAON.";
+
+    common_chat_msg system_msg = developer_msg;
+    system_msg.role = "system";
+
+    auto render = [&](const std::vector<common_chat_msg> & messages, bool with_tools, bool enable_thinking = true) {
+        common_chat_templates_inputs inputs;
+        inputs.messages        = messages;
+        inputs.enable_thinking = enable_thinking;
+        if (with_tools) {
+            inputs.tools = { special_function_tool };
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs);
+    };
+
+    // a leading developer message is rendered as the system turn (the template itself rejects "developer")
+    {
+        const auto prompt = render({ developer_msg, message_user }, false).prompt.str();
+        assert_equals(std::string(
+            "<|im_start|>system\nYou are RAON.<|im_end|>\n"
+            "<|im_start|>user\nHey there!<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n"), prompt);
+        assert_equals(render({ system_msg, message_user }, false).prompt.str(), prompt);
+    }
+
+    // with tools the system text follows the tool block in the same system turn
+    {
+        const auto prompt = render({ developer_msg, message_user }, true).prompt.str();
+        assert_equals(true, string_starts_with(prompt, "<|im_start|>system\n# Tools\n\n"));
+        assert_contains(prompt, "\"name\": \"special_function\"");
+        assert_contains(prompt, "</IMPORTANT>\n\nYou are RAON.<|im_end|>\n<|im_start|>user\nHey there!<|im_end|>\n");
+        assert_not_contains(prompt, "developer");
+        assert_equals(render({ system_msg, message_user }, true).prompt.str(), prompt);
+    }
+
+    // reasoning off closes the think envelope in the generation prompt
+    {
+        const auto params = render({ message_user }, false, /* enable_thinking = */ false);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>\n\n"), params.generation_prompt);
+        assert_ends_with(params.prompt.str(), params.generation_prompt);
+    }
+
+    // assistant history as HF apply_chat_template renders it: kept reasoning and tool calls after the last query, an earlier turn's reasoning kept by default and dropped with truncate_history_thinking=true
+    {
+        common_chat_msg calls;
+        calls.role              = "assistant";
+        calls.reasoning_content = "Two calls.";
+        calls.tool_calls.push_back({ "special_function", "{\"arg1\": 1}", "call_1" });
+        calls.tool_calls.push_back({ "special_function", "{\"arg1\": 2}", "call_2" });
+        common_chat_msg r1; r1.role = "tool"; r1.tool_call_id = "call_1"; r1.content = "one";
+        common_chat_msg r2; r2.role = "tool"; r2.tool_call_id = "call_2"; r2.content = "two";
+        common_chat_msg user_q; user_q.role = "user"; user_q.content = "Call it twice.";
+        assert_ends_with(render({ user_q, calls, r1, r2 }, true).prompt.str(), std::string(
+            "<|im_start|>user\n"
+            "Call it twice.<|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<think>\n"
+            "Two calls.\n"
+            "</think>\n"
+            "\n"
+            "<tool_call>\n"
+            "<function=special_function>\n"
+            "<parameter=arg1>\n"
+            "1\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n"
+            "<tool_call>\n"
+            "<function=special_function>\n"
+            "<parameter=arg1>\n"
+            "2\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call><|im_end|>\n"
+            "<|im_start|>user\n"
+            "<tool_response>\n"
+            "one\n"
+            "</tool_response>\n"
+            "<tool_response>\n"
+            "two\n"
+            "</tool_response><|im_end|>\n"
+            "<|im_start|>assistant\n"
+            "<think>\n"));
+
+        common_chat_msg old;  old.role  = "assistant"; old.content  = "<think>Old thought.\n</think>\n\nAnswer.";
+        common_chat_msg again; again.role = "user";     again.content = "Again.";
+        // with truncate_history_thinking = true the earlier turn's reasoning is dropped
+        {
+            common_chat_templates_inputs inputs;
+            inputs.messages = { user_q, old, again };
+            inputs.chat_template_kwargs["truncate_history_thinking"] = "true";
+            assert_equals(std::string(
+                "<|im_start|>user\n"
+                "Call it twice.<|im_end|>\n"
+                "<|im_start|>assistant\n"
+                "<think></think>\n"
+                "\n"
+                "Answer.<|im_end|>\n"
+                "<|im_start|>user\n"
+                "Again.<|im_end|>\n"
+                "<|im_start|>assistant\n"
+                "<think>\n"), common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+        }
+
+        // by default (the template defaults truncate_history_thinking to false) the earlier turn keeps the reasoning split out of its content
+        {
+            assert_equals(std::string(
+                "<|im_start|>user\n"
+                "Call it twice.<|im_end|>\n"
+                "<|im_start|>assistant\n"
+                "<think>\n"
+                "Old thought.\n"
+                "</think>\n"
+                "\n"
+                "Answer.<|im_end|>\n"
+                "<|im_start|>user\n"
+                "Again.<|im_end|>\n"
+                "<|im_start|>assistant\n"
+                "<think>\n"), render({ user_q, old, again }, false).prompt.str());
+        }
+    }
+
+    // continuing an assistant message without reasoning: the shared Qwen3-Coder handler writes "<think>\n\n</think>\n\n", the template "<think></think>\n\n"; this pins the handler's behaviour
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages               = { message_user, simple_assist_msg("Hello, ") };
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+        assert_ends_with(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(),
+                         std::string("<|im_start|>assistant\n<think>\n\n</think>\n\nHello, "));
+    }
+
+    // Keep system instructions in order, including instructions sent as developer messages.
+    {
+        common_chat_msg second_system = system_msg;
+        second_system.content = "Keep it short.";
+
+        const std::string system_turn        = "<|im_start|>system\nYou are RAON.<|im_end|>\n";
+        const std::string second_system_turn = "<|im_start|>system\nKeep it short.<|im_end|>\n";
+        const std::string user_turn          = "<|im_start|>user\nHey there!<|im_end|>\n";
+        const std::string generation_prompt  = "<|im_start|>assistant\n<think>\n";
+
+        assert_equals(system_turn + second_system_turn + user_turn + generation_prompt,
+                      render({ system_msg, second_system, message_user }, false).prompt.str());
+        assert_equals(system_turn + user_turn + second_system_turn + generation_prompt,
+                      render({ system_msg, message_user, second_system }, false).prompt.str());
+        assert_equals(user_turn + system_turn + generation_prompt,
+                      render({ message_user, developer_msg }, false).prompt.str());
+
+        // A system instruction can start a conversation without a user message.
+        assert_equals(system_turn + generation_prompt, render({ system_msg }, false).prompt.str());
+    }
+
+    // A closing tag in the answer is literal, even after an initial reasoning block.
+    {
+        const auto literal = simple_assist_msg("The answer quotes </think>.");
+        assert_contains(render({ message_user, literal, message_user }, false).prompt.str(),
+                        "<|im_start|>assistant\n<think></think>\n\nThe answer quotes </think>.<|im_end|>\n");
+
+        const auto with_reasoning = simple_assist_msg("<think>Reasoning.</think>\n\nThe answer quotes </think>.");
+        assert_contains(render({ message_user, with_reasoning, message_user }, false).prompt.str(),
+                        "<|im_start|>assistant\n<think>\nReasoning.\n</think>\n\nThe answer quotes </think>.<|im_end|>\n");
+    }
+}
+
 static void test_prompt_parts() {
     LOG_DBG("%s\n", __func__);
     const std::string tmpl_src =
@@ -8719,18 +9676,18 @@ static void test_prompt_parts() {
     auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(3, prompt.parts.size());
     assert_equals(std::string("<s><|user|>"), prompt.parts[0].text);
-    assert_equals(false, prompt.parts[0].is_input);
+    assert_equals(false, prompt.parts[0].is_input());
     assert_equals(msg.content, prompt.parts[1].text);
-    assert_equals(true, prompt.parts[1].is_input);
+    assert_equals(true, prompt.parts[1].is_input());
     assert_equals(std::string("<|end|>\n<|assistant|>"), prompt.parts[2].text);
-    assert_equals(false, prompt.parts[2].is_input);
+    assert_equals(false, prompt.parts[2].is_input());
     assert_equals(prompt.parts[0].text + prompt.parts[1].text + prompt.parts[2].text, prompt.str());
 
     // the legacy path has no marking, everything is template text
     inputs.use_jinja = false;
     prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
     assert_equals<size_t>(1, prompt.parts.size());
-    assert_equals(false, prompt.parts[0].is_input);
+    assert_equals(false, prompt.parts[0].is_input());
 }
 
 static void test_chat_session() {
@@ -8801,6 +9758,71 @@ static void test_chat_session() {
         echo.echo = true;
         common_chat_session echoed(tmpls.get(), nullptr, cont, echo);
         assert_equals(true, echoed.msg().empty());
+    }
+}
+
+// Qwen4 writes "<think>" + reasoning + "</think>" + content with no separators
+static void test_qwen4_chat_session() {
+    LOG_DBG("%s\n", __func__);
+    auto tmpls = read_templates("models/templates/Qwen4-35B-A3B.jinja");
+
+    common_chat_templates_inputs inputs;
+    inputs.messages         = { message_user };
+    inputs.tools            = { special_function_tool };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        assert_equals(std::string("<|im_start|>assistant\n<think>"), session.generation_prompt());
+        // the reasoning budget closes with the bare tag, the template never writes a newline before it
+        assert_equals(json(std::vector<std::string>{ "</think>", "<tool_call>" }).dump(), json(session.thinking_end_tags()).dump());
+
+        const std::string output =
+            "I'm\nthinking</think>"
+            "Let me check."
+            "<tool_call>\n"
+            "<function=special_function>\n"
+            "<parameter=arg1>\n1\n</parameter>\n"
+            "</function>\n"
+            "</tool_call>";
+        for (size_t i = 0; i < output.size(); i += 3) {
+            session.feed(common_chat_input(output.substr(i, 3)));
+        }
+        assert_msg_equals(simple_assist_msg("Let me check.", "I'm\nthinking", "special_function", "{\"arg1\":1}"), session.finish());
+    }
+
+    // thinking off renders an empty think block, the output is content only
+    {
+        common_chat_templates_inputs off = inputs;
+        off.enable_thinking = false;
+        common_chat_session session(tmpls.get(), nullptr, off);
+        assert_equals(std::string("<|im_start|>assistant\n<think></think>"), session.generation_prompt());
+        session.feed(common_chat_input("Hello, world!"));
+        assert_msg_equals(simple_assist_msg("Hello, world!"), session.finish());
+    }
+
+    // a continued message is written back the way the template renders it
+    {
+        common_chat_templates_inputs cont;
+        cont.messages               = { message_user, message_assist_prefill_content };
+        cont.add_generation_prompt  = false;
+        cont.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+        cont.reasoning_format       = COMMON_REASONING_FORMAT_AUTO;
+
+        common_chat_session session(tmpls.get(), nullptr, cont);
+        assert_equals(std::string("<|im_start|>assistant\n<think>I'm thinking</think>Hello, "), session.generation_prompt());
+        session.feed(common_chat_input("world!"));
+        assert_msg_equals(simple_assist_msg("Hello, world!", "I'm thinking"), session.msg());
+    }
+
+    // tool results are their own turn, "<|im_start|>tool"
+    {
+        bool found = false;
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        for (const auto & d : session.message_delimiters().delimiters) {
+            found |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "<|im_start|>tool\n";
+        }
+        assert_equals(true, found);
     }
 }
 
@@ -8954,6 +9976,7 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/muse-spark.jinja", { "minimal", "low", "medium", "high" });
     assert_effort_levels("models/templates/upstage-Solar-Open-100B.jinja", { "low" });
     assert_effort_levels("models/templates/muse-glimmer.jinja", all_levels);
+    assert_effort_levels("models/templates/Qwen4-35B-A3B.jinja", { "low", "high", "xhigh" });
     assert_effort_levels("models/templates/openai-gpt-oss-120b.jinja", all_levels);
     assert_effort_levels("models/templates/Cohere2MoE.jinja", { "none" });
     assert_effort_levels("models/templates/thinkingmachines-Inkling-2-Small.jinja", { "none", "minimal", "low", "medium", "high", "max" });
@@ -9126,16 +10149,20 @@ int main(int argc, char ** argv) {
         test_msg_token_delimiters_split();
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
+        test_convert_transcriptions_to_chatcmpl();
         test_developer_role_to_system_workaround();
         test_translate_gemma();
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
+        test_media_marker_marks();
+        test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();
         test_chat_session();
+        test_qwen4_chat_session();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

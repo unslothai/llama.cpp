@@ -2,72 +2,24 @@
 	import { Checkbox } from '@ggml-org/llama-ui/ui/checkbox';
 	import * as Collapsible from '@ggml-org/llama-ui/ui/collapsible';
 	import * as Select from '@ggml-org/llama-ui/ui/select';
+	import { Switch } from '@ggml-org/llama-ui/ui/switch';
 	import { ChevronDown, ChevronRight } from '@lucide/svelte';
-	import { McpServerIdentity, TruncatedText } from '#lib/components/app/index.ts';
+	import { TruncatedText } from '#lib/components/app/index.ts';
 	import {
 		ICON_CLASS_DEFAULT,
-		SETTINGS_KEYS,
-		TOOL_CALL_SHOWN_ARG_NONE
+		TOOL_ENVIRONMENT_UI,
+		TOOL_SETTINGS_TEXT,
+		TOOL_SHOWN_ARG_PICK
 	} from '#lib/constants/index.ts';
-	import { ToolSource } from '#lib/enums/tools.enums.ts';
-	import {
-		conversationsStore,
-		mcpStore,
-		permissionsStore,
-		settingsStore,
-		toolsStore
-	} from '#lib/stores/index.ts';
-	import type { OpenAIToolDefinition } from '#lib/types/index.ts';
-	import { getToolUi, parseToolCallShownArgOverrides } from '#lib/utils/index.ts';
+	import { toolEnvironment, useToolSettings } from '#lib/hooks/use-tool-settings.svelte.ts';
+	import { conversationsStore, permissionsStore, toolsStore } from '#lib/stores/index.ts';
+	import { getToolArgNames, getToolDisplay } from '#lib/utils/index.ts';
 	import { SvelteSet } from 'svelte/reactivity';
 
-	// the shown-argument picks: a tool follows the global setting until it gets one of its own
-	const SHOWN_ARG_DEFAULT = '__default__';
-	const SHOWN_ARG_NONE = '__none__';
+	const toolSettings = useToolSettings();
 
 	let expandedGroups = new SvelteSet<string>();
-	let groups = $derived(toolsStore.toolGroups);
-	let shownArgOverrides = $derived(
-		parseToolCallShownArgOverrides(
-			settingsStore.config[SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG_OVERRIDES]
-		)
-	);
-	let globalShownArg = $derived(
-		String(settingsStore.config[SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG] ?? '').trim()
-	);
-
-	function argNames(definition: OpenAIToolDefinition): string[] {
-		const properties = (definition.function.parameters as { properties?: object } | undefined)
-			?.properties;
-
-		return properties ? Object.keys(properties) : [];
-	}
-
-	function shownArgPick(toolName: string): string {
-		const own = shownArgOverrides[toolName];
-
-		if (own === undefined) return SHOWN_ARG_DEFAULT;
-
-		return own === TOOL_CALL_SHOWN_ARG_NONE ? SHOWN_ARG_NONE : own;
-	}
-
-	function shownArgLabel(pick: string): string {
-		if (pick === SHOWN_ARG_NONE) return 'None';
-
-		if (pick === SHOWN_ARG_DEFAULT)
-			return globalShownArg ? `Default (${globalShownArg})` : 'Default';
-
-		return pick;
-	}
-
-	function setShownArg(toolName: string, pick: string) {
-		const next = { ...shownArgOverrides };
-
-		if (pick === SHOWN_ARG_DEFAULT) delete next[toolName];
-		else next[toolName] = pick === SHOWN_ARG_NONE ? TOOL_CALL_SHOWN_ARG_NONE : pick;
-
-		settingsStore.updateConfig(SETTINGS_KEYS.TOOL_CALL_SHOWN_ARG_OVERRIDES, JSON.stringify(next));
-	}
+	let groups = $derived(toolSettings.groups);
 
 	function toggleExpanded(key: string) {
 		if (expandedGroups.has(key)) {
@@ -79,15 +31,13 @@
 </script>
 
 {#if groups.length === 0}
-	<div class="py-8 text-center text-body-sm text-muted-foreground">No tools available</div>
+	<div class="py-8 text-center text-body-sm text-muted-foreground">
+		{TOOL_SETTINGS_TEXT.NO_TOOLS}
+	</div>
 {:else}
 	<div class="space-y-2">
 		<p class="text-body-sm text-muted-foreground">
-			{#if conversationsStore.activeConversation}
-				Applies to this conversation.
-			{:else}
-				Applies to new conversations. Tool picks inside a chat only affect that chat.
-			{/if}
+			{toolSettings.scopeNote}
 		</p>
 
 		{#each groups as group (group.key)}
@@ -102,31 +52,31 @@
 						<ChevronRight class="size-icon-sm shrink-0" />
 					{/if}
 
-					<Checkbox
-						checked={conversationsStore.preferences.isGroupChecked(group)}
-						onCheckedChange={() => void conversationsStore.preferences.toggleGroup(group)}
-						onclick={(e) => e.stopPropagation()}
-					/>
-
-					{@const faviconUrl = group.serverId ? mcpStore.getServerFavicon(group.serverId) : null}
+					{@const member = group.members[0]}
+					{@const GroupIdentity = toolsStore.getGroupIdentity(member)}
 
 					<span class="inline-flex min-w-0 items-center gap-1.5 font-medium">
-						{#if group.source === 'mcp'}
-							<McpServerIdentity
-								displayName={group.label}
-								{faviconUrl}
-								iconClass={ICON_CLASS_DEFAULT}
-								iconRounded="rounded-sm"
-								showVersion={false}
-							/>
+						{#if GroupIdentity && member.serverId}
+							<GroupIdentity groupId={member.serverId} label={group.label} />
 						{:else}
 							<TruncatedText class="font-medium" text={group.label} />
 						{/if}
 					</span>
 
-					<span class="ml-auto shrink-0 text-caption text-muted-foreground">
-						{group.tools.length} tool{group.tools.length !== 1 ? 's' : ''}
+					<!-- the tools that will run, of all the group's tools -->
+					<span class="ml-auto shrink-0 text-caption text-muted-foreground tabular-nums">
+						{group.tools.filter((entry) => conversationsStore.preferences.isToolActive(entry))
+							.length}/{group.tools.length} tools
 					</span>
+
+					<!-- the category is switched on and off as a whole; its tools keep their checkboxes -->
+					<Switch
+						bind:checked={
+							() => toolSettings.isGroupChecked(group), () => toolSettings.toggleGroup(group)
+						}
+						aria-label="Enable {group.label}"
+						onclick={(event) => event.stopPropagation()}
+					/>
 				</Collapsible.Trigger>
 
 				<Collapsible.Content>
@@ -149,16 +99,16 @@
 
 						{#each group.tools as entry (entry.key)}
 							{@const toolName = entry.definition.function.name}
-							{@const toolUi =
-								entry.source === ToolSource.SERVER || entry.source === ToolSource.BROWSER
-									? getToolUi(toolName)
-									: null}
-							{@const displayLabel = toolUi?.label ?? toolName}
-							{@const IconComponent = toolUi?.icon ?? null}
-							{@const isEnabled = conversationsStore.preferences.isToolEnabled(entry.key)}
+							{@const display = getToolDisplay(entry)}
+							{@const displayLabel = display.label}
+							{@const IconComponent = display.icon}
+							<!-- a tool whose Computer or MCP server is off is off too, and waits for it -->
+							{@const isParentOff = conversationsStore.preferences.isToolParentDisabled(entry)}
+							{@const isEnabled = conversationsStore.preferences.isToolActive(entry)}
 							{@const permissionKey = entry.key}
 							{@const isAlwaysAllowed = permissionsStore.hasTool(permissionKey)}
-							{@const shownArg = shownArgPick(toolName)}
+							{@const shownArg = toolSettings.shownArgPick(toolName)}
+							{@const environment = toolEnvironment(entry)}
 
 							<div
 								class="flex items-center gap-2 rounded px-2 py-1.5 text-body-sm hover:bg-muted/50"
@@ -169,14 +119,29 @@
 									{/if}
 
 									<TruncatedText class="min-w-0" showTooltip={true} text={displayLabel} />
+
+									{#if environment}
+										{@const where = TOOL_ENVIRONMENT_UI[environment]}
+
+										<span
+											class="flex shrink-0 items-center gap-1 text-caption text-muted-foreground"
+											title={where.description}
+										>
+											<where.icon class="size-icon-sm" />
+
+											{where.label}
+										</span>
+									{/if}
 								</span>
 
 								<div class="flex w-16 shrink-0 justify-center">
 									<Checkbox
-										checked={isEnabled}
+										bind:checked={
+											() => isEnabled,
+											() => void conversationsStore.preferences.toggleTool(entry.key)
+										}
 										class={ICON_CLASS_DEFAULT}
-										onCheckedChange={() =>
-											void conversationsStore.preferences.toggleTool(entry.key)}
+										disabled={isParentOff}
 									/>
 								</div>
 
@@ -196,7 +161,7 @@
 
 								<div class="w-32 shrink-0">
 									<Select.Root
-										onValueChange={(value) => setShownArg(toolName, value)}
+										onValueChange={(value) => toolSettings.setShownArg(toolName, value)}
 										type="single"
 										value={shownArg}
 									>
@@ -206,21 +171,28 @@
 											size="sm"
 										>
 											<span class="truncate">
-												{shownArg === SHOWN_ARG_DEFAULT ? 'Default' : shownArgLabel(shownArg)}
+												{shownArg === TOOL_SHOWN_ARG_PICK.DEFAULT
+													? TOOL_SETTINGS_TEXT.SHOWN_ARG_DEFAULT
+													: toolSettings.shownArgLabel(shownArg)}
 											</span>
 										</Select.Trigger>
 
 										<Select.Content>
 											<Select.Item
-												label={shownArgLabel(SHOWN_ARG_DEFAULT)}
-												value={SHOWN_ARG_DEFAULT}
+												label={toolSettings.shownArgLabel(TOOL_SHOWN_ARG_PICK.DEFAULT)}
+												value={TOOL_SHOWN_ARG_PICK.DEFAULT}
 											>
-												{shownArgLabel(SHOWN_ARG_DEFAULT)}
+												{toolSettings.shownArgLabel(TOOL_SHOWN_ARG_PICK.DEFAULT)}
 											</Select.Item>
 
-											<Select.Item label="None" value={SHOWN_ARG_NONE}>None</Select.Item>
+											<Select.Item
+												label={TOOL_SETTINGS_TEXT.SHOWN_ARG_NONE}
+												value={TOOL_SHOWN_ARG_PICK.NONE}
+											>
+												{TOOL_SETTINGS_TEXT.SHOWN_ARG_NONE}
+											</Select.Item>
 
-											{#each argNames(entry.definition) as arg (arg)}
+											{#each getToolArgNames(entry.definition) as arg (arg)}
 												<Select.Item label={arg} value={arg}>
 													<span class="font-mono">{arg}</span>
 												</Select.Item>
