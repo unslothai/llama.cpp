@@ -641,7 +641,8 @@ void launch_mul_mat_vec_f_cuda(
 
 #if defined(GGML_USE_HIP)
     if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> &&
-                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float>) {
+                  std::is_same_v<decltype(y), const float *> && std::is_same_v<type_acc, float> &&
+                  std::is_same_v<T_dst, float>) {
         if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_RDNA4 + 1 && warp_size == 32 &&
                 ncols == 320 && nrows == 10240 && stride_row == 320 && !ids &&
                 nchannels_dst == 1 && nsamples_or_ntokens == 1 && !fusion.gate && !fusion.x_bias &&
