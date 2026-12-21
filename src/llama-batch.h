@@ -231,6 +231,12 @@ public:
     // the cuts last until the next init()
     void set_cuts(const std::vector<int32_t> & cuts);
 
+    // LLAMA_BATCH_CUTS_BALANCE: with n > 0, a segment between cuts that the plain split would end with a ubatch of fewer
+    // than n tokens after a full one (a cut a few tokens past a ubatch boundary) takes its last two ubatches in halves,
+    // so no ubatch shorter than n is left inside a layer-major group. Same tokens in the same order, same cuts; 0 = off.
+    // Set with the cuts (it applies only while the batch has cuts)
+    void set_cuts_min_piece(uint32_t n) { cuts_min_piece = n; }
+
 private:
     void clear();
 
@@ -302,6 +308,11 @@ private:
 
     // forced ubatch boundaries, see set_cuts()
     std::vector<int32_t> cuts;
+    uint32_t             cuts_min_piece = 0; // see set_cuts_min_piece()
+
+    // n_ubatch, or the half of the rest of the segment that ends at lim when the plain split would leave a piece shorter
+    // than cuts_min_piece after a full ubatch
+    uint32_t cuts_balance(uint32_t n_ubatch, uint32_t lim) const;
 
     // the end of the segment the next ubatch is taken from: the first cut past the first unused token, else n_tokens
     uint32_t split_limit() const;

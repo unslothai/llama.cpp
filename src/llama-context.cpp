@@ -3343,6 +3343,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return -1;
         }
         balloc->set_cuts(cuts);
+        {
+            // LLAMA_BATCH_CUTS_BALANCE ("0" off, "2" also without layer-major prompts, for tests; default on with layer-major
+            // prompts): a ubatch of fewer tokens than a layer-major group takes (a cut a few tokens past a ubatch boundary)
+            // would end the group, and the ubatches after it would make one more pass over the host experts. The segment
+            // takes its last two ubatches in halves instead: the same tokens in the same order, the same cuts and checkpoints
+            static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 1;
+            const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
+            const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
+                std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
+            balloc->set_cuts_min_piece(n_min);
+            int n_bal = 0;
+            for (size_t i = 0; n_min > 0 && i <= cuts.size(); ++i) {
+                const uint32_t s0 = i == 0 ? 0 : (uint32_t) cuts[i - 1];
+                const uint32_t s1 = i < cuts.size() ? (uint32_t) cuts[i] : n_tokens_all;
+                n_bal += s1 - s0 > cparams.n_ubatch && (s1 - s0) % cparams.n_ubatch != 0 && (s1 - s0) % cparams.n_ubatch < n_min &&
+                    cparams.n_ubatch >= 2*n_min;
+            }
+            if (n_bal > 0) {
+                const int64_t k = ++n_cuts_balanced;
+                // logged at powers of two
+                if ((k & (k - 1)) == 0) {
+                    LLAMA_LOG_INFO("%s: batch cuts: %d segment(s) end in halves instead of a ubatch under %u tokens (LLAMA_BATCH_CUTS_BALANCE, call %" PRId64 ")\n",
+                        __func__, n_bal, n_min, k);
+                }
+            }
+        }
         cut_snaps.resize(cuts.size());
         for (size_t i = 0; i < cuts.size(); ++i) {
             cut_snaps[i].idx = cuts[i];

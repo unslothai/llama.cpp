@@ -541,6 +541,8 @@ llama_build_and_test(test-fit-moe-cache-backoff.cpp)
 
 # in-call checkpoints (llama_set_batch_cuts): needs a small hybrid model, run as test-ckpt-incall <model.gguf> [graph]
 llama_build(test-ckpt-incall.cpp)
+# LLAMA_BATCH_CUTS_BALANCE: in-call cut segments without a short ubatch (needs no model)
+llama_build_and_test(test-batch-cuts-balance.cpp LABEL behavior LINK llama)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
