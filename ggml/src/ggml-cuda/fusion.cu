@@ -8,6 +8,7 @@
 #include "dsv4-hc.cuh"
 #include "elem-fuse.cuh"
 #include "fp8.cuh"
+#include "gate-mul-add.cuh"
 #include "gated_delta_net.cuh"
 #include "hc-mix.cuh"
 #include "inkling2.cuh"
@@ -2265,6 +2266,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
         }
+    }
+
+    if (int n = ggml_cuda_try_fuse_gate_mul_add(*cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     //RoPE + view + set-rows
