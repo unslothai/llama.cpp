@@ -376,6 +376,9 @@ llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
+# CUDA MMQ activation precision of the FP4 types (host-side decision, no GPU needed)
+llama_build_and_test(test-cuda-mmq-prec.cpp LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)

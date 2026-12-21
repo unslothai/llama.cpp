@@ -1765,8 +1765,8 @@ void ggml_cuda_mul_mat_q(
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
 
-// The src1 precision of MMQ: GGML_PREC_Q4 for MXFP4 and NVFP4 on Blackwell unless the precision is GGML_PREC_Q8, else GGML_PREC_Q8.
-// GGML_CUDA_MMQ_PREC, if set, replaces prec_requested. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
+// The src1 precision of MMQ: GGML_PREC_Q8 unless GGML_PREC_Q4 is asked for (MXFP4 and NVFP4 on Blackwell only).
+// GGML_CUDA_MMQ_PREC, if set, replaces prec_requested; GGML_CUDA_MMQ_PREC_NVFP4 sets the NVFP4 default. prec_requested must pass ggml_cuda_mmq_prec_src1_supported (asserted).
 ggml_prec ggml_cuda_mmq_get_prec_src1(ggml_type type, ggml_prec prec_requested, int cc);
 
 // Whether MMQ takes this src1 precision request: UNDEFINED, Q8 or Q4 after the GGML_CUDA_MMQ_PREC override.

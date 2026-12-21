@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
+#include "mmq-prec.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -90,31 +91,26 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
     }
 }
 
-// overrides the src1 precision requested by the graph, "auto" keeps the requested one
-static ggml_prec ggml_cuda_mmq_get_prec_env() {
-    const char * env_c = getenv("GGML_CUDA_MMQ_PREC");
-    if (env_c == nullptr) {
-        return GGML_PREC_UNDEFINED;
+// GGML_CUDA_MMQ_PREC=q4|q8|auto: overrides the src1 precision requested by the graph, "auto" keeps the requested one
+// GGML_CUDA_MMQ_PREC_NVFP4=q4|q8: the NVFP4 src1 precision when neither GGML_CUDA_MMQ_PREC nor the graph sets one (default q8)
+static ggml_prec ggml_cuda_mmq_get_prec_env(const char * name) {
+    const char * env_c = getenv(name);
+    bool unknown = false;
+    const ggml_prec prec = ggml_cuda_mmq_parse_prec(env_c, &unknown);
+    if (unknown) {
+        GGML_LOG_WARN("%s: Unknown value for %s: '%s'. Available: 'q4', 'q8', 'auto'.\n", __func__, name, env_c);
     }
-    std::string env_cpp = env_c;
-    for (char & c : env_cpp) {
-        c = std::tolower(c);
-    }
-    if (env_cpp == "q4") {
-        return GGML_PREC_Q4;
-    }
-    if (env_cpp == "q8") {
-        return GGML_PREC_Q8;
-    }
-    if (env_cpp != "auto") {
-        GGML_LOG_WARN("%s: Unknown value for GGML_CUDA_MMQ_PREC: '%s'. Available: 'q4', 'q8', 'auto'.\n", __func__, env_cpp.c_str());
-    }
-    return GGML_PREC_UNDEFINED;
+    return prec;
+}
+
+static ggml_prec ggml_cuda_mmq_prec_env() {
+    static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env("GGML_CUDA_MMQ_PREC");
+    return prec_env;
 }
 
 // GGML_CUDA_MMQ_PREC if set, else the src1 precision requested by the graph
 static ggml_prec ggml_cuda_mmq_get_prec(const ggml_prec prec_requested) {
-    static const ggml_prec prec_env = ggml_cuda_mmq_get_prec_env();
+    const ggml_prec prec_env = ggml_cuda_mmq_prec_env();
     return prec_env != GGML_PREC_UNDEFINED ? prec_env : prec_requested;
 }
 
@@ -123,18 +119,13 @@ bool ggml_cuda_mmq_prec_src1_supported(const ggml_prec prec_requested) {
     return prec == GGML_PREC_UNDEFINED || prec == GGML_PREC_Q8 || prec == GGML_PREC_Q4;
 }
 
-// src1 is quantized to Q8_1 unless the FP4 types can use 4-bit activations, in which case they
-// default to the native W4A4 instructions on Blackwell.
+// src1 is quantized to Q8_1 (W4A8) by default. MXFP4 and NVFP4 can use 4-bit activations with the native W4A4
+// instructions on Blackwell, but only when asked for: GGML_CUDA_MMQ_PREC=q4, or GGML_CUDA_MMQ_PREC_NVFP4=q4 for NVFP4.
+// W4A4 prefill raised the KLD of MXFP4 models 6-21x (see mmq-prec.cuh for the order of the overrides).
 ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_prec prec_requested, const int cc) {
     GGML_ASSERT(ggml_cuda_mmq_prec_src1_supported(prec_requested));
-    const ggml_prec prec = ggml_cuda_mmq_get_prec(prec_requested);
-
-    // Q4 only for the FP4 types on Blackwell
-    const bool can_use_q4 = (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_MXFP4) && blackwell_mma_available(cc);
-    if (prec == GGML_PREC_Q8 || !can_use_q4) {
-        return GGML_PREC_Q8;
-    }
-    return GGML_PREC_Q4;
+    static const ggml_prec prec_env_nvfp4 = ggml_cuda_mmq_get_prec_env("GGML_CUDA_MMQ_PREC_NVFP4");
+    return ggml_cuda_mmq_decide_prec_src1(type, ggml_cuda_mmq_prec_env(), prec_env_nvfp4, prec_requested, blackwell_mma_available(cc));
 }
 
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
