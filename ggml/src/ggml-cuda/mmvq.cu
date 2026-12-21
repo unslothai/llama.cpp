@@ -1634,6 +1634,28 @@ static void mul_mat_vec_q_switch_ncols_dst(
         }
     }
 
+    // sm_75: 2 rows per block share the q8_1 loads; a row's sum does not depend on the rows per block
+    if constexpr (type != GGML_TYPE_Q3_K) {
+        const bool two_rows = ncols_dst == 1 && !small_k && !halve_iters && !has_ids && fusion.shared_up == nullptr && nrows_x % 2 == 0 &&
+            table_id == MMVQ_PARAMETERS_TURING && GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING;
+        if (two_rows) {
+            const ggml_cuda_kernel_launch_params launch_params_rpb2(dim3(nrows_x / 2, nchannels_dst, nsamples_dst), block_dims, 0, stream);
+            const auto launch_rpb2 = [&](auto kernel) {
+                ggml_cuda_kernel_launch(kernel, launch_params_rpb2,
+                    vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                    channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                    sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            };
+            if (has_fusion) {
+                launch_rpb2(mul_mat_vec_q<type, 1, true,  false, false, 0, 2>);
+            } else {
+                launch_rpb2(mul_mat_vec_q<type, 1, false, false, false, 0, 2>);
+            }
+            return;
+        }
+    }
+
     if (ncols_dst == 1) {
         const auto launch_single = [&](auto fusion_tag) {
             constexpr bool fused = decltype(fusion_tag)::value;
