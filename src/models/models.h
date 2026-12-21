@@ -3401,6 +3401,15 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // only the cache writes of build_layer_attn (K/V, and the indexer rows of a QSA layer), for a layer whose output nobody reads
+        void build_layer_kv_only(
+              llm_graph_input_attn_kv * inp_attn,
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -3428,7 +3437,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
                     ggml_tensor ** sel_rows,
-                            int   il);
+                            int   il,
+                           bool   writes_only = false); // only the indexer cache writes, returns null
 
         ggml_tensor * build_qsa_sel_no_mem(
           llm_graph_input_kpool * inp_kpool,
