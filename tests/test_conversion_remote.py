@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """Test the remote (--remote) tensor index with mocked Hugging Face transport; no downloads required.
 
 Run from the repository root:

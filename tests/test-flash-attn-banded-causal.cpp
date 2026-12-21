@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // ggml_flash_attn_ext_banded_set_causal against an explicit causal mask: the same op, inputs and backend, once with an
 // F16 mask that hides the cells after each query (and the empty cells) and once with no mask and the causal flag.
 // The two must agree on every backend that runs the causal op, with cell distances and with cell positions.
