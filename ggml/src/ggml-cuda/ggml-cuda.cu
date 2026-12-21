@@ -34,6 +34,7 @@
 #include "ggml-cuda/fattn-banded.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gemma4-fuse.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -3669,6 +3670,9 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
 
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    // Gemma 4 one-token attention tail: bring the nodes it takes together (gemma4-fuse.cu)
+    ggml_cuda_gemma4_fuse_reorder(cuda_ctx, cgraph);
 
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
