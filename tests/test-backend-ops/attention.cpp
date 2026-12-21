@@ -1377,6 +1377,146 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with the sparse hint (n_kv_max) and a top-k like mask, sized for the chunked mask compaction of the
+// CUDA backend (mask->ne[0] >= 4096 cells, 256 cells per chunk up to 64k cells). The compaction lists per query tile (ncols1 =
+// 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. The
+// mask fills most lists to that capacity, the causal tail (highest cells, written last) carries most of the softmax mass: a
+// compaction that lists masked cells as visible overflows the list and drops the tail. Cells masked for every query hold
+// large K/V values, so a kernel that reads one without its -inf mask changes the output.
+// misaligned: the mask is a view whose sequence stride (nb[2], nb[3]) is not a multiple of 16 bytes, which takes the scalar
+// (non-int4) compaction kernels. The data and the row stride stay 16-byte aligned (with ne[2] = ne[3] = 1 that stride is
+// never stepped), so the flash attention kernels, which load the mask rows with vector loads, see a valid layout.
+struct test_flash_attn_ext_sparse_compact : public test_case {
+    const int64_t hs;
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;       // queries
+    const int64_t n_kv_max; // sparse hint per query
+    const bool misaligned;
+
+    static constexpr int64_t n_tail = 32; // causal tail cells per query
+
+    std::string vars() override {
+        return VARS_TO_STR6(hs, gqa, kv, nb, n_kv_max, misaligned) + ",mask=topk_compact";
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_sparse_compact(int64_t hs = 256, int64_t gqa = 8, int64_t kv = 4096, int64_t nb = 64, int64_t n_kv_max = 256,
+                                       bool misaligned = false)
+        : hs(hs), gqa(gqa), kv(kv), nb(nb), n_kv_max(n_kv_max), misaligned(misaligned) {
+        GGML_ASSERT(kv >= nb + n_tail + 1024);
+    }
+
+    // cells never visible to any query: 8-cell blocks, so the int4 loads of the compaction see whole -inf groups
+    bool always_masked(int64_t c) const {
+        return c < kv - nb - n_tail && (c/8) % 7 == 3;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, gqa, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, 1, 1);
+        ggml_set_name(k, "k");
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, 1, 1);
+        ggml_set_name(v, "v");
+
+        ggml_tensor * m = nullptr;
+        if (misaligned) {
+            // aligned data and rows (nb[1] = kv*2 bytes, a multiple of 16), sequence stride one half past the rows
+            ggml_tensor * m0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, kv*nb + 8);
+            ggml_set_name(m0, "m0");
+            m = ggml_view_4d(ctx, m0, kv, nb, 1, 1, kv*sizeof(ggml_fp16_t), (kv*nb + 1)*sizeof(ggml_fp16_t),
+                             (kv*nb + 1)*sizeof(ggml_fp16_t), 0);
+        } else {
+            m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        }
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    std::vector<float> make_mask() const {
+        std::mt19937 gen(uint32_t(0xC0A7 + 131*kv + 7*nb + n_kv_max));
+        std::uniform_real_distribution<float> dis(-1.0f, 0.5f);
+
+        // query i sits at cell kv - nb + i and sees the n_tail cells up to it
+        const int64_t scatter_end = kv - nb - n_tail;
+        std::vector<int32_t> cand;
+        for (int64_t c = 0; c < scatter_end; ++c) {
+            if (!always_masked(c)) {
+                cand.push_back(int32_t(c));
+            }
+        }
+
+        const int64_t ncols1 = nb <= 4 ? 1 : 8;
+        const int64_t cap    = std::min(kv, ncols1*n_kv_max);
+        const int64_t n_list = (nb + ncols1 - 1)/ncols1;
+
+        std::vector<float> f(kv*nb, -INFINITY);
+        std::vector<uint8_t> in_list(kv);
+        for (int64_t l = 0; l < n_list; ++l) {
+            const int64_t q0 = l*ncols1;
+            const int64_t q1 = std::min(nb, q0 + ncols1);
+            std::fill(in_list.begin(), in_list.end(), 0);
+            int64_t n_union = 0;
+            for (int64_t i = q0; i < q1; ++i) {
+                const int64_t pos = kv - nb + i;
+                for (int64_t c = pos - n_tail + 1; c <= pos; ++c) {
+                    f[i*kv + c] = 4.0f + 0.03125f*(pos - c); // the tail dominates the softmax
+                    n_union += !in_list[c];
+                    in_list[c] = 1;
+                }
+            }
+            // every 5th list sees only its tail (empty chunks), the others are filled to capacity minus 0..3 cells
+            const int64_t target = l % 5 == 4 ? n_union : cap - l % 4;
+            GGML_ASSERT(target - n_union <= int64_t(cand.size()));
+            std::shuffle(cand.begin(), cand.end(), gen);
+            for (int64_t j = 0; j < target - n_union; ++j) {
+                const int64_t i = q0 + int64_t(gen() % uint32_t(q1 - q0)); // each scattered cell is seen by one query
+                f[i*kv + cand[j]] = dis(gen);
+            }
+        }
+        return f;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "m0") == 0) {
+                std::vector<ggml_fp16_t> h(ggml_nelements(t), ggml_fp32_to_fp16(-INFINITY));
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                const std::vector<float> f = make_mask();
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "k") == 0 || strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t);
+                const float big = strcmp(t->name, "k") == 0 ? 4.0f : 512.0f;
+                std::vector<ggml_fp16_t> row(hs);
+                for (int64_t c = 0; c < kv; ++c) {
+                    if (!always_masked(c)) {
+                        continue;
+                    }
+                    for (int64_t d = 0; d < hs; ++d) {
+                        row[d] = ggml_fp32_to_fp16((d + c) % 2 ? big : -big);
+                    }
+                    ggml_backend_tensor_set(t, row.data(), c*t->nb[1], hs*sizeof(ggml_fp16_t));
+                }
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -2722,6 +2862,23 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, 4096,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {12, 1}, 32768,  8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 2}, 16384,  4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false, 2048));
+
+    // Chunked sparse mask compaction (CUDA): 256/256 with GQA 8 takes the sparse MMA kernel with ncols1 8 for more than 4
+    // queries when kv >= 16*n_kv_max, with ncols1 1 for up to 4 queries when kv >= 2*nb*n_kv_max; kv a multiple of 256.
+    // int4 (vec) kernels: 16 chunks (the 4096 threshold), 17 chunks, 130 chunks, partial tile (nb % 8 != 0), the 512 query batch.
+    for (auto [kv, nb, n_kv_max] : std::initializer_list<std::array<int64_t, 3>>{
+            { 4096,  64,   256}, { 4352,  61,   272}, {33280,  64,  2080}, {33280, 509,  2048}, {33280, 512,  2048},
+            // ncols1 1: one list per query; 65792 cells use 512 cell chunks and a partial last chunk
+            { 4096,   1,  2048}, {33280,   1, 16384}, {33280,   3,  4096}, {65792,   2,  8192}}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sparse_compact(256, 8, kv, nb, n_kv_max, false));
+    }
+    // scalar kernels: the mask sequence stride is not a multiple of 16 bytes (data and rows stay aligned)
+    for (auto [kv, nb, n_kv_max] : std::initializer_list<std::array<int64_t, 3>>{
+            {33280,  64,  2080}, {33280,  61,  2048}, { 4352,   2,  1024}, { 4352,   1,  2048}}) {
+        test_cases.emplace_back(new test_flash_attn_ext_sparse_compact(256, 8, kv, nb, n_kv_max, true));
+    }
+    // kv not a multiple of 256: no GQA tile on CUDA, the dense kernel (control)
+    test_cases.emplace_back(new test_flash_attn_ext_sparse_compact(256, 8, 33000, 64, 2048, false));
 
     // Sparse gather: native block sizes, padded slots, and head/batch strides.
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL}) {
