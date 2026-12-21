@@ -433,6 +433,7 @@ llama_build(test-qsa-compact-indexer.cpp)
 
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+llama_build_and_test(test-moe-cache-dev-share.cpp)
 llama_build_and_test(test-cpu-expert-pool.cpp LINK ggml)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

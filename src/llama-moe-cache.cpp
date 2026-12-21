@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-moe-cache-share.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -2781,6 +2782,20 @@ struct llama_moe_cache::impl {
         return pool_layers[il];
     }
 
+    // the CPU share of a device lookup (see llama_moe_cache_dev_share_q): with LLAMA_MOE_CPU_MISS's share and promotion it is
+    // LLAMA_MOE_CPU_MISS_DEV_SHARE (default 0.75), else the CPU share
+    uint32_t pool_dev_share_q() const {
+        if (!(cpu_miss_share && pool_promote > 0.0f)) {
+            return llama_moe_cache_dev_share_q(cpu_share_q, false, 0.0f, nullptr);
+        }
+        static const uint32_t q = [] {
+            const uint32_t res = llama_moe_cache_dev_share_q(65536, true, 1.0f, getenv("LLAMA_MOE_CPU_MISS_DEV_SHARE"));
+            LLAMA_LOG_INFO("llama_moe_cache: LLAMA_MOE_CPU_MISS on a device lookup: CPU share %.2f once the cache is full (LLAMA_MOE_CPU_MISS_DEV_SHARE)\n", res/65536.0);
+            return res;
+        }();
+        return q;
+    }
+
     // the device lookup with a CPU share (see ggml_internal_moe_cache_lookup_cpu in ggml-cuda/moe-cache.cu): I32 [n_ids, 4*n_tokens + 1]
     ggml_tensor * lookup_pool(ggml_context * ctx, int32_t il, ggml_tensor * ids, int64_t n_ubatch) const {
         if (!use_device(il, n_ubatch)) {
@@ -2799,7 +2814,7 @@ struct llama_moe_cache::impl {
             const_cast<char *>("ggml_internal_moe_cache_lookup_cpu"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) g.banks.size();
-        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = (int32_t) std::min<uint32_t>(cpu_share_q, 65536);
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = (int32_t) pool_dev_share_q();
         const void * const * host = l.host_dev.data();
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 3], &host, sizeof(host));
         // the send of the CPU slots launches the copy of the other misses, so that the two overlap
