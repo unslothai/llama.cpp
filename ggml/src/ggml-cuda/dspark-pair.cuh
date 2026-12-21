@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-reduce.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
 
