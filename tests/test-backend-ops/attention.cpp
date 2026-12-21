@@ -1391,9 +1391,11 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
 // GGML_OP_FLASH_ATTN_EXT with the sparse hint (n_kv_max) and a top-k like mask, sized for the chunked mask compaction of the
 // CUDA backend (mask->ne[0] >= 4096 cells, 256 cells per chunk up to 64k cells). The compaction lists per query tile (ncols1 =
-// 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. The
-// mask fills most lists to that capacity, the causal tail (highest cells, written last) carries most of the softmax mass: a
-// compaction that lists masked cells as visible overflows the list and drops the tail. Cells masked for every query hold
+// 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. Every
+// mask row holds at most n_kv_max finite cells (the ggml_flash_attn_ext_set_n_kv_max contract: the HIP sparse tile kernel
+// lists each query on its own, n_kv_max cells). The mask fills most lists to the most cells that bound allows (capacity for
+// ncols1 1), the causal tail (highest cells, written last) carries most of the softmax mass: a compaction that lists masked
+// cells as visible overflows the list and drops the tail. Cells masked for every query hold
 // large K/V values, so a kernel that reads one without its -inf mask changes the output.
 // misaligned: the mask is a view whose sequence stride (nb[2], nb[3]) is not a multiple of 16 bytes, which takes the scalar
 // (non-int4) compaction kernels. The data and the row stride stay 16-byte aligned (with ne[2] = ne[3] = 1 that stride is
@@ -1420,6 +1422,7 @@ struct test_flash_attn_ext_sparse_compact : public test_case {
                                        bool misaligned = false)
         : hs(hs), gqa(gqa), kv(kv), nb(nb), n_kv_max(n_kv_max), misaligned(misaligned) {
         GGML_ASSERT(kv >= nb + n_tail + 1024);
+        GGML_ASSERT(n_kv_max > n_tail);
     }
 
     // cells never visible to any query: 8-cell blocks, so the int4 loads of the compaction see whole -inf groups
@@ -1487,13 +1490,21 @@ struct test_flash_attn_ext_sparse_compact : public test_case {
                     in_list[c] = 1;
                 }
             }
-            // every 5th list sees only its tail (empty chunks), the others are filled to capacity minus 0..3 cells
-            const int64_t target = l % 5 == 4 ? n_union : cap - l % 4;
+            // every row sees its n_tail cells plus at most room scattered cells, so no row has more than n_kv_max finite cells
+            const int64_t room = n_kv_max - n_tail;
+            std::vector<int64_t> room_left(q1 - q0, room);
+            // every 5th list sees only its tail (empty chunks), the others are filled to the most cells the rows allow
+            // (capacity for ncols1 1) minus 0..3 cells
+            const int64_t target = l % 5 == 4 ? n_union : std::min(cap, n_union + (q1 - q0)*room) - l % 4;
             GGML_ASSERT(target - n_union <= int64_t(cand.size()));
             std::shuffle(cand.begin(), cand.end(), gen);
             for (int64_t j = 0; j < target - n_union; ++j) {
-                const int64_t i = q0 + int64_t(gen() % uint32_t(q1 - q0)); // each scattered cell is seen by one query
-                f[i*kv + cand[j]] = dis(gen);
+                int64_t i = int64_t(gen() % uint32_t(q1 - q0)); // each scattered cell is seen by one query
+                while (room_left[i] == 0) {
+                    i = (i + 1) % (q1 - q0);
+                }
+                room_left[i]--;
+                f[(q0 + i)*kv + cand[j]] = dis(gen);
             }
         }
         return f;
