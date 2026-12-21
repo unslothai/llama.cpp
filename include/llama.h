@@ -602,6 +602,16 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+
+    // Split the next batch that holds the token of seq_id at position pos (not as its first token) into ubatches as if it had
+    // been submitted as two batches, the first one ending before pos. Used by a caller that merges two decode calls into one
+    // (e.g. a prompt piece cut only for a context checkpoint) and wants the ubatches, and so the outputs, of the two calls.
+    // Applies to batches of one sequence set; consumed by that batch, dropped once a batch holds seq_id at pos or later.
+    // pos < 0 clears it. [EXPERIMENTAL]
+    LLAMA_API void llama_set_ubatch_cut(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
+
+    // true when prompts are decoded layer-major (one sweep over the host MoE experts for the ubatches of a batch) [EXPERIMENTAL]
+    LLAMA_API bool llama_layer_major_prompts(const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

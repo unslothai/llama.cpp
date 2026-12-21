@@ -307,6 +307,13 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
+    // llama_set_ubatch_cut / llama_layer_major_prompts
+    void set_ubatch_cut(llama_seq_id seq_id, llama_pos pos) {
+        ubatch_cut_seq = pos >= 0 ? seq_id : -1;
+        ubatch_cut_pos = pos >= 0 ? pos    : -1;
+    }
+    bool layer_major_prompts() const { return lm_enabled; }
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -565,6 +572,11 @@ private:
     llama_pos    moe_cache_pos_next = -1;
 
     bool lm_enabled = false;
+
+    // llama_set_ubatch_cut: the next batch holding ubatch_cut_seq at ubatch_cut_pos is split as two batches (-1 = none)
+    llama_seq_id ubatch_cut_seq = -1;
+    llama_pos    ubatch_cut_pos = -1;
+    int64_t      n_ubatch_cuts  = 0;
     bool lm_auto    = false;
     int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX
     bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
