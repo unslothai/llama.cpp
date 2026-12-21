@@ -1933,7 +1933,7 @@ ggml_tensor * llm_graph_context::build_draft_head(
     if (w_s != nullptr && ggml_nelements(w_s) != 1) {
         return nullptr;
     }
-    const auto * dh = model.get_draft_head(w);
+    const auto * dh = model.get_draft_head(w, cparams.n_ubatch);
     if (dh == nullptr) {
         return nullptr;
     }

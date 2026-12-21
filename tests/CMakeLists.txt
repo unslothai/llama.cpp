@@ -303,6 +303,7 @@ llama_build(test-kv-resident.cpp LINK llama)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
+llama_build_and_test(test-draft-head-budget.cpp  LABEL behavior) # header-only decision of the MTP draft head copy
 llama_test_cmd(python3
     NAME test-conversion-fp8
     LABEL "python behavior"
