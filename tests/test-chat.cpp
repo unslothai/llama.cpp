@@ -3402,6 +3402,40 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        // Inkling 1, the template shipped in the GGUFs, on the shared Inkling parser
+        auto tst = peg_tester("models/templates/Inkling.jinja", detailed_debug);
+
+        const std::string H = "<|message_model|>";
+        const std::string E = "<|end_message|>";
+        const std::string CALL = "special_function<|content_invoke_tool_json|>{\"name\":\"special_function\",\"args\":{\"arg1\":1}}" + E;
+
+        tst.test("<|content_text|>Hello, world!\nWhat's up?" + E)
+            .expect(message_assist)
+            .run();
+
+        tst.test("<|content_thinking|>I'm\nthinking" + E + H + "<|content_text|>Hello, world!\nWhat's up?" + E)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<|content_thinking|>I'm\nthinking" + E + H + CALL)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_with_reasoning_and_tool_call("I'm\nthinking", "special_function", R"({"arg1":1})"))
+            .run();
+
+        tst.test(CALL + H + "python<|content_invoke_tool_json|>{\"name\":\"python\",\"args\":{\"code\":\"print('hey')\"}}" + E)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, python_tool })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1":1})", "" },
+                { "python", "{\"code\":\"print('hey')\"}", "" },
+            })
+            .run();
+    }
+
+    {
         // Google Gemma 2 2B - does not support tool calling
         auto tst = peg_tester("models/templates/google-gemma-2-2b-it.jinja");
 
@@ -8023,6 +8057,46 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .json_schema(invoice_schema)
             .expect_reasoning("I need to output the invoice details in JSON")
             .expect_content(R"({"amount": 123.45, "date": "2025-12-03"})")
+            .run();
+    }
+
+    // Reflection Beam (Harmony with XML tool calls)
+    {
+        auto tst = peg_tester("models/templates/reflection-Beam-1.0-501B-A23B.jinja", detailed_debug);
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // empty analysis closed with <|constrain|><|constrain|> instead of <|end|><|start|>
+        tst.test("<|channel|>analysis<|message|><|constrain|><|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // a stray <|constrain|> at the start of the analysis stays reasoning
+        tst.test("<|channel|>analysis<|message|><|constrain|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("<|constrain|>I'm\nthinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // partial analysis ending in <|constrain|> is still reasoning while streaming
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .is_partial(true)
+            .expect_reasoning("I'm\nthinking")
             .run();
     }
 

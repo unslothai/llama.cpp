@@ -1,5 +1,9 @@
 #include "fit.h"
 #include "fit-moe-cache.h"
+#include "fit-loop.h"
+
+#include <cstdlib>
+#include <cstring>
 
 #include "common.h"
 #include "json.h"
@@ -7,9 +11,11 @@
 #include "log.h"
 
 #include "../src/llama-ext.h"
+#include "fit-fine.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
@@ -22,6 +28,19 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
 // enum to identify part of a layer for distributing its tensors:
@@ -175,6 +194,55 @@ private:
     common_fit_cpu_extra * prev;
 };
 
+// free host memory as seen by the OS in bytes, -1 if unknown
+static int64_t common_fit_host_avail() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return int64_t(status.ullAvailPhys);
+    }
+#elif defined(__linux__)
+    // the CPU device reports free == total on Linux, MemAvailable is what can still be allocated
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+        char line[256];
+        long long kb = -1;
+        while (fgets(line, sizeof(line), f) != nullptr) {
+            if (sscanf(line, "MemAvailable: %lld kB", &kb) == 1) {
+                break;
+            }
+        }
+        fclose(f);
+        if (kb >= 0) {
+            return int64_t(kb) * 1024;
+        }
+    }
+#endif
+    return -1;
+}
+
+bool common_fit_uma_load_maps(enum llama_load_mode load_mode, bool auto_maps, bool mlock_maps) {
+    switch (load_mode) {
+        case LLAMA_LOAD_MODE_MMAP:       return true;
+        // the lazily read tables (which the unmapped measurement counts as input) are mapped and never locked
+        case LLAMA_LOAD_MODE_MMAP_MLOCK: return mlock_maps;
+        // load mode auto maps the model only where every device supports mmap (an integrated GPU does not)
+        case LLAMA_LOAD_MODE_AUTO:       return auto_maps;
+        default:                         return false;
+    }
+}
+
+int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident) {
+    if (host_resident <= 0) {
+        return dev_free;
+    }
+    if (host_avail < 0) {
+        return std::max<int64_t>(dev_free - host_resident, 0);
+    }
+    return std::min(dev_free, std::max<int64_t>(host_avail - host_resident, 0));
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -225,6 +293,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    ret.back().model_lazy = llama_model_lazy_size(model);
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = llama_get_compute_shareable(ctx);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -289,12 +365,50 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         ret[i].total = total;
     }
 
+    // unified memory (every device of the model an integrated GPU): the input-layer weights stay on the host (a per-layer embedding
+    // table of 11-20 GB), and unless the load maps them or reads them lazily they are resident in the memory the GPU allocates from,
+    // which the GPU's reported free memory does not show. Cap the free memory at the host memory left after them, split over the
+    // integrated GPUs by their free memory. LLAMA_FIT_UMA_INPUT=0: the reported free memory, as before
+    {
+        static const bool uma_input = getenv("LLAMA_FIT_UMA_INPUT") == nullptr || atoi(getenv("LLAMA_FIT_UMA_INPUT")) != 0;
+        bool    all_igpu = nd > 0;
+        bool    all_mmap = true;
+        int64_t sum_free = 0;
+        for (size_t i = 0; i < nd; i++) {
+            ggml_backend_dev_t dev = llama_model_get_device(model, i);
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            all_igpu = all_igpu && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            all_mmap = all_mmap && props.caps.mmap_support;
+            sum_free += int64_t(ret[i].free);
+        }
+        // LLAMA_FIT_UMA_MLOCK_MAPPED=0: mmap+mlock counts as unmapped, as before
+        static const bool mlock_mapped = getenv("LLAMA_FIT_UMA_MLOCK_MAPPED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_MLOCK_MAPPED")) != 0;
+        const bool mapped = common_fit_uma_load_maps(mparams->load_mode, all_mmap && llama_supports_mmap(), mlock_mapped);
+        size_t input = 0;
+        size_t lazy  = 0;
+        llama_model_host_fixed_weights(model, &input, &lazy);
+        if (uma_input && all_igpu && !mapped && input > 0 && sum_free > 0) {
+            const int64_t host_avail = common_fit_host_avail();
+            for (size_t i = 0; i < nd; i++) {
+                const double  share = double(ret[i].free) / double(sum_free);
+                const int64_t avail = host_avail < 0 ? -1 : int64_t(double(host_avail) * share);
+                const int64_t cap   = common_fit_uma_free(int64_t(ret[i].free), avail, int64_t(double(input) * share));
+                LOG_DBG("%s: unified memory: %s reports %" PRId64 " MiB free, %zu MiB of input-layer weights resident on the host "
+                        "(%zu MiB lazy), host memory available %" PRId64 " MiB -> %" PRId64 " MiB\n", __func__,
+                        ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].free)/(1024*1024), input/(1024*1024),
+                        lazy/(1024*1024), host_avail < 0 ? int64_t(-1) : host_avail/(1024*1024), cap/(1024*1024));
+                ret[i].free = size_t(std::max<int64_t>(cap, 0));
+            }
+        }
+    }
+
     devs.clear();
     for (int i = 0; i < llama_model_n_devices(model); i++) {
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer(model);
+    hp_ngl         = llama_model_n_layer_weights(model);
     if (mparams->load_mtp) {
         hp_ngl    += llama_model_n_layer_nextn(model);
     }
@@ -302,6 +416,19 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+    // Inkling-2-Mini visits blocks 6-17 three times per token: when its experts spill, keep those banks
+    // on the GPU first. Only ordinary single-GPU fits, without an explicit placement or a cache.
+    // LLAMA_FIT_LOOP_EXPERTS=0 restores the plain layer order.
+    const char * loop = std::getenv("LLAMA_FIT_LOOP_EXPERTS");
+    if (!(loop && std::strcmp(loop, "0") == 0) && nd == 1 && hp_ngl == 24 && hp_n_expert == 128 &&
+            cparams->moe_cache_size == 0 && !mparams->kv_overrides &&
+            (!mparams->tensor_buft_overrides || !mparams->tensor_buft_overrides->pattern) &&
+            ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+        ret[0].prefer_loop_experts = common_fit_inkling_loop([&](const char * key, const char * value) {
+            char buf[32];
+            return llama_model_meta_val_str(model, key, buf, sizeof(buf)) >= 0 && std::strcmp(buf, value) == 0;
+        });
+    }
 
     if (moe_cache_min_size) {
         *moe_cache_min_size = llama_model_moe_cache_min_size(model);
@@ -411,6 +538,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -463,6 +594,102 @@ struct common_fit_draft_target {
             }
             cparams_dft->samplers   = configs.data();
             cparams_dft->n_samplers = configs.size();
+        }
+    }
+
+    // what add_hookup measured with the extra model of the current fit
+    static inline thread_local std::vector<llama_device_memory_data> hookup;
+
+    // what the speculative decoder adds to the target once the draft is attached (common_speculative_impl_draft_dflash and
+    // eagle3): extraction of the target layers the draft reads grows the target's compute buffers, and DFlash/DSpark decoders
+    // read them from a device buffer of n_layers x n_embd x n_batch floats on the target's output device
+    // (llama_context::layer_inp_dev_alloc); added to dmds_extra (laid out on devs, host last). LLAMA_FIT_DRAFT_HOOKUP=0: off
+    void add_hookup(const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs,
+            std::vector<llama_device_memory_data> & dmds_extra, ggml_log_level log_level) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_FIT_DRAFT_HOOKUP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || ctx == nullptr || dmds_extra.size() != devs.size() + 1) {
+            return;
+        }
+
+        std::vector<int32_t> ids;
+        char arch[64] = {0};
+        {
+            struct user_data_t {
+                ggml_log_callback callback;
+                void * user_data;
+                ggml_log_level min_level;
+            } ud;
+            llama_log_get(&ud.callback, &ud.user_data);
+            ud.min_level = log_level;
+            llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                const user_data_t * ud = (const user_data_t *) user_data;
+                ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+            }, &ud);
+            llama_model_params mp = *extra->mparams;
+            mp.no_alloc  = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model * dft = common_model_load(extra->paths_model, mp);
+            llama_log_set(ud.callback, ud.user_data);
+            if (dft == nullptr) {
+                return;
+            }
+            const int32_t * p = llama_model_target_layer_ids(dft);
+            ids.assign(p, p + llama_model_target_layer_ids_n(dft));
+            llama_model_meta_val_str(dft, "general.architecture", arch, sizeof(arch));
+            llama_model_free(dft);
+        }
+        if (ids.empty()) {
+            return;
+        }
+
+        auto dev_index = [&](ggml_backend_dev_t dev) {
+            for (size_t id = 0; id < devs.size(); id++) {
+                if (devs[id] == dev) {
+                    return id;
+                }
+            }
+            return devs.size(); // host
+        };
+
+        const llama_memory_breakdown before = llama_get_memory_breakdown(ctx);
+        const int32_t n_layer = llama_model_n_layer(model);
+        uint32_t n_inp     = 0;
+        bool     ascending = true;
+        for (size_t k = 0; k < ids.size(); k++) {
+            ascending = ascending && (k == 0 || ids[k] > ids[k - 1]);
+            if (ids[k] >= 0 && ids[k] < n_layer) {
+                llama_set_embeddings_layer_inp(ctx, (uint32_t) ids[k], true);
+                n_inp++;
+            }
+        }
+        llama_sched_reserve(ctx);
+        const llama_memory_breakdown after = llama_get_memory_breakdown(ctx);
+
+        std::vector<int64_t> added(devs.size() + 1, 0);
+        for (const auto & [buft, mb] : after) {
+            const auto it = before.find(buft);
+            const int64_t grown = int64_t(mb.compute) - (it == before.end() ? 0 : int64_t(it->second.compute));
+            if (grown > 0) {
+                added[dev_index(ggml_backend_buft_get_device(buft))] += grown;
+            }
+        }
+
+        const char * dev_env = getenv("LLAMA_DFLASH_DEV");
+        if (strcmp(arch, "dflash") == 0 && ascending && n_inp > 0 && (dev_env == nullptr || atoi(dev_env) != 0)) {
+            const int64_t bytes = int64_t(n_inp) * llama_model_n_embd(model) * llama_n_batch(ctx) * int64_t(sizeof(float));
+            ggml_backend_dev_t dev = llama_model_get_dev_output(model);
+            added[dev == nullptr ? devs.size() : dev_index(dev)] += bytes;
+        }
+
+        for (size_t id = 0; id < added.size(); id++) {
+            if (added[id] > 0) {
+                dmds_extra[id].mb.context += added[id];
+                LOG_TRC("%s: the draft's hookup on the target adds %" PRId64 " MiB on %s\n", __func__, added[id]/(1024*1024),
+                    id < devs.size() ? ggml_backend_dev_name(devs[id]) : "the host");
+            }
         }
     }
 
@@ -543,6 +770,12 @@ static void common_params_fit_impl(
                 draft_target.reset(new common_fit_draft_target(
                     paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
             }
+            // at the placement the extra model is measured with, once per context size: a later placement with fewer target
+            // layers on a device usually costs less there, so this errs toward over-pricing
+            common_fit_draft_target::hookup = dmds_t(devs.size() + 1);
+            if (draft_target) {
+                draft_target->add_hookup(extra, devs, common_fit_draft_target::hookup, log_level);
+            }
 
             dmds_t measured;
             try {
@@ -575,15 +808,23 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
             n_ctx_extra     = cparams->n_ctx;
             placement_extra = placement;
         }
 
+        for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
+            dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
+        }
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 
@@ -1111,6 +1352,9 @@ static void common_params_fit_impl(
         // for the first partial layer varying parts can overflow, all further layers use LAYER_FRACTION_MOE:
         common_layer_fraction_t overflow_type = LAYER_FRACTION_MOE;
 
+        // fine overflow: number of partial layers after the first one that use LAYER_FRACTION_ATTN instead of MOE
+        uint32_t n_attn = 0;
+
         uint32_t n_full() const {
             assert(n_layer >= n_part);
             return n_layer - n_part;
@@ -1156,6 +1400,14 @@ static void common_params_fit_impl(
         }
         for (size_t id = 0; id < nd; id++) {
             il0 += ngl_per_device[id].n_full();
+            // Reorder expert overflow only when every dense layer fits. Apply the same
+            // permutation to all probes and to the final placement.
+            const bool core_first = dmds_full[id].prefer_loop_experts && cparams->moe_cache_size == 0 &&
+                    ngl_per_device[id].n_layer == hp_ngl + 1 && il0 < 18;
+            if (core_first) {
+                LOG_TRC("%s: Inkling loop experts first, first overflow block %u (rank %u)\n",
+                        __func__, common_fit_loop_block(il0), il0);
+            }
             for (uint32_t il = il0; il < il0 + ngl_per_device[id].n_part; il++) {
                 if (itbo + 1 >= ntbo) {
                     tensor_buft_overrides[itbo].pattern = nullptr;
@@ -1165,8 +1417,14 @@ static void common_params_fit_impl(
                     throw common_params_fit_exception("llama_max_tensor_buft_overrides() == "
                         + std::to_string(ntbo) + " is insufficient for model");
                 }
-                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
+                const uint32_t block = core_first ? common_fit_loop_block(il) : il;
+                tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
                 tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                if (il > il0 && il - il0 <= ngl_per_device[id].n_attn) {
+                    // same block as the MOE pattern just set (blk\.<block>\....), its shared experts and router overflow too
+                    const size_t block = strtoul(tensor_buft_overrides[itbo].pattern + strlen("blk\\."), nullptr, 10);
+                    tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, LAYER_FRACTION_ATTN);
+                }
                 itbo++;
             }
             il0 += ngl_per_device[id].n_part;
@@ -1595,6 +1853,7 @@ static void common_params_fit_impl(
             } else {
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                const int64_t mem_up = mem_test[id];
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
@@ -1603,6 +1862,32 @@ static void common_params_fit_impl(
                     id_dense_start = id_dense_start_test;
                     LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type)=(%" PRIu32 ", %" PRIu32 ", ATTN), id_dense_start=%zu\n",
                         __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
+                }
+
+                // UP missed by a little: keep UP and move the dense FFN tensors of the next layers off instead
+                if (common_fit_fine_overflow_enabled()) {
+                    std::vector<ngl_t> ngl_per_device_fine = ngl_per_device_test;
+                    ngl_per_device_fine[id].overflow_type = LAYER_FRACTION_UP;
+                    std::vector<int64_t> mem_fine;
+                    auto measure = [&](uint32_t n_attn) -> int64_t {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP and %" PRIu32 " more layers ATTN\n",
+                            __func__, n_attn);
+                        mem_fine = get_memory_for_layers(__func__, ngl_per_device_fine, overflow_bufts_test);
+                        return id + 1 == nd || mem_fine[id + 1] < targets[id + 1] ? mem_fine[id] : INT64_MAX;
+                    };
+                    int64_t mem_fine_id = 0;
+                    const uint32_t n_attn = common_fit_fine_overflow(targets[id], mem_up, mem[id],
+                        ngl_per_device_fine[id].n_part - 1, measure, mem_fine_id);
+                    if (n_attn > 0) {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        ngl_per_device = ngl_per_device_fine;
+                        overflow_bufts = overflow_bufts_test;
+                        mem            = mem_fine;
+                        id_dense_start = id_dense_start_test;
+                        LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type, n_attn)=(%" PRIu32 ", %" PRIu32 ", UP, %" PRIu32 "), id_dense_start=%zu\n",
+                            __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, n_attn, id_dense_start);
+                    }
                 }
             }
         }
@@ -1636,16 +1921,68 @@ enum common_params_fit_status common_fit_params(
         bool moe_cache_auto,
         ggml_log_level log_level) {
     const int64_t t0_us = llama_time_us();
-    common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
-    try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
-        LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
-    } catch (const common_params_fit_exception & e) {
-        LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_FAILURE;
-    } catch (const std::runtime_error & e) {
-        LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_ERROR;
+    auto fit_once = [&]() {
+        common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        try {
+            common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
+            LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+        } catch (const common_params_fit_exception & e) {
+            LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+        } catch (const std::runtime_error & e) {
+            LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_ERROR;
+        }
+        return status;
+    };
+    common_params_fit_status status;
+    if (!llama_mtp_verify_kv_requested()) {
+        status = fit_once();
+    } else {
+        // LLAMA_MTP_VERIFY_KV=1 moves K/V banks of CPU layers to the GPU (src/llama-kv-cache.cpp). Fit without and
+        // with the move, and keep it only when it costs neither a target layer nor context.
+        const size_t nd = llama_max_devices();
+        const size_t no = llama_max_tensor_buft_overrides();
+        struct snapshot {
+            llama_model_params mparams;
+            llama_context_params cparams;
+            llama_context_params cparams_extra;
+            std::vector<float> split;
+            std::vector<llama_model_tensor_buft_override> tbo;
+        };
+        auto save = [&]() {
+            snapshot s{*mparams, *cparams, extra && extra->cparams ? *extra->cparams : llama_context_params{},
+                       std::vector<float>(tensor_split, tensor_split + nd),
+                       std::vector<llama_model_tensor_buft_override>(tensor_buft_overrides, tensor_buft_overrides + no)};
+            return s;
+        };
+        auto restore = [&](const snapshot & s) {
+            *mparams = s.mparams;
+            *cparams = s.cparams;
+            if (extra && extra->cparams) {
+                *extra->cparams = s.cparams_extra;
+            }
+            std::copy(s.split.begin(), s.split.end(), tensor_split);
+            std::copy(s.tbo.begin(), s.tbo.end(), tensor_buft_overrides);
+        };
+        const snapshot in = save();
+        llama_mtp_verify_kv_allow(false);
+        const common_params_fit_status status_off = fit_once();
+        const snapshot off = save();
+        restore(in);
+        llama_mtp_verify_kv_allow(true);
+        status = fit_once();
+        const bool on_ok  = status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        const bool off_ok = status_off == COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        if (off_ok && (!on_ok || mparams->n_gpu_layers < off.mparams.n_gpu_layers || cparams->n_ctx < off.cparams.n_ctx)) {
+            LOG_INF("%s: MTP verify KV declined: %d GPU layers and %u ctx with it, %d and %u without\n", __func__,
+                    on_ok ? mparams->n_gpu_layers : -1, on_ok ? cparams->n_ctx : 0, off.mparams.n_gpu_layers, off.cparams.n_ctx);
+            restore(off);
+            llama_mtp_verify_kv_allow(false);
+            status = status_off;
+        } else if (on_ok) {
+            LOG_INF("%s: MTP verify KV allowed: %d GPU layers with and without it\n", __func__, mparams->n_gpu_layers);
+        }
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

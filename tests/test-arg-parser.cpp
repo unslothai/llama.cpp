@@ -109,6 +109,12 @@ static void test(void) {
             const auto draft = common_base_params_to_speculative(base);
             assert(draft.n_ubatch == 8);
         }
+
+        base.moe_cache_fit = true;
+        {
+            const auto draft = common_base_params_to_speculative(base);
+            assert(!draft.moe_cache_fit); // the MoE cache is only used by the target context
+        }
     }
 
     printf("test-arg-parser: make sure there is no duplicated arguments in any examples\n\n");
@@ -256,6 +262,23 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    // --cache-ram: N, -1 and 0 are explicit sizes, auto is sized by the server and keeps the decision-model default
+    {
+        common_params cram_params;
+        assert(cram_params.cache_ram_mib == 8192 && !cram_params.cache_ram_auto && !cram_params.cache_ram_explicit);
+        argv = {"binary_name", "--cache-ram", "auto"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), cram_params, LLAMA_EXAMPLE_SERVER));
+        assert(cram_params.cache_ram_auto && !cram_params.cache_ram_explicit && cram_params.cache_ram_mib == 8192);
+        for (const auto & [value, expected] : std::vector<std::pair<std::string, int>>{{"512", 512}, {"-1", -1}, {"0", 0}}) {
+            common_params p;
+            argv = {"binary_name", "-cram", value};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(!p.cache_ram_auto && p.cache_ram_explicit && p.cache_ram_mib == expected);
+        }
+        argv = {"binary_name", "--cache-ram", "lots"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), cram_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
             common_params shard_params;
@@ -351,6 +374,25 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
 
+    // --moe-cache-fit keeps the arguments that are given
+    {
+        common_params fit_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--moe-cache-fit", "-t", "4", "-ub", "256"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fit_params, LLAMA_EXAMPLE_COMMON));
+        assert(fit_params.moe_cache_fit);
+        assert(fit_params.moe_cache_fit_keep.threads && fit_params.moe_cache_fit_keep.n_ubatch);
+        assert(!fit_params.moe_cache_fit_keep.threads_batch && !fit_params.moe_cache_fit_keep.load_mode && !fit_params.moe_cache_fit_keep.cpu_share);
+        assert(!fit_params.moe_cache_fit_keep.n_batch);
+
+        common_params lm_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "-tb", "4", "-lm", "dio", "--moe-cache-cpu-share", "0.5", "-b", "1024"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), lm_params, LLAMA_EXAMPLE_COMMON));
+        assert(!lm_params.moe_cache_fit);
+        assert(lm_params.moe_cache_fit_keep.threads_batch && lm_params.moe_cache_fit_keep.load_mode && lm_params.moe_cache_fit_keep.cpu_share);
+        assert(lm_params.moe_cache_fit_keep.n_batch);
+        assert(!lm_params.moe_cache_fit_keep.threads && !lm_params.moe_cache_fit_keep.n_ubatch);
+    }
+
     // multi-value args (CSV)
     argv = {"binary_name", "--lora", "file1.gguf,\"file2,2.gguf\",\"file3\"\"3\"\".gguf\",file4\".gguf"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -385,6 +427,31 @@ static void test(void) {
 
         argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_too_many};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+    }
+
+    for (const char * flag : {"--lora-scaled", "--control-vector-scaled"}) {
+        const bool lora = std::string(flag) == "--lora-scaled";
+        common_params scaled;
+        argv = {"binary_name", flag, R"("C:\My Adapters\a,b.gguf:0.25",relative.gguf:-0.5)"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        if (lora) {
+            assert(scaled.lora_adapters.size() == 2);
+            assert(scaled.lora_adapters[0].path == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.lora_adapters[0].scale == 0.25f);
+            assert(scaled.lora_adapters[1].path == "relative.gguf");
+            assert(scaled.lora_adapters[1].scale == -0.5f);
+        } else {
+            assert(scaled.control_vectors.size() == 2);
+            assert(scaled.control_vectors[0].fname == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.control_vectors[0].strength == 0.25f);
+            assert(scaled.control_vectors[1].fname == "relative.gguf");
+            assert(scaled.control_vectors[1].strength == -0.5f);
+        }
+
+        for (const char * invalid : {"a.gguf", "a.gguf:", R"(C:\dir\a.gguf)", R"(C:\dir\a.gguf:bad)", "a.gguf:1e999"}) {
+            argv = {"binary_name", flag, invalid};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        }
     }
 
 // skip this part on windows, because setenv is not supported
