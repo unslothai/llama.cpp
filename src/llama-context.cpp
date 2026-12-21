@@ -3344,11 +3344,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
         balloc->set_cuts(cuts);
         {
-            // LLAMA_BATCH_CUTS_BALANCE ("0" off, "2" also without layer-major prompts, for tests; default on with layer-major
-            // prompts): a ubatch of fewer tokens than a layer-major group takes (a cut a few tokens past a ubatch boundary)
+            // LLAMA_BATCH_CUTS_BALANCE (off by default and with "0", the split stays bit-identical; "1" with layer-major prompts, "2" also
+            // without them, for tests): a ubatch of fewer tokens than a layer-major group takes (a cut a few tokens past a ubatch boundary)
             // would end the group, and the ubatches after it would make one more pass over the host experts. The segment
             // takes its last two ubatches in halves instead: the same tokens in the same order, the same cuts and checkpoints
-            static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 1;
+            static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 0;
             const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
             const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
                 std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
