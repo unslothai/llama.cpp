@@ -1019,6 +1019,7 @@ void process_shaders() {
     string_to_spv("ssm_scan_prefill_f32", "ssm_scan_prefill.comp", {});
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 
+    string_to_spv("pending_kvg", "pending_kvg.comp", {});
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
     string_to_spv("qk_rms_pair", "qk_rms_pair.comp", {});
 
