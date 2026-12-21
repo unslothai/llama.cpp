@@ -106,9 +106,11 @@ llama_memory_recurrent::llama_memory_recurrent(
 
         // rs_replay: r is the conv history [channels, d_conv - 1 + n_pend], the window then the pending columns,
         // and spk, spv, spgb hold the gdn k, v, gate and beta of up to n_pend pending tokens
-        const int64_t n_pend   = n_rs_seq + 1;
-        const int64_t n_ch     = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
-        const int64_t n_embd_r = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
+        const int64_t n_pend     = n_rs_seq + 1;
+        const int64_t n_steps    = hparams.ssm_householder_count > 0 ? hparams.ssm_householder_count : 1;
+        const int64_t n_pend_gdn = n_pend*n_steps;
+        const int64_t n_ch       = hparams.n_embd_r() / std::max<int64_t>(1, hparams.ssm_d_conv - 1);
+        const int64_t n_embd_r   = this->rs_replay ? n_ch*(hparams.ssm_d_conv - 1 + n_pend) : hparams.n_embd_r();
 
         const uint32_t n_rows = mem_size * (this->rs_replay ? 1 : 1 + n_rs_seq);
         ggml_tensor * r = ggml_new_tensor_2d(ctx, type_r, n_embd_r, n_rows);
@@ -122,14 +124,15 @@ llama_memory_recurrent::llama_memory_recurrent(
             // k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend]: separate rows, so that a split by heads
             // is one axis of each (-sm tensor). The gate is a scalar per head (g0 = 1), or per key dim for KDA (g0 = S_v)
             const bool    kda  = hparams.n_embd_head_kda != 0;
-            // a token of a delta-product layer is several updates, its values are padded to the key size
-            const int64_t n_upd = std::max<int64_t>(1, hparams.ssm_householder_count);
-            const int64_t n_k  = (kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group)*n_upd;
-            const int64_t n_v  = kda || n_upd > 1 ? n_k : (int64_t) hparams.ssm_d_inner;
-            const int64_t n_gb = (kda ? n_k : (int64_t) hparams.ssm_dt_rank)*(kda ? 1 : n_upd);
-            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend, mem_size);
-            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend, mem_size);
-            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend, mem_size);
+            const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
+            int64_t       n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
+            if (!kda && n_steps > 1) {
+                n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
+            }
+            const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
+            ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
+            ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend_gdn, mem_size);
+            ggml_tensor * spgb = ggml_new_tensor_2d(ctx, type_s, n_gb*2*n_pend_gdn, mem_size);
             ggml_format_name(spk,  "cache_spk_l%d",  i);
             ggml_format_name(spv,  "cache_spv_l%d",  i);
             ggml_format_name(spgb, "cache_spgb_l%d", i);
@@ -847,6 +850,12 @@ size_t llama_memory_recurrent::size_p_bytes() const {
 
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
+
+    if (io.layout_only()) {
+        io.write(&rs_replay, sizeof(rs_replay));
+        state_write_data(io, {});
+        return;
+    }
 
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
