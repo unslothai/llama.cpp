@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cinttypes>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -536,6 +537,11 @@ llama_context::llama_context(
         // whole copies are not used for such a pair. Opt-in (LLAMA_MOE_LAYER_MAJOR_PARTIAL=1): on a 12 GB card fitted to 512 MiB
         // free the pair rarely fits and gained nothing measurable
         const bool lm_partial = lm_server && getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL")) != 0;
+        lm_lend = getenv("LLAMA_MOE_LAYER_MAJOR_LEND") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LEND")) != 0 : lm_server;
+        {
+            std::lock_guard<std::mutex> lk(lm_ctx_mtx);
+            lm_ctxs.push_back(this);
+        }
         if (lm_auto && !lm_enabled && lm_partial && lm_nodraft && lm_sync_ok && lm_union_ok && cparams.moe_cache_size > 0 &&
                 cparams.n_batch > cparams.n_ubatch && cparams.n_batch < 2*cparams.n_ubatch && cparams.n_batch - cparams.n_ubatch >= 256) {
             lm_enabled   = true;
@@ -910,6 +916,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    {
+        std::lock_guard<std::mutex> lk(lm_ctx_mtx);
+        lm_ctxs.erase(std::remove(lm_ctxs.begin(), lm_ctxs.end(), this), lm_ctxs.end());
+    }
     if (n_small_plan_saves > 0) {
         LLAMA_LOG_INFO("%s: kept graph plans (LLAMA_SCHED_SIZE_CACHE): %" PRIu64 " saved, %" PRIu64 " restored, %" PRIu64 " no longer valid\n",
             __func__, n_small_plan_saves, n_small_plan_restores, n_small_plan_stale);
@@ -2778,6 +2788,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // another context frees this one's compute buffers only while it is idle (see lm_lend_idle)
+    std::lock_guard<std::mutex> compute_lock(compute_mtx);
+
     const auto & hparams = model.hparams;
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != hparams.n_embd_inp_enc()) {
@@ -3113,6 +3126,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
     }
+
+    // another context frees this one's compute buffers only while it is idle (see lm_lend_idle)
+    std::lock_guard<std::mutex> compute_lock(compute_mtx);
 
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -3768,6 +3784,47 @@ double llama_context::lm_cached_frac() const {
 
 // prompt ubatch graphs cut at each first host weight use, piece s of all before piece s+1 of any: one copy per host weight per group;
 // each ubatch keeps its own graph and op order, so outputs match the ubatch-by-ubatch order
+// the contexts of this process, for lm_lend_idle
+std::mutex                   llama_context::lm_ctx_mtx;
+std::vector<llama_context *> llama_context::lm_ctxs;
+
+size_t llama_context::lm_lend_idle() {
+    std::vector<ggml_backend_dev_t> devs;
+    for (auto & bk : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            devs.push_back(dev);
+        }
+    }
+    size_t freed = 0;
+    std::lock_guard<std::mutex> lk(lm_ctx_mtx);
+    for (llama_context * o : lm_ctxs) {
+        if (o == this || !o->sched) {
+            continue;
+        }
+        // a context that computes now keeps its buffers
+        std::unique_lock<std::mutex> ol(o->compute_mtx, std::try_to_lock);
+        if (!ol.owns_lock()) {
+            continue;
+        }
+        size_t size = 0;
+        for (auto & bk : o->backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+            if (dev != nullptr && std::find(devs.begin(), devs.end(), dev) != devs.end()) {
+                size += ggml_backend_sched_get_buffer_size(o->sched.get(), bk);
+            }
+        }
+        if (size < (16u << 20)) {
+            continue;
+        }
+        // its next graph is built and allocated again (the kept graphs see the new allocator generation)
+        ggml_backend_sched_release_buffers(o->sched.get());
+        o->gf_res_prev_active = nullptr;
+        freed += size;
+    }
+    return freed;
+}
+
 int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -3828,6 +3885,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the members whose extra device memory (staging slots, graph results) fits next to what is free now; a group that would run
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
+    bool lm_lent_group = false;
+    static const bool lm_lend_retry = []() {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_LEND_RETRY");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
     static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
     // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
     const bool lm_guarded = lm_guard && lm_largest_host > 0;
@@ -3836,15 +3898,19 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         for (auto & b : backend_ptrs) {
             buf_now += ggml_backend_sched_get_buffer_size(sched.get(), b);
         }
-        size_t free_min = SIZE_MAX;
-        for (auto & bk : backend_ptrs) {
-            ggml_backend_dev_t dev = ggml_backend_get_device(bk);
-            if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
-                size_t fr = 0, tot = 0;
-                ggml_backend_dev_memory(dev, &fr, &tot);
-                free_min = std::min(free_min, fr);
+        auto measure_free = [&]() {
+            size_t fm = SIZE_MAX;
+            for (auto & bk : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    fm = std::min(fm, fr);
+                }
             }
-        }
+            return fm;
+        };
+        size_t free_min = measure_free();
         const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
         const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
         // prefetch mode: the copies use the scheduler's staging slots and are uploaded while the previous layer computes;
@@ -3861,8 +3927,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             const size_t  grow    = (size_t) std::max<int64_t>(0, pos_end - lm_buf_seen_pos)*cparams.n_ubatch*sizeof(ggml_fp16_t)*2;
             return std::min(lm_buf_normal, lm_buf_seen + grow);
         };
+        // a learned growth applies from the position it was measured at on (the masks grow with the position)
+        auto per_member = [&](int k) -> size_t {
+            const int64_t pos_end = pos0 + (int64_t) k*cparams.n_ubatch;
+            return lm_learned_pm > 0 && pos_end >= lm_learned_pos ? std::max(lm_per_member, lm_learned_pm) : lm_per_member;
+        };
         auto need = [&](int k, bool pf) -> size_t {
-            const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
+            // per_member(k) is lm_per_member until a growth was learned
+            const size_t want = lm_learned_pm > 0 ? base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k) : [&] {
+                const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
+                return want;
+            }();
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
@@ -3872,8 +3947,32 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
             return k;
         };
-        const int k_pf   = fit(true);
-        const int k_sync = lm_sync_ok ? fit(false) : 0;
+        int k_pf_fit = 0, k_sync_fit = 0;
+        auto fit_both = [&]() {
+            const int k_pf   = fit(true);
+            const int k_sync = lm_sync_ok ? fit(false) : 0;
+            k_pf_fit   = k_pf;
+            k_sync_fit = k_sync;
+        };
+        fit_both();
+        int k_pf   = k_pf_fit;
+        int k_sync = k_sync_fit;
+        // the largest group the batch allows does not fit: borrow the compute buffers of the idle contexts on these devices
+        if (lm_lend && std::max(k_pf, k_sync) < ub_max) {
+            const size_t lent = lm_lend_idle();
+            if (lent > 0) {
+                lm_lent_group = true;
+                lm_n_lent++;
+                lm_lent_bytes += lent;
+                free_min = measure_free();
+                fit_both();
+                k_pf     = k_pf_fit;
+                k_sync   = k_sync_fit;
+                if (lm_verbose) {
+                    LLAMA_LOG_INFO("%s: %.2f MiB of compute buffers of idle contexts freed (LLAMA_MOE_LAYER_MAJOR_LEND)\n", __func__, lent/1048576.0);
+                }
+            }
+        }
         // sync mode with the routed union never copies more than the ubatches one by one: two members suffice;
         // whole sync copies (no union) move about the bytes of two routed copies, so they need three or more
         const int k_sync_min = lm_union_ok ? 2 : 3;
@@ -3891,6 +3990,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             if (lm_verbose) {
                 LLAMA_LOG_INFO("%s: not layer-major: %.2f MiB free, a group of 2 needs %.2f MiB, of 3 without staging %.2f MiB\n", __func__,
                     free_min/1048576.0, need(2, true)/1048576.0, need(3, false)/1048576.0);
+                LLAMA_LOG_INFO("%s: a group of 2 without staging needs %.2f MiB\n", __func__, need(2, false)/1048576.0);
             }
             return 0;
         }
@@ -4536,9 +4636,35 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             retry_ok = true;
             return GGML_STATUS_ALLOC_FAILED;
         }
+        // an idle peer context (e.g. an MTP draft context that caught up between batches) may still hold its compute buffers
+        // when the pre-group guard did not trigger lm_lend_idle(); reclaim once before splitting or updating lm_learned_pm
+        if (lm_lend_retry && lm_lend && !lm_lent_group) {
+            lm_lent_group = true;
+            const size_t lent = lm_lend_idle();
+            if (lent > 0) {
+                lm_n_lent++;
+                lm_lent_bytes += lent;
+                static std::atomic<bool> logged { false };
+                if (!logged.exchange(true) || lm_verbose) {
+                    LLAMA_LOG_INFO("%s: reclaimed %.2f MiB of idle context buffers on alloc retry for ubatches [%zu, %zu) (LLAMA_MOE_LAYER_MAJOR_LEND_RETRY=1)\n",
+                        __func__, lent/1048576.0, a, b);
+                }
+                return run_range(a, b);
+            }
+        }
         lm_n_split++;
         if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen) {
-            lm_per_member = std::max(lm_per_member, over/(b - a - 1));
+            if (!lm_lend) {
+                // LLAMA_MOE_LAYER_MAJOR_LEND=0: the growth learning of #651
+                lm_per_member = std::max(lm_per_member, over/(b - a - 1));
+            } else {
+                const llama_ubatch & ub_last = *group[b - 1].ub;
+                const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
+                if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
+                    lm_learned_pos = pos_end;
+                }
+                lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
+            }
         }
         lm_refused_min = std::min(lm_refused_min, b - a);
         lm_refused_pos = std::max(lm_refused_pos, lm_batch_end);
@@ -4613,6 +4739,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %" PRId64 " routed-union copies so far\n", __func__, lm_n_union);
+        LLAMA_LOG_INFO("%s: %" PRId64 " lends so far\n", __func__, lm_n_lent);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
             "compute (queued) %.2f ms%s, %d graphs\n",
             __func__, group.size(), n_tokens_max, cut_w.size(), gm ? ggml_graph_n_nodes(gm) : -1, ggml_backend_sched_get_n_splits(sched.get()),
