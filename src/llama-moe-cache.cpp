@@ -4095,7 +4095,7 @@ ggml_tensor * llama_moe_cache::get_resident(const ggml_tensor * t) const {
     return pimpl->get_resident(t);
 }
 
-// smallest budget that gives every group of host-resident expert layers on dev the slots for the experts of one token
+// smallest budget that gives every group of CPU-resident expert layers on dev the slots for the experts of one token
 static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backend_dev_t dev) {
     const int32_t n_expert_used = model.hparams.n_expert_used_max();
     const size_t  alignment     = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
