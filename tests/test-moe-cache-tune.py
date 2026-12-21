@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 # Checks the MoE cache replay of scripts/moe-cache-tune.py on synthetic traces:
 # two layers that share their experts (MCT2, a looped layer and its owner) reuse the same slots,
 # while the same routing in an MCT1 trace (independent layers) keeps evicting and uploading.

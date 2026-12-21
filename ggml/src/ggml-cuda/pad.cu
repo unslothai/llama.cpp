@@ -1,10 +1,10 @@
+#include "common-context.cuh"
 #include "pad.cuh"
 
 #include <stdint.h>
 
 __device__ __forceinline__ int64_t wrap_around(int64_t coord, int64_t size) {
-    // + size ensures negatives are handled properly
-    return (coord + size) % size;
+    return ((coord % size) + size) % size;
 }
 
 static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t s02, size_t s03, float * dst,
@@ -26,7 +26,7 @@ static __global__ void pad_f32(const float * src, size_t s00, size_t s01, size_t
             int i2 = i23 % ne2;
             int i3 = i23 / ne2;
 
-            const int64_t dst_idx = i3 * (ne0 * ne1 * ne2) + i2 * (ne0 * ne1) + i1 * ne0 + i0;
+            const int64_t dst_idx = (int64_t) i3 * ne0 * ne1 * ne2 + (int64_t) i2 * ne0 * ne1 + (int64_t) i1 * ne0 + i0;
 
             if (!circular) {
                 if ((i0 >= lp0 && i0 < ne0 - rp0) && (i1 >= lp1 && i1 < ne1 - rp1) && (i2 >= lp2 && i2 < ne2 - rp2) &&

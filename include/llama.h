@@ -164,6 +164,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ1_XXS       = 65, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ1_XXXS      = 66, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -334,6 +335,13 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // whether CPU-assigned weights may be stored in the host buffer type of a GPU device
+    // (to disable host buffers for all devices, use no_host)
+    enum llama_cpu_host_buffer {
+        LLAMA_CPU_HOST_BUFFER_AUTO = 0, // use host buffers, except for Vulkan iGPUs (their host buffer shares the GTT pool with the device)
+        LLAMA_CPU_HOST_BUFFER_ON   = 1, // use host buffers for all devices, including Vulkan iGPUs
+    };
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -371,6 +379,8 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        enum llama_cpu_host_buffer cpu_host_buffer; // ignored if no_host is set
     };
 
     struct llama_sampler_seq_config {
@@ -414,6 +424,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        uint32_t kv_resident;       // KV cells per sequence of the sparse-attention layers kept in device memory, the rest in host memory, 0 = all in device memory [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -455,6 +466,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -481,6 +498,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -602,12 +620,66 @@ extern "C" {
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);
     LLAMA_API enum llama_rope_type       llama_model_rope_type(const struct llama_model * model);
 
+    // DiffusionGemma self-conditioning: set per-request state for the next llama_decode. sc_logits is
+    // [n_vocab * canvas_length] host floats (previous step's raw logits; NULL when !enabled). use_sc is a
+    // {0,1} gate; temp_inv = 1/temperature. !enabled = byte-identical to zero-SC; no-op for other models.
+    LLAMA_API void llama_diffusion_set_sc(
+            struct llama_model * model,
+                   const float * sc_logits,
+                         float   use_sc,
+                         float   temp_inv,
+                          bool   enabled);
+
+    // DiffusionGemma device-resident self-conditioning: when enabled, the SC input is read from a persistent
+    // device buffer (written in-graph from the previous step's logits) instead of a per-step host upload. The
+    // SC math is unchanged/bit-identical; single-device only. No-op for other models. Caller restores false.
+    LLAMA_API void llama_diffusion_set_device_sc(
+            struct llama_model * model,
+                          bool   enabled);
+
+    // DiffusionGemma Stage-1 device sampling: argmax/entropy/one multinomial draw per canvas position read
+    // directly from the device SC buffer (sc_dev), removing the per-step full-canvas logits download + host
+    // reductions. u is [n_tokens] host pre-drawn uniforms (the host RNG stream, for reproducibility); argmax,
+    // entropy, sampled are [n_tokens] host outputs. Caller MUST llama_synchronize(ctx) first. Requires a
+    // single CUDA device + device-resident SC on. Returns false (caller falls back to the host path) when
+    // unavailable. argmax matches the host bit-for-bit; entropy/sampled differ only by FP reduction order.
+    LLAMA_API bool llama_diffusion_device_sample(
+            const struct llama_model * model,
+                       const float   * u,
+                               int   * argmax,
+                             float   * entropy,
+                               int   * sampled,
+                               int     n_tokens,
+                             float     inv_temp);
+
+    // DiffusionGemma prompt KV caching: select the forward phase for the next llama_decode (P = block
+    // prompt length, used to size the store; no-op otherwise).  0 = UNIFIED (no-cache [prompt|canvas]),
+    // 1 = PREFILL (forward the prompt chunk starting at off, writing the K,V store causally),  2 = DECODE
+    // (forward the canvas, read the cached prompt K,V).  off is the chunk's global start (PREFILL only;
+    // pass 0 for an unchunked single-shot prefill).
+    LLAMA_API void llama_diffusion_set_phase(
+            struct llama_model * model,
+                           int   phase,
+                       int32_t   P,
+                       int32_t   off);
+
+    // DiffusionGemma prompt-KV store bytes per prompt token (0 for other models). Pass use_f16 = whether
+    // flash attention is enabled (the store is F16 under FA, F32 otherwise). Sizes context against the store.
+    LLAMA_API size_t llama_diffusion_pkv_bytes_per_token(
+            const struct llama_model * model,
+                              bool      use_f16);
+
     LLAMA_API int32_t llama_model_n_ctx_train  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    // repeating layers that hold weights, the unit of n_gpu_layers (excludes nextn layers)
+    // fewer than llama_model_n_layer when layers repeat, as their visits share the weights
+    LLAMA_API int32_t llama_model_n_layer_weights(const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
@@ -710,6 +782,9 @@ extern "C" {
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+    // DFlash2 restricted draft head view: count tokens outside the active subset (-1 if no subset is active)
+    LLAMA_API int32_t llama_model_dflash2_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
@@ -1231,14 +1306,29 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
 
     // Copy rows of the h_nextn device buffer to or from host memory, ordered after the last decode and its readers
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
+
+    // How many of the tokens are outside the token subset of the model's restricted MTP draft head (LLAMA_MTP_DRAFT_VOCAB),
+    // 0 when it has none
+    LLAMA_API int32_t llama_model_draft_head_n_outside(const struct llama_model * model, const llama_token * tokens, int32_t n_tokens);
+
+    // Draft seq_id with the full output head instead of the restricted one (MTP contexts), until set back to false
+    LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
+
+    // Async pinned staging helpers for h_nextn device readback (LLAMA_MTP_OVERLAP_TARGET=1).
+    // llama_queue_embeddings_nextn_rows() queues a D2H copy into pinned host memory on the h_nextn stream
+    // without synchronizing; the returned pointer becomes readable after llama_synchronize(ctx) until
+    // llama_reset_embeddings_nextn_stage(ctx) is called.
+    LLAMA_API bool          llama_has_embeddings_nextn_async_read(const struct llama_context * ctx);
+    LLAMA_API const float * llama_queue_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows);
+    LLAMA_API void          llama_reset_embeddings_nextn_stage(struct llama_context * ctx);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
@@ -1246,6 +1336,9 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // DFlash2: force full-vocabulary head projection for this context (fallback when prompt/generation leaves subset)
+    LLAMA_API void llama_set_dflash2_head_full(struct llama_context * ctx, bool value);
 
     //
     // backend sampling API [EXPERIMENTAL]
