@@ -9676,10 +9676,6 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
     // This only supports batchsize == 1.
-    if (ctx->fused_hc_up_pre) {
-        ggml_vk_hc_up_pre(ctx, subctx, cgraph, node_idx);
-        return;
-    }
     const size_t nbytes = ggml_nbytes(src0);
     const bool fp8 = src0->type == GGML_TYPE_F8_E4M3 && (ctx->device->coopmat_fp8_support || ctx->device->coopmat2_fp8_support);
     const bool oversized = nbytes > ctx->device->properties.limits.maxStorageBufferRange ||
@@ -9735,6 +9731,10 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
 }
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->fused_hc_up_pre) {
+        ggml_vk_hc_up_pre(ctx, subctx, cgraph, node_idx);
+        return;
+    }
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
