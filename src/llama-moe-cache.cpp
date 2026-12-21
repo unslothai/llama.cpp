@@ -2100,8 +2100,10 @@ struct llama_moe_cache::impl {
             // a group that the device lookup (GGML_OP_MOE_CACHE_LOOKUP, see init_device_lookup) looks up is not looked up within the graph:
             // one state of the cache on the device per group, and the device lookup also covers ubatches of up to max_batch tokens
             // unless the lookup within the graph is preferred (see prefer_in_graph) and supported, then that group drops the device lookup
-            if (g.dev_lookup && !prefer_in_graph) {
-                continue;
+            if (g.dev_lookup) {
+                if (!prefer_in_graph) {
+                    continue;
+                }
             }
             // the fill within the graph reads the data of the host experts
             if (!in_graph || !g.host || g.n_slots == 0 || std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
