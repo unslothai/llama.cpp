@@ -346,6 +346,7 @@ private:
     void     kv_lend_take_dep(size_t delta);
     void     kv_lend_set_budget();
     uint32_t kv_lend_used() const;
+    uint32_t kv_lend_extent() const;
     bool     kv_lend_grow(uint32_t need, const char * why);
     void     kv_lend_rebind();
     size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;

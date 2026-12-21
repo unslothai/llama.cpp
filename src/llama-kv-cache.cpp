@@ -1755,6 +1755,76 @@ uint32_t llama_kv_cache::get_size() const {
     return cells.size();
 }
 
+bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
+    const uint32_t n_src = src.get_size();
+    const uint32_t n_dst = get_size();
+    if (n_src > n_dst || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
+            other != nullptr || src.other != nullptr || !sc_info.empty() || !src.sc_info.empty() ||
+            kvres.n_cells > 0 || src.kvres.n_cells > 0) {
+        return false;
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (src.v_cells[s].get_has_shift() || v_cells[s].get_used() > 0) {
+            return false;
+        }
+    }
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const kv_layer & a = src.layers[il];
+        const kv_layer & b = layers[il];
+        if (a.il != b.il || (a.k == nullptr) != (b.k == nullptr) || (a.v == nullptr) != (b.v == nullptr) ||
+                a.k_scale != nullptr || a.v_scale != nullptr || b.k_scale != nullptr || b.v_scale != nullptr ||
+                (a.k && a.k->type != b.k->type) || (a.v && a.v->type != b.v->type) ||
+                a.k_stream.size() != n_stream || a.v_stream.size() != n_stream) {
+            return false;
+        }
+    }
+
+    std::vector<uint8_t> buf;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const kv_layer & a = src.layers[il];
+        const kv_layer & b = layers[il];
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (a.k) {
+                // a row per cell: the first n_src rows
+                const size_t n = a.k_stream[s]->nb[1]*n_src;
+                buf.resize(n);
+                ggml_backend_tensor_get(a.k_stream[s], buf.data(), 0, n);
+                ggml_backend_tensor_set(b.k_stream[s], buf.data(), 0, n);
+            }
+            if (a.v) {
+                if (!v_trans) {
+                    const size_t n = a.v_stream[s]->nb[1]*n_src;
+                    buf.resize(n);
+                    ggml_backend_tensor_get(a.v_stream[s], buf.data(), 0, n);
+                    ggml_backend_tensor_set(b.v_stream[s], buf.data(), 0, n);
+                } else {
+                    // transposed: a row of kv_size elements per embedding channel, the first n_src elements of each
+                    const size_t  el = ggml_type_size(a.v->type);
+                    const int64_t ne = a.v_stream[s]->ne[0];
+                    buf.resize(el*n_src*ne);
+                    ggml_backend_tensor_get_2d(a.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_src, el*n_src);
+                    ggml_backend_tensor_set_2d(b.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_dst, el*n_src);
+                }
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].set(0, src.v_cells[s].cp(0, n_src));
+        v_heads[s] = src.v_heads[s];
+    }
+
+    return true;
+}
+
+uint32_t llama_kv_cache::lend_extent() const {
+    uint32_t res = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        res = std::max(res, std::max(v_heads[s], v_cells[s].used_max_p1()));
+    }
+    return res;
+}
+
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
 }

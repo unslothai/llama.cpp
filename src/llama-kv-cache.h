@@ -201,6 +201,16 @@ public:
     //
 
     uint32_t get_size()     const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of src (same layers, types and streams) takes its cells and K/V at the same
+    // cell indices, so the cell layout (and with it the attention over the cells) is the one an unlent cache would have;
+    // false if the caches differ in a way the copy does not handle
+    bool lend_copy_from(const llama_kv_cache & src);
+
+    // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
+    // largest over the streams of max(head, last used cell + 1)
+    uint32_t lend_extent() const;
+
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 

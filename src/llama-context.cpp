@@ -3392,9 +3392,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // KV lend: make the KV larger before the batch goes past the allocated cells
     if (kv_lend.active && kv_lend.n_phys < kv_lend.n_logical) {
-        const uint32_t used = kv_lend_used();
-        if (used + n_tokens_all > kv_lend.n_phys) {
-            kv_lend_grow(used + n_tokens_all, "decode");
+        // the cells of the batch must come from the same cell indices as in an unlent cache: grow before the slot
+        // search would wrap around the allocated cells, not only when they run out
+        const uint32_t ext = kv_lend_extent();
+        if (ext + n_tokens_all > kv_lend.n_phys) {
+            kv_lend_grow(std::max(kv_lend_used(), ext) + n_tokens_all, "decode");
         }
     }
 
@@ -7248,6 +7250,16 @@ size_t llama_context::kv_lend_dev_compute() const {
     return res;
 }
 
+uint32_t llama_context::kv_lend_extent() const {
+    llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
+    return kv ? kv->lend_extent() : 0;
+}
+
+static bool llama_kv_lend_compact() {
+    const char * env = getenv("LLAMA_KV_LEND_COMPACT");
+    return env != nullptr && atoi(env) != 0;
+}
+
 uint32_t llama_context::kv_lend_used() const {
     llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
     if (kv == nullptr) {
@@ -7458,7 +7470,17 @@ void llama_context::kv_lend_dep_measure() {
         llama_log_get(&cb, &cb_data);
         llama_log_set(llama_kv_lend_log_drop, nullptr);
         try {
-            llama_memory_ptr mem_log(model.create_memory(pm, cparams));
+            // the assistant's memory views llama_get_memory(ctx_other) (create_memory), so the target's logical
+            // memory stands in for its memory while the view is made
+            std::swap(src->memory, src->kv_lend.mem_log);
+            llama_memory_ptr mem_log;
+            try {
+                mem_log.reset(model.create_memory(pm, cparams));
+            } catch (...) {
+                std::swap(src->memory, src->kv_lend.mem_log);
+                throw;
+            }
+            std::swap(src->memory, src->kv_lend.mem_log);
             llama_log_set(cb, cb_data);
             c_phys = kv_lend_measure(memory.get());
             c_log  = kv_lend_measure(mem_log.get());
@@ -7544,10 +7566,14 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     // pending shifts and copies go into the K/V before the cells are saved
     memory_update(false);
 
-    // 1. the cells and their K/V of the attention KV that grows to host memory, through the state API (the copies run
-    //    when io goes out of scope); the SWA cache and the recurrent states keep their size and move over as they are
+    // 1. the attention KV that grows is copied cell for cell into the larger one (llama_kv_cache::lend_copy_from), which
+    //    keeps the cell layout of an unlent cache; LLAMA_KV_LEND_COMPACT=1 (or a cache the copy does not handle) goes
+    //    through the state API instead: it saves the cells and their K/V to host memory here and reads them back
+    //    packed from cell 0, a layout that changes the order of the attention sums on some backends (CUDA)
+    //    the SWA cache and the recurrent states keep their size and move over as they are
     std::vector<uint8_t> state;
-    {
+    const bool compact = llama_kv_lend_compact();
+    if (compact) {
         llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
         llama_io_write_dummy io_size(false);
         kv->state_write(io_size);
@@ -7575,18 +7601,33 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     llama_cparams cp = cparams;
     cp.n_ctx     = n_new;
     cp.n_ctx_seq = n_new;
+    bool copied = false;
     {
         llama_memory_ptr mem_old = std::move(memory);
         memory.reset(model.create_memory(kv_lend.mem_params, cp));
         if (!llama_kv_lend_transplant(mem_old.get(), memory.get())) {
             GGML_ABORT("KV lend: the parts of the memory that keep their size changed size (%u -> %u cells)", n_old, n_new);
         }
+        if (!compact) {
+            copied = llama_kv_lend_attn(memory.get())->lend_copy_from(*llama_kv_lend_attn(mem_old.get()));
+            if (!copied) {
+                // nothing was copied yet: save the old cells through the state API
+                llama_kv_cache * kv = llama_kv_lend_attn(mem_old.get());
+                llama_io_write_dummy io_size(false);
+                kv->state_write(io_size);
+                state.resize(io_size.n_bytes());
+                llama_io_write_host io(state.data(), state.size());
+                kv->state_write(io);
+            }
+        }
     }
-    try {
-        llama_io_read_host io(state.data(), state.size());
-        llama_kv_lend_attn(memory.get())->state_read(io);
-    } catch (const std::exception & err) {
-        GGML_ABORT("KV lend: restoring %zu bytes of KV state into %u cells failed: %s", state.size(), n_new, err.what());
+    if (!copied) {
+        try {
+            llama_io_read_host io(state.data(), state.size());
+            llama_kv_lend_attn(memory.get())->state_read(io);
+        } catch (const std::exception & err) {
+            GGML_ABORT("KV lend: restoring %zu bytes of KV state into %u cells failed: %s", state.size(), n_new, err.what());
+        }
     }
     const size_t state_bytes = state.size();
     state.clear();
@@ -7638,9 +7679,10 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     kv_lend.t_grow_ms += t_ms;
 
     LLAMA_LOG_INFO("%s: KV lend: growth %d (%s, need %u): %u -> %u of %u cells, device KV %.2f -> %.2f MiB, "
-        "MoE cache %.2f -> %.2f MiB, compute %.2f MiB, state %.2f MiB, %.1f ms\n", __func__,
+        "MoE cache %.2f -> %.2f MiB, compute %.2f MiB, %s %.2f MiB, %.1f ms\n", __func__,
         kv_lend.n_grow, why, need, n_old, n_new, kv_lend.n_logical, kv_old/1048576.0, kv_new/1048576.0,
-        cache_old/1048576.0, cache_new/1048576.0, c_new/1048576.0, state_bytes/1048576.0, t_ms);
+        cache_old/1048576.0, cache_new/1048576.0, c_new/1048576.0, copied ? "cells copied in place, KV" : "state API (packed),",
+        copied ? kv_old/1048576.0 : state_bytes/1048576.0, t_ms);
     if (had_cache && cache_new + kv_new + c_new > kv_lend.budget + (16u << 20)) {
         LLAMA_LOG_WARN("%s: KV lend: device use %.2f MiB is above the budget %.2f MiB\n", __func__,
             (cache_new + kv_new + c_new)/1048576.0, kv_lend.budget/1048576.0);
