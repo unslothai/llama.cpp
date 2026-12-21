@@ -1239,7 +1239,8 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
 }
 
 uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
-    return galloc->generation;
+    // pool->gen: another allocator of a shared pool replaced or reset a buffer
+    return galloc->generation + galloc->pool->gen;
 }
 
 void ggml_gallocr_release(ggml_gallocr_t galloc) {
