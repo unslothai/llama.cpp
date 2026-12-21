@@ -45,6 +45,9 @@
 #define COM_ERR(fmt, ...) LOG_ERR("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+// --preempt-policy default: "fcfs" (park the newest arrival, resume in arrival order)
+#define COMMON_PREEMPT_POLICY_DEFAULT "fcfs"
+
 #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
 #define die_fmt(fmt, ...) do { fprintf(stderr, "error: " fmt "\n", __VA_ARGS__); exit(1); } while (0)
 
@@ -713,6 +716,9 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
+    std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
+    bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     bool    cache_ram_auto      = false; // --cache-ram auto: size the cache from the host RAM available after the model loads
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
@@ -1102,6 +1108,7 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
