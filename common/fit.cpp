@@ -7,6 +7,7 @@
 #include "fit-host-budget.h"
 
 #include "../src/llama-ext.h"
+#include "fit-fine.h"
 
 #include <array>
 #include <cstring>
@@ -137,6 +138,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    ret.back().model_lazy = llama_model_lazy_size(model);
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = llama_get_compute_shareable(ctx);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -310,6 +319,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -629,6 +642,9 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
             n_ctx_extra = cparams->n_ctx;
         }
@@ -637,9 +653,11 @@ static void common_params_fit_impl(
             dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
         }
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 
@@ -931,6 +949,9 @@ static void common_params_fit_impl(
         // for the first partial layer varying parts can overflow, all further layers use LAYER_FRACTION_MOE:
         common_layer_fraction_t overflow_type = LAYER_FRACTION_MOE;
 
+        // fine overflow: number of partial layers after the first one that use LAYER_FRACTION_ATTN instead of MOE
+        uint32_t n_attn = 0;
+
         uint32_t n_full() const {
             assert(n_layer >= n_part);
             return n_layer - n_part;
@@ -984,6 +1005,11 @@ static void common_params_fit_impl(
                 }
                 tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
                 tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                if (il > il0 && il - il0 <= ngl_per_device[id].n_attn) {
+                    // same block as the MOE pattern just set (blk\.<block>\....), its shared experts and router overflow too
+                    const size_t block = strtoul(tensor_buft_overrides[itbo].pattern + strlen("blk\\."), nullptr, 10);
+                    tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, LAYER_FRACTION_ATTN);
+                }
                 itbo++;
             }
             il0 += ngl_per_device[id].n_part;
@@ -1309,6 +1335,7 @@ static void common_params_fit_impl(
             } else {
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                const int64_t mem_up = mem_test[id];
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
@@ -1317,6 +1344,32 @@ static void common_params_fit_impl(
                     id_dense_start = id_dense_start_test;
                     LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type)=(%" PRIu32 ", %" PRIu32 ", ATTN), id_dense_start=%zu\n",
                         __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
+                }
+
+                // UP missed by a little: keep UP and move the dense FFN tensors of the next layers off instead
+                if (common_fit_fine_overflow_enabled()) {
+                    std::vector<ngl_t> ngl_per_device_fine = ngl_per_device_test;
+                    ngl_per_device_fine[id].overflow_type = LAYER_FRACTION_UP;
+                    std::vector<int64_t> mem_fine;
+                    auto measure = [&](uint32_t n_attn) -> int64_t {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP and %" PRIu32 " more layers ATTN\n",
+                            __func__, n_attn);
+                        mem_fine = get_memory_for_layers(__func__, ngl_per_device_fine, overflow_bufts_test);
+                        return id + 1 == nd || mem_fine[id + 1] < targets[id + 1] ? mem_fine[id] : INT64_MAX;
+                    };
+                    int64_t mem_fine_id = 0;
+                    const uint32_t n_attn = common_fit_fine_overflow(targets[id], mem_up, mem[id],
+                        ngl_per_device_fine[id].n_part - 1, measure, mem_fine_id);
+                    if (n_attn > 0) {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        ngl_per_device = ngl_per_device_fine;
+                        overflow_bufts = overflow_bufts_test;
+                        mem            = mem_fine;
+                        id_dense_start = id_dense_start_test;
+                        LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type, n_attn)=(%" PRIu32 ", %" PRIu32 ", UP, %" PRIu32 "), id_dense_start=%zu\n",
+                            __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, n_attn, id_dense_start);
+                    }
                 }
             }
         }
