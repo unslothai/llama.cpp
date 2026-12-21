@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "common-reduce.cuh"
 #include "fattn-banded.cuh"
 #include "fattn.cuh"
 
