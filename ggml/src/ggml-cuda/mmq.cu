@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "dsv4-hc.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -187,9 +188,34 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+size_t ggml_cuda_mul_mat_q_src1_q8_1_size(
+        const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int     cc          = ggml_cuda_info().devices[device].cc;
+    const size_t  smpbo       = ggml_cuda_info().devices[device].smpbo;
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const bool    fallback    = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), cc);
+    GGML_ASSERT(prec_src1 == GGML_PREC_Q8);
+
+    int nthreads_best = 0;
+    const int J_best = ggml_cuda_mmq_get_J_best(src0->type, src1->ne[1], fallback, cc, smpbo, prec_src1, &nthreads_best);
+    GGML_ASSERT(J_best > 0);
+
+    const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
+    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
+        * src1_load_chunk_size;
+    return (size_t) src1->ne[3] * src1->ne[2] * src1->ne[1] * ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + src1_q8_1_padding;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_ext(ctx, src0, src1, ids, dst, fusion, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_ext(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, const char * src1_q8_1_ext) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -308,6 +334,20 @@ void ggml_cuda_mul_mat_q(
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
     const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
         * src1_load_chunk_size;
+
+    // src1 already quantized to q8_1 MMQ blocks by a fused producer (GGML_CUDA_HC_PROMPT_FUSE), see ggml_cuda_mul_mat_q_src1_q8_1_size
+    if (src1_q8_1_ext != nullptr) {
+        GGML_ASSERT(!ids && !use_native_fp4);
+        const int64_t s12_q8 = ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+        const mmq_args args = {
+            src0_d, src0->type, (const int *) src1_q8_1_ext, nullptr, nullptr, dst_d, dst->type, nullptr,
+            ne00, ne01, ne1, s01, ne11, s1,
+            ne02, ne12, s02, s12_q8, s2,
+            ne03, ne13, s03, ne12*s12_q8, s3,
+            (int) ((ne1 + J_best - 1) / J_best), J_best, fusion_device};
+        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        return;
+    }
 
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
