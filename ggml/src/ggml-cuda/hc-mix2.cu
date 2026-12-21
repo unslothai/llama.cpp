@@ -9,6 +9,8 @@
 #define HC_MIX2_AVAILABLE
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "common-launch.cuh"
+#include "common-arch.cuh"
 
 #include <cooperative_groups.h>
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
