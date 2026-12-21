@@ -1216,6 +1216,236 @@ static std::vector<size_t> unicode_regex_split_custom_newlines(const std::string
     return bpe_offsets;
 }
 
+// TEKKEN pre-tokenizer family (LLAMA_VOCAB_PRE_TYPE_TEKKEN / NEMOTRON_3_5_EMBD and TEKKEN_NUM3):
+//   [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+
+// | [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*
+// | \p{N}                                   (TEKKEN)
+// | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}   (TEKKEN_NUM3)
+// | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+//
+// On Windows, MSVC's std::regex recurses once per repeated character for the lookahead-based
+// word alternatives and throws regex_error(error_stack) on uninterrupted runs of ~200 letters
+// (DNA sequences, unspaced CJK, ...). Scan the word alternatives iteratively instead; the
+// emitted offsets match the regex byte for byte.
+static std::vector<size_t> unicode_regex_split_custom_tekken(const std::string & text, const std::vector<size_t> & offsets, bool digit_groups_of_3) {
+    std::vector<size_t> bpe_offsets;
+    bpe_offsets.reserve(offsets.size());
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t offset_ini = start;
+        const size_t offset_end = start + offset;
+        assert(offset_end <= cpts.size());
+        start = offset_end;
+
+        static const uint32_t OUT_OF_RANGE = 0xFFFFFFFF;
+        auto _get_cpt = [&] (const size_t pos) -> uint32_t {
+            return (offset_ini <= pos && pos < offset_end) ? cpts[pos] : OUT_OF_RANGE;
+        };
+
+        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
+            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
+        };
+
+        // \p{L} or \p{M}
+        auto _is_letter_or_mark = [&] (const size_t pos) -> bool {
+            if (pos < offset_ini || pos >= offset_end) {
+                return false;
+            }
+            const auto flags = _get_flags(pos);
+            return flags.is_letter || flags.is_accent_mark;
+        };
+
+        // (?=[\p{L}\p{M}])([^a-z]): letter/mark that is not ASCII lowercase
+        auto _is_upper = [&] (const size_t pos) -> bool {
+            if (!_is_letter_or_mark(pos)) {
+                return false;
+            }
+            const uint32_t cpt = cpts[pos];
+            return cpt < 'a' || cpt > 'z';
+        };
+
+        // (?=[\p{L}\p{M}])([^A-Z]): letter/mark that is not ASCII uppercase
+        auto _is_lower = [&] (const size_t pos) -> bool {
+            if (!_is_letter_or_mark(pos)) {
+                return false;
+            }
+            const uint32_t cpt = cpts[pos];
+            return cpt < 'A' || cpt > 'Z';
+        };
+
+        // [^\r\n\p{L}\p{N}]
+        auto _is_prefix = [&] (const size_t pos) -> bool {
+            if (pos < offset_ini || pos >= offset_end) {
+                return false;
+            }
+            const uint32_t cpt = cpts[pos];
+            if (cpt == '\r' || cpt == '\n') {
+                return false;
+            }
+            const auto flags = _get_flags(pos);
+            return !flags.is_letter && !flags.is_number;
+        };
+
+        // [^\s\p{L}\p{N}]
+        auto _is_punct = [&] (const size_t pos) -> bool {
+            if (pos < offset_ini || pos >= offset_end) {
+                return false;
+            }
+            const auto flags = _get_flags(pos);
+            return !flags.is_whitespace && !flags.is_letter && !flags.is_number;
+        };
+
+        size_t _prev_end = offset_ini;
+        auto _add_token = [&] (const size_t end) -> size_t {
+            assert(_prev_end <= end && end <= offset_end);
+            size_t len = end - _prev_end;
+            if (len > 0) {
+                bpe_offsets.push_back(len);
+            }
+            _prev_end = end;
+            return len;
+        };
+
+        // alt 1: U* L+ where U = (?=[\p{L}\p{M}])([^a-z]), L = (?=[\p{L}\p{M}])([^A-Z]).
+        // U* greedily consumes the run of U characters; L+ is then tried at the end of the
+        // run and backtracks one character at a time through it.
+        auto _match_alt1 = [&] (const size_t pos) -> size_t {
+            size_t run_end = pos;
+            while (_is_upper(run_end)) {
+                run_end++;
+            }
+            for (size_t k = run_end; ; --k) {
+                if (_is_lower(k)) {
+                    size_t end = k;
+                    while (_is_lower(end)) {
+                        end++;
+                    }
+                    return end;
+                }
+                if (k == pos) {
+                    break;
+                }
+            }
+            return 0;
+        };
+
+        // alt 2: U+ L*
+        auto _match_alt2 = [&] (const size_t pos) -> size_t {
+            size_t run_end = pos;
+            while (_is_upper(run_end)) {
+                run_end++;
+            }
+            if (run_end == pos) {
+                return 0;
+            }
+            size_t end = run_end;
+            while (_is_lower(end)) {
+                end++;
+            }
+            return end;
+        };
+
+        for (size_t pos = offset_ini; pos < offset_end; ) {
+            const uint32_t cpt = _get_cpt(pos);
+            const auto flags = _get_flags(pos);
+
+            // regex: [^\r\n\p{L}\p{N}]?<word>
+            // Alternatives are tried in regex order: alt 1 and alt 2 each first with the
+            // optional prefix consumed, then without it. The order matters for combining
+            // marks, which are valid both as the prefix and as the start of a word.
+            size_t word_end = 0;
+            if (_is_prefix(pos)) {
+                word_end = _match_alt1(pos + 1);
+            }
+            if (word_end == 0) {
+                word_end = _match_alt1(pos);
+            }
+            if (word_end == 0 && _is_prefix(pos)) {
+                word_end = _match_alt2(pos + 1);
+            }
+            if (word_end == 0) {
+                word_end = _match_alt2(pos);
+            }
+            if (word_end > pos) {
+                pos += _add_token(word_end);
+                continue;
+            }
+
+            // regex: \p{N}  /  \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+            if (flags.is_number) {
+                if (!digit_groups_of_3) {
+                    pos += _add_token(pos + 1);
+                } else {
+                    // right-aligned groups of three: the leading group holds len % 3 digits
+                    // (or 3 when the run length is a multiple of 3), the rest are triples
+                    size_t run_end = pos;
+                    while (_get_flags(run_end).is_number) {
+                        run_end++;
+                    }
+                    const size_t run_len = run_end - pos;
+                    const size_t first = run_len % 3 == 0 ? 3 : run_len % 3;
+                    pos += _add_token(pos + first);
+                }
+                continue;
+            }
+
+            // regex:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            {
+                size_t p = pos + (cpt == ' ' ? 1 : 0);
+                if (_is_punct(p)) {
+                    do {
+                        p++;
+                    } while (_is_punct(p));
+                    uint32_t cpt2 = _get_cpt(p);
+                    while (cpt2 == '\r' || cpt2 == '\n' || cpt2 == '/') {
+                        cpt2 = _get_cpt(++p);
+                    }
+                    pos += _add_token(p);
+                    continue;
+                }
+            }
+
+            // regex: \s*[\r\n]+
+            size_t num_whitespaces = 0;
+            size_t last_end_r_or_n = 0;
+            while (_get_flags(pos + num_whitespaces).is_whitespace) {
+                const uint32_t cpt2 = _get_cpt(pos + num_whitespaces);
+                if (cpt2 == '\r' || cpt2 == '\n') {
+                    last_end_r_or_n = pos + num_whitespaces + 1;
+                }
+                num_whitespaces++;
+            }
+            if (last_end_r_or_n > 0) {
+                pos = last_end_r_or_n;
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: \s+(?!\S)
+            if (num_whitespaces > 1 && _get_cpt(pos + num_whitespaces) != OUT_OF_RANGE) {
+                pos += num_whitespaces - 1;
+                _add_token(pos);
+                continue;
+            }
+
+            // regex: \s+
+            if (num_whitespaces > 0) {
+                pos += num_whitespaces;
+                _add_token(pos);
+                continue;
+            }
+
+            // no match: emit the single codepoint as a gap token
+            _add_token(++pos);
+        }
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1244,6 +1474,14 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         bpe_offsets = unicode_regex_split_custom_afmoe(text, offsets);
     } else if (regex_expr == "[^\\n]+|[\\n]+") {
         bpe_offsets = unicode_regex_split_custom_newlines(text, offsets);
+    } else if (
+            regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        // TEKKEN / NEMOTRON_3_5_EMBD
+        bpe_offsets = unicode_regex_split_custom_tekken(text, offsets, false);
+    } else if (
+            regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        // TEKKEN_NUM3: same word splitting, digits grouped in threes from the right
+        bpe_offsets = unicode_regex_split_custom_tekken(text, offsets, true);
     } else if (regex_expr == "\\d{1,3}(?=(?:\\d{3})*\\b)") {
         // tiny_aya digit grouping pattern from tokenizer.json:
         //   {"type": "Split", "pattern": {"Regex": "\\d{1,3}(?=(?:\\d{3})*\\b)"}, "behavior": "Isolated"}
