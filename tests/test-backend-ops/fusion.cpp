@@ -6351,6 +6351,42 @@ struct test_rms_norm_join : public test_case {
 #pragma optimize("", off)
 #endif
 
+// Vulkan replay stores. Expand the strided value view before the three
+// CPYs, matching the order after graph optimization. Check every output.
+struct test_pending_kvg : public test_case {
+    int64_t tokens;
+    int64_t stride;
+    std::vector<ggml_tensor *> stores;
+
+    test_pending_kvg(int64_t tokens, int64_t stride) : tokens(tokens), stride(stride) {}
+
+    std::string vars() override { return VARS_TO_STR2(tokens, stride); }
+    std::string op_desc(ggml_tensor *) override { return "PENDING_KVG"; }
+    double max_nmse_err() override { return 0.0; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return stores; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 16, tokens);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, tokens);
+        auto * v = ggml_view_3d(ctx, x, 128, 32, tokens, 128*sizeof(float), stride*sizeof(float),
+                                (stride - 4096)*sizeof(float));
+        auto * g = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 32, tokens);
+        stores.clear();
+        if (gf) {
+            ggml_build_forward_expand(gf, v);
+        }
+        for (ggml_tensor * t : { k, v, g }) {
+            auto * dst = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, t->ne[0], t->ne[1], tokens);
+            stores.push_back(ggml_cpy(ctx, t, dst));
+            if (gf) {
+                ggml_build_forward_expand(gf, stores.back());
+            }
+        }
+        return stores.back();
+    }
+};
+
 // Qwen4 recurrent Q/K: two 128-wide RMS norms over strided views of one row, then the same scale on both.
 // Built in rms, rms, scale, scale order (the order the model graph reaches the Vulkan backend); n = 5 is the
 // unfused control.
@@ -7406,6 +7442,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_pending_kvg(n, 8192));
+    }
+    test_cases.emplace_back(new test_pending_kvg(3, 4096));
     for (int n : {1, 2, 3, 4, 5}) {
         test_cases.emplace_back(new test_qk_rms_pair(n));
     }
