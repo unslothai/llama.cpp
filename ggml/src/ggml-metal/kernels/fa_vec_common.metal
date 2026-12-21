@@ -16,6 +16,8 @@ constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_A
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool    FC_flash_attn_ext_vec_has_rel    [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 constant int32_t FC_flash_attn_ext_vec_rel_type   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
+// indexed bias: rel is the F32 table [n_bins, n_head, ne01*ne03], ib the bins [ne11, ne01*ne03]
+constant bool    FC_flash_attn_ext_vec_has_ib     [[function_constant(FC_FLASH_ATTN_EXT_VEC + 8)]];
 
 // banded relative bias (FLASH_ATTN_EXT_BANDED): rel row of one (head, query), indexed by the distance
 static inline float flash_attn_ext_vec_rel_load(device const char * rel, int32_t i) {
@@ -80,6 +82,7 @@ kernel void kernel_flash_attn_ext_vec(
         device       char * dst,
         device const char * idx,
         device const char * rel,
+        device const char * ib,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -451,7 +454,25 @@ kernel void kernel_flash_attn_ext_vec(
                 }
 
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (FC_flash_attn_ext_vec_has_rel) {
+                    if (FC_flash_attn_ext_vec_has_ib) {
+                        // indexed bias: score = scale*qk + bias[bins[ik]] + mask, the CPU reference order
+                        const int32_t iq = iq1*Q + qq;
+                        const int32_t ik = ic0*C + NE*tx + ty;
+
+                        mqk[qq][tx] *= args.scale;
+
+                        if (iq < args.ne01 && ik < args.ne11) {
+                            const int32_t b = ((device const int32_t *) (ib + iq*args.nb_i1 + iq3*args.nb_i3))[ik];
+
+                            if ((uint) b < (uint) args.ne_r0) {
+                                mqk[qq][tx] += ((device const float *) (rel + iq2*args.nb_r1 + iq*args.nb_r2 + iq3*args.nb_r3))[b];
+                            }
+                        }
+
+                        mqk[qq][tx] += (qk_t) sm[qq*C + NE*tx + ty];
+
+                        ss[qq*C + NE*tx + ty] = ik < args.ne11 ? mqk[qq][tx] : -FLT_MAX/2;
+                    } else if (FC_flash_attn_ext_vec_has_rel) {
                         // banded: score = scale*qk + rel[dist] (0 <= dist < ne_r0) + mask, the CPU reference order
                         const int32_t iq = iq1*Q + qq;
 
