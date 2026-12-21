@@ -12,11 +12,17 @@
 #include "arch-fallback.h"
 
 #include <cmath>
+#include <atomic>
 #include <cstring>
 #include <cassert>
 #include <cstdio>  // for GGML_ASSERT
 
 #include "repack.h"
+#include <cstdlib>
+#include <type_traits>
+#if defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
 
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
@@ -4547,6 +4553,91 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+static bool q4k_route4_enabled() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("GGML_CPU_Q4K_ROUTE4");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+// Unpack one 12-byte header from make_block_q4_Kx8. Duplicate each scale and
+// each minimum so a word multiply-add combines both halves of one output.
+static inline void q4k_route4_scales(const uint8_t * p, __m256i & scale, __m256i & minv) {
+    uint32_t u[3];
+    memcpy(u, p, sizeof(u));
+    const __m128i sm = _mm_set_epi32(
+            ((u[2] >> 4) & 0x0f0f0f0f) | ((u[1] >> 2) & 0x30303030), u[1] & 0x3f3f3f3f,
+            (u[2] & 0x0f0f0f0f) | ((u[0] >> 2) & 0x30303030), u[0] & 0x3f3f3f3f);
+    scale = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(sm, sm));
+    minv  = _mm256_cvtepu8_epi16(_mm_unpackhi_epi8(sm, sm));
+}
+
+static inline __m512i q4k_route4_broadcast(const int8_t * q) {
+    int64_t bits;
+    memcpy(&bits, q, sizeof(bits));
+    return _mm512_set1_epi64(bits);
+}
+
+// Four arbitrary routes to the same expert, eight output channels. Keep
+// GEMV's two FP32 chains in K order and write straight to the routed rows.
+static void q4k_route4(int64_t nb, int64_t nc, const block_q4_Kx8 * w, const block_q8_K * const a[4], float * const out[4]) {
+    {
+        static std::atomic<uint64_t> calls{0};
+        const uint64_t n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & (n - 1)) == 0) {
+            GGML_LOG_WARN("CPU: Q4_K repacked expert groups of four (GGML_CPU_Q4K_ROUTE4=1) engaged groups=%llu nc=%lld\n",
+                (unsigned long long) n, (long long) nc);
+        }
+    }
+    const __m512i nibble = _mm512_set1_epi8(15);
+    for (int64_t x = 0; x < nc; x += 8) {
+        __m256 acc[4] = {}, bias[4] = {};
+        for (int64_t b = 0; b < nb; ++b, ++w) {
+            __m256i dot[4] = {}, mins[4] = {};
+            for (int j = 0; j < 4; ++j) {
+                __m512i lo[4] = {}, hi[4] = {};
+                for (int k = 0; k < 4; ++k) {
+                    const __m512i q = _mm512_loadu_si512(w->qs + 256*j + 64*k);
+                    const __m512i l = _mm512_and_si512(q, nibble);
+                    const __m512i h = _mm512_and_si512(_mm512_srli_epi16(q, 4), nibble);
+                    for (int r = 0; r < 4; ++r) {
+                        const int8_t * v = a[r][b].qs + 64*j + 8*k;
+                        lo[r] = _mm512_dpbusd_epi32(lo[r], l, q4k_route4_broadcast(v));
+                        hi[r] = _mm512_dpbusd_epi32(hi[r], h, q4k_route4_broadcast(v + 32));
+                    }
+                }
+                __m256i s0, m0, s1, m1;
+                q4k_route4_scales(w->scales + 24*j,      s0, m0);
+                q4k_route4_scales(w->scales + 24*j + 12, s1, m1);
+                const __m256i m = _mm256_blend_epi16(m0, m1, 0xaa);
+                for (int r = 0; r < 4; ++r) {
+                    // Each lane sums 16 products, at most 16*15*128 = 30720 in magnitude.
+                    const __m256i d0 = _mm256_madd_epi16(_mm512_maskz_cvtepi32_epi16(0xffff, lo[r]), s0);
+                    const __m256i d1 = _mm256_madd_epi16(_mm512_maskz_cvtepi32_epi16(0xffff, hi[r]), s1);
+                    dot[r] = _mm256_add_epi32(dot[r], _mm256_add_epi32(d0, d1));
+                    const int16_t * p = a[r][b].bsums + 4*j;
+                    const __m128i sums = _mm_loadl_epi64((const __m128i *) p);
+                    const __m256i pair = _mm256_broadcastd_epi32(_mm_hadd_epi16(sums, sums));
+                    mins[r] = _mm256_add_epi32(mins[r], _mm256_madd_epi16(m, pair));
+                }
+            }
+            const __m256 d = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) w->d));
+            const __m256 dm = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) w->dmin));
+            for (int r = 0; r < 4; ++r) {
+                const __m256 ad = _mm256_set1_ps(a[r][b].d);
+                acc[r]  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot[r]),  _mm256_mul_ps(d,  ad), acc[r]);
+                bias[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(mins[r]), _mm256_mul_ps(dm, ad), bias[r]);
+            }
+        }
+        for (int r = 0; r < 4; ++r) {
+            _mm256_storeu_ps(out[r] + x, _mm256_sub_ps(acc[r], bias[r]));
+        }
+    }
+}
+#endif
+
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
@@ -4897,7 +4988,25 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 return;
             }
 
-            for (int ir1 = 0; ir1 < nr1; ir1++) {
+            int64_t ir1 = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+            if (std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                    PARAM_TYPE == GGML_TYPE_Q8_K && ne11 == 1 && ne12 >= 16 && n_ids == 8 && nr1 >= 4 &&
+                    ((ne00 == 2816 && ne01 == 1408) || (ne00 == 2048 && ne01 == 512)) && q4k_route4_enabled()) {
+                for (; ir1 + 4 <= nr1; ir1 += 4) {
+                    const block_q8_K * a[4];
+                    float * out[4];
+                    for (int r = 0; r < 4; ++r) {
+                        const auto row = MMID_MATRIX_ROW(cur_a, ir1 + r);
+                        a[r] = (const block_q8_K *) (wdata + row.i2*nbw2);
+                        out[r] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + src0_cur_start;
+                    }
+                    q4k_route4(ne00/QK_K, src0_cur_end - src0_cur_start,
+                            (const block_q4_Kx8 *) (src0_cur + src0_cur_start*nb01), a, out);
+                }
+            }
+#endif
+            for (; ir1 < nr1; ++ir1) {
                 struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
 
                 const int id = row_mapping.i1;  // selected expert index
