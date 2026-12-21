@@ -1160,6 +1160,9 @@ struct llm_graph_context {
     const enum llama_pooling_type pooling_type;
     const enum llama_rope_type    rope_type;
 
+    // Keep Q and MHA in graph order, leaving their execution to downstream consumers.
+    bool defer_attn_compute = false;
+
     ggml_backend_sched_t sched;
 
     ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
