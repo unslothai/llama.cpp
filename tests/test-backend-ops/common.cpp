@@ -1075,6 +1075,7 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_POOL_2D_BACK:
             return TEST_GROUP_CONV;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
