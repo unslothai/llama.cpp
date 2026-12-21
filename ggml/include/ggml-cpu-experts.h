@@ -29,8 +29,9 @@ struct ggml_cpu_expert_layer {
     const struct ggml_tensor * up;      // [n_embd, n_ff,   n_expert], or NULL with gate_up
     const struct ggml_tensor * gate_up; // [n_embd, 2*n_ff, n_expert] (gate rows first), or NULL
     const struct ggml_tensor * down;    // [n_ff,   n_embd, n_expert]
-    int32_t                    glu_op;  // enum ggml_glu_op: GGML_GLU_OP_SWIGLU or GGML_GLU_OP_GEGLU, or GGML_CPU_EXPERT_ACT_RELU_SQR
+    int32_t                    glu_op;  // enum ggml_glu_op: GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU or GGML_GLU_OP_SWIGLU_CLAMP, or GGML_CPU_EXPERT_ACT_RELU_SQR
     float                      act_limit; // GGML_CPU_EXPERT_ACT_RELU_SQR: > 0 clamps the up output to limit*tanh(x/limit) before the relu
+                                          // GGML_GLU_OP_SWIGLU_CLAMP: the limit of ggml_swiglu_clamp (> 0): min(gate, limit), clamp(up, -limit, limit)
 };
 
 // glu_op of ungated experts (up, relu(x)^2, down; gate and gate_up NULL), e.g. NemoChonk. The rows of a layer are the width of its

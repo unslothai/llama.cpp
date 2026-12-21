@@ -3001,10 +3001,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b };
     if (gate_exps || gate_up_exps) {
-        // the GLUs the CPU expert pool computes like build_experts below: SwiGLU without a clamp, GeGLU
+        // the GLUs the CPU expert pool computes like build_experts below: SwiGLU without a clamp, GeGLU, and the clamped SwiGLU of the
+        // archs that call ggml_swiglu_clamp there (separate gate and up experts only; the other clamped forms keep glu = -1)
         const bool clamp = il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f;
+        const bool clamp_op = arch == LLM_ARCH_MAPLE || arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41 || arch == LLM_ARCH_GLM5_NEXT ||
+            (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0) || arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH;
         if (type_op == LLM_FFN_SILU && !clamp) {
             cache_layer.glu = GGML_GLU_OP_SWIGLU;
+        } else if (type_op == LLM_FFN_SILU && clamp && clamp_op && gate_exps != nullptr) {
+            cache_layer.glu       = GGML_GLU_OP_SWIGLU_CLAMP;
+            cache_layer.act_limit = hparams.swiglu_clamp_exp[il];
         } else if (type_op == LLM_FFN_GELU) {
             cache_layer.glu = GGML_GLU_OP_GEGLU;
         }

@@ -3,7 +3,8 @@
 // for several weight types, GLUs, gate/up layouts, token counts and CPU slot masks. The mailbox is plain host memory and this
 // thread plays the device.
 //
-//   test-cpu-expert-pool            correctness (exit code 0 = every case is bit-identical)
+//   test-cpu-expert-pool            correctness (exit code 0 = every case is bit-identical), with 1, 2, 3 and the default worker count;
+//                                   clamped SwiGLU (ggml_swiglu_clamp, DeepSeek-V4) cases must also differ from the unclamped graph
 //   test-cpu-expert-pool bench [T] [E]  latency of one job (2048 x 512 Q4_K experts, the Qwen4-35B-A3B shape, 1 token), pool vs the
 //                                       CPU backend graph; E experts in the ring (default 64 = 113 MB, which a large L3 holds: pass 512
 //                                       or more so that the weights come from DRAM)
@@ -128,7 +129,8 @@ static std::vector<float> reference(ggml_backend_t be, const expert_set & es, in
         g = ggml_mul_mat_id(ctx, es.gate, cur, sel);
     }
     if (a == nullptr) {
-        a = glu == GGML_GLU_OP_GEGLU ? ggml_geglu_split(ctx, g, u) : ggml_swiglu_split(ctx, g, u);
+        // GGML_GLU_OP_SWIGLU_CLAMP: build_moe_ffn of DeepSeek-V4 and the other ggml_swiglu_clamp archs
+        a = glu == GGML_GLU_OP_GEGLU ? ggml_geglu_split(ctx, g, u) : glu == GGML_GLU_OP_SWIGLU_CLAMP ? ggml_swiglu_clamp(ctx, g, u, lim) : ggml_swiglu_split(ctx, g, u);
     }
     ggml_tensor * out = ggml_mul_mat_id(ctx, es.down, a, sel);
     ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -217,7 +219,7 @@ static int test_plan() {
     return n_fail == 0 ? 0 : 1;
 }
 
-static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * api) {
+static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * api, int n_workers) {
     struct tcase { ggml_type tgu, td; bool fused; int glu; float lim = 0.0f; };
     const tcase cases[] = {
         { GGML_TYPE_Q4_K,    GGML_TYPE_Q6_K,   false, GGML_GLU_OP_SWIGLU },
@@ -231,13 +233,18 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
         // ungated relu^2 experts (NemoChonk), with and without the tanh clamp of relu_clamp = 16
         { GGML_TYPE_Q4_K,    GGML_TYPE_Q6_K,   false, GGML_CPU_EXPERT_ACT_RELU_SQR, 16.0f },
         { GGML_TYPE_Q8_0,    GGML_TYPE_Q5_K,   false, GGML_CPU_EXPERT_ACT_RELU_SQR, 0.0f },
+        // clamped SwiGLU (DeepSeek-V4.1: swiglu_clamp_exp = 10 on every layer), and a tighter limit that clamps most rows
+        { GGML_TYPE_Q4_K,    GGML_TYPE_Q6_K,   false, GGML_GLU_OP_SWIGLU_CLAMP, 10.0f },
+        { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, false, GGML_GLU_OP_SWIGLU_CLAMP, 10.0f },
+        { GGML_TYPE_Q8_0,    GGML_TYPE_Q8_0,   true,  GGML_GLU_OP_SWIGLU_CLAMP, 2.0f  },
+        { GGML_TYPE_F16,     GGML_TYPE_F32,    false, GGML_GLU_OP_SWIGLU_CLAMP, 2.0f  },
     };
     const int64_t n_embd = 512, n_ff = 256, n_expert = 16;
     const int n_ids = 8, n_tok_max = 4;
     std::mt19937 rng(42);
-    int n_fail = 0, n_run = 0;
+    int n_fail = 0, n_run = 0, n_neg = 0, n_neg_fail = 0;
 
-    ggml_cpu_expert_pool * pool = api->acquire(0);
+    ggml_cpu_expert_pool * pool = api->acquire(n_workers);
     mailbox mb(n_embd, n_ids, n_tok_max);
     const int ch = api->add_channel(pool, mb.mb, mb.size, n_embd, n_ids, n_tok_max);
     if (ch < 0) { printf("add_channel failed\n"); return 1; }
@@ -251,6 +258,15 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
         ggml_cpu_expert_layer l = { sets[ic].gate, sets[ic].up, sets[ic].gate_up, sets[ic].down, c.glu, c.lim };
         layers.push_back(api->add_layer(pool, ch, &l));
         if (layers.back() < 0) { printf("add_layer %zu failed\n", ic); return 1; }
+    }
+    {
+        // a clamped SwiGLU layer without a limit is refused (its misses are then copied)
+        ggml_cpu_expert_layer l = { sets[0].gate, sets[0].up, sets[0].gate_up, sets[0].down, GGML_GLU_OP_SWIGLU_CLAMP, 0.0f };
+        n_neg++;
+        if (api->add_layer(pool, ch, &l) >= 0) {
+            n_neg_fail++;
+            printf("FAIL add_layer accepted a clamped SwiGLU layer with limit 0\n");
+        }
     }
     api->kick(pool);
 
@@ -286,6 +302,19 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
                         for (int64_t r = 0; r < n_embd; ++r) { max_diff = std::max(max_diff, (double) std::fabs(a[r] - b[r])); }
                     }
                 }
+                if (c.glu == GGML_GLU_OP_SWIGLU_CLAMP && mask_kind == 0) {
+                    // the limit matters: the unclamped graph gives other outputs on the same inputs
+                    const std::vector<float> ref_nc = reference(be, sets[ic], GGML_GLU_OP_SWIGLU, x, ids, n_embd, n_ids, n_tokens, 4);
+                    int n_same = 0;
+                    for (int i = 0; i < n_ids*n_tokens; ++i) {
+                        n_same += memcmp(ref_nc.data() + (size_t) i*n_embd, mb.y() + (size_t) i*n_embd, sizeof(float)*n_embd) == 0;
+                    }
+                    n_neg++;
+                    if (n_same == n_ids*n_tokens) {
+                        n_neg_fail++;
+                        printf("FAIL %s/%s limit %g tokens=%d: the pool output equals the unclamped graph's\n", ggml_type_name(c.tgu), ggml_type_name(c.td), c.lim, n_tokens);
+                    }
+                }
                 n_run++;
                 if (n_bad > 0) {
                     n_fail++;
@@ -297,10 +326,11 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
     }
     ggml_cpu_expert_pool_stats st;
     api->get_stats(pool, &st);
-    printf("%d of %d cases bit-identical (pool: %d workers, %lld jobs, %lld expert-tokens)\n", n_run - n_fail, n_run, st.n_threads, (long long) st.n_jobs, (long long) st.n_experts);
+    printf("%d of %d cases bit-identical (pool: %d workers, %lld jobs, %lld expert-tokens); %d of %d negative checks pass\n", n_run - n_fail, n_run,
+        st.n_threads, (long long) st.n_jobs, (long long) st.n_experts, n_neg - n_neg_fail, n_neg);
     api->remove_channel(pool, ch);
     api->release(pool);
-    return n_fail == 0 ? 0 : 1;
+    return n_fail == 0 && n_neg_fail == 0 ? 0 : 1;
 }
 
 static int bench(ggml_backend_t be, const ggml_cpu_expert_pool_i * api, int n_threads, int64_t n_expert) {
@@ -366,7 +396,9 @@ int main(int argc, char ** argv) {
         rc = test_plan();
     } else {
         rc = test_plan();
-        rc = test_correctness(be, api) != 0 ? 1 : rc;
+        for (int n_workers : { 1, 2, 3, 0 }) {
+            rc = test_correctness(be, api, n_workers) != 0 ? 1 : rc;
+        }
     }
     ggml_backend_free(be);
     return rc;

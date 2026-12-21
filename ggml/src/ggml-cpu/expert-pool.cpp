@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -545,6 +546,16 @@ bool cpx_prepare(ggml_cpu_expert_pool * p, cpx_channel & ch, int64_t seq) {
 // reads only a few KB per expert, so the hardware prefetchers (which stop at every 4 KB page) never ramp up: the job is latency bound
 // at 25-40 GB/s whatever the worker count. Each worker therefore requests its rows ahead of the dot products (PF_AHEAD bytes per
 // stream), and the rows of its down range before it waits at the barrier, so that they arrive while the slower workers finish.
+// GGML_GLU_OP_SWIGLU_CLAMP (ggml_swiglu_clamp, DeepSeek-V4 / Maple / GLM5-next / HY-V4 experts): the CPU backend's
+// ggml_compute_forward_swiglu_clamp_f32 (ops.cpp) element for element, in the same order, so that the results are bit-identical
+static void cpx_swiglu_clamp(int64_t n, float * y, const float * g, const float * u, float limit) {
+    for (int64_t k = 0; k < n; ++k) {
+        const float gate = std::min(g[k], limit);
+        const float up   = std::clamp(u[k], -limit, limit);
+        y[k]             = gate / (1.f + expf(-gate)) * up;
+    }
+}
+
 static inline void cpx_prefetch(const char * at, size_t bytes) {
     for (size_t o = 0; o < bytes; o += 64) {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -665,6 +676,8 @@ void cpx_run(ggml_cpu_expert_pool * p, int ith, int64_t gen) {
                         v = v > 0.0f ? v : 0.0f;
                         a[i] = v*v;
                     }
+                } else if (l.glu == GGML_GLU_OP_SWIGLU_CLAMP) {
+                    cpx_swiglu_clamp(n_ff, a, go, uo, l.act_limit);
                 } else if (l.glu == GGML_GLU_OP_GEGLU) {
                     ggml_vec_geglu_f32((int) n_ff, a, go, uo);
                 } else {
@@ -761,6 +774,8 @@ static void cpx_rows_c(ggml_cpu_expert_pool * p, cpx_worker_scratch & ws, int64_
                     v = v > 0.0f ? v : 0.0f;
                     a[i] = v*v;
                 }
+            } else if (l.glu == GGML_GLU_OP_SWIGLU_CLAMP) {
+                cpx_swiglu_clamp(n_ff, a, go, uo, l.act_limit);
             } else if (l.glu == GGML_GLU_OP_GEGLU) {
                 ggml_vec_geglu_f32((int) n_ff, a, go, uo);
             } else {
@@ -1187,7 +1202,10 @@ int32_t cpx_add_layer(ggml_cpu_expert_pool * p, int32_t channel, const ggml_cpu_
     if (down == nullptr || gate == nullptr || up == nullptr || (ungated && (in->gate != nullptr || in->gate_up != nullptr))) {
         return -1;
     }
-    if (in->glu_op != GGML_GLU_OP_SWIGLU && in->glu_op != GGML_GLU_OP_GEGLU && !ungated) {
+    if (in->glu_op != GGML_GLU_OP_SWIGLU && in->glu_op != GGML_GLU_OP_GEGLU && in->glu_op != GGML_GLU_OP_SWIGLU_CLAMP && !ungated) {
+        return -1;
+    }
+    if (in->glu_op == GGML_GLU_OP_SWIGLU_CLAMP && !(in->act_limit > 0.0f)) {
         return -1;
     }
     const int64_t n_ff = in->gate_up && !ungated ? gate->ne[1]/2 : gate->ne[1];
@@ -1228,7 +1246,7 @@ int32_t cpx_add_layer(ggml_cpu_expert_pool * p, int32_t channel, const ggml_cpu_
     l.gu_qrow  = ggml_row_size(tg->vec_dot_type, ch.n_embd);
     l.d_qrow   = ggml_row_size(td->vec_dot_type, n_ff);
     l.glu      = in->glu_op;
-    l.act_limit = ungated ? in->act_limit : 0.0f;
+    l.act_limit = ungated || in->glu_op == GGML_GLU_OP_SWIGLU_CLAMP ? in->act_limit : 0.0f;
     cpx_resize_locked(p, (size_t) n_ff, (size_t) ch.n_ids_max*ch.n_tok_max, std::max(l.gu_qrow, l.d_qrow), ch.n_tok_max);
     // the leader reads the layers of a live channel
     const bool running = !p->threads.empty() && (p->ch_mask.load() & (1u << channel));

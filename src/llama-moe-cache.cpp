@@ -2754,11 +2754,13 @@ struct llama_moe_cache::impl {
         if (pool == nullptr || il < 0 || il >= (int32_t) pool_layers.size() || layers[il].ig < 0 || groups[layers[il].ig].id != pool_dev) {
             return -1;
         }
-        if (layer.glu < 0 || layer.biases || layer.weight_before_ffn || !gctx.loras->empty()) {
+        // clamped SwiGLU (DeepSeek-V4 and the other ggml_swiglu_clamp archs) needs its limit: the pool computes ggml_swiglu_clamp with it
+        const bool bad_act = layer.glu < 0 || (layer.glu == GGML_GLU_OP_SWIGLU_CLAMP && !(layer.act_limit > 0.0f));
+        if (bad_act || layer.biases || layer.weight_before_ffn || !gctx.loras->empty()) {
             if (!pool_warned_layer) {
                 pool_warned_layer = true;
                 LLAMA_LOG_WARN("%s: the CPU expert pool does not compute layer %d (%s), its misses are copied to the cache\n", __func__, il,
-                    layer.glu < 0 ? "activation" : layer.biases ? "expert biases" : layer.weight_before_ffn ? "weights before the FFN" : "LoRA");
+                    bad_act ? "activation" : layer.biases ? "expert biases" : layer.weight_before_ffn ? "weights before the FFN" : "LoRA");
             }
             return -1;
         }
@@ -2774,9 +2776,9 @@ struct llama_moe_cache::impl {
             const ggml_cpu_expert_layer pl = { layer.gate_exps, layer.up_exps, layer.gate_up_exps, layer.down_exps, layer.glu, layer.act_limit };
             pool_layers[il] = pool_api->add_layer(pool, pool_channel, &pl);
             if (pool_layers[il] < 0) {
-                LLAMA_LOG_WARN("%s: the CPU expert pool cannot compute the experts of layer %d (types %s/%s), their misses are copied\n", __func__, il,
+                LLAMA_LOG_WARN("%s: the CPU expert pool cannot compute the experts of layer %d (types %s/%s, activation %d), their misses are copied\n", __func__, il,
                     ggml_type_name((layer.gate_up_exps ? layer.gate_up_exps : layer.gate_exps ? layer.gate_exps : layer.up_exps)->type),
-                    ggml_type_name(layer.down_exps->type));
+                    ggml_type_name(layer.down_exps->type), layer.glu);
             }
         }
         return pool_layers[il];
