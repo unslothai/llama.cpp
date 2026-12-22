@@ -1222,12 +1222,47 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// GGML_ALLOC_CHECK_CHUNKS=trace: log each plan that the chunk check below sends back to a reserve
+static bool ggml_gallocr_trace_chunks(void) {
+    static int trace = -1;
+    ggml_critical_section_start();
+    if (trace < 0) {
+        const char * s = getenv("GGML_ALLOC_CHECK_CHUNKS");
+        trace = s != NULL && strcmp(s, "trace") == 0;
+    }
+    const bool on = trace != 0;
+    ggml_critical_section_end();
+    return on;
+}
+
+// an allocator that shares the buffers can release them (ggml_gallocr_release), after which a smaller plan allocates them again:
+// every planned chunk must still exist and be large enough before the offsets of the plan are used again
+static bool ggml_gallocr_chunks_lost(ggml_gallocr_t galloc) {
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+            const size_t need = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+            const size_t have = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
+            if (galloc->buffers[i]->chunks[c] == NULL || need > have) {
+                if (ggml_gallocr_trace_chunks()) {
+                    GGML_LOG_INFO("%s: replan %s chunk %d: have %zu need %zu bytes\n",
+                        __func__, ggml_backend_buft_name(galloc->bufts[i]), c, have, need);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] == NULL) {
             return true;
         }
+    }
+    if (ggml_gallocr_chunks_lost(galloc)) {
+        return true;
     }
 
     if (galloc->n_nodes != graph->n_nodes) {
@@ -1372,6 +1407,8 @@ void ggml_gallocr_release(ggml_gallocr_t galloc) {
         }
     }
     galloc->generation++;
+    // the graphs of the allocators that share the buffers are no longer allocated either
+    galloc->pool->gen++;
     // the assignments point into the freed buffers: the next ggml_gallocr_alloc_graph must reserve again
     galloc->n_nodes = 0;
     galloc->n_leafs = 0;
