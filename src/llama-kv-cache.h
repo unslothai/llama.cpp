@@ -265,6 +265,10 @@ public:
     // TODO: allow slices with coupled sequences
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
+    // LLAMA_FA_UNIFIED_MASK=1: a simple split has a prompt-sized ubatch of several sequences that is one slice,
+    // re-split the batch equally so that the per-slice position mask applies (one sequence per slice)
+    static bool fa_unified_mask_resplit(const std::vector<llama_ubatch> & ubatches, uint32_t n_seq_max);
+
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
