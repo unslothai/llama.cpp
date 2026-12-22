@@ -5199,7 +5199,8 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                 }
             }
 
-            int64_t ir1 = ir1_first_gemv;
+            int64_t ir1 = 0;
+            ir1 = ir1_first_gemv; // the rows before it were computed by the width-routed gemm above
             // GGML_CPU_Q4K_ROUTE4 is faster on its own shapes (AVX-512 VNNI builds), so leave those to it
             bool q4k_route4_owns = false;
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
