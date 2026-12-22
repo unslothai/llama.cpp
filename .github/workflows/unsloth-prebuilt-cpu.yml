@@ -142,7 +142,7 @@ jobs:
         run: |
           set -uo pipefail
           need=4.10
-          have="$(ccache --version 2>/dev/null | head -1 | awk '{print $3}')"
+          have="$(ccache --version 2>/dev/null | head -1 | awk '{print $3}' || true)"
           if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" = "$need" ]; then
             ccache --set-config=compiler_check=content
             ccache --set-config=sloppiness=include_file_mtime,include_file_ctime,pch_defines,locale
@@ -311,7 +311,7 @@ jobs:
         run: |
           set -uo pipefail
           need=4.10
-          have="$(ccache --version 2>/dev/null | head -1 | awk '{print $3}')"
+          have="$(ccache --version 2>/dev/null | head -1 | awk '{print $3}' || true)"
           if [ -n "$have" ] && [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" = "$need" ]; then
             ccache --set-config=compiler_check=content
             ccache --set-config=sloppiness=include_file_mtime,include_file_ctime,pch_defines,locale

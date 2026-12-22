@@ -78,6 +78,16 @@ on:
         default: ''
         required: false
         type: string
+      force_publish:
+        description: 'EMERGENCY ONLY: publish without a passing release-gate record (needs publish=true and force_reason; logged in the run summary and the release notes)'
+        default: false
+        required: false
+        type: boolean
+      force_reason:
+        description: 'Why the release gate is being bypassed (required with force_publish)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -88,7 +98,7 @@ env:
   # release has time to be caught and yanked before we compile and ship it. An
   # explicit b#### tag (manual run) skips it. Per-run override via min_age_hours.
   UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS: "6"
-  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, merge_checks or
+  # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, reconcile_op_count, merge_checks or
   # pin_contract), try up to this many older aged tags, newest first, never below the last published release's base.
   # "latest" only; an explicit tag stays strict unless the base_fallback input asks for it.
   UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"
@@ -150,6 +160,7 @@ jobs:
       # trialled. pick_base.py prints BASE back unchanged when BASE merges, or when nothing does (the merge loop then fails as before),
       # and fetches what it needs. The one-line note it writes goes to the summary, the release notes, the health issue and, through
       # UNSLOTH_BASE_FALLBACK.txt in the source tree, every bundle's BUILD_INFO.txt (package_bundle.py).
+      # Step r runs before the source tar, since the tar is what ships.
       - id: r
         run: |
           set -euo pipefail
@@ -402,6 +413,11 @@ jobs:
                   fi
                 fi
               done < <(jq -r '.[] | "\(.repo) \(.number) \(.sha)"' <<<"$PRS")
+              PHASE='reconcile ggml op counts'
+              python3 "${RUNNER_TEMP}/us/reconcile_op_count.py" --root . --base-ref "refs/tags/${BASE}"
+              # Commit the rewrite so HEAD:ggml below (the ABI key) is the tree that ships.
+              git diff --quiet || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -qam "Reconcile ggml op counts"
               echo "MERGED_PINS=1" >> "$GITHUB_ENV"
             else
               # Plain build: only the base tree is needed. Shallow is fine -- the
@@ -642,6 +658,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda.yml
     with:
@@ -658,6 +675,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows.yml
     with:
@@ -683,6 +701,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     uses: ./.github/workflows/unsloth-prebuilt-cuda-windows-arm64.yml
     with:
       tag: ${{ needs.resolve.outputs.tag }}
@@ -699,6 +718,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: read    # run_jobs.sh check-runs fallback
     if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
     uses: ./.github/workflows/unsloth-prebuilt-rocm.yml
     with:
@@ -775,6 +795,8 @@ jobs:
     permissions:
       contents: write
       actions: read
+      checks: read    # the waiter reads check runs when the jobs API fails
+      statuses: read  # the release gate reads the release-gate/<tag> commit status
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -810,27 +832,45 @@ jobs:
           API_FAILS=0
           API_ERR="$RUNNER_TEMP/jobs-api.err"
 
+          # The run's check runs on its head commit carry the same names, statuses and
+          # conclusions as its jobs. On 12-04 the jobs endpoint of a 61-job run answered
+          # HTTP 502 for over an hour while this one kept working (run 47230734467), so
+          # it is the fallback. Filtered to this run by details_url; a rerun leaves the
+          # earlier attempt's check run in place, so keep the newest (highest id) per name.
+          check_runs() {
+            # lint:network-retry-allow called from the poll loop below, which retries every POLL seconds
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
+              --jq ".check_runs[] | select((.details_url // \"\") | contains(\"/actions/runs/${GITHUB_RUN_ID}/job/\"))
+                    | [.name, .status, (.conclusion // \"none\"), (.id | tostring)] | @tsv" \
+              | sort -t$'\t' -k1,1 -k4,4nr | awk -F'\t' '!seen[$1]++ { print $1 "\t" $2 "\t" $3 }'
+          }
+
           while :; do
             if ! JOBS="$(gh api --paginate \
                   "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100" \
                   --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>"$API_ERR")"; then
               # A definitive 4xx (bad token or permissions, a wrong path) repeats identically, so
-              # waiting 10 polls on it only delays the failure. 403 and 429 are rate limits: retried.
+              # waiting on it only delays the failure. 403 and 429 are rate limits: retried.
               if grep -qE 'HTTP (400|401|404|410|422)\b' "$API_ERR"; then
                 echo "ERROR: the jobs API refused the request: $(head -c 300 "$API_ERR" | tr '\n' ' ')" >&2
                 exit 1
               fi
-              # A blip in the jobs API must not throw away a finished build.
-              API_FAILS=$(( API_FAILS + 1 ))
-              if [ "$API_FAILS" -ge 10 ]; then
-                # JOBS_API_OUTAGE is a stable marker: unsloth-prebuilt-retry.yml's INFRA_LOG matches
-                # it and reruns, since the builds may all be green behind an API outage.
-                echo "ERROR: JOBS_API_OUTAGE: the jobs API failed 10 times running; cannot confirm the build matrix finished" >&2
-                exit 1
+              if CR="$(check_runs 2>>"$API_ERR")" && [ -n "$CR" ]; then
+                echo "jobs API call failed ($(head -c 120 "$API_ERR" | tr '\n' ' ')); using this run's check runs instead"
+                JOBS="$CR"
+              else
+                # A blip in both APIs must not throw away a finished build.
+                API_FAILS=$(( API_FAILS + 1 ))
+                if [ "$API_FAILS" -ge 30 ]; then
+                  # JOBS_API_OUTAGE is a stable marker: unsloth-prebuilt-retry.yml's INFRA_LOG matches
+                  # it and reruns, since the builds may all be green behind an API outage.
+                  echo "ERROR: JOBS_API_OUTAGE: the jobs and check-runs APIs failed 30 times running; cannot confirm the build matrix finished" >&2
+                  exit 1
+                fi
+                echo "jobs and check-runs API calls failed (${API_FAILS}/30): $(head -c 200 "$API_ERR" | tr '\n' ' '); retrying in ${POLL}s"
+                sleep "$POLL"
+                continue
               fi
-              echo "jobs API call failed (${API_FAILS}/10): $(head -c 200 "$API_ERR" | tr '\n' ' '); retrying in ${POLL}s"
-              sleep "$POLL"
-              continue
             fi
             API_FAILS=0
 
@@ -1047,6 +1087,56 @@ jobs:
           done
           [ "$fail" = 0 ] || { echo "ERROR: refusing to publish a partial release" >&2; exit 1; }
 
+      # Release gate. Nothing above this point knows whether the candidate behaves: the
+      # schedule ages the upstream base forward every night (a new b#### gives a new tag even
+      # when pr-set.json is unchanged), so without this step every green nightly ships. A
+      # candidate publishes only when this exact commit carries a commit status with context
+      # `release-gate/<tag>` (tag = <base>-mix-<pr-set hash>, so the record names the exact
+      # base and pin set) in state success, written by a person after the regression gate
+      # passed. GITHUB_TOKEN has no statuses:write here, so this run cannot satisfy it itself.
+      # A held candidate is not a failure: the run stays green (so unsloth-prebuilt-retry does
+      # not rerun it), keeps its artifacts, and is promoted later by rerunning this job once
+      # the record exists. force_publish (dispatch only) bypasses the gate and is logged.
+      - name: Release gate
+        id: gate
+        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          GATE_SHA: ${{ github.sha }}
+          FORCE: ${{ inputs.force_publish == true }}
+          FORCE_REASON: ${{ inputs.force_reason }}
+          GATE_WRITERS: ${{ vars.RELEASE_GATE_WRITERS }}
+        run: |
+          set -euo pipefail
+          . tooling/scripts/unsloth/net_retry.sh
+          export CTX="release-gate/${TAG}"
+          if [ "$FORCE" = "true" ]; then
+            [ -n "$FORCE_REASON" ] || { echo "force_publish=true needs a non-empty force_reason" >&2; exit 1; }
+            echo "::warning::release gate BYPASSED for ${TAG} by ${GITHUB_ACTOR}: ${FORCE_REASON}"
+            printf '### Release gate BYPASSED\n\n`%s` published by `%s` with force_publish: %s\n' "$TAG" "$GITHUB_ACTOR" "$FORCE_REASON" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=true"; echo "mode=forced"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The list endpoint is newest first, so the first matching line is the current verdict.
+          ALL="$(gh_retry api "repos/${GITHUB_REPOSITORY}/commits/${GATE_SHA}/statuses?per_page=100" --paginate \
+                   --jq '.[] | select(.context == $ENV.CTX) | [.state, .creator.login, .created_at, (.target_url // ""), (.description // "")] | @tsv')"
+          REC="$(printf '%s\n' "$ALL" | head -n 1)"
+          IFS=$'\t' read -r STATE WHO WHEN URL DESC <<<"${REC:-}" || true
+          OK=false
+          if [ "${STATE:-}" = "success" ] && [ -n "${WHO:-}" ] && [ "$WHO" != "github-actions[bot]" ]; then
+            if [ -z "$GATE_WRITERS" ] || [[ ",${GATE_WRITERS// /}," == *",${WHO},"* ]]; then OK=true; fi
+          fi
+          if [ "$OK" = "true" ]; then
+            echo "release gate passed for ${TAG}: ${CTX} on ${GATE_SHA} by ${WHO} at ${WHEN} ${URL}"
+            printf '### Release gate passed\n\n`%s` on `%s` by `%s` at %s %s\n\n%s\n' "$CTX" "$GATE_SHA" "$WHO" "$WHEN" "$URL" "$DESC" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=true"; echo "mode=gated"; } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::release gate HELD ${TAG}: no success status '${CTX}' from an allowed writer on ${GATE_SHA} (found: ${STATE:-none} ${WHO:-}). Built, not published; artifacts kept."
+            printf '### Release gate HELD\n\n`%s` was built but not published: commit `%s` has no success status `%s` from an allowed writer (latest: %s %s).\n\nRun the regression gate on this run'"'"'s artifacts, write the status, then rerun the `Assemble metadata + publish` job of this run to publish.\n' \
+              "$TAG" "$GATE_SHA" "$CTX" "${STATE:-none}" "${WHO:-}" >> "$GITHUB_STEP_SUMMARY"
+            { echo "pass=false"; echo "mode=held"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub release
         id: publish
         # Last resort cap. The uploader has its own 90m phase deadline; if that
@@ -1054,13 +1144,15 @@ jobs:
         # left instead of letting the 350m job cap kill it with no message, and
         # it lets the rescue artifact step below run.
         timeout-minutes: 120
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' && steps.gate.outputs.pass == 'true' }}
         # prs carries PR titles (arbitrary text), so pass it through env
         # rather than inlining it: a title with a quote would otherwise break out
         # of the shell command.
         env:
           PRS_JSON: ${{ needs.resolve.outputs.prs }}
           BASE_FALLBACK: ${{ needs.resolve.outputs.base_fallback }}
+          GATE_MODE: ${{ steps.gate.outputs.mode }}
+          FORCE_REASON: ${{ inputs.force_reason }}
         run: |
           set -eux
           TAG='${{ needs.resolve.outputs.tag }}'
@@ -1086,6 +1178,7 @@ jobs:
           fi
           # Base-tag fallback: say the base is older than the newest aged tag, and which pins refused that one.
           [ -z "$BASE_FALLBACK" ] || NOTES="$(printf '%s\n\n**Base-tag fallback:** %s.' "$NOTES" "$BASE_FALLBACK")"
+          [ "$GATE_MODE" != "forced" ] || NOTES="$(printf '%s\n\n**Release gate bypassed** by %s: %s' "$NOTES" "$GITHUB_ACTOR" "$FORCE_REASON")"
           # Every CUDA archive but windows-arm64 leaves the CUDA runtime to the host (BUILD_INFO.txt
           # names the exact libraries); without it llama.cpp loads no CUDA device and runs on the CPU.
           RUNTIME_NOTE='CUDA archives other than windows-arm64 do not include the CUDA runtime. Put libcudart, libcublas and libcublasLt of the same CUDA major as the archive (cudart64_N, cublas64_N, cublasLt64_N on Windows) on the library path, from a CUDA 12.x or 13.x toolkit or the NVIDIA CUDA runtime and cuBLAS pip wheels, or llama.cpp finds no CUDA device and runs on the CPU. Running llama-server --list-devices should list CUDA0. BUILD_INFO.txt in each archive names the libraries it needs.'
@@ -1164,7 +1257,7 @@ jobs:
       # this it only finds out on its own cron, and Studio reports "no
       # compatible prebuilt" until then.
       - name: Notify whisper.cpp
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
         continue-on-error: true
         env:
@@ -1200,7 +1293,7 @@ jobs:
       # payload and re-resolves the newest aged upstream audio.cpp release, so
       # a new upstream tag is published within hours instead of at its cron.
       - name: Notify audio.cpp
-        if: ${{ (github.event_name == 'schedule' || inputs.publish) && needs.resolve.outputs.exists != 'true' }}
+        if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
         continue-on-error: true
         env:
@@ -1288,6 +1381,7 @@ jobs:
     timeout-minutes: 360
     permissions:
       actions: write   # prune caches, delete this run's artifacts, read the jobs list
+      checks: read    # run_jobs.sh check-runs fallback
       contents: read   # read the release asset list
       issues: write    # the health report
     env:
@@ -1319,8 +1413,13 @@ jobs:
           if bash scripts/unsloth/wait_for_jobs.sh --exclude 'Finalize: prune, reclaim, report' \
                --require 'Assemble metadata + publish' --deadline-min 335 --poll 120 --out "$RUNNER_TEMP/jobs.tsv"; then
             # A failed lookup is `unknown`, never `false`: false takes the unpublished delete path.
+            # Fallback for a failing jobs list: assemble's id from run_jobs.sh (check runs), then its own job record.
             if steps="$(gh_retry api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100&filter=latest" \
-                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')"; then
+                  --jq '.jobs[] | select(.name == "Assemble metadata + publish") | .steps[] | select(.name == "Publish GitHub release") | .conclusion')" \
+               || { aid="$(bash scripts/unsloth/run_jobs.sh "$GITHUB_RUN_ID" "$GITHUB_SHA" | awk -F'\t' '$1 == "Assemble metadata + publish" { print $4; exit }')" \
+                    && [ -n "$aid" ] \
+                    && steps="$(gh_retry api "repos/$GITHUB_REPOSITORY/actions/jobs/$aid" \
+                         --jq '.steps[] | select(.name == "Publish GitHub release") | .conclusion')"; }; then
               if [ "$(printf '%s\n' "$steps" | head -1)" = success ]; then published=true; else published=false; fi
             else
               published=unknown
@@ -1340,7 +1439,8 @@ jobs:
         if: ${{ steps.wait.outputs.published == 'false' }}
         env:
           ATTEMPT: ${{ github.run_attempt }}
-          KEEP_REQUESTED: ${{ inputs.keep_artifacts == true }}
+          # A publish-intent run that did not publish (release gate held it) keeps its bundles for promotion.
+          KEEP_REQUESTED: ${{ inputs.keep_artifacts == true || github.event_name == 'schedule' || inputs.publish == true }}
         run: |
           set -euo pipefail
           out="$(python3 scripts/unsloth/finalize_artifacts.py --jobs "$RUNNER_TEMP/jobs.tsv" \
