@@ -5460,15 +5460,21 @@ private:
             common_speculative_sync(spec.get());
 
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && has_output && spec && common_speculative_can_overlap_target(spec.get())) {
+                spec_ok = common_speculative_process_overlap(spec.get(), batch.view);
                 llama_synchronize(ctx_tgt);
-            }
+                common_speculative_finish_target_read(spec.get());
+            } else {
+                if (ret == 0 && has_output) {
+                    llama_synchronize(ctx_tgt);
+                }
 
-            // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
-            //       for now, always re-evaluate for simplicity
-            //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-            if (ret == 0 && spec) {
-                spec_ok = common_speculative_process_async(spec.get(), batch.view);
+                // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+                //       for now, always re-evaluate for simplicity
+                //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
+                if (ret == 0 && spec) {
+                    spec_ok = common_speculative_process_async(spec.get(), batch.view);
+                }
             }
         });
 
