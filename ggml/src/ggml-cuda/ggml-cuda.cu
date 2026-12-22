@@ -38,6 +38,7 @@
 #include "ggml-cuda/hc-mix.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
+#include "ggml-cuda/keepalive.cuh"
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq-few.cuh"
@@ -3461,6 +3462,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_keepalive_touch(ggml_cuda_get_physical_device(cuda_ctx->device));
     cuda_ctx->computes = true;
 
     bool use_cuda_graph             = false;
@@ -3521,6 +3523,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
+
+    // a prompt graph pauses the keep-alive (GGML_CUDA_KEEPALIVE_PROMPT_PAUSE=1), host-side only
+    ggml_cuda_keepalive_graph(ggml_cuda_get_physical_device(cuda_ctx->device), cgraph);
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
