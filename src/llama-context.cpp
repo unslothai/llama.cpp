@@ -1394,6 +1394,11 @@ bool llama_context::sched_shareable() const {
         }
     }
 
+    // KV lending and buffer sharing exclude each other, see "KV-tail lending" (LLAMA_SHARE_COMPUTE_BUFFERS=1 keeps the sharing)
+    if (kv_lend.active || kv_lend.planned) {
+        return false;
+    }
+
     // pipeline parallelism keeps several copies of the split inputs in flight
     return !cparams.pipeline_parallel;
 }
@@ -7433,7 +7438,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
 // max(target, draft) to the device, not their sum, so lending the draft's difference on top of the target's would put the
 // MoE cache above the planned VRAM; and a growth re-reserves the target's scheduler inside the pool the draft's graphs
 // were allocated in. With a drafter ubatch of 2 the sharing saves a few MiB (5 MiB for gemma-4-26B on a 16 GB card),
-// so a launch that lends should not share.
+// so a context that lends does not share (sched_shareable). LLAMA_SHARE_COMPUTE_BUFFERS=1 asks for the sharing: no lending then.
 // LLAMA_KV_LEND_ANY_DEVICE=1 (testing aid) skips the GPU and MoE cache conditions, so the growth runs on the CPU.
 
 static llama_kv_cache * llama_kv_lend_attn(llama_memory_i * mem) {
@@ -7598,10 +7603,8 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
     if (req <= 0) {
         return false;
     }
-    // memory fitting measures the whole context
-    if (model.no_alloc()) {
-        return false;
-    }
+    // memory fitting measures the whole context, and only needs to know whether the launch lends (see sched_shareable)
+    const bool plan_only = model.no_alloc();
 
     const bool any_dev = llama_kv_lend_any_device();
 
@@ -7628,7 +7631,7 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
         why = "non-causal attention";
     } else if (!any_dev && n_gpu != 1) {
         why = "single GPU only";
-    } else if (!any_dev && cparams.moe_cache_size == 0) {
+    } else if (!any_dev && cparams.moe_cache_size == 0 && !plan_only) { // the fitting also measures without the cache
         why = "no MoE cache to lend to";
     } else if (share_env != nullptr && strcmp(share_env, "1") == 0) {
         why = "shared compute buffers (LLAMA_SHARE_COMPUTE_BUFFERS=1) are not audited";
@@ -7676,6 +7679,11 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
                 }
             }
         }
+    }
+
+    if (plan_only) {
+        kv_lend.planned = why == nullptr;
+        return false;
     }
 
     if (why != nullptr) {

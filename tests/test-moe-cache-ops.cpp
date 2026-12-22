@@ -1089,6 +1089,7 @@ static test_result test_borrow_idle(ggml_backend_dev_t dev, std::string & err) {
     llama_model_params mp = llama_model_default_params();
     mp.devices               = devs;
     mp.tensor_buft_overrides = overrides;
+    mp.load_mtp              = true; // the model has an MTP layer, a skipped tensor has no buffer type
     llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
     if (!model) {
         err = "failed to create model";
