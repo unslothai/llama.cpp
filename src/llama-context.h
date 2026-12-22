@@ -363,6 +363,7 @@ private:
         size_t   cache_want  = 0;     // MoE cache size to go back to once there is memory again, 0 = it has its size
         size_t   free_keep   = 0;     // device memory a rebuilt MoE cache leaves free
         bool     lm_off      = false; // layer-major prompts were turned off with the MoE cache
+        bool     lm_no_staging = false; // groups with staging slots failed for want of memory: only groups without them from now on
         bool     broken      = false; // no memory for the compute buffers (or a MoE cache the model needs): nothing can be decoded
         llama_memory_params mem_params = {};
         std::unique_ptr<llama_memory_i> mem_log; // the logical memory without allocation (no device memory), for the compute measurements

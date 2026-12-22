@@ -4272,6 +4272,13 @@ size_t llama_context::lm_lend_idle() {
     return freed;
 }
 
+// LLAMA_KV_LEND_GROUP_STAGING=0: a lent context sizes the groups with staging slots from its current compute buffers, and their failures
+// turn layer-major prompts off
+static bool llama_kv_lend_group_staging() {
+    static const bool on = getenv("LLAMA_KV_LEND_GROUP_STAGING") == nullptr || atoi(getenv("LLAMA_KV_LEND_GROUP_STAGING")) != 0;
+    return on;
+}
+
 int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -4396,7 +4403,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             const int64_t pos_end = pos0 + (int64_t) k*cparams.n_ubatch;
             return lm_learned_pm > 0 && pos_end >= lm_learned_pos ? std::max(lm_per_member, lm_learned_pm) : lm_per_member;
         };
+        const size_t lend_c_log = kv_lend.active && llama_kv_lend_group_staging() ? kv_lend.compute_log : 0;
         auto need = [&](int k, bool pf) -> size_t {
+            // a lent context counts a group with staging slots from the compute buffers at the logical context
+            const auto & base_now = base;
+            const auto   base     = [&](int k) { return llama_lm_lent_base(base_now(k), lend_c_log, pf); };
             // per_member(k) is lm_per_member until a growth was learned
             const size_t want = lm_learned_pm > 0 ? base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*per_member(k) : [&] {
                 const size_t want = base(k) + (pf ? depth*lm_largest_host : 0) + (size_t) (k - 1)*lm_per_member;
@@ -4414,6 +4425,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return (want > buf_now ? want - buf_now : 0) + lm_pool_reserve;
         };
         auto fit = [&](bool pf) {
+            if (pf && kv_lend.lm_no_staging) {
+                return 0;
+            }
             int k = ub_max;
             while (k >= 2 && free_min != SIZE_MAX && need(k, pf) > free_min) {
                 k--;
@@ -5505,7 +5519,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             if (n_whole_group > 0 && llama_lm_auto_off_rearm(lm_off_state, lm_rearm_env)) {
                 n_rearm = ggml_backend_sched_prefetch_rearm(sched.get());
             }
-            const llama_lm_auto_off_verdict verdict = llama_lm_auto_off_update(lm_off_state, n_whole_group, lm_n_whole, n_rearm > 0);
+            const llama_lm_auto_off_verdict verdict = [&] {
+                const llama_lm_auto_off_verdict verdict = llama_lm_auto_off_update(lm_off_state, n_whole_group, lm_n_whole, n_rearm > 0);
+                // KV lend: the free memory changes with each growth. Where groups without staging slots are possible, only the slots go
+                if (verdict == LLAMA_LM_AUTO_OFF_OFF && kv_lend.active && llama_kv_lend_group_staging() && lm_sync_ok && lm_union_ok && !kv_lend.lm_no_staging) {
+                    kv_lend.lm_no_staging = true;
+                    lm_off_state = {};
+                    LLAMA_LOG_INFO("%s: KV lend: no more staging slots, layer-major prompts copy the routed experts\n", __func__);
+                    return LLAMA_LM_AUTO_OFF_TRIP;
+                }
+                return verdict;
+            }();
             if (n_whole_group > 0) {
                 LLAMA_LOG_INFO("%s: MoE cache: %" PRId64 " expert copies of a group of %zu not prefetched, uploaded whole; tripped group %d "
                     "in a row (%" PRId64 " so far), off at %d (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS)%s\n", __func__, n_whole_group,
