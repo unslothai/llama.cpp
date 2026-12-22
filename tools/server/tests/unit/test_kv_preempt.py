@@ -204,3 +204,44 @@ def test_kv_preempt_timings():
             assert float(line.split(" ", 1)[1]) == n_prompt
 
 
+# two chats overlap and do not fit together: the paused one resumes when the other one ends and needs its cells.
+# the ended chat goes to the prompt cache first, so its next turn reads only the new tokens
+@pytest.mark.parametrize("cache_idle_slots", [True, False])
+def test_kv_preempt_keeps_the_chat_that_ended(cache_idle_slots):
+    server.cache_ram = 100
+    server.no_cache_idle_slots = not cache_idle_slots
+    server.start()
+    prompts = [list(range(300 + 100 * i, 360 + 100 * i)) for i in range(2)]
+    started = threading.Event()
+    results = [None, None]
+    t_end = [0.0, 0.0]
+
+    def chat(i):
+        if i == 1:
+            assert started.wait(30)
+        tokens = []
+        for chunk in server.make_stream_request("POST", "/completion", data={
+            "prompt": prompts[i], "n_predict": 100, "ignore_eos": True, "return_tokens": True, "stream": True,
+        }):
+            assert "error" not in chunk
+            tokens += chunk.get("tokens", [])
+            started.set()
+        results[i] = tokens
+        t_end[i] = time.time()
+
+    threads = [threading.Thread(target=chat, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [len(tokens) for tokens in results] == [100, 100]
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+
+    first = t_end.index(min(t_end))
+    prompt = prompts[first] + results[first] + list(range(500, 510))
+    res = server.make_request("POST", "/completion", {"prompt": prompt, "n_predict": 4})
+    assert res.status_code == 200
+    if cache_idle_slots:
+        assert res.body["timings"]["prompt_n"] <= 16
+    else:
+        assert res.body["timings"]["prompt_n"] == len(prompt)
