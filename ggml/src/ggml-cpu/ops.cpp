@@ -12572,11 +12572,77 @@ static const struct {
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };
 
+// DFlash2 grouped dynamic depthwise convolution:
+//   src[0] hidden  F32 [hidden_size, n_tokens]
+//   src[1] dynamic F32 [2 * kernel_size * n_groups, n_tokens]
+//   src[2] base    F32 [hidden_size, kernel_size, 2]
+//   op_params[GGML_INTERNAL_OP_PARAMS + 0..3] = { n_blocks, kernel_size, group_size, side }
+static void ggml_compute_forward_internal_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
+                base->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) &&
+                ggml_is_contiguous(base) && ggml_is_contiguous(dst));
+
+    int32_t op_p[4];
+    memcpy(op_p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(op_p));
+    const int64_t n_blocks    = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    const int64_t hidden_size = dst->ne[0];
+    const int64_t n_tokens    = dst->ne[1];
+    GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+    GGML_ASSERT(kernel_size > 0 && group_size > 0 && hidden_size % group_size == 0);
+    GGML_ASSERT(side == 0 || side == 1);
+
+    const int64_t block_size = n_tokens / n_blocks;
+    const int64_t n_groups   = hidden_size / group_size;
+    const int64_t n_taps     = std::min(kernel_size, block_size);
+
+    const float * hidden_d  = (const float *) hidden->data;
+    const float * dynamic_d = (const float *) dynamic->data;
+    const float * base_d    = (const float *) base->data;
+    float       * dst_d     = (float *) dst->data;
+
+    const int64_t n  = hidden_size * n_tokens;
+    const int64_t i0 = n * params->ith / params->nth;
+    const int64_t i1 = n * (params->ith + 1) / params->nth;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t tok      = idx / hidden_size;
+        const int64_t d        = idx - tok * hidden_size;
+        const int64_t grp      = d / group_size;
+        const int64_t t_in_blk = tok % block_size;
+        const int64_t dyn_base = (tok * 2 + side) * kernel_size * n_groups + grp;
+        const int64_t bas_base = side * kernel_size * hidden_size + d;
+
+        float w0  = dynamic_d[dyn_base] + base_d[bas_base];
+        float acc = w0 * hidden_d[tok * hidden_size + d];
+
+        for (int64_t tap = 1; tap < n_taps; ++tap) {
+            const float w   = dynamic_d[dyn_base + tap * n_groups] + base_d[bas_base + tap * hidden_size];
+            const float val = t_in_blk >= tap ? hidden_d[(tok - tap) * hidden_size + d] : 0.0f;
+            acc = acc + w * val;
+        }
+        dst_d[idx] = acc;
+    }
+}
+
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
     for (const auto & op : ggml_internal_ops) {
         if (strcmp(op.id, id) == 0) {
             return op.fun;
         }
+    }
+    if (strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+        return ggml_compute_forward_internal_dflash2_conv;
     }
     return nullptr;
 }
