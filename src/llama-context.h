@@ -335,6 +335,7 @@ private:
     // see kv_lend_on(), llama-context.cpp "KV-tail lending"
     struct kv_lend_info {
         bool     active      = false;
+        bool     planned     = false; // memory fitting (no allocation): the same launch with allocations lends
         uint32_t n_logical   = 0; // cparams.n_ctx
         uint32_t n_phys      = 0; // cells allocated now
         size_t   budget      = 0; // device bytes of the MoE cache + KV + compute buffers, fixed at init
