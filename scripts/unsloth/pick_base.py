@@ -299,7 +299,8 @@ def main() -> int:
             if refused[0]["check"] == "merge":
                 try:
                     blockers = refusing_pins(repo, f"refs/tags/{name}" if ref == name else ref, pins)
-                except RuntimeError as e:                    log(f"::warning::could not list every refusing pin: {e}")
+                except RuntimeError as e:
+                    log(f"::warning::could not list every refusing pin: {e}")
         base = kept.split("-mix-")[0] if kept else chosen
         if base and base != first and all(ref == name for name, ref in cands):
             behind = lag(repo, first, base, a.upstream)
