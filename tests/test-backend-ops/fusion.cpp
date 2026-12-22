@@ -746,6 +746,65 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// Check both consumers of the Qwen4 down projection. The final column count
+// and the nonzero view offset exercise the unfused fallback.
+struct test_hc_down_silu : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * scaled = nullptr;
+    ggml_tensor * act = nullptr;
+
+    test_hc_down_silu(int n, int offset) : n(n), offset(offset) {}
+
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "HC_DOWN_SILU"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { scaled, act }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, 260);
+        auto * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, n);
+        scaled = ggml_scale(ctx, ggml_mul_mat(ctx, a, b), 0.25f);
+        act = ggml_silu(ctx, ggml_view_2d(ctx, scaled, 256, n, scaled->nb[1], offset*sizeof(float)));
+        // both stay visible: a generated epilogue may otherwise store only the CONCAT of a result
+        ggml_set_output(scaled);
+        ggml_set_output(act);
+        return ggml_concat(ctx, act, scaled, 0);
+    }
+};
+
+// Both gate and beta feed GDN. Compare them independently and cover offset and width misses.
+struct test_gdn_beta : public test_case {
+    const int n;
+    const int offset;
+    ggml_tensor * gate = nullptr;
+    ggml_tensor * beta = nullptr;
+
+    test_gdn_beta(int n, int offset) : n(n), offset(offset) {}
+    std::string vars() override { return VARS_TO_STR2(n, offset); }
+    std::string op_desc(ggml_tensor *) override { return "GDN_BETA_GATE"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { gate, beta }; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 2048, 64);
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, n);
+        auto * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32);
+        auto * mm = ggml_mul_mat(ctx, w, x);
+        auto * alpha = ggml_view_3d(ctx, mm, 32, n, 1, mm->nb[1], mm->nb[2], (32-offset)*sizeof(float));
+        auto * mul = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        gate = ggml_reshape_4d(ctx, mul, 1, 32, n, 1);
+        beta = ggml_sigmoid(ctx, ggml_view_4d(ctx, mm, 1, 32, n, 1, sizeof(float), mm->nb[1], mm->nb[2], 0));
+        // both stay visible: a generated epilogue may otherwise store only the CONCAT of a result
+        ggml_set_output(gate);
+        ggml_set_output(beta);
+        return ggml_concat(ctx, gate, beta, 1);
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -4169,6 +4228,9 @@ struct test_vk_hc_post_norm : public test_case {
         auto * p = ggml_view_2d(ctx, lo, 4, n, lo->nb[1], 256 * sizeof(float));
         hp = ggml_dsv4_hc_post(ctx, x, r, ggml_scale(ctx, ggml_sigmoid(ctx, p), 2.0f), nullptr);
         y = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w);
+        // both stay visible: a generated epilogue may otherwise store only the CONCAT of a result
+        ggml_set_output(hp);
+        ggml_set_output(y);
         return ggml_concat(ctx, y, hp, 0);
     }
 };
@@ -4202,6 +4264,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_unary_mul(op, type, { 128, 2, 2, 2 }, false, "packed", "reuse"));
         }
     }
+
+    // GGML_VK_HC_DOWN_SILU / GGML_VK_GDN_BETA_GATE: 0 runs the separate kernels
+    for (int cols = 1; cols <= 5; ++cols) {
+        test_cases.emplace_back(new test_hc_down_silu(cols, 0));
+        test_cases.emplace_back(new test_gdn_beta(cols, 0));
+    }
+    test_cases.emplace_back(new test_hc_down_silu(3, 4));
+    test_cases.emplace_back(new test_gdn_beta(3, 4));
 
     // fused add + unary + mul: the delta-net alpha gate, bias and scale broadcast over dim 0
     for (ggml_unary_op op : { GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS }) {
