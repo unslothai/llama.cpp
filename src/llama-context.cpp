@@ -9596,8 +9596,10 @@ bool llama_supports_batch_cuts(const llama_context * ctx) {
     // LLAMA_BATCH_CUTS_FORCE=1: cuts on any model, only to show what the check guards against (test-ckpt-incall)
     const char * e = getenv("LLAMA_BATCH_CUTS_FORCE");
     const bool force = e != nullptr && atoi(e) != 0;
-    const llama_model & model = ctx->get_model();
-    return force || model.batch_cuts_exact(ctx->get_cparams()) || model.batch_cuts_state_reads();
+    if (ctx->get_model().batch_cuts_state_reads()) { // the graph keeps the rows that each state read needs
+        return true;
+    }
+    return force || ctx->get_model().batch_cuts_exact(ctx->get_cparams());
 }
 
 bool llama_get_batch_cut_state(llama_context * ctx, int32_t i, const uint8_t ** data, size_t * size, llama_pos * pos_min, llama_pos * pos_max) {
