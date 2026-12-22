@@ -1087,6 +1087,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= identity          == (params.ubatch.n_tokens <= 8 && mctx->kpool_identity());
         res &= n_group           == sel_group(params.cparams, params.ubatch);
         // the all-fit graph has no scorer: rebuild when the context crosses the top-k budget, either way
         res &= (allfit_mask != nullptr) == all_fit();
@@ -1135,6 +1136,7 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
+    bool     identity = false;
     bool     allfit_on     = false; // the bypass may be used (env, not training)
     uint32_t allfit_budget = 0;     // blocks the top-k keeps: indexer_top_k / kpool
     uint32_t n_new = 0; // padded to a stable bound, never below 1
@@ -1171,6 +1173,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
+
+    inp->identity = n_tokens <= 8 && mctx_hyb->kpool_identity();
 
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
@@ -1395,8 +1399,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     // gather all n_pool pooled keys by cell: the older pools come from the rows earlier ubatches wrote
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled = inp_kpool->identity ?
+        kpool_cache.view_pooled(n_pool, kpool) :
+        ggml_reshape_3d(ctx0, kpool_cache.gather_pooled(inp_kpool->pool_cells), idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
     return build_qsa_mask(inp_kpool, pooled, cur, inp_pos, sel_rows, il);
