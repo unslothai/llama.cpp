@@ -2177,7 +2177,16 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 #include "fattn-split-d.cuh"
 #endif
 
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-verify6-list.cuh"
+#endif
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (dst->src[0]->ne[1] == 3 && fattn_verify6_list::try_launch(ctx, dst)) {
+        return;
+    }
+#endif
     ggml_cuda_set_device(ctx.device);
     const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
 #ifdef GGML_CUDA_SPLIT_D_RESERVE
