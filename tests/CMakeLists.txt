@@ -138,6 +138,7 @@ endfunction()
 
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
+llama_build(test-kv-lend.cpp)
 
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
@@ -181,23 +182,48 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    llama_build_and_test(test-grammar-radix.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-radix PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_INDEX=1;LLAMA_GRAMMAR_PAIR=0")
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
-    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-grammar-slices.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-slices PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_SLICES=1")
+    llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
+    llama_build_and_test(test-grammar-pair.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-pair PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_PAIR=1")
     llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-penalty-scan.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-state.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-state PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_STATE_MASK=1")
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-grammar-piece.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    llama_test(test-grammar-piece NAME test-grammar-piece-off LABEL behavior ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-piece-off PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_PIECE_FILTER=0")
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+    llama_build_and_test(test-grammar-ascii.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
+    set_tests_properties(test-grammar-ascii PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_ASCII_MASK=1")
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-ubatch-cut.cpp   LABEL behavior  LINK llama)
+    llama_build_and_test(test-ubatch-cut-balance.cpp LABEL behavior LINK llama)
+    llama_build_and_test(test-kv-row-pack.cpp  LABEL behavior)
+    llama_build_and_test(test-mmap-populate-budget.cpp LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
+    llama_build_and_test(test-moe-down-plan.cpp LABEL behavior LINK ggml)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+    llama_build_and_test(test-grammar-tiles.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-server-prompt-cache.cpp  LABEL behavior)
+    target_include_directories(test-server-prompt-cache PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-prompt-cache PRIVATE server-context)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -277,11 +303,31 @@ set_tests_properties(
     PROPERTIES FIXTURES_SETUP speculative-model
 )
 
+# rejection verify across checkpoint restores (LLAMA_SPEC_REJECT_RNG_CARRY): the emitted tokens follow the target
+llama_build_and_test(test-spec-reject-rng-carry.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-spec-reject-rng-carry PROPERTIES FIXTURES_REQUIRED speculative-model)
+
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+
+# lookup extension after a model draft (LLAMA_SPEC_EXTEND): the lookup and the row policy, off and on
+llama_build_and_test(test-speculative-extend.cpp LABEL behavior)
+llama_test(test-speculative-extend NAME test-speculative-extend-on ARGS on)
+set_tests_properties(test-speculative-extend-on PROPERTIES ENVIRONMENT "LLAMA_SPEC_EXTEND=16")
+
+# the greedy argmax of common_sampler_sample selects what the sampler chain selects, also with its kill switches set
+llama_build_and_test(test-sampling-greedy-argmax.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-sampling-greedy-argmax PROPERTIES FIXTURES_REQUIRED speculative-model)
+foreach(GA_ENV "LLAMA_SAMPLE_GREEDY_FAST=0" "LLAMA_SAMPLE_GREEDY_PENALTY=0")
+    string(REGEX REPLACE "^LLAMA_SAMPLE_([A-Z_]+)=([0-9])$" "\\1_\\2" GA_SUFFIX "${GA_ENV}")
+    string(TOLOWER "${GA_SUFFIX}" GA_SUFFIX)
+    llama_test(test-sampling-greedy-argmax NAME test-sampling-greedy-argmax-${GA_SUFFIX} ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-sampling-greedy-argmax-${GA_SUFFIX} PROPERTIES FIXTURES_REQUIRED speculative-model ENVIRONMENT "${GA_ENV}")
+endforeach()
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
@@ -297,9 +343,13 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
+# resident KV window equivalence, needs a CUDA device and a model: test-kv-resident MODEL.gguf [f16|q8_0|q4_0]
+llama_build(test-kv-resident.cpp LINK llama)
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
+llama_build_and_test(test-draft-head-budget.cpp  LABEL behavior) # header-only decision of the MTP draft head copy
 llama_test_cmd(python3
     NAME test-conversion-fp8
     LABEL "python behavior"
@@ -313,11 +363,14 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
+llama_build_and_test(test-fit-fine.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
+llama_build_and_test(test-fit-host-budget.cpp  LABEL behavior)
 llama_build_and_test(test-log.cpp  LABEL behavior)
+llama_build_and_test(test-fit-uma.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -355,8 +408,21 @@ set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-
 llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# [TAG_PREEMPT] the occupancy the server's preemption planner reads: shared cells counted once, and the cells only given sequences hold
+llama_build_and_test(test-memory-cells-used.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-memory-cells-used PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# [TAG_PREEMPT] a park frees the sequence's cells, another sequence may use them, and the restore continues bit for bit
+llama_build_and_test(test-memory-park.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-memory-park PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# [TAG_PREEMPT_DSV4_POOL] park / refused restore / byte-exact restore on the unified DeepSeek V4 row pools; needs a model made by
+# test-llama-archs -a deepseek41 (or deepseek4); run as is and with LLAMA_DSV4_PREEMPT_POOL=0
+llama_build(test-dsv4-preempt-pool.cpp)
+
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+llama_build_and_test(test-mlock-budget.cpp  LABEL behavior)
+llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 # the test serves its repos from an httplib server, and the library links it privately
 target_link_libraries(test-model-resolution PRIVATE cpp-httplib)
@@ -371,14 +437,37 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+set(LLAMA_TEST_NAME test-backend-ops)
+llama_build(test-backend-ops/main.cpp
+            test-backend-ops/common.cpp
+            test-backend-ops/gemm.cpp
+            test-backend-ops/conv.cpp
+            test-backend-ops/attention.cpp
+            test-backend-ops/recurrent.cpp
+            test-backend-ops/fusion.cpp
+            test-backend-ops/other.cpp
+            test-backend-ops/example.cpp
+            LINK ggml Threads::Threads)
+# every test case must be registered from the file of its group
+llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
+unset(LLAMA_TEST_NAME)
+llama_build(test-backend-allreduce.cpp LINK ggml)
+llama_build_and_test(test-moe-scale-reduce.cpp LABEL "main behavior" LINK ggml)
 
-# the internal ops of the MoE expert cache, on the devices that have them
-llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+# needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
+llama_build(test-qsa-compact-indexer.cpp)
 
-llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+# MoE cache internal ops and compute buffer borrowing
+llama_build_and_test(test-moe-cache-ops.cpp)
+llama_build_and_test(test-moe-cache-loop-share.cpp)
+llama_build_and_test(test-moe-cache-dev-share.cpp)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-cuda-keepalive-policy.cpp LABEL behavior LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
+
+llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
+llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)
 
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
@@ -388,9 +477,16 @@ else()
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)
+llama_build_and_test(test-cpu-fa-decode-rows.cpp  LABEL "main behavior backend"  LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-draft-head-view calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-draft-head-view.cpp  LABEL "main" LINK ggml)
+endif() # test-draft-head-view
+# needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
+llama_build(test-qsa-kpool-reuse.cpp)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
@@ -400,12 +496,17 @@ endif()
 if (NOT GGML_BACKEND_DL AND GGML_CPU)
     # these tests use the backends directly and cannot be built with dynamic loading
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-mmid-local.cpp LABEL behavior LINK ggml ARGS --expect-local)
+    set_tests_properties(test-mmid-local PROPERTIES ENVIRONMENT "GGML_CPU_MMID_LOCAL=trace;OMP_DYNAMIC=FALSE")
+    llama_build_and_test(test-mmid-local-wide.cpp LABEL behavior LINK ggml ARGS --expect-engaged)
+    set_tests_properties(test-mmid-local-wide PROPERTIES ENVIRONMENT "GGML_CPU_MMID_LOCAL_WIDE=trace;OMP_DYNAMIC=FALSE")
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mmid-multi.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # libmtmd
@@ -447,18 +548,28 @@ get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
-if (NOT LLAMA_USE_SYSTEM_GGML)
-    # Needs non-public ggml-impl.h
-    llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
+llama_build_and_test(test-fa-pos-mask.cpp  LABEL "behavior backend"  LINK ggml)
 
-    # Needs non-public ggml{,-backend}-impl.h
+if (NOT LLAMA_USE_SYSTEM_GGML)
+    # Need non-public ggml{,-backend}-impl.h
+    llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+    llama_build_and_test(test-backend-tensor.cpp LINK ggml)
     llama_build_and_test(test-lm-grow-floor.cpp)
     llama_build_and_test(test-lm-reserve.cpp)
 endif()
 
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-head-view calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-dflash2-head-view.cpp  LABEL "model behavior"  LINK ggml)
+endif() # test-dflash2-head-view
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-conv-fuse calls the CPU backend directly: not buildable with dynamic loading
+    llama_build_and_test(test-dflash2-conv-fuse.cpp  LABEL "model behavior"  LINK ggml)
+endif() # test-dflash2-conv-fuse
+
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
+llama_build_and_test(test-inkling-down.cpp LINK ggml)
 llama_build_and_test(test-fit-moe-cache-backoff.cpp)
 
 llama_build(test-export-graph-ops.cpp)
