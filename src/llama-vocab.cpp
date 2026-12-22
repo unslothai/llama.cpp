@@ -674,6 +674,38 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type) {
                 gpt2,
             };
             break;
+        case LLAMA_VOCAB_PRE_TYPE_INKLING:
+            {
+                // original regex from tokenizer.json:
+                // "[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|
+                //  [^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|
+                //  \p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                // (?=[\p{L}\p{M}])([^a-z]) and (?=[\p{L}\p{M}])([^A-Z])
+                const cset not_lower = (L | M) - range("a", "z");
+                const cset not_upper = (L | M) - range("A", "Z");
+                // '[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD], ASCII case only
+                const auto ascii_icase = [](const std::string & s) {
+                    expr e = '\'';
+                    for (const char c : s) {
+                        e = e + any_of({(uint32_t) c, (uint32_t) (c - 'a' + 'A')});
+                    }
+                    return e;
+                };
+                const expr contractions_ascii = ascii_icase("s") | ascii_icase("t") | ascii_icase("re") | ascii_icase("ve") |
+                    ascii_icase("m") | ascii_icase("ll") | ascii_icase("d");
+                res.regexes = {
+                    llama_vocab_regex(
+                        (prefix + star(not_lower) + plus(not_upper) + opt(contractions_ascii))
+                            | (prefix + plus(not_lower) + star(not_upper) + opt(contractions_ascii))
+                            // \p{N}{1,3}
+                            | rep(N, 1, 3)
+                            // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+                            | (punct + star(crlf_slash))
+                            // \s*[\r\n]+|\s+(?!\S)|\s+
+                            | spaces),
+                };
+            }
+            break;
         case LLAMA_VOCAB_PRE_TYPE_GPT4O:
         case LLAMA_VOCAB_PRE_TYPE_MINIMAX_M2:
         case LLAMA_VOCAB_PRE_TYPE_GRANITE_EMB_MULTI:
@@ -3001,6 +3033,10 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;
                 clean_spaces = false;
             } else if (
+                tokenizer_pre == "inkling") {
+                pre_type = LLAMA_VOCAB_PRE_TYPE_INKLING;
+                clean_spaces = false;
+            } else if (
                 tokenizer_pre == "inkling2") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_GPT4O;
                 special_bos_id = LLAMA_TOKEN_NULL;
@@ -3621,6 +3657,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     || t.first == "<|tool_response>" // gemma4
                     || t.first == "<｜end▁of▁sentence｜>" // deepseek-ocr
                     || t.first == "[e~[" // minimax-m2/m3
+                    || t.first == "<|content_model_end_sampling|>" // inkling
                     || t.first == "<|ifm|im_end|>" // k2-horizon
                ) {
                 special_eog_ids.insert(t.second);
