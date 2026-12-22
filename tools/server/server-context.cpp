@@ -1777,6 +1777,18 @@ private:
     // the checkpoint created at the start of that batch then bounds a rollback to the size of the rest
     int ckpt_tail_fuse = 512;
 
+    // env: LLAMA_SERVER_LM_TAIL_MERGE ("1" = on, default off; "2" = also without layer-major prompts, for tests)
+    // with layer-major prompts (spilled MoE: one sweep over the host experts per decode call), the checkpoint cut
+    // 4 + n_ubatch tokens before the end of the prompt adds one decode call, and so one more expert sweep, for its
+    // n_ubatch tokens. When on, that rest stays in the batch and llama_set_ubatch_cut keeps the ubatches of the two
+    // calls (the outputs stay bit-identical); the checkpoint 4 tokens before the end is still created, the one at the
+    // cut is not. Only for one slot's tokens per batch, no draft or an MTP draft (whose mirror gets the same cut).
+    int64_t n_lm_tail_room  = 0;     // tail merges refused for room in the batch (logged, LLAMA_SERVER_LM_TAIL_MERGE)
+    bool lm_tail_merge      = false;
+    bool lm_tail_merge_any  = false; // "2": also without layer-major prompts (CPU tests of the exactness, no speed gain)
+    bool lm_tail_merge_spec = false; // the speculative types read the prompt batch as the target does
+    int64_t n_lm_tail_merge = 0;
+
     int n_empty_consecutive = 0;
 
     // KV preemption: number of released slots, a paused request retries only after this changes
@@ -2452,6 +2464,18 @@ private:
             if (LLAMA_SERVER_CKPT_TAIL_FUSE) {
                 ckpt_tail_fuse = std::max(0, atoi(LLAMA_SERVER_CKPT_TAIL_FUSE));
                 SRV_WRN("LLAMA_SERVER_CKPT_TAIL_FUSE = %d\n", ckpt_tail_fuse);
+            }
+
+            const char * LLAMA_SERVER_LM_TAIL_MERGE = getenv("LLAMA_SERVER_LM_TAIL_MERGE");
+            lm_tail_merge_any = LLAMA_SERVER_LM_TAIL_MERGE != nullptr && strcmp(LLAMA_SERVER_LM_TAIL_MERGE, "2") == 0;
+            lm_tail_merge = lm_tail_merge_any || (LLAMA_SERVER_LM_TAIL_MERGE != nullptr && strcmp(LLAMA_SERVER_LM_TAIL_MERGE, "1") == 0);
+            lm_tail_merge_spec = true;
+            for (const auto t : params_base.speculative.types) {
+                lm_tail_merge_spec &= t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+            }
+            if (lm_tail_merge) {
+                SRV_INF("LLAMA_SERVER_LM_TAIL_MERGE = %d (layer-major prompts %s, speculative types %s)\n", lm_tail_merge_any ? 2 : 1,
+                        llama_layer_major_prompts(ctx_tgt) ? "on" : "off", lm_tail_merge_spec ? "supported" : "not supported: off");
             }
         }
 
@@ -7208,6 +7232,35 @@ private:
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
                                 if (n_input_tokens == slot.prompt.n_tokens() + n_last) {
+                                    // LLAMA_SERVER_LM_TAIL_MERGE: keep the rest up to 4 tokens before the end in this batch
+                                    // (it fits: n_last = offset tokens remain) and split it as the two calls would have
+                                    if (lm_tail_merge && lm_tail_merge_spec && offset == 4 + n_ubatch && n_last == offset &&
+                                            n_tokens_prev == 0 && !has_mtmd && batch.size() + (offset - 4) <= n_batch &&
+                                            (lm_tail_merge_any || llama_layer_major_prompts(ctx_tgt))) {
+                                        const llama_pos pos_cut = slot.prompt.tokens.pos_next();
+                                        llama_set_ubatch_cut(ctx_tgt, slot.id, pos_cut);
+                                        if (ctx_dft) {
+                                            llama_set_ubatch_cut(ctx_dft, slot.id, pos_cut);
+                                        }
+                                        const int64_t k = ++n_lm_tail_merge;
+                                        // logged at powers of two
+                                        if ((k & (k - 1)) == 0) {
+                                            SLT_INF(slot, "checkpoint cut at pos %d kept in this batch (%d + %d tokens, LLAMA_SERVER_LM_TAIL_MERGE, merge %" PRId64 ")\n",
+                                                    (int) pos_cut, (int) batch.size(), offset - 4, k);
+                                        }
+                                        continue;
+                                    }
+                                    if (lm_tail_merge && lm_tail_merge_spec && offset == 4 + n_ubatch && n_last == offset &&
+                                            n_tokens_prev == 0 && !has_mtmd && batch.size() + (offset - 4) > n_batch &&
+                                            (lm_tail_merge_any || llama_layer_major_prompts(ctx_tgt))) {
+                                        // the rest does not fit next to this batch: the prompt needs this call at this n_batch
+                                        // (every split of it into n_batch calls has as many), a larger -b keeps the tail merged
+                                        const int64_t k = ++n_lm_tail_room;
+                                        if ((k & (k - 1)) == 0) {
+                                            SLT_INF(slot, "checkpoint cut at pos %d not kept in this batch: %d + %d tokens > n_batch %d (LLAMA_SERVER_LM_TAIL_MERGE, %" PRId64 ")\n",
+                                                    (int) slot.prompt.tokens.pos_next(), (int) batch.size(), offset - 4, n_batch, k);
+                                        }
+                                    }
                                     should_break = true;
                                     break;
                                 }

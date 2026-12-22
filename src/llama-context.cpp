@@ -3461,6 +3461,39 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // llama_set_ubatch_cut: init() cleared the cut; the memory splits the whole batch in init_batch below
+    if (ubatch_cut_pos >= 0) {
+        bool passed = false;
+        const uint32_t n_cut = balloc->find_cut(ubatch_cut_seq, ubatch_cut_pos, passed);
+        if (n_cut > 0) {
+            balloc->set_ubatch_cut(n_cut);
+            {
+                // LLAMA_BATCH_CUTS_BALANCE (off by default and with "0", the split stays bit-identical; "1" with layer-major prompts, "2" also
+                // without them, for tests): the first piece does not end in a ubatch too short for the layer-major group (halves instead)
+                static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 0;
+                const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
+                const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
+                    std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
+                balloc->set_ubatch_cut_min_piece(n_min);
+                if (n_min > 0 && cparams.n_ubatch >= 2*n_min && n_cut > cparams.n_ubatch && n_cut % cparams.n_ubatch != 0 &&
+                        n_cut % cparams.n_ubatch < n_min) {
+                    LLAMA_LOG_INFO("%s: ubatch cut at token %u: the first piece ends in halves instead of a ubatch of %u tokens (LLAMA_BATCH_CUTS_BALANCE)\n",
+                        __func__, n_cut, n_cut % cparams.n_ubatch);
+                }
+            }
+            const int64_t k = ++n_ubatch_cuts;
+            // logged at powers of two
+            if ((k & (k - 1)) == 0) {
+                LLAMA_LOG_INFO("%s: ubatches split as two batches at token %u of %u (pos %d, cut %" PRId64 ")\n", __func__,
+                        n_cut, balloc->get_n_tokens(), (int) ubatch_cut_pos, k);
+            }
+        }
+        if (n_cut > 0 || passed) {
+            ubatch_cut_seq = -1;
+            ubatch_cut_pos = -1;
+        }
+    }
+
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -7885,6 +7918,14 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+void llama_set_ubatch_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
+    ctx->set_ubatch_cut(seq_id, pos);
+}
+
+bool llama_layer_major_prompts(const llama_context * ctx) {
+    return ctx->layer_major_prompts();
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
