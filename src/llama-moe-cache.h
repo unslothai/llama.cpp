@@ -137,6 +137,10 @@ public:
     // fills the empty cache at load (LLAMA_MOE_CACHE_WARM=0 disables)
     void warm();
 
+    // references to the page locks and device mappings of the host experts: the memory stays locked as long as the returned object lives, so
+    // a cache of the same model that replaces this one does not lock it again (45 GiB: 2 to 4 s)
+    std::shared_ptr<void> hold_host_locks() const;
+
     // the cached experts and the ClassLRU state of every group (the device state is read back first); empty if nothing is cached
     llama_moe_cache_carry carry_export();
 

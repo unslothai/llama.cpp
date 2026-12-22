@@ -1190,6 +1190,19 @@ struct moe_cache_pins {
     moe_cache_pins(const moe_cache_pins &) = delete;
     moe_cache_pins & operator=(const moe_cache_pins &) = delete;
 
+    // the same registrations with a reference more
+    void share(const moe_cache_pins & other) {
+        table_t & t = table();
+        std::lock_guard<std::mutex> lock(t.mutex);
+        for (const auto & key : other.handles) {
+            const auto it = t.entries.find(key);
+            if (it != t.entries.end()) {
+                it->second.refs++;
+                handles.push_back(key);
+            }
+        }
+    }
+
     ~moe_cache_pins() {
         if (handles.empty()) {
             return;
@@ -3890,6 +3903,53 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // see llama_moe_cache::hold_host_locks
+    struct host_locks {
+        moe_cache_pins pins;
+        std::vector<std::pair<host_unmap_t, void *>> mapped;
+
+        ~host_locks() {
+            for (const auto & [unmap, buf] : mapped) {
+                unmap(buf);
+            }
+        }
+    };
+
+    std::shared_ptr<void> hold_host_locks() const {
+        auto res = std::make_shared<host_locks>();
+        res->pins.share(pins);
+        std::set<std::pair<ggml_backend_dev_t, ggml_backend_buffer_t>> seen;
+        for (const group & g : groups) {
+            if (no_alloc || g.n_slots == 0) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_get_device(devices[g.id].backend);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            auto host_map   = (host_map_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_map");
+            auto host_unmap = (host_unmap_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_unmap");
+            if (host_map == nullptr || host_unmap == nullptr) {
+                continue;
+            }
+            for (int32_t il : g.layers) {
+                if (layers[il].host_dev.empty()) {
+                    continue; // not mapped by init_device_lookup
+                }
+                for (const ggml_tensor * t : layers[il].experts) {
+                    if (!seen.insert({ dev, t->buffer }).second) {
+                        continue;
+                    }
+                    void * base = ggml_backend_buffer_get_base(t->buffer);
+                    bool registered = false;
+                    host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered);
+                    if (registered) {
+                        res->mapped.emplace_back(host_unmap, base);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
     // LLAMA_KV_LEND_CARRY: see llama_moe_cache::carry_export
     llama_moe_cache_carry carry_export() {
         llama_moe_cache_carry res;
@@ -4887,6 +4947,10 @@ void llama_moe_cache::seed_verify() {
 
 void llama_moe_cache::warm() {
     pimpl->warm();
+}
+
+std::shared_ptr<void> llama_moe_cache::hold_host_locks() const {
+    return pimpl->hold_host_locks();
 }
 
 llama_moe_cache_carry llama_moe_cache::carry_export() {
