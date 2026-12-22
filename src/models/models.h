@@ -1786,7 +1786,8 @@ struct llama_model_nemochonk : public llama_model_base {
         // LLAMA_NEMOCHONK_MOE_PREFETCH=1: the MoE of a shortcut layer with its lookup built before the token mixer,
         // mixer builds the mixer and returns the input of the shared FFN
         ggml_tensor * build_moe_prefetch(ggml_tensor * routed, int il, const std::function<ggml_tensor *()> & mixer);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        // the cells picked by the indexer, nullptr while the whole cache fits in top_k
+        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };
