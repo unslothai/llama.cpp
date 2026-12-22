@@ -10978,7 +10978,6 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
 static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params& params, uint32_t n, uint32_t kv) {
     static const bool enabled = [] {
         const char * value = getenv("GGML_VK_FA_DIRECT_512");
-        if (!value) { return false; } // opt-in for now (GGML_VK_FA_DIRECT_512=1): Gemma-4 26B logits differ from the stock shader
         return !(value && strcmp(value, "0") == 0);
     }();
     if (!enabled || params.path != FA_SCALAR || vk_instance.device_indices.size() != 1 ||
