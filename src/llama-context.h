@@ -418,9 +418,11 @@ private:
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
     void logits_dev_preserve();
+    // ... of the other contexts that share the compute buffers of this one
+    void logits_dev_preserve_family();
 
     // what a later call still reads from the compute buffers is saved: the unfetched logits rows (to_host: copied to the host,
-    // else to a device buffer of their own) and the routing of the last large ubatch (moe_cache_ids)
+    // else logits_dev_preserve_family gives them a device buffer of their own) and the routing of the last large ubatch (moe_cache_ids)
     void compute_bufs_park(bool to_host);
 
     // before this context computes in, grows or frees the compute buffers: the contexts that share them park what they need.

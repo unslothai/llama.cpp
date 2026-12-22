@@ -1196,11 +1196,13 @@ void llama_context::sched_select(int kind) {
         // the graph kinds of a context share one set of compute buffers (of the parent if this context is a child): the memory
         // fitting counts the buffers of one scheduler per context
         ggml_backend_sched_t sched_bufs = sched_child ? ctx_parent->sched.get() : sched_slots_own_bufs() ? nullptr : sched_slots[0].sched.get();
-        sched.reset(sched_bufs != nullptr
-            ? ggml_backend_sched_new_child(sched_bufs,
-                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
-            : ggml_backend_sched_new(
+        if (sched_bufs == nullptr) {
+            sched.reset(ggml_backend_sched_new(
                     backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        } else {
+            sched.reset(ggml_backend_sched_new_child(sched_bufs,
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        }
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -2839,9 +2841,11 @@ void llama_context::logits_dev_preserve() {
 
 static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tensor * ids) {
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->buffer != nullptr);
-    std::vector<int32_t> ids_data(ggml_nelements(ids));
+    std::vector<int32_t> ids_data;
+    std::vector<int32_t> counts;
+    ids_data.resize(ggml_nelements(ids));
     ggml_backend_tensor_get(ids, ids_data.data(), 0, ggml_nbytes(ids));
-    std::vector<int32_t> counts(w->ne[2], 0);
+    counts.assign(w->ne[2], 0);
     for (const int32_t id : ids_data) {
         GGML_ASSERT(id >= 0 && id < w->ne[2]);
         counts[id]++;
@@ -2850,12 +2854,8 @@ static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tens
 }
 
 void llama_context::compute_bufs_park(bool to_host) {
-    if (llama_shared_logits_preserve_enabled()) {
-        if (to_host) {
-            logits_dev_fetch(0, (int64_t) logits_dev.have.size());
-        } else {
-            logits_dev_preserve();
-        }
+    if (to_host && llama_shared_logits_preserve_enabled()) {
+        logits_dev_fetch(0, (int64_t) logits_dev.have.size());
     }
     bool synced = false;
     for (auto & [w, ids] : moe_cache_ids) {
@@ -2871,11 +2871,28 @@ void llama_context::compute_bufs_park(bool to_host) {
     }
 }
 
+void llama_context::logits_dev_preserve_family() {
+    if ((!sched_child && ctx_children.empty()) || !llama_shared_logits_preserve_enabled()) {
+        return;
+    }
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        root->logits_dev_preserve();
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            child->logits_dev_preserve();
+        }
+    }
+}
+
 void llama_context::compute_bufs_claim(bool self) {
     if (self) {
         compute_bufs_park(true);
         sched_sync_family();
     }
+    // the logits rows of the whole family first, then what else each context keeps there
+    logits_dev_preserve_family();
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
         root->compute_bufs_park(false);
@@ -6227,7 +6244,8 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     if (read_ids) {
         ggml_backend_sched_synchronize(sched.get());
         for (const auto & [w, ids] : moe_cache_ids) {
-            moe_cache->set_seed_counts(w, ids != nullptr ? moe_ids_count(w, ids) : moe_cache_ids_counts.at(w));
+            const std::vector<int32_t> counts = ids != nullptr ? moe_ids_count(w, ids) : moe_cache_ids_counts.at(w);
+            moe_cache->set_seed_counts(w, counts);
         }
         moe_cache_seed_cur = true;
     }
@@ -7275,8 +7293,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            if (!sched_slots_own_bufs()) {
+                continue;
+            }
             for (const auto & slot : sched_slots) {
-                if (slot.sched && sched_slots_own_bufs()) {
+                if (slot.sched) {
                     ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
                 }
             }
