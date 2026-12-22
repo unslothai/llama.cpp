@@ -39,7 +39,8 @@ static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaSt
 }
 
 static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
-    if (args.type_x != GGML_TYPE_Q8_0) {
+    // the kernel writes FP32 only
+    if (args.type_x != GGML_TYPE_Q8_0 || args.type_dst != GGML_TYPE_F32) {
         return false;
     }
     const int min_cols = ggml_cuda_mmq_pipe_min_cols();
@@ -68,7 +69,7 @@ static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
     mmqp::args p;
     p.x              = args.x;
     p.y              = (const char *) args.y;
-    p.dst            = args.dst;
+    p.dst            = (float *) args.dst;
     p.stride_row_x   = args.stride_row_x;
     p.stride_col_dst = args.nrows_dst;
     p.nrows          = (int) args.nrows_x;
