@@ -186,6 +186,24 @@ static bool ggml_cuda_fusion_disabled() {
     return disabled;
 }
 
+// GGML_CUDA_HOST_SYNC=block: the host thread sleeps while the GPU runs (interrupt-driven waits) instead of busy polling.
+// The ROCm runtime polls by default, which costs a full CPU core per decoding server; under a CPU quota (container, cgroup)
+// the polling thread is throttled and submits the next step late. Off by default: with free cores polling wakes up sooner.
+static bool ggml_cuda_host_sync_block() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_HOST_SYNC");
+        if (env == nullptr || env[0] == '\0' || strcmp(env, "default") == 0) {
+            return false;
+        }
+        if (strcmp(env, "block") == 0) {
+            return true;
+        }
+        GGML_LOG_WARN("ggml_cuda: ignoring unknown GGML_CUDA_HOST_SYNC=%s (use block)\n", env);
+        return false;
+    }();
+    return enabled;
+}
+
 static bool ggml_cuda_p2p_enabled() {
     static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
     return enabled;
@@ -475,6 +493,16 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
 
 #endif  // defined(GGML_USE_HIP)
+
+        // Before the first stream of the device: the ROCm runtime picks the signal type (interrupt or poll only) when it
+        // creates a queue, so a later change leaves the existing queues polling.
+        if (ggml_cuda_host_sync_block() && info.devices[id].virtual_index == 0) {
+            CUDA_CHECK(cudaSetDevice(physical_id));
+            const cudaError_t err = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
+            if (err != cudaSuccess) {
+                GGML_LOG_WARN("%s: device %d: GGML_CUDA_HOST_SYNC=block not applied: %s\n", __func__, id, cudaGetErrorString(err));
+            }
+        }
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -4998,6 +5026,11 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
         /* .context = */ ctx,
     };
+
+    if (ggml_cuda_host_sync_block()) {
+        // a warning, since the default server verbosity hides info lines of the backend
+        GGML_LOG_WARN("%s: device %d: GGML_CUDA_HOST_SYNC=block: host waits block instead of polling\n", __func__, device);
+    }
 
     return cuda_backend;
 }

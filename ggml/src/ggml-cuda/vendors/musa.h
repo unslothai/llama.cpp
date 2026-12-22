@@ -92,6 +92,8 @@ typedef uint32_t ggml_cuda_thread_mask_t;
 #define cudaMemGetInfo musaMemGetInfo
 #define cudaOccupancyMaxPotentialBlockSize musaOccupancyMaxPotentialBlockSize
 #define cudaSetDevice musaSetDevice
+#define cudaSetDeviceFlags musaSetDeviceFlags
+#define cudaDeviceScheduleBlockingSync musaDeviceScheduleBlockingSync
 #define cudaStreamCreateWithFlags musaStreamCreateWithFlags
 #define cudaStreamDestroy musaStreamDestroy
 #define cudaStreamFireAndForget musaStreamFireAndForget
