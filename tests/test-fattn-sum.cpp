@@ -184,7 +184,8 @@ static bool must_be_exact(ggml_backend_dev_t dev, const fattn_case & c) {
     }
     const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
     // HIP: tile kernel for a head size of 512, WMMA kernel for prompts with smaller heads
-    return strcmp(reg_name, "ROCm") == 0 && c.n_embd_head == 512;
+    // the sparse tile kernel serves one query per block, which keeps the fp16 sum
+    return strcmp(reg_name, "ROCm") == 0 && c.n_embd_head == 512 && c.cells != FATTN_CELLS_SPARSE;
 }
 
 // usage: test-fattn-sum [n_kv ...], default 32768; the row list and sparse cases run at the default length only
