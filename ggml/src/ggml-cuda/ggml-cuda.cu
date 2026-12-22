@@ -3873,6 +3873,8 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     if (disabled) {
         return;
     }
+    static const bool late_fork = ggml_cuda_env_flag("GGML_CUDA_SHEXP_LATE_FORK");
+    int n_late_fork = 0;
     // Only plan decode-sized graphs: neither the second stream nor the fused MoE tail takes more than MMVQ_MAX_BATCH_SIZE /
     // MMVF_MAX_BATCH_SIZE tokens. In a prompt ubatch the plan can still match the last layer, cropped to the output rows,
     // and its alloc deps then give the ubatch that returns logits a different node count than the reserved prompt graph,
@@ -3940,6 +3942,23 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
             continue;
         }
 
+        // GGML_CUDA_SHEXP_LATE_FORK=1 (default off; LLAMA_MOE_CPU_MISS=1 sets it): with a CPU expert job in the routed part, the shared
+        // expert goes after the last ggml_internal_host_call instead of after x, as Strata forks it after its doorbell: the
+        // router, the lookup and the call then run alone, so that the host gets its job early, and the shared expert runs
+        // beside the device's experts and the wait for the host (ggml_internal_host_add) instead of before the call
+        int f = p;
+        if (late_fork) {
+            for (int j = p + 1; j < s; ++j) {
+                const char * iid = nodes[j]->op == GGML_OP_CUSTOM ? ggml_internal_op_id(nodes[j]) : nullptr;
+                if (iid != nullptr && strcmp(iid, "ggml_internal_host_call") == 0) {
+                    f = j;
+                }
+            }
+            if (f != p) {
+                n_late_fork++;
+                p = f; // the fork node below is the last host call, the lines after it are unchanged
+            }
+        }
         const int n_shexp = id - s + 1;
         std::rotate(nodes + p + 1, nodes + s, nodes + id + 1);
         params->add_alloc_dep(params->user_data, x, nodes[id]);
@@ -3967,6 +3986,12 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         }
 #endif
         ++id;
+    }
+    if (n_late_fork > 0) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("%s: GGML_CUDA_SHEXP_LATE_FORK: %d shared experts placed after their CPU expert job\n", __func__, n_late_fork);
+        }
     }
 }
 

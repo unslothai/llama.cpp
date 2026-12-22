@@ -226,7 +226,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const float promote) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -309,6 +309,14 @@ static __global__ void cache_assign(
             const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             n_keep    = (int) min(acc >> 16, (uint64_t) n);
+            if (promote > 0.0f && *st.n_filled == st.n_slots) {
+                // LLAMA_MOE_CPU_POOL_PROMOTE: the misses whose CRF (updated above for this use) reaches the threshold are copied,
+                // the host computes the others
+                n_keep = 0;
+                for (int i = 0; i < n; ++i) {
+                    n_keep += st.crf[(int64_t) il*st.n_expert + s_uniq[s_miss[i]]] < promote;
+                }
+            }
         }
         if (n_keep > 0) {
             // the misses with the lowest CRF, all the misses are used at the same clock
@@ -478,6 +486,15 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
 
+// param 5 (with a share): the CRF a miss needs to be copied once every slot is filled (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+static float promote_of(const ggml_tensor * op) {
+    float p = 0.0f;
+    if (op->src[7] != nullptr) {
+        memcpy(&p, &op->op_params[GGML_INTERNAL_OP_PARAMS + 5], sizeof(float));
+    }
+    return p > 0.0f && p < 1e30f ? p : 0.0f;
+}
+
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids   = dst->src[0];
     const ggml_tensor * carry = dst->src[7];
@@ -489,7 +506,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], promote_of(dst));
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster

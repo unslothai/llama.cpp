@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-moe-cache-share.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -1564,6 +1565,18 @@ struct llama_moe_cache::impl {
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
+    // LLAMA_MOE_CPU_MISS=1 (default off): the Strata-style CPU miss path, one switch for: a CPU share of 1 (unless --moe-cache-cpu-share
+    // sets one) served by the host part of the lookup within the graph, promotion of the CPU-served misses that recur
+    // (LLAMA_MOE_CPU_POOL_PROMOTE, by default from the share of the experts the cache holds) and the shared expert forked after the
+    // host call (GGML_CUDA_SHEXP_LATE_FORK=1). An explicit value of any of those variables wins.
+    bool cpu_miss        = false;
+    bool cpu_miss_share  = false; // LLAMA_MOE_CPU_MISS set the CPU share (no explicit --moe-cache-cpu-share)
+    bool promote_default = false; // LLAMA_MOE_CPU_MISS without an explicit LLAMA_MOE_CPU_POOL_PROMOTE: the threshold follows the cache size
+    // LLAMA_MOE_CPU_POOL_PROMOTE=X (X > 0, default off): with the host part of a CPU share, once the cache is full a miss of a small ubatch is
+    // copied to the device only if its CRF (decayed use count, half-life 128 tokens, this use included) is at least X; the CPU computes
+    // the others, so an expert is promoted on its second use within about a half-life for X = 1.5 (Strata: promote after 2 CPU misses)
+    float promote = 0.0f;
+
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
     // while the device computes the other experts. The device adds the result after both (see ggml_internal_host_add)
@@ -1673,6 +1686,25 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        if (const char * env = getenv("LLAMA_MOE_CPU_MISS"); env != nullptr && atoi(env) > 0) {
+            cpu_miss = true;
+            if (this->cpu_share <= 0.0f) {
+                this->cpu_share = 1.0f;
+                cpu_miss_share  = true;
+            }
+            cpu_share = this->cpu_share; // the body below reads the parameter
+            // defaults of the parts, read later (the CUDA backend reads them on first use); explicit values win
+            if (getenv("GGML_CUDA_SHEXP_LATE_FORK") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("GGML_CUDA_SHEXP_LATE_FORK", "1");
+#else
+                setenv("GGML_CUDA_SHEXP_LATE_FORK", "1", 0);
+#endif
+            }
+            promote_default = getenv("LLAMA_MOE_CPU_POOL_PROMOTE") == nullptr;
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS=1: CPU share %.2f, LLAMA_MOE_CPU_POOL_PROMOTE=%s, GGML_CUDA_SHEXP_LATE_FORK=%s\n",
+                __func__, (double) this->cpu_share, promote_default ? "auto" : getenv("LLAMA_MOE_CPU_POOL_PROMOTE"), getenv("GGML_CUDA_SHEXP_LATE_FORK"));
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -2174,6 +2206,7 @@ struct llama_moe_cache::impl {
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
         }
+        init_cpu_miss(in_graph);
 
         // Alias virtual loop layers to their canonical physical layer's slot maps
         // (also with no_alloc, so --fit measures looped layers as cached)
@@ -2643,8 +2676,71 @@ struct llama_moe_cache::impl {
         if (share) {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            if (promote > 0.0f) {
+                // param 5: the CRF a miss needs to be copied once the cache is full (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+                memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 5], &promote, sizeof(float));
+            }
         }
         return res;
+    }
+
+    // the CPU share of a lookup outside the graph (the copy callback, see copy): the promotion (LLAMA_MOE_CPU_POOL_PROMOTE) exists only in
+    // the lookup within the graph (build_assign), so with LLAMA_MOE_CPU_MISS's share of 1 a group that the lookup within the graph rejects
+    // (e.g. memory-mapped experts) would never copy a miss once the cache is full and the cache would freeze. With the switch's share and a
+    // promotion the share there is LLAMA_MOE_CPU_MISS_DEV_SHARE (default 0.75, see llama_moe_cache_dev_share_q), else the CPU share
+    uint32_t pool_dev_share_q() const {
+        if (!(cpu_miss_share && promote > 0.0f)) {
+            return llama_moe_cache_dev_share_q(cpu_share_q, false, 0.0f, nullptr);
+        }
+        static const uint32_t q = [] {
+            const uint32_t res = llama_moe_cache_dev_share_q(65536, true, 1.0f, getenv("LLAMA_MOE_CPU_MISS_DEV_SHARE"));
+            LLAMA_LOG_INFO("llama_moe_cache: LLAMA_MOE_CPU_MISS outside the lookup within the graph: CPU share %.2f once the cache is full (LLAMA_MOE_CPU_MISS_DEV_SHARE)\n", res/65536.0);
+            return res;
+        }();
+        return q;
+    }
+
+    // LLAMA_MOE_CPU_MISS and LLAMA_MOE_CPU_POOL_PROMOTE, once the host part is known
+    void init_cpu_miss(bool host_part) {
+        if (n_zero == 0 || cpu_share_q == 0) {
+            return;
+        }
+        if (!host_part || !hp.ok) {
+            if (cpu_miss_share) {
+                // LLAMA_MOE_CPU_MISS only wants the host part: without it the misses are copied as with the switch off (the split path of a
+                // CPU share loses to copying, e.g. 0.58-0.66x on Gemma-4-26B, whose experts have scales)
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_MISS: no host part of the lookup within the graph, the misses are copied as without the switch\n", __func__);
+                cpu_share   = 0.0f;
+                cpu_share_q = 0;
+            } else if (getenv("LLAMA_MOE_CPU_POOL_PROMOTE") != nullptr) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL_PROMOTE is ignored without the host part of a CPU share (--moe-cache-cpu-share > 0)\n", __func__);
+            }
+            return;
+        }
+        if (const char * env = getenv("LLAMA_MOE_CPU_POOL_PROMOTE"); env != nullptr && atof(env) > 0.0) {
+            promote = (float) atof(env);
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_POOL_PROMOTE=%.2f: once the cache is full, a miss is copied only at a CRF >= %.2f, the CPU computes the others\n",
+                __func__, (double) promote, (double) promote);
+        } else if (cpu_miss && promote_default) {
+            // LLAMA_MOE_CPU_MISS: the promotion threshold follows the share of the experts the cache holds. A small cache (a 12 GB card) keeps
+            // its slots for experts that recur often (each copy evicts one), a large cache promotes on the second use (Strata: 2-3 CPU misses).
+            // LLAMA_MOE_CPU_MISS_PROMOTE_SMALL (default 4, measured on a 12 GB RTX 5070 with Qwen4-35B-A3B at 31.5%): the threshold at a
+            // share of 30% or less; 1.5 at 60% or more; linear in between.
+            size_t n_slots = 0, n_experts = 0;
+            for (const group & g : groups) {
+                if (g.n_slots > 0) {
+                    n_slots   += (size_t) g.n_slots;
+                    n_experts += g.layers.size()*(size_t) g.ref[0]->ne[2];
+                }
+            }
+            const char * env_small = getenv("LLAMA_MOE_CPU_MISS_PROMOTE_SMALL");
+            const double p_small = env_small != nullptr && atof(env_small) > 0.0 ? atof(env_small) : 4.0;
+            const double share   = n_experts > 0 ? (double) n_slots/n_experts : 1.0;
+            const double t       = std::clamp((share - 0.30)/(0.60 - 0.30), 0.0, 1.0);
+            promote = (float) (p_small + t*(1.5 - p_small));
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS: the cache holds %.1f%% of the experts, a miss is copied at a CRF >= %.2f (LLAMA_MOE_CPU_POOL_PROMOTE)\n",
+                __func__, 100.0*share, (double) promote);
+        }
     }
 
     // the device copies the misses left to the host, the selected experts and the input of the experts to the host memory, then calls serve() for p
@@ -3446,7 +3542,7 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? pool_dev_share_q() : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
