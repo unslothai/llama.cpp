@@ -1505,9 +1505,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                 !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
             const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
             // LLAMA_LOGITS_BSUM=1: the same draw from the device block sums and one block of the row, when the decode has them
+            const auto draw_row = [&] {
+                const llama_token tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+                return tok;
+            };
             llama_token tok = common_sampler_draw_bsum(gsmpl->chain, ctx, idx, n);
             if (tok == LLAMA_TOKEN_NULL) {
-                tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+                tok = draw_row();
             }
             if (tok != LLAMA_TOKEN_NULL) {
                 // Match the usual draw-then-check path. Accept still runs only in the caller.
