@@ -2129,7 +2129,8 @@ private:
         // request between two agent turns pushed out the state the next turn was about to restore.
         if (prompt_cache->keep_next) {
             int lcp = 0;
-            const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp);
+            float f_keep = -1.0f;
+            const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp, f_keep);
             prompt_cache->keep = it_next != prompt_cache->states.cend() ? &*it_next : nullptr;
         }
 
