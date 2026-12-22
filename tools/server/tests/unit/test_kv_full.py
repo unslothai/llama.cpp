@@ -16,6 +16,8 @@ def create_server():
 
 def test_kv_full_terminates_one_slot():
     global server
+    # by default the newest request is paused instead, see test_kv_preempt.py
+    server.no_kv_unified_preempt = True
     server.start()
     plan = [("Hello", 150, 100), ("Once", 20, 40), ("The", 20, 40)]  # word, prompt tokens, n_predict
     tasks = []
