@@ -2856,6 +2856,10 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
+#if defined(GGML_USE_HIP)
+    ggml_cuda_internal_async_idle(*cuda_ctx);
+#endif
+
     GGML_UNUSED(backend);
 }
 
@@ -3736,6 +3740,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
+#if defined(GGML_USE_HIP)
+        ggml_cuda_internal_async_serve(*cuda_ctx); // the host thread of the calls gets ready, it does not wait
+#endif
         for (cudaGraphExec_t instance : graph->instances) {
             CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
         }
@@ -4790,6 +4797,14 @@ static void * ggml_backend_cuda_host_map(ggml_backend_dev_t dev, void * buffer, 
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ggml_cuda_host_map(ctx->device, buffer, size, registered);
 }
+
+#if defined(GGML_USE_HIP)
+static void * ggml_backend_cuda_host_alloc_coherent(ggml_backend_dev_t dev, size_t size, void ** dev_ptr) {
+    ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
+    ggml_cuda_set_device(ctx->device);
+    return ggml_cuda_hip_alloc_coherent(size, dev_ptr);
+}
+#endif
 
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
@@ -5989,6 +6004,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_host_unmap") == 0) {
         return (void *)ggml_backend_cuda_host_unmap;
     }
+#if defined(GGML_USE_HIP)
+    // the host memory of the calls of the MoE cache, only with GGML_HIP_CPU_EXPERTS=1
+    if (strcmp(name, "ggml_backend_host_alloc_coherent") == 0) {
+        return ggml_cuda_cpu_experts_enabled() ? (void *)ggml_backend_cuda_host_alloc_coherent : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_host_free_coherent") == 0) {
+        return ggml_cuda_cpu_experts_enabled() ? (void *)ggml_cuda_hip_free_coherent : nullptr;
+    }
+#endif
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
