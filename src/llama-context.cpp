@@ -1187,8 +1187,12 @@ void llama_context::sched_select(int kind) {
 
         LLAMA_LOG_DEBUG("%s: new scheduler for graph kind %d\n", __func__, kind);
 
-        sched.reset(ggml_backend_sched_new(
-                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+        // every graph kind of a child allocates in the compute buffers of the parent, the memory fitting counts none of its own
+        sched.reset(sched_child
+            ? ggml_backend_sched_new_child(ctx_parent->sched.get(),
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
+            : ggml_backend_sched_new(
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
@@ -3973,8 +3977,8 @@ size_t llama_context::lm_lend_idle() {
         if (!ol.owns_lock()) {
             continue;
         }
-        // it allocates in the compute buffers of this context: freeing them lends nothing (kind 0 is the scheduler that shares)
-        if (o->sched_kind == 0 && (o->sched_child ? o->ctx_parent : o) == (sched_child ? ctx_parent : this)) {
+        // it allocates in the compute buffers of this context: freeing them lends nothing
+        if ((o->sched_child ? o->ctx_parent : o) == (sched_child ? ctx_parent : this)) {
             continue;
         }
         size_t size = 0;
