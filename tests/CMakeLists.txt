@@ -462,6 +462,7 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 endif()
 
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+llama_build_and_test(test-moe-early-resident.cpp)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
 

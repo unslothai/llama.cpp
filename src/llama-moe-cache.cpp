@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-inkling.h"
+#include "llama-moe-early-scope.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1476,12 +1477,23 @@ struct llama_moe_cache::impl {
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
         } dev;
+
+        struct {
+            ggml_context_ptr        ctx;
+            ggml_backend_buffer_ptr buf;
+            ggml_tensor *           dev_map  = nullptr; // I32 [n_expert, n_layer] device-resident slot map
+            std::vector<int32_t>    shadow;             // host mirror (-1 if uncached)
+            uint64_t                sync_gen = UINT64_MAX;
+            bool                    ok       = false;
+            bool                    looped   = false; // a layer of the group reads the slots of another (owner) layer
+        } early;
     };
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         int32_t phys_il = -1;               // canonical physical layer index (deduplicates looped virtual layers)
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
+        ggml_tensor * dev_slot_map = nullptr; // I32 [1, n_expert] view in device memory (LLAMA_MOE_CACHE_EARLY_RESIDENT=1)
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
@@ -1489,6 +1501,7 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        std::vector<std::array<const float *, LLAMA_MOE_CACHE_SCALE_COUNT>> pinned_scales;
         std::vector<const void *> host_dev;
     };
 
@@ -1613,6 +1626,109 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    struct early_state {
+        bool enabled     = false;
+        bool queue_tried = false;
+        bool queue_ok    = false;
+
+        ggml_backend_ptr       queue;
+        ggml_backend_event_ptr ev_ids;
+        ggml_backend_event_ptr ev_start;
+        ggml_backend_event_ptr ev_up_ready;
+        ggml_backend_event_ptr ev_down_ready;
+
+        ggml_context_ptr        host_ctx;
+        ggml_backend_buffer_ptr host_buf;
+        uint8_t *               host_base     = nullptr;
+        size_t                  host_buf_size = 0;
+
+        int32_t * neg_one_ptr = nullptr;
+        size_t    n_stages    = 0;
+        int64_t   max_ids     = 0;
+        int64_t   max_expert  = 0;
+        size_t    off_ids     = 0;
+        size_t    off_miss    = 0;
+        size_t    off_dev_row = 0;
+        size_t    ids_stride  = 0;
+        size_t    map_stride  = 0;
+
+        struct stage_meta {
+            std::vector<int32_t> dirty_experts;
+        };
+        std::vector<stage_meta> stages;
+        size_t ids_cursor   = 0;
+        size_t stage_cursor = 0;
+
+        const ggml_cgraph * armed_graph    = nullptr;
+        const ggml_tensor * armed_weight   = nullptr;
+        size_t              armed_ids_slot = 0;
+        int64_t             armed_n_elem   = 0;
+
+        ggml_backend_sched_t bound_sched = nullptr;
+        ggml_backend_sched_t copy_sched  = nullptr; // set by llama_moe_cache::copy for the copy in progress
+        std::vector<int32_t> prev_key_of;
+        std::vector<uint8_t> hit_slot_next;
+
+        size_t stat_lookups     = 0;
+        size_t stat_async_ids   = 0;
+        size_t stat_zero_skip   = 0;
+        size_t stat_dma_up_down = 0;
+        size_t stat_dma_down    = 0;
+        size_t stat_serial      = 0;
+
+        // lookups the safe scope sent to the stock single-pass path, and the LLAMA_MOE_CACHE_EARLY_VERIFY counters
+        size_t stat_scope_declined   = 0;
+        size_t stat_verify           = 0;
+        size_t stat_verify_shadow    = 0; // host shadow entries that disagree with the LRU before the plan
+        size_t stat_verify_shadow_sel= 0; //   of them, entries of selected experts (Pass A reads them)
+        size_t stat_verify_dev       = 0; // device map entries that disagree with the LRU before the plan (VERIFY=2)
+        size_t stat_verify_dev_sel   = 0; //   of them, entries of selected experts
+        size_t stat_verify_logged    = 0;
+        std::vector<int32_t> verify_row;
+
+        int32_t * ids_ptr(size_t slot) const {
+            return (int32_t *) (host_base + off_ids + slot * ids_stride);
+        }
+        int32_t * miss_ptr(size_t slot) const {
+            return (int32_t *) (host_base + off_miss + slot * map_stride);
+        }
+        int32_t * dev_row_ptr(size_t slot) const {
+            return (int32_t *) (host_base + off_dev_row + slot * map_stride);
+        }
+    } early;
+
+    // the context writes layer inputs for a DFlash / DSpark drafter
+    static bool exports_layer_inp(const llama_cparams & cp) {
+        if (cp.embeddings_layer_inp_dev) {
+            return true;
+        }
+        for (const bool b : cp.embeddings_layer_inp) {
+            if (b) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    struct early_input : public llm_graph_input_i {
+        early_input(impl * cache, int32_t ig, ggml_backend_sched_t sched, bool exports) : cache(cache), ig(ig), sched(sched), exports(exports) {}
+
+        void set_input(const llama_ubatch * ubatch) override {
+            GGML_UNUSED(ubatch);
+            cache->prepare_early_graph(ig, sched);
+        }
+
+        // a graph built before a drafter enabled the layer input export must not be reused under the safe scope
+        bool can_reuse(const llm_graph_params & params) override {
+            return llama_moe_early_opts_get().scope_all || exports_layer_inp(params.cparams) == exports;
+        }
+
+        impl * cache;
+        int32_t ig;
+        ggml_backend_sched_t sched;
+        bool exports;
+    };
+
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
     std::vector<std::pair<void (*)(void *), void *>> mapped;
@@ -1682,6 +1798,10 @@ struct llama_moe_cache::impl {
         {
             const char * env = getenv("LLAMA_MOE_CACHE_SEED_CHECK");
             seed_check = env != nullptr && atoi(env) != 0;
+        }
+        {
+            const char * env = getenv("LLAMA_MOE_CACHE_EARLY_RESIDENT");
+            early.enabled = env != nullptr && strcmp(env, "1") == 0;
         }
 
         // the largest ubatch that no device offloads from the host experts
@@ -2198,6 +2318,11 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        // the early-resident lookup sets the usage of its own buffers
+        if (early.enabled && devices.size() == 1 && n_zero == 0 && trace == nullptr && model.hdmd.rot.empty()) {
+            init_early_resident(buft_host);
+        }
+
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
             if (d.host_bytes == 0) {
@@ -2267,6 +2392,9 @@ struct llama_moe_cache::impl {
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
+        }
+        if (!no_alloc && early.queue) {
+            ggml_backend_synchronize(early.queue.get());
         }
         log_stats();
         for (const auto & [unmap, buf] : mapped) {
@@ -3281,6 +3409,17 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         group & g = groups[l.ig];
 
+        if (!has_cpu && g.early.ok) {
+            if (early_lookup_in_graph(graph, dst)) {
+                return copy_early_resident(il, pil, l, g, backend, src, dst, graph, early.copy_sched);
+            }
+            // the graph builder declined the two-pass lookup of this layer (LoRA adapters, an eval callback, biases, op not
+            // supported), so the graph reads the stock single-pass map: fill it the stock way below. The stock plan bumps g.gen, so the
+            // early device map is synced again before the next graph that uses it (early_input / sync_early_group).
+            early.armed_graph  = nullptr;
+            early.armed_weight = nullptr;
+        }
+
         GGML_ASSERT(backend == devices[g.id].backend);
         GGML_ASSERT(!g.dev_newer);
         GGML_ASSERT(!is_borrowed(l.ig) || devices[g.id].borrow.buf != nullptr);
@@ -4158,6 +4297,797 @@ struct llama_moe_cache::impl {
                     groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
             }
         }
+        if (early.stat_lookups > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: early-resident: %zu lookups (%zu async-ids, %zu zero-miss skipped, %zu up+down DMA, %zu down DMA, %zu serial)\n",
+                early.stat_lookups, early.stat_async_ids, early.stat_zero_skip,
+                early.stat_dma_up_down, early.stat_dma_down, early.stat_serial);
+        }
+        if (early.stat_scope_declined > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: early-resident: %zu layer lookups built on the stock single pass by the safe scope (DSpark/DFlash target or looped multi-token ubatch)\n",
+                early.stat_scope_declined);
+        }
+        if (early.stat_verify > 0) {
+            LLAMA_LOG_WARN("llama_moe_cache: early-resident verify: %zu lookups, host shadow mismatches %zu (%zu selected), device map mismatches %zu (%zu selected)\n",
+                early.stat_verify, early.stat_verify_shadow, early.stat_verify_shadow_sel, early.stat_verify_dev, early.stat_verify_dev_sel);
+        }
+    }
+
+    void init_early_resident(ggml_backend_buffer_type_t buft_host_fallback) {
+        auto make_ctx = [](size_t n_t) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ n_t * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            return ggml_context_ptr(ggml_init(params));
+        };
+
+        device & d = devices[0];
+        size_t n_early_owners = 0;
+        size_t n_early_visits = 0;
+        size_t dev_map_bytes  = 0;
+        size_t scale_bytes    = 0;
+        int64_t max_exp       = 0;
+
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.n_slots == 0 || !g.host || g.dev.ok || g.dev_lookup) {
+                continue;
+            }
+            const int64_t n_expert = g.ref[0]->ne[2];
+            const int64_t n_layer  = (int64_t) layers.size();
+            g.early.ctx = make_ctx(1 + layers.size());
+            if (!g.early.ctx) {
+                continue;
+            }
+            g.early.dev_map = ggml_new_tensor_2d(g.early.ctx.get(), GGML_TYPE_I32, n_expert, n_layer);
+            ggml_format_name(g.early.dev_map, "moe_cache.%zu.early_map", ig);
+
+            {
+                ggml_context_ptr probe_ctx = make_ctx(3);
+                if (!probe_ctx) {
+                    g.early = {};
+                    continue;
+                }
+                ggml_tensor * pv  = ggml_view_2d(probe_ctx.get(), g.early.dev_map, 1, n_expert, sizeof(int32_t), 0);
+                ggml_tensor * pid = ggml_new_tensor_1d(probe_ctx.get(), GGML_TYPE_I32, n_expert_used);
+                ggml_tensor * pgr = ggml_get_rows(probe_ctx.get(), pv, pid);
+                if (!ggml_backend_supports_op(d.backend, pgr)) {
+                    g.early = {};
+                    continue;
+                }
+            }
+
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (layers[il].ig != (int32_t) ig) {
+                    continue;
+                }
+                const int32_t pil = layers[il].phys_il >= 0 ? layers[il].phys_il : (int32_t) il;
+                if (pil != (int32_t) il) {
+                    g.early.looped = true;
+                }
+                if (layers[pil].dev_slot_map == nullptr) {
+                    layers[pil].dev_slot_map = ggml_view_2d(g.early.ctx.get(), g.early.dev_map, 1, n_expert, sizeof(int32_t),
+                        (size_t) pil * (size_t) n_expert * sizeof(int32_t));
+                    ggml_format_name(layers[pil].dev_slot_map, "moe_cache.dev_slot_map-%d", pil);
+                }
+                layers[il].dev_slot_map = layers[pil].dev_slot_map;
+                n_early_visits++;
+            }
+
+            g.early.buf = llama_memory_bufs::alloc_buf(g.early.ctx.get(), d.buft, no_alloc, "MoE cache resident map");
+            if (!no_alloc && !g.early.buf) {
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    if (layers[il].ig == (int32_t) ig) {
+                        layers[il].dev_slot_map = nullptr;
+                    }
+                }
+                g.early = {};
+                continue;
+            }
+            if (no_alloc) {
+                const size_t sz = ggml_backend_alloc_ctx_tensors_from_buft_size(g.early.ctx.get(), d.buft);
+                d.buf_size    += sz;
+                dev_map_bytes += sz;
+            } else {
+                ggml_backend_buffer_clear(g.early.buf.get(), 0xff);
+                const size_t sz = ggml_backend_buffer_get_size(g.early.buf.get());
+                d.buf_size    += sz;
+                dev_map_bytes += sz;
+                g.early.shadow.assign((size_t) n_expert * (size_t) n_layer, -1);
+                g.early.sync_gen = g.gen;
+            }
+            ggml_backend_buffer_set_usage(g.early.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            g.early.ok = true;
+            n_early_owners += g.layers.size();
+            max_exp = std::max(max_exp, n_expert);
+            for (int32_t il : g.layers) {
+                for (size_t ip = 0; ip < layers[il].scales.size(); ++ip) {
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        scale_bytes += GGML_PAD(layers[il].scales[ip][k].size() * sizeof(float), 64);
+                    }
+                }
+            }
+        }
+
+        if (n_early_owners == 0) {
+            return;
+        }
+
+        ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+        ggml_backend_buffer_type_t pin_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (pin_buft == nullptr) {
+            pin_buft = buft_host_fallback;
+        }
+
+        early.n_stages    = std::max<size_t>(64, 2 * layers.size());
+        early.max_ids     = max_batch * (int64_t) n_expert_used;
+        early.max_expert  = max_exp;
+        early.ids_stride  = GGML_PAD((size_t) early.max_ids    * sizeof(int32_t), 64);
+        early.map_stride  = GGML_PAD((size_t) early.max_expert * sizeof(int32_t), 64);
+        early.off_ids     = 64;
+        early.off_miss    = early.off_ids  + early.n_stages * early.ids_stride;
+        early.off_dev_row = early.off_miss + early.n_stages * early.map_stride;
+        const size_t off_scales = early.off_dev_row + early.n_stages * early.map_stride;
+        const bool   pin_scales = scale_bytes > 0 && scale_bytes <= 16u * 1024u * 1024u;
+        const size_t total_host = off_scales + (pin_scales ? scale_bytes : 0);
+
+        early.host_ctx = make_ctx(1);
+        ggml_new_tensor_1d(early.host_ctx.get(), GGML_TYPE_I8, (int64_t) total_host);
+        early.host_buf = llama_memory_bufs::alloc_buf(early.host_ctx.get(), pin_buft, no_alloc, "MoE cache early staging");
+        if (!no_alloc && !early.host_buf && pin_buft != buft_host_fallback) {
+            pin_buft       = buft_host_fallback;
+            early.host_buf = llama_memory_bufs::alloc_buf(early.host_ctx.get(), pin_buft, no_alloc, "MoE cache early staging");
+        }
+        if (!no_alloc && !early.host_buf) {
+            for (group & g : groups) {
+                g.early.ok = false;
+            }
+            return;
+        }
+
+        if (no_alloc) {
+            early.host_buf_size = ggml_backend_alloc_ctx_tensors_from_buft_size(early.host_ctx.get(), pin_buft);
+            return;
+        }
+
+        early.host_base     = (uint8_t *) ggml_backend_buffer_get_base(early.host_buf.get());
+        early.host_buf_size = ggml_backend_buffer_get_size(early.host_buf.get());
+        memset(early.host_base, 0xff, off_scales);
+        early.neg_one_ptr = (int32_t *) early.host_base;
+        early.stages.resize(early.n_stages);
+
+        if (pin_scales) {
+            size_t cur_off = off_scales;
+            for (const group & g : groups) {
+                if (!g.early.ok) {
+                    continue;
+                }
+                for (int32_t il : g.layers) {
+                    layer & pl = layers[il];
+                    pl.pinned_scales.assign(pl.scales.size(), { nullptr, nullptr });
+                    for (size_t ip = 0; ip < pl.scales.size(); ++ip) {
+                        for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                            const size_t nb = pl.scales[ip][k].size() * sizeof(float);
+                            if (nb > 0) {
+                                float * dst_s = (float *) (early.host_base + cur_off);
+                                memcpy(dst_s, pl.scales[ip][k].data(), nb);
+                                pl.pinned_scales[ip][k] = dst_s;
+                                cur_off += GGML_PAD(nb, 64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(dev, &props);
+            if (props.caps.async && props.caps.events) {
+                early.ev_ids.reset(ggml_backend_event_new(dev));
+            }
+        }
+
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_EARLY_RESIDENT=1 active for %zu layers (%zu visits, %.1f KiB device map, %.1f KiB host staging)\n",
+            __func__, n_early_owners, n_early_visits, dev_map_bytes / 1024.0, early.host_buf_size / 1024.0);
+        {
+            const llama_moe_early_opts & o = llama_moe_early_opts_get();
+            LLAMA_LOG_WARN("%s: early-resident scope=%s no_skip=%d no_dma=%d sync_ids=%d verify=%d (LLAMA_MOE_CACHE_EARLY_SCOPE / _NO_SKIP / _NO_DMA / _SYNC_IDS / _VERIFY)\n",
+                __func__, o.scope_all ? "all" : "safe", (int) o.no_skip, (int) o.no_dma, (int) o.sync_ids, o.verify);
+        }
+    }
+
+    void sync_early_group(group & g) {
+        if (!g.early.ok || no_alloc || g.early.sync_gen == g.gen) {
+            return;
+        }
+        ggml_backend_t backend = devices[g.id].backend;
+        ggml_backend_synchronize(backend);
+
+        const int32_t n_expert = g.lru.n_expert;
+        std::fill(g.early.shadow.begin(), g.early.shadow.end(), -1);
+        for (int32_t il : g.layers) {
+            const int32_t * slots = g.lru.slot_map[il];
+            if (slots == nullptr) {
+                continue;
+            }
+            int32_t * row = g.early.shadow.data() + (size_t) il * (size_t) n_expert;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                const int32_t s = slots[e];
+                row[e] = (s >= 0 && s < g.n_slots) ? s : -1;
+            }
+        }
+        ggml_backend_tensor_set(g.early.dev_map, g.early.shadow.data(), 0, ggml_nbytes(g.early.dev_map));
+        g.early.sync_gen = g.gen;
+    }
+
+    void prepare_early_graph(int32_t ig, ggml_backend_sched_t sched) {
+        if (ig < 0 || ig >= (int32_t) groups.size() || !groups[ig].early.ok) {
+            return;
+        }
+        if (sched != nullptr && early.ev_ids && early.bound_sched != sched) {
+            ggml_backend_sched_set_early_readback_callback(sched, &impl::early_readback_trampoline, this);
+            early.bound_sched = sched;
+        }
+        sync_early_group(groups[ig]);
+    }
+
+    static bool early_readback_trampoline(
+            ggml_backend_t backend,
+            const ggml_cgraph * split_graph,
+            const ggml_cgraph * next_graph,
+            const ggml_tensor * next_weight,
+            const ggml_tensor * next_weight_cpy,
+            int * node_after,
+            const ggml_tensor ** out_src,
+            void ** out_dst,
+            ggml_backend_event_t * out_event,
+            void * user_data) {
+        return static_cast<impl *>(user_data)->early_readback(
+            backend, split_graph, next_graph, next_weight, next_weight_cpy, node_after, out_src, out_dst, out_event);
+    }
+
+    static bool is_early_view_op(ggml_op op) {
+        return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
+    }
+
+    bool early_readback(
+            ggml_backend_t backend,
+            const ggml_cgraph * split_graph,
+            const ggml_cgraph * next_graph,
+            const ggml_tensor * next_weight,
+            const ggml_tensor * next_weight_cpy,
+            int * node_after,
+            const ggml_tensor ** out_src,
+            void ** out_dst,
+            ggml_backend_event_t * out_event) {
+        if (!early.host_buf || !early.ev_ids || !split_graph || !next_graph || !next_weight || !next_weight_cpy) {
+            return false;
+        }
+        if (llama_moe_early_opts_get().sync_ids) {
+            return false; // LLAMA_MOE_CACHE_EARLY_SYNC_IDS: copy_early_resident reads the ids with a full synchronize
+        }
+        const auto it = layer_of.find(next_weight);
+        if (it == layer_of.end() || it->second.second) {
+            return false;
+        }
+        const int32_t il = it->second.first;
+        if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
+            return false;
+        }
+        const group & g = groups[layers[il].ig];
+        if (!g.early.ok || backend != devices[g.id].backend) {
+            return false;
+        }
+
+        const int next_n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(next_graph));
+        const ggml_tensor * lookup = nullptr;
+        for (int i = 0; i < next_n && lookup == nullptr; ++i) {
+            const ggml_tensor * node = ggml_graph_node(const_cast<ggml_cgraph *>(next_graph), i);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == next_weight_cpy) {
+                lookup = node;
+            }
+        }
+        if (lookup == nullptr) {
+            return false;
+        }
+        const ggml_tensor * sel = lookup->src[1];
+        if (sel == nullptr || sel->type != GGML_TYPE_I32 || !ggml_is_contiguous(sel) ||
+                ggml_nelements(sel) <= 0 || ggml_nelements(sel) > early.max_ids) {
+            return false;
+        }
+        for (int i = 0; i < next_n; ++i) {
+            const ggml_tensor * node = ggml_graph_node(const_cast<ggml_cgraph *>(next_graph), i);
+            if (node == sel || node == sel->view_src) {
+                return false;
+            }
+        }
+
+        const ggml_tensor * base = sel->view_src ? sel->view_src : sel;
+        const int split_n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(split_graph));
+        bool base_produced = false;
+        int  j_last        = -1;
+        for (int j = 0; j < split_n; ++j) {
+            const ggml_tensor * node = ggml_graph_node(const_cast<ggml_cgraph *>(split_graph), j);
+            if (!is_early_view_op(node->op) && (node == base || node->view_src == base)) {
+                base_produced = true;
+                j_last        = j;
+            } else if (node == sel || node == base) {
+                j_last = j;
+            }
+        }
+        if (!base_produced || j_last < 0 || j_last + 1 >= split_n) {
+            return false;
+        }
+
+        const size_t slot = (early.ids_cursor++) % early.n_stages;
+        *node_after       = j_last + 1;
+        *out_src          = sel;
+        *out_dst          = early.ids_ptr(slot);
+        *out_event        = early.ev_ids.get();
+
+        early.armed_graph    = next_graph;
+        early.armed_weight   = next_weight;
+        early.armed_ids_slot = slot;
+        early.armed_n_elem   = ggml_nelements(sel);
+        return true;
+    }
+
+    static int find_early_pass_b_sum(ggml_cgraph * graph, const ggml_tensor * dst, bool * out_closed) {
+        if (out_closed) {
+            *out_closed = false;
+        }
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        const int limit   = std::min(n_nodes, 64);
+        bool in_sub[64]   = {};
+
+        auto idx_before = [&](const ggml_tensor * t, int end) -> int {
+            if (t == nullptr) {
+                return -1;
+            }
+            for (int p = 0; p < end; ++p) {
+                if (ggml_graph_node(graph, p) == t) {
+                    return p;
+                }
+            }
+            return -1;
+        };
+
+        int i_sum = -1;
+        for (int i = 0; i < limit; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                in_sub[i] = true;
+                continue;
+            }
+            bool dep = false;
+            if (node->view_src != nullptr) {
+                const int pv = idx_before(node->view_src, i);
+                dep = pv >= 0 && in_sub[pv];
+            }
+            for (int s = 0; s < GGML_MAX_SRC && !dep; ++s) {
+                const int ps = idx_before(node->src[s], i);
+                dep = ps >= 0 && in_sub[ps];
+            }
+            if (!dep) {
+                continue;
+            }
+            if (node->op == GGML_OP_ADD && node->view_src != nullptr && node->view_src == node->src[0] &&
+                    idx_before(node->src[0], i) < 0) {
+                const int p1 = idx_before(node->src[1], i);
+                if (p1 >= 0 && in_sub[p1]) {
+                    i_sum = i;
+                    break;
+                }
+            }
+            in_sub[i] = true;
+        }
+        if (i_sum <= 0) {
+            return 0;
+        }
+
+        if (out_closed) {
+            bool closed = true;
+            for (int p = 0; p < i_sum && closed; ++p) {
+                const ggml_tensor * t = ggml_graph_node(graph, p);
+                if (t->op == GGML_OP_NONE) {
+                    continue;
+                }
+                if (!in_sub[p] || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    closed = false;
+                    break;
+                }
+                if (!is_early_view_op(t->op) && t->view_src != nullptr && idx_before(t->view_src, i_sum) < 0) {
+                    closed = false;
+                    break;
+                }
+            }
+            for (int j = i_sum + 1; j < n_nodes && closed; ++j) {
+                const ggml_tensor * u = ggml_graph_node(graph, j);
+                if (u->view_src != nullptr && idx_before(u->view_src, i_sum) >= 0) {
+                    closed = false;
+                    break;
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (u->src[s] != nullptr && idx_before(u->src[s], i_sum) >= 0) {
+                        closed = false;
+                        break;
+                    }
+                }
+            }
+            *out_closed = closed;
+        }
+        return i_sum;
+    }
+
+    static int find_early_down_boundary(ggml_cgraph * graph, const group & g, int i_limit) {
+        if (g.banks.size() < 2) {
+            return 0;
+        }
+        const ggml_tensor * down_bank = g.banks.back();
+        auto root_of = [](const ggml_tensor * t) {
+            while (t != nullptr && t->view_src != nullptr) {
+                t = t->view_src;
+            }
+            return t;
+        };
+        const int end = std::min(i_limit, ggml_graph_n_nodes(graph));
+        bool seen_up = false;
+        for (int i = 0; i < end; ++i) {
+            const ggml_tensor * t = ggml_graph_node(graph, i);
+            if (is_early_view_op(t->op) || t->op == GGML_OP_NONE) {
+                continue;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * base = root_of(t->src[s]);
+                if (base == nullptr) {
+                    continue;
+                }
+                if (base == down_bank) {
+                    return seen_up && s == 0 && t->op == GGML_OP_MUL_MAT_ID ? i : 0;
+                }
+                if (t->op == GGML_OP_MUL_MAT_ID && s == 0) {
+                    for (size_t ip = 0; ip + 1 < g.banks.size(); ++ip) {
+                        if (base == g.banks[ip]) {
+                            seen_up = true;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    bool ensure_early_queue(ggml_backend_t backend) {
+        if (!early.queue_tried) {
+            early.queue_tried = true;
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_dev_props props = {};
+            ggml_backend_dev_get_props(dev, &props);
+            if (props.caps.async && props.caps.events) {
+                early.queue.reset(ggml_backend_dev_init(dev, nullptr));
+                early.ev_start.reset(ggml_backend_event_new(dev));
+                early.ev_up_ready.reset(ggml_backend_event_new(dev));
+                early.ev_down_ready.reset(ggml_backend_event_new(dev));
+                if (early.queue && early.ev_start && early.ev_up_ready && early.ev_down_ready) {
+                    early.queue_ok = true;
+                } else {
+                    early.queue.reset();
+                }
+            }
+        }
+        return early.queue_ok;
+    }
+
+    // true if the lookup of slot map dst in this split is the miss lookup of the two-pass early graph (build_lookup names it
+    // ffn_moe_slots_miss), false if the graph was built with the stock single-pass lookup (ffn_moe_slots)
+    static bool early_lookup_in_graph(ggml_cgraph * graph, const ggml_tensor * dst) {
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                return strncmp(node->name, "ffn_moe_slots_miss", 18) == 0;
+            }
+        }
+        return false;
+    }
+
+    // LLAMA_MOE_CACHE_EARLY_VERIFY: before the plan of layer il (owner pil), Pass A of this split has read the device map row
+    // of pil, which must say: slot s for every expert the LRU holds in slot s, -1 for the others. Level 1 checks the host shadow that
+    // the device row is uploaded from (no sync), level 2 also reads the device row back (synchronizes, after Pass A ran).
+    void verify_early_row(const group & g, int32_t il, int32_t pil, ggml_backend_t backend, int64_t n_tokens) {
+        const int32_t n_expert = g.lru.n_expert;
+        const int32_t * slots  = g.lru.slot_map[pil];
+        if (slots == nullptr || g.early.shadow.size() < (size_t) (pil + 1) * (size_t) n_expert) {
+            return;
+        }
+        early.stat_verify++;
+        auto expect = [&](int32_t e) {
+            const int32_t s = slots[e];
+            return s >= 0 && s < g.n_slots ? s : -1;
+        };
+        auto selected = [&](int32_t e) {
+            return std::find(ids.begin(), ids.end(), e) != ids.end();
+        };
+        auto report = [&](const char * what, int32_t e, int32_t have) {
+            if (early.stat_verify_logged++ < 16) {
+                LLAMA_LOG_WARN("llama_moe_cache: early-resident verify: %s mismatch, layer %d (owner %d) expert %d: map %d, LRU %d%s, %lld tokens, gen %llu\n",
+                    what, il, pil, e, have, expect(e), selected(e) ? " (selected)" : "", (long long) n_tokens, (unsigned long long) g.gen);
+            }
+        };
+        const int32_t * row = g.early.shadow.data() + (size_t) pil * (size_t) n_expert;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (row[e] != expect(e)) {
+                early.stat_verify_shadow++;
+                early.stat_verify_shadow_sel += selected(e) ? 1 : 0;
+                report("shadow", e, row[e]);
+            }
+        }
+        if (llama_moe_early_opts_get().verify >= 2 && !no_alloc && g.early.dev_map != nullptr) {
+            early.verify_row.resize((size_t) n_expert);
+            ggml_backend_synchronize(backend);
+            ggml_backend_tensor_get(g.early.dev_map, early.verify_row.data(), (size_t) pil * (size_t) n_expert * sizeof(int32_t),
+                (size_t) n_expert * sizeof(int32_t));
+            for (int32_t e = 0; e < n_expert; ++e) {
+                if (early.verify_row[e] != expect(e)) {
+                    early.stat_verify_dev++;
+                    early.stat_verify_dev_sel += selected(e) ? 1 : 0;
+                    report("device", e, early.verify_row[e]);
+                }
+            }
+        }
+    }
+
+    bool copy_early_resident(
+            int32_t il,
+            int32_t pil,
+            layer & l,
+            group & g,
+            ggml_backend_t backend,
+            const ggml_tensor * src,
+            ggml_tensor * dst,
+            ggml_cgraph * graph,
+            ggml_backend_sched_t sched) {
+        GGML_ASSERT(backend == devices[g.id].backend);
+        GGML_ASSERT(!g.dev_newer);
+        GGML_ASSERT(!g.dev.dev_newer);
+        g.dev.host_newer = true;
+
+        const bool async_ids = early.armed_graph == graph && early.armed_weight == src;
+        early.armed_graph  = nullptr;
+        early.armed_weight = nullptr;
+
+        if (g.early.sync_gen != g.gen) {
+            sync_early_group(g);
+        }
+
+        const int n_nodes = ggml_graph_n_nodes(graph);
+        const ggml_tensor * lookup = nullptr;
+        for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
+                lookup = node;
+            }
+        }
+        GGML_ASSERT(lookup != nullptr);
+
+        const ggml_tensor * sel = lookup->src[1];
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node == sel || node == sel->view_src) {
+                GGML_ABORT("the experts of layer %d are selected in the same split as their MoE cache lookup", il);
+            }
+        }
+        GGML_ASSERT(ggml_is_contiguous(sel));
+
+        const int32_t n_used = l.n_used > 0 ? l.n_used : layers[pil].n_used;
+        GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
+        const int64_t n_tokens = ggml_nelements(sel) / n_used;
+
+        ids.resize(ggml_nelements(sel));
+        if (async_ids) {
+            GGML_ASSERT(early.armed_n_elem == ggml_nelements(sel));
+            ggml_backend_event_synchronize(early.ev_ids.get());
+            memcpy(ids.data(), early.ids_ptr(early.armed_ids_slot), (size_t) early.armed_n_elem * sizeof(int32_t));
+            early.stat_async_ids++;
+        } else {
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+            ggml_backend_synchronize(backend);
+        }
+
+        if (n_tokens > 2) {
+            early.hit_slot_next.assign((size_t) g.n_slots + 2, 0);
+            const int32_t * cur_slots = g.lru.slot_map[pil];
+            for (int32_t e : ids) {
+                const int32_t s = cur_slots[e];
+                if (s >= 0 && s < g.n_slots) {
+                    early.hit_slot_next[(size_t) s + 1] = 1;
+                }
+            }
+        }
+        early.prev_key_of = g.lru.key_of;
+
+        if (llama_moe_early_opts_get().verify > 0) {
+            verify_early_row(g, il, pil, backend, n_tokens);
+        }
+
+        auto n_cpu = [](size_t) -> size_t { return 0; };
+        size_t n_hit = 0;
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, 0, n_cpu, fills, cpu, n_hit)) {
+            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+        g.gen++;
+        g.early.sync_gen = g.gen;
+        early.stat_lookups++;
+
+        if (fills.empty()) {
+            stats & st = ids.size() <= (size_t) 8 * n_expert_used ? stats_small : stats_large;
+            st.hits += n_hit;
+
+            bool closed = false;
+            const int i_sum = find_early_pass_b_sum(graph, dst, &closed);
+            if (!llama_moe_early_opts_get().no_skip && sched != nullptr && closed && i_sum > 0 &&
+                    ggml_backend_sched_set_split_offset(sched, graph, i_sum + 1)) {
+                early.stat_zero_skip++;
+                return true;
+            }
+
+            const size_t stage_slot = (early.stage_cursor++) % early.n_stages;
+            int32_t * miss_map = early.miss_ptr(stage_slot);
+            auto & dirty = early.stages[stage_slot].dirty_experts;
+            for (int32_t e : dirty) {
+                miss_map[e] = -1;
+            }
+            dirty.clear();
+            ggml_backend_tensor_set_async(backend, dst, miss_map, 0, ggml_nbytes(l.slot_map));
+            return true;
+        }
+
+        const size_t stage_slot = (early.stage_cursor++) % early.n_stages;
+        const int32_t n_expert  = g.lru.n_expert;
+
+        for (const auto & f : fills) {
+            const int32_t old_key = early.prev_key_of[f.slot];
+            if (old_key >= 0) {
+                const int32_t v_pil = g.lru.key_layer(old_key);
+                const int32_t v_exp = g.lru.key_expert(old_key);
+                g.early.shadow[(size_t) v_pil * (size_t) n_expert + (size_t) v_exp] = -1;
+                if (v_pil != pil) {
+                    ggml_backend_tensor_set_async(backend, g.early.dev_map, early.neg_one_ptr,
+                        ((size_t) v_pil * (size_t) n_expert + (size_t) v_exp) * sizeof(int32_t), sizeof(int32_t));
+                }
+            }
+        }
+        for (const auto & f : fills) {
+            g.early.shadow[(size_t) pil * (size_t) n_expert + (size_t) f.expert] = f.slot;
+        }
+        int32_t * dev_row = early.dev_row_ptr(stage_slot);
+        memcpy(dev_row, g.early.shadow.data() + (size_t) pil * (size_t) n_expert, (size_t) n_expert * sizeof(int32_t));
+        ggml_backend_tensor_set_async(backend, g.early.dev_map, dev_row,
+            (size_t) pil * (size_t) n_expert * sizeof(int32_t), (size_t) n_expert * sizeof(int32_t));
+
+        int32_t * miss_map = early.miss_ptr(stage_slot);
+        auto & dirty = early.stages[stage_slot].dirty_experts;
+        for (int32_t e : dirty) {
+            miss_map[e] = -1;
+        }
+        dirty.clear();
+        for (const auto & f : fills) {
+            miss_map[f.expert] = f.slot;
+            dirty.push_back(f.expert);
+        }
+        ggml_backend_tensor_set_async(backend, dst, miss_map, 0, ggml_nbytes(l.slot_map));
+
+        const layer & owner_l = layers[pil];
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t dev_host_buft = ggml_backend_dev_host_buffer_type(dev);
+
+        bool all_pinned = owner_l.experts.size() >= 2;
+        for (const ggml_tensor * w : owner_l.experts) {
+            if ((reader && !pins.has(w)) ||
+                    (w->buffer == nullptr || (ggml_backend_buffer_get_type(w->buffer) != dev_host_buft && !pins.has(w)))) {
+                all_pinned = false;
+                break;
+            }
+        }
+        const bool use_dma = !llama_moe_early_opts_get().no_dma && all_pinned && ensure_early_queue(backend);
+
+        bool adj_overread = false;
+        if (use_dma && n_tokens > 2) {
+            for (const auto & f : fills) {
+                if ((size_t) f.slot < early.hit_slot_next.size() && early.hit_slot_next[f.slot]) {
+                    adj_overread = true;
+                    break;
+                }
+            }
+        }
+
+        if (use_dma) {
+            if (async_ids && !adj_overread) {
+                ggml_backend_event_wait(early.queue.get(), early.ev_ids.get());
+            } else {
+                ggml_backend_event_record(early.ev_start.get(), backend);
+                ggml_backend_event_wait(early.queue.get(), early.ev_start.get());
+            }
+        }
+
+        size_t bytes = 0;
+        for (size_t ip = 0; ip < owner_l.experts.size(); ++ip) {
+            const ggml_tensor * w    = owner_l.experts[ip];
+            ggml_tensor       * bank = g.banks[ip];
+            const size_t expert_size = w->nb[2];
+            const bool   use_reader  = reader && !pins.has(w);
+
+            for (size_t i = 0; i < fills.size();) {
+                size_t n = 1;
+                while (i + n < fills.size() &&
+                        fills[i + n].expert == fills[i].expert + (int32_t) n &&
+                        fills[i + n].slot   == fills[i].slot   + (int32_t) n) {
+                    n++;
+                }
+                const uint8_t * w_src = (const uint8_t *) w->data + fills[i].expert * expert_size;
+                if (use_reader) {
+                    uploads.push_back({ bank, fills[i].slot * expert_size, w_src, n * expert_size });
+                } else {
+                    ggml_backend_tensor_set_async(use_dma ? early.queue.get() : backend, bank, w_src,
+                        fills[i].slot * expert_size, n * expert_size);
+                }
+                bytes += n * expert_size;
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                        const int64_t rows       = g.scale_rows[ip][k];
+                        const size_t  scale_size = (size_t) rows * sizeof(float);
+                        const float * s_base     = ip < owner_l.pinned_scales.size() && owner_l.pinned_scales[ip][k] != nullptr
+                            ? owner_l.pinned_scales[ip][k]
+                            : owner_l.scales[ip][k].data();
+                        ggml_backend_tensor_set_async(backend, scale_bank, s_base + fills[i].expert * rows,
+                            fills[i].slot * scale_size, n * scale_size);
+                        bytes += n * scale_size;
+                    }
+                }
+                i += n;
+            }
+
+            if (use_dma && ip + 2 == owner_l.experts.size()) {
+                ggml_backend_event_record(early.ev_up_ready.get(), early.queue.get());
+                ggml_backend_event_wait(backend, early.ev_up_ready.get());
+            }
+        }
+
+        if (!uploads.empty()) {
+            reader->upload(backend, uploads);
+            uploads.clear();
+        }
+
+        if (use_dma) {
+            ggml_backend_event_record(early.ev_down_ready.get(), early.queue.get());
+            const int i_sum     = find_early_pass_b_sum(graph, dst, nullptr);
+            const int down_join = find_early_down_boundary(graph, g, i_sum > 0 ? i_sum : n_nodes);
+            if (sched != nullptr && down_join > 0 &&
+                    ggml_backend_sched_set_copy_wait(sched, graph, down_join, early.ev_down_ready.get())) {
+                if (async_ids && !adj_overread) {
+                    early.stat_dma_up_down++;
+                } else {
+                    early.stat_dma_down++;
+                }
+            } else {
+                ggml_backend_event_wait(backend, early.ev_down_ready.get());
+                if (async_ids && !adj_overread) {
+                    early.stat_dma_up_down++;
+                } else {
+                    early.stat_serial++;
+                }
+            }
+        } else {
+            early.stat_serial++;
+        }
+
+        stats & st = ids.size() <= (size_t) 8 * n_expert_used ? stats_small : stats_large;
+        st.hits   += n_hit;
+        st.misses += fills.size();
+        st.bytes  += bytes;
+        return true;
     }
 };
 
@@ -4432,6 +5362,49 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         return res;
     }
 
+    // the safe scope leaves DSpark / DFlash targets and multi-token ubatches of looped groups on the stock single pass
+    bool early_scope = true;
+    bool early_exports = false;
+    if (!dev && !in_graph && ig >= 0 && pimpl->groups[ig].early.ok) {
+        early_exports = impl::exports_layer_inp(g.cparams);
+        early_scope   = llama_moe_early_scope_ok(llama_moe_early_opts_get().scope_all, early_exports, pimpl->groups[ig].early.looped,
+            selected_experts->ne[1]);
+        if (!early_scope) {
+            pimpl->early.stat_scope_declined++;
+        }
+    }
+
+    if (!dev && !in_graph && ig >= 0 && pimpl->groups[ig].early.ok && early_scope &&
+            slot_map != nullptr && cpu_map == nullptr && !layer.biases && g.loras->empty() &&
+            g.cparams.cb_eval == nullptr && selected_experts->ne[1] >= 1 && selected_experts->ne[1] <= llama_moe_early_max_tokens()) {
+        const int32_t pil = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
+        ggml_tensor * dev_map_view = pimpl->layers[pil].dev_slot_map;
+        if (dev_map_view != nullptr) {
+            ggml_tensor * ids_1d     = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
+            ggml_tensor * slots_hit  = ggml_get_rows(ctx0, dev_map_view, ids_1d);
+            ggml_tensor * slots_miss = ggml_get_rows(ctx0, slot_map,     ids_1d);
+            if (ggml_backend_supports_op(pimpl->backend(il), slots_hit) &&
+                    ggml_backend_supports_op(pimpl->backend(il), slots_miss)) {
+                g.res->add_input(std::make_unique<impl::early_input>(pimpl.get(), ig, g.sched, early_exports));
+                ggml_backend_sched_set_tensor_backend(g.sched, slots_hit,  pimpl->backend(il));
+                ggml_backend_sched_set_tensor_backend(g.sched, slots_miss, pimpl->backend(il));
+                g.cb(slots_hit,  "ffn_moe_slots",      il);
+                g.cb(slots_miss, "ffn_moe_slots_miss", il);
+
+                pimpl->layers[il].n_used  = (int32_t) selected_experts->ne[0];
+                pimpl->layers[pil].n_used = (int32_t) selected_experts->ne[0];
+
+                ggml_build_forward_expand(g.gf, slots_hit);
+
+                llama_moe_cache_lookup res;
+                res.il         = il;
+                res.slots      = ggml_reshape_2d(ctx0, slots_hit,  selected_experts->ne[0], selected_experts->ne[1]);
+                res.slots_miss = ggml_reshape_2d(ctx0, slots_miss, selected_experts->ne[0], selected_experts->ne[1]);
+                return res;
+            }
+        }
+    }
+
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
@@ -4487,10 +5460,20 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
     if (lookup.slots_miss != nullptr) {
+        const int32_t ig = lookup.il >= 0 && lookup.il < (int32_t) pimpl->layers.size() ? pimpl->layers[lookup.il].ig : -1;
+        const bool is_early = ig >= 0 && pimpl->groups[ig].early.ok;
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
         ggml_build_forward_expand(g.gf, experts);
-        experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
-        g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        if (is_early) {
+            ggml_build_forward_expand(g.gf, lookup.slots_miss);
+            ggml_tensor * miss_experts = build(cur, selected_experts, lookup.slots_miss, true, user_data);
+            experts = ggml_add_inplace(g.ctx0, experts, miss_experts);
+            g.cb(experts, "ffn_moe_down_merged", lookup.il);
+            ggml_build_forward_expand(g.gf, experts);
+        } else {
+            experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
+            g.cb(experts, "ffn_moe_down_merged", lookup.il);
+        }
     }
     if (ticket != nullptr) {
         experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
@@ -4517,6 +5500,7 @@ ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched) {
+    pimpl->early.copy_sched = sched; // the scheduler of this copy, for the early-resident lookup
     const bool handled = pimpl->copy(backend, src, dst, graph);
     if (pimpl->dma.count) {
         pimpl->dma.submit(backend, graph, sched);
@@ -4663,6 +5647,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->hp.buf) {
         res[ggml_backend_buffer_get_type(pimpl->hp.buf.get())] += pimpl->hp.size;
+    }
+    if (pimpl->early.host_buf) {
+        res[ggml_backend_buffer_get_type(pimpl->early.host_buf.get())] += pimpl->early.host_buf_size;
     }
     if (pimpl->reader) {
         for (const auto & [backend, st] : pimpl->reader->stages) {
