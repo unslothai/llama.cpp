@@ -160,7 +160,7 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
             args.type_x != GGML_TYPE_IQ4_XS && args.type_x != GGML_TYPE_IQ4_NL) {
         return false;
     }
-    if (args.ids_dst == nullptr || args.tile_spec == nullptr) {
+    if (args.ids_dst == nullptr || args.tile_spec == nullptr || args.type_dst != GGML_TYPE_F32) { // the kernel writes FP32 only
         return false;
     }
     const int min_rows = ggml_cuda_mmq_pipe_id_min_rows();
@@ -180,7 +180,7 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
         return false;
     }
     // with more experts than routed rows the plan has one tile per column (decode-sized batches): MMQ
-    if (ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst)) {
+    if (ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, args.J_best)) {
         return false;
     }
     if (args.nsamples_x != 1 || args.nsamples_y != 1 || args.nchannels_y != 1) {
@@ -198,7 +198,7 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
     p.y               = (const char *) args.y;
     p.ids_dst         = args.ids_dst;
     p.tile_spec       = (const mmqp::id_tile_spec *) args.tile_spec;
-    p.dst             = args.dst;
+    p.dst             = (float *) args.dst;
     p.stride_row_x    = args.stride_row_x*(int64_t) ts;
     p.stride_expert_x = args.stride_channel_x*(int64_t) ts;
     p.stride_col_dst  = args.nrows_dst;
