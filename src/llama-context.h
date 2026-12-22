@@ -387,6 +387,7 @@ private:
     size_t state_seq_set_data_once(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
     bool   state_load_file_once    (const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
     size_t state_seq_load_file_once(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
+    bool   kv_lend_restore_can_retry() const;
     bool   kv_lend_restore_retry(const char * what);
 
     llm_graph_result * get_gf_res_prev();
