@@ -1559,8 +1559,11 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
-    // rows: for the K/V row lists of a unified cache with several sequences (LLAMA_FA_UNIFIED_MASK=1)
-    bool can_use_fa_pos_mask(bool rows = false) const;
+    bool can_use_fa_pos_mask() const;
+    // for the K/V row lists of a unified cache with several sequences (LLAMA_FA_UNIFIED_MASK=1)
+    bool can_use_fa_unified_mask() const;
+    // whether every full-attention layer has a kernel for the position mask
+    bool fa_pos_mask_layers_ok() const;
     bool can_use_fa_pos_mask_rows() const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
