@@ -410,6 +410,10 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+
+    // compact 1D I32 position causal mask eligibility (opt-in LLAMA_FA_POS_MASK=1)
+    bool allow_pos_mask        = false;
+    bool pos_mask_force_causal = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1542,6 +1546,8 @@ struct llm_graph_context {
             ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
+
+    bool can_use_fa_pos_mask() const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 

@@ -424,6 +424,34 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    if constexpr (!use_sparse) {
+        if (stride_mask < 0) {
+            const int32_t * const __restrict__ k_pos = (const int32_t *) mask_h;
+            const int32_t * const __restrict__ q_pos = k_pos + (-stride_mask);
+#pragma unroll
+            for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+                const int j_sram = j1 + threadIdx.y;
+                const int j_vram = fastmodulo(j0 + j_sram, ne01);
+                if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
+                    break;
+                }
+                const int32_t qp = q_pos[j_vram];
+#pragma unroll
+                for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    if (i < nbatch_fa) {
+                        half v = half(0.0f);
+                        if (!oob_check || i < i_sup) {
+                            const int32_t kp = k_pos[k_VKQ_0 + i];
+                            v = (kp >= 0 && kp <= qp) ? half(0.0f) : half(-INFINITY);
+                        }
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = v;
+                    }
+                }
+            }
+            return;
+        }
+    }
     if constexpr (use_cp_async) {
         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
         static_assert(!oob_check, "OOB check incompatible with cp_async");
