@@ -1260,7 +1260,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // 2 GPUs and cost decode speed; -sm layer and a single device keep it
     const bool split_rows = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.split_mode() == LLAMA_SPLIT_MODE_ROW;
     inp->allfit_on     = qsa_allfit_env() && !cparams.training && !split_rows && n_tokens <= (int64_t) qsa_allfit_max_tokens(model);
-    inp->allfit_on     = inp->allfit_on && (!compact_idx || qsa_compact_allfit_env());
+    if (!qsa_compact_allfit_env()) {
+        inp->allfit_on     = inp->allfit_on && !compact_idx;
+    }
     inp->allfit_budget = hparams.indexer_top_k / kpool;
     if (inp->all_fit()) {
         // flash attention requires an f16 mask, as in build_qsa_sel

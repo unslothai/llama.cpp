@@ -71,11 +71,16 @@ struct runner {
     }
 };
 
-static bool run_case(llama_model * model, int n_seq, int n_prompt, uint64_t & hash, int & n_decode, int n_ubatch = 2048) {
+static uint32_t case_n_ubatch = 0; // 0: the default of run_case
+
+static bool run_case(llama_model * model, int n_seq, int n_prompt, uint64_t & hash, int & n_decode) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 16384;
     cp.n_batch         = 2048;
-    cp.n_ubatch        = n_ubatch;
+    cp.n_ubatch        = 2048;
+    if (case_n_ubatch) {
+        cp.n_ubatch = case_n_ubatch;
+    }
     cp.n_seq_max       = n_seq;
     cp.kv_unified      = true;
     cp.n_threads       = 4;
@@ -175,9 +180,11 @@ int main(int argc, char ** argv) {
         // prompt ubatch under LLAMA_QSA_ALLFIT_MAX_TOKENS (32), so the prompt takes all-fit too, not only the decode
         mp_fit.n_gpu_layers = llama_supports_gpu_offload() ? 999 : 0;
         llama_model * model_fit = llama_model_load_from_file(argv[1], mp_fit);
-        if (!model_fit || !run_case(model_fit, 1, 256, hash, n_decode, 16)) {
+        case_n_ubatch = 16;
+        if (!model_fit || !run_case(model_fit, 1, 256, hash, n_decode)) {
             return 1;
         }
+        case_n_ubatch = 0;
         llama_model_free(model_fit);
     }
 
