@@ -1485,7 +1485,7 @@ struct llama_moe_cache::impl {
             std::vector<int32_t>    shadow;             // host mirror (-1 if uncached)
             uint64_t                sync_gen = UINT64_MAX;
             bool                    ok       = false;
-            bool                    looped   = false; // a layer of the group reads the slots of another (owner) layer
+            bool                    looped   = false; // a layer of the group reads the expert weights of another layer
         } early;
     };
 
@@ -4312,6 +4312,14 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // the weight that an expert tensor reads: a looped layer may hold its own view of the weight of an earlier layer
+    static const ggml_tensor * early_weight_root(const ggml_tensor * t) {
+        while (t->view_src != nullptr && t->view_offs == 0) {
+            t = t->view_src;
+        }
+        return t;
+    }
+
     void init_early_resident(ggml_backend_buffer_type_t buft_host_fallback) {
         auto make_ctx = [](size_t n_t) {
             ggml_init_params params = {
@@ -4328,6 +4336,14 @@ struct llama_moe_cache::impl {
         size_t dev_map_bytes  = 0;
         size_t scale_bytes    = 0;
         int64_t max_exp       = 0;
+
+        // the layers that read each expert weight: more than one for looped layers, also if the cache does not share their slots
+        std::unordered_map<const ggml_tensor *, int32_t> n_readers;
+        for (const layer & l : layers) {
+            if (l.ig >= 0 && !l.experts.empty()) {
+                n_readers[early_weight_root(l.experts[0])]++;
+            }
+        }
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
@@ -4399,6 +4415,11 @@ struct llama_moe_cache::impl {
             }
             ggml_backend_buffer_set_usage(g.early.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             g.early.ok = true;
+            for (int32_t il : g.layers) {
+                if (n_readers[early_weight_root(layers[il].experts[0])] > 1) {
+                    g.early.looped = true;
+                }
+            }
             n_early_owners += g.layers.size();
             max_exp = std::max(max_exp, n_expert);
             for (int32_t il : g.layers) {
