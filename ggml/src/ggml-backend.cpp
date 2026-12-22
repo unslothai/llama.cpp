@@ -1219,9 +1219,10 @@ struct ggml_backend_sched_split {
     struct ggml_backend_sched_split_input * inputs;
     int n_inputs;
     int inputs_capacity;
-    // Graph identities for sliced views (deferred copy, zero-miss skip, early readback). Reset at every re-split.
+    // Graph identities for the two views on a deferred copy. Reset at every re-split.
     int wait_at;
     uint64_t prefix_uid, suffix_uid;
+    // Graph identities for the views of ggml_backend_sched_run_split_sliced. Reset at every re-split.
     struct {
         int s;
         int e;
@@ -3042,10 +3043,9 @@ static struct ggml_cgraph ggml_backend_sched_graph_slice(
     return view;
 }
 
-static enum ggml_status ggml_backend_sched_run_split(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_backend_sched_split * split) {
+// The parts of a split when an early readback callback is set: an optional start offset, the wait for a deferred copy, the readback.
+static enum ggml_status ggml_backend_sched_run_split_sliced(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_backend_sched_split * split) {
     struct ggml_cgraph * graph = &split->graph;
-    GGML_ASSERT(!sched->copy_ready || graph == sched->copy_graph);
-    sched->copy_graph = NULL;
 
     const int start_at  = sched->split_start;
     const int early_at  = sched->early_after;
@@ -3101,6 +3101,36 @@ static enum ggml_status ggml_backend_sched_run_split(ggml_backend_sched_t sched,
         }
     }
     return ec;
+}
+
+static enum ggml_status ggml_backend_sched_run_split(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_backend_sched_split * split) {
+    struct ggml_cgraph * graph = &split->graph;
+    GGML_ASSERT(!sched->copy_ready || graph == sched->copy_graph);
+    sched->copy_graph = NULL;
+    if (sched->callback_early_readback != NULL || sched->split_start != 0) {
+        return ggml_backend_sched_run_split_sliced(sched, backend, split);
+    }
+    if (!sched->copy_ready) {
+        return ggml_backend_graph_compute_async(backend, graph);
+    }
+    struct ggml_cgraph first = ggml_graph_view(graph, 0, sched->copy_before);
+    struct ggml_cgraph rest  = ggml_graph_view(graph, sched->copy_before, graph->n_nodes);
+    // Graph views normally have uid 0. Keep separate reusable identities for these
+    // two fixed ranges, never the uid of the unsliced graph used on a cache hit.
+    if (graph->uid != 0) {
+        if (split->wait_at != sched->copy_before) {
+            split->wait_at = sched->copy_before;
+            split->prefix_uid = ggml_graph_next_uid();
+            split->suffix_uid = ggml_graph_next_uid();
+        }
+        first.uid = split->prefix_uid;
+        rest.uid  = split->suffix_uid;
+    }
+    // Retire the external transfer even if submitting the first view failed.
+    enum ggml_status ec = ggml_backend_graph_compute_async(backend, &first);
+    ggml_backend_event_wait(backend, sched->copy_ready);
+    sched->copy_ready = NULL;
+    return ec == GGML_STATUS_SUCCESS ? ggml_backend_graph_compute_async(backend, &rest) : ec;
 }
 
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
