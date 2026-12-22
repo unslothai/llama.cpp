@@ -983,6 +983,9 @@ public:
             }
             case common_chat_schema::KIND_TUPLE: {
                 const auto & items = as<common_chat_schema_tuple>(schema).items;
+                if (items.empty()) {
+                    return _add_rule(rule_name, "\"[\" space \"]\"");
+                }
                 std::string rule = "\"[\" space ";
                 for (size_t i = 0; i < items.size(); i++) {
                     if (i > 0) {

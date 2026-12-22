@@ -336,6 +336,11 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
                 string_to_spv_dst(shader_name + "_" + tname + "_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
             }
 
+            // LOAD_VEC_A=4 IQ3 variants for the GGML_VK_DISABLE_IQ3_LOAD_VEC8 runtime fallback
+            if (!coopmat2 && (tname == "iq3_xxs" || tname == "iq3_s")) {
+                string_to_spv_dst(shader_name + "_" + tname + "_lv4_f16" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "4"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
+                string_to_spv_dst(shader_name + "_" + tname + "_lv4_f32" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"LOAD_VEC_A", "4"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
+            }
             if ((tname == "mxfp4" || tname == "nvfp4") && (coopmat || coopmat2)) {
                 string_to_spv_dst(shader_name + "_" + tname + "_f16_ocp" + dot2_sfx, source_name, merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"USE_OCP_FP4", "1"}, {"LOAD_VEC_A", lva}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f16}, {"B_TYPE_SCALAR", "float16_t"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
                 if (!coopmat2) {
@@ -478,7 +483,7 @@ void process_shaders() {
     for (const auto& tname : type_names) {
         // mul mat vec
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
-        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
+        std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "iq4_nl" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
         // The MoE kernels, for every type with a dequantize4, which leaves out the ternary types.
         if (tname != "tq1_0" && tname != "tq2_0") {
@@ -506,7 +511,8 @@ void process_shaders() {
             std::map<std::string, std::string> sub_dict;
             if (sub_sfx == "_subgroup") sub_dict["USE_SUBGROUP_ADD"] = "1";
             if (sub_sfx == "_subgroup_no_shmem") sub_dict["USE_SUBGROUP_ADD_NO_SHMEM"] = "1";
-            string_to_spv(std::string("mul_mat_vec") + (id ? "_id" : "") + "_" + tname + "_" + b_sfx + "_" + d_sfx + variant_suffix + sub_sfx, shader,
+            // _generic: the generic mat-vec for iq4_nl, kept for the GGML_VK_IQ4_NL_MMV=0 kill switch
+            string_to_spv(std::string("mul_mat_vec") + (id ? "_id" : "") + "_" + tname + "_" + b_sfx + "_" + d_sfx + variant_suffix + sub_sfx, variant_suffix == "_generic" ? "mul_mat_vec.comp" : shader,
                           merge_maps(merge_maps(merge_maps(merge_maps(base_dict, d_dict), dict), b_dict), sub_dict));
         };
 
@@ -520,6 +526,8 @@ void process_shaders() {
                         dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_ocp");
                     } else if (tname == "f8_e4m3" || tname == "bf16") {
                         dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_native");
+                    } else if (tname == "iq4_nl") {
+                        dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_generic");
                     }
                 }
             }
@@ -531,6 +539,8 @@ void process_shaders() {
                     dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_ocp");
                 } else if (tname == "f8_e4m3" || tname == "bf16") {
                     dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_native");
+                } else if (tname == "iq4_nl") {
+                    dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_generic");
                 }
             }
         }
@@ -864,6 +874,7 @@ void process_shaders() {
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("hc_up_pre_q8_0_f32", "hc_up_pre.comp", {});
 
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"DST_TYPE", "float"}, {"USE_SUBGROUPS", "1"}}));
@@ -1014,10 +1025,15 @@ void process_shaders() {
     string_to_spv("ssm_scan_prefill_f32", "ssm_scan_prefill.comp", {});
     string_to_spv("ssm_scan_f32", "ssm_scan_cm2.comp", {}, true, false, true);
 
+    string_to_spv("pending_kvg", "pending_kvg.comp", {});
+    string_to_spv("hc_post_norm_f32", "hc_post_norm.comp", {});
     string_to_spv("ssm_conv_f32", "ssm_conv.comp", {{"A_TYPE", "float"}});
+    string_to_spv("qk_rms_pair", "qk_rms_pair.comp", {});
 
+    string_to_spv("conv_replay", "conv_replay.comp", {});
     string_to_spv("topk_moe_f32", "topk_moe.comp", {});
 
+    string_to_spv("shexp_gate_add_f32", "shexp_gate_add.comp", {});
 }
 
 void write_output_files(const char * header, const char * source) {
@@ -1105,6 +1121,10 @@ void write_output_files(const char * header, const char * source) {
             write_mat_vec_shaders(tname, "f32", false, "_native");
             write_mat_vec_shaders(tname, "f16", false, "_native");
             write_mat_vec_shaders(tname, "f32", true, "_native");
+        } else if (tname == "iq4_nl") {
+            write_mat_vec_shaders(tname, "f32", false, "_generic");
+            write_mat_vec_shaders(tname, "f16", false, "_generic");
+            write_mat_vec_shaders(tname, "f32", true, "_generic");
         }
     }
     hdr.close();

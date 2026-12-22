@@ -94,6 +94,9 @@ struct ggml_cuda_pool {
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
+
+    // frees the cached buffers not in use (legacy pool), returns the bytes freed
+    virtual size_t flush_cached() { return 0; }
 };
 
 template<typename T>
@@ -179,6 +182,49 @@ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * produc
     return scratch;
 }
 
+struct ggml_cuda_src1_cache {
+    bool                enabled = false;
+    const ggml_tensor * produce = nullptr; // src1 of the mat-vec reader whose q8_1 copy the running node writes, see ggml_cuda_src1_cache_put
+    bool                fresh   = false;   // the entry was written by the running node: its own output does not invalidate it
+    const ggml_tensor * src1    = nullptr;
+    const void        * data    = nullptr;
+    int64_t             ne[GGML_MAX_DIMS] = {};
+    size_t              nb[GGML_MAX_DIMS] = {};
+    int                 layout  = -1;
+    ggml_cuda_pool    * pool    = nullptr;
+    void              * ptr     = nullptr;
+    size_t              size    = 0;
+    int64_t             n_hit   = 0;
+    int64_t             n_miss  = 0;
+
+    void release() {
+        if (ptr) {
+            pool->free(ptr, size);
+        }
+        src1 = nullptr;
+        data = nullptr;
+        pool = nullptr;
+        ptr  = nullptr;
+        size = 0;
+    }
+
+    void invalidate_if_written(const ggml_tensor * node) {
+        if (!src1 || !node->data) {
+            return;
+        }
+        if (fresh) {
+            return;
+        }
+        const char * lo  = (const char *) data;
+        const char * hi  = lo + ggml_nbytes(src1);
+        const char * nlo = (const char *) node->data;
+        const char * nhi = nlo + ggml_nbytes(node);
+        if (nlo < hi && lo < nhi) {
+            release();
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -188,11 +234,16 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     size_t cublas_workspace_sizes[GGML_CUDA_MAX_DEVICES] = {};
+    // time of the last failed handle creation per (device, stream), so an out-of-memory device is not retried on every matmul
+    int64_t cublas_fail_us[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     cublasLtHandle_t cublaslt_handles[GGML_CUDA_MAX_DEVICES] = {};
 #endif
 
     int curr_stream_no = 0;
+
+    // a graph was computed with this instance (a copy-only instance, e.g. the scheduler copy queue, is not a compute instance)
+    bool computes = false;
 
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
@@ -214,15 +265,14 @@ struct ggml_backend_cuda_context {
     }
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(uint64_t graph_key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -232,10 +282,17 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
+    // indexers whose key gather was skipped: they read the source rows through the gather's ids
+    struct li_gather_src { const ggml_tensor * rows; const int32_t * ids; };
+    std::unordered_map<const ggml_tensor *, li_gather_src> li_gather;
+
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
     std::unique_ptr<ggml_cuda_internal_async> internal_async;
+
+    // products an earlier multi-matrix mat-vec launch already computed
+    std::vector<const ggml_tensor *> mmvq_multi_done;
 
     ~ggml_backend_cuda_context();
 
@@ -251,26 +308,23 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
+    // creates the cuBLAS handle and its workspace for (device, curr_stream_no) on first use; when that runs out of memory it
+    // flushes the cached pool buffers of the device and retries once, then returns nullptr (callers with a non-BLAS path use it)
+    // instead of aborting. GGML_CUDA_BLAS_FALLBACK=0 aborts on the failure as before
+    cublasHandle_t cublas_handle_try();
+
+    // creates the handle and workspace of (device, stream 0) at backend init, so that a memory fit measured with the backend
+    // alive sees them (GGML_CUDA_BLAS_PREINIT, default on for HIP only); false if it could not
+    bool cublas_preinit();
+
     cublasHandle_t cublas_handle() {
-        if (cublas_handles[device][curr_stream_no] == nullptr) {
-            ggml_cuda_set_device(device);
-            CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
-            CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
-#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
-            if (cublas_workspace_sizes[device] == 0) {
-#if defined(GGML_USE_HIP)
-                cublas_workspace_sizes[device] = 32 * 1024 * 1024;
-#else
-                const int cc = ggml_cuda_info().devices[device].cc;
-                cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
-#endif
-            }
-            CUDA_CHECK(cudaMalloc(&cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
-            CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
-#endif
+        cublasHandle_t h = cublas_handle_try();
+        if (h == nullptr) {
+            GGML_ABORT("%s: out of memory creating the cuBLAS handle and workspace on device %d stream %d "
+                "(free device memory, raise --fit-target, or set GGML_CUDA_BLAS_PREINIT=1 so --fit accounts for it)",
+                __func__, device, curr_stream_no);
         }
-        return cublas_handles[device][curr_stream_no];
+        return h;
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -282,6 +336,8 @@ struct ggml_backend_cuda_context {
         return cublaslt_handles[device];
     }
 #endif
+
+    ggml_cuda_src1_cache src1_cache;
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
@@ -299,3 +355,54 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+// Cache-owned buffer for src1 in q8_1 `layout` (nullptr if not cacheable); *hit: it already holds src1, skip quantizing.
+static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    *hit = false;
+    if (!c.enabled || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    if (c.src1 == src1 && c.data == src1->data && c.layout == layout && c.size >= nbytes && c.pool == &ctx.pool() &&
+            memcmp(c.ne, src1->ne, sizeof(c.ne)) == 0 && memcmp(c.nb, src1->nb, sizeof(c.nb)) == 0) {
+        *hit = true;
+        c.n_hit++;
+        return c.ptr;
+    }
+    c.release();
+    c.pool   = &ctx.pool();
+    c.ptr    = c.pool->alloc(nbytes, &c.size);
+    c.src1   = src1;
+    c.data   = src1->data;
+    c.layout = layout;
+    memcpy(c.ne, src1->ne, sizeof(c.ne));
+    memcpy(c.nb, src1->nb, sizeof(c.nb));
+    c.n_miss++;
+    return c.ptr;
+}
+
+// Cache-owned q8_1 (layout 0) buffer that the running node fills together with its F32 output, for the mat-vec that reads
+// that output as c.produce (nullptr if none). The entry stays valid until a later node overwrites the output.
+static inline void * ggml_cuda_src1_cache_put(ggml_backend_cuda_context & ctx, const ggml_tensor * out, int64_t * ne10) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    const ggml_tensor * src1 = c.produce;
+    if (!src1 || src1->data != out->data || out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
+            ggml_nbytes(src1) != ggml_nbytes(out)) {
+        return nullptr;
+    }
+    c.release();
+    c.pool   = &ctx.pool();
+    c.ptr    = c.pool->alloc(ggml_nrows(src1)*GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)/QK8_1*sizeof(block_q8_1), &c.size);
+    c.src1   = src1;
+    c.data   = src1->data;
+    c.layout = 0;
+    c.fresh  = true;
+    memcpy(c.ne, src1->ne, sizeof(c.ne));
+    memcpy(c.nb, src1->nb, sizeof(c.nb));
+    c.produce = nullptr;
+    *ne10 = src1->ne[0];
+    return c.ptr;
+}
+
+// The src1 whose q8_1 copy node i of cgraph writes into the src1 cache when it is a unary op read by a mat-vec, see mmvq.cu
+const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
