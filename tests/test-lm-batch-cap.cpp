@@ -22,6 +22,12 @@ static void expect(uint32_t b, uint32_t ub, size_t extra, size_t row, size_t fre
     }
 }
 
+// a model whose MTP rows are wider than its output rows (hyper-connections)
+struct wide_hparams {
+    uint32_t n_embd_out()   const { return 2048; }
+    uint32_t n_embd_nextn() const { return 4*n_embd_out(); }
+};
+
 int main() {
     const size_t dfl = 5*2048*4, mtp = 8192*4, fl = 384*MiB;
     expect(16384, 1536, 0, dfl, 750*MiB, fl, 9216);  // 4090 G1: (750 - 384) MiB / 40 KiB = 9369 rows -> 6 x 1536
@@ -33,6 +39,31 @@ int main() {
     expect(16384, 1536, 0, 0,   0,       fl, 16384); // no rows: unchanged
     expect(16384,    0, 0, dfl, 0,       fl, 16384); // degenerate n_ubatch: unchanged
     expect( 8192, 1536, 0, dfl, 750*MiB, 0,  8192);  // floor 0: 320 MiB fits
+    // RTX 3060 12 GB, Qwen4-35B-A3B + MTP, n_batch 15360: 634 MiB free, 480 MiB of rows leave too little. Counted at n_embd_out they
+    // passed as 120 MiB, n_batch stayed 15360 and cudaGraphInstantiate ran out of memory after the second 8K prompt
+    const size_t wide = llama_lm_h_nextn_row_bytes(wide_hparams{});
+    checks++;
+    if (wide != mtp) {
+        fprintf(stderr, "FAIL: h_nextn row of %zu bytes, want %zu\n", wide, mtp);
+        fails++;
+    }
+    expect(15360, 1536, 1, wide, 634*MiB, fl, 7680);
+    // h_nextn_dev_alloc caps at the width of the rows and then once more at n_embd_out: the second call never changes n_batch
+    const size_t narrow = wide_hparams{}.n_embd_out()*sizeof(float);
+    expect(15360, 1536, 1, narrow, 634*MiB, fl, 15360); // alone it let all 15360 rows through
+    expect( 7680, 1536, 1, narrow, 634*MiB, fl, 7680);
+    for (uint32_t ub : {512u, 1024u, 1536u, 2048u}) {
+        for (uint32_t b = 1024; b <= 32768; b += 1024) {
+            for (size_t free = 0; free <= 4096*MiB; free += 7*MiB) {
+                const uint32_t r = llama_lm_batch_cap_rows(b, ub, 4, wide, free, fl, 4096);
+                checks++;
+                if (llama_lm_batch_cap_rows(r, ub, 4, narrow, free, fl, 4096) != r) {
+                    fprintf(stderr, "FAIL: b %u ub %u free %zu: the call at n_embd_out changes %u\n", b, ub, free, r);
+                    fails++;
+                }
+            }
+        }
+    }
     // sweep: result <= n_batch; == n_batch when it fits; a multiple of n_ubatch or the window when capped; the capped rows fit
     // whenever the result is above the window; monotone in free
     for (uint32_t ub : {512u, 1024u, 1536u, 2048u}) {
