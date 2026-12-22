@@ -2869,6 +2869,12 @@ private:
     }
 
     // kill switch: restore erroring every slot on a full KV cache
+    // cells the KV has or can get: less than n_ctx while KV lending cannot grow it for want of device memory
+    int32_t kv_cells_now() const {
+        const int32_t n_stuck = (int32_t) llama_kv_lend_stuck_cells(ctx_tgt);
+        return n_stuck > 0 ? std::min(n_ctx, n_stuck) : n_ctx;
+    }
+
     static bool kv_full_abort_all() {
         static const bool v = [] {
             const char * e = getenv("LLAMA_SERVER_KV_FULL_ABORT_ALL");
@@ -5575,7 +5581,7 @@ private:
             return;  // --preempt-ram 0, or no shared pool of cells: retry ladder only
         }
 
-        const int32_t n_cells = n_ctx;
+        const int32_t n_cells = kv_cells_now();
 
         // nobody parked: nothing to resume
         while (any_out) {
@@ -6626,7 +6632,7 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, kv_cells_now())) {
                         return;
                     }
 
@@ -7470,7 +7476,7 @@ private:
 
         preempt_rewound = true;
 
-        const int32_t n_cells  = n_ctx;
+        const int32_t n_cells  = kv_cells_now();
         int32_t       n_parked = 0;
 
         for (;;) {
@@ -7755,6 +7761,10 @@ private:
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
+                    if (const uint32_t n_stuck = llama_kv_lend_stuck_cells(ctx_tgt); n_stuck > 0) {
+                        err = string_format("Not enough free device memory to grow the KV cache past %u tokens. Close other programs that use the GPU "
+                                "and try again, or start a shorter chat.", n_stuck);
+                    }
                 }
 
                 if (ret == -1) {
