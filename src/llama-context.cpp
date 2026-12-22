@@ -8327,6 +8327,21 @@ size_t llama_context::kv_lend_dev_compute() const {
     return res;
 }
 
+// the free memory of the GPU, SIZE_MAX without one
+size_t llama_context::kv_lend_dev_free() const {
+    size_t res = SIZE_MAX;
+    for (auto * b : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            size_t fr = 0;
+            size_t tot = 0;
+            ggml_backend_dev_memory(dev, &fr, &tot);
+            res = std::min(res, fr);
+        }
+    }
+    return res;
+}
+
 uint32_t llama_context::kv_lend_extent() const {
     llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
     return kv ? kv->lend_extent() : 0;
@@ -8667,6 +8682,12 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
         carry = moe_cache->carry_export();
     }
 
+    // the backend allocates too (CUDA graphs, streams) and cannot go on without it: a rebuilt cache leaves this much free
+    if (kv_lend.cache_want == 0) {
+        const size_t free_old = kv_lend_dev_free();
+        kv_lend.free_keep = free_old == SIZE_MAX ? 0 : std::min<size_t>(256u << 20, free_old/2);
+    }
+
     // 1. the MoE cache makes room
     moe_cache.reset();
 
@@ -8890,10 +8911,16 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
             what = "the compute buffers";
             sched_need_reserve = true;
             sched_reserve();
-            if (size < cache_size) {
-                kv_lend.cache_want = cache_size;
+            const size_t free_now  = kv_lend_dev_free();
+            const size_t free_keep = size < cache_size ? std::max<size_t>(kv_lend.free_keep, 128u << 20) : kv_lend.free_keep;
+            if (size == 0 || free_now >= free_keep) {
+                if (size < cache_size) {
+                    kv_lend.cache_want = cache_size;
+                }
+                return true;
             }
-            return true;
+            LLAMA_LOG_WARN("%s: KV lend: a MoE cache of %.2f MiB leaves only %.2f MiB of device memory free, %.2f MiB are kept\n", __func__,
+                size/1048576.0, free_now/1048576.0, free_keep/1048576.0);
         } catch (const std::exception & err) {
             LLAMA_LOG_WARN("%s: KV lend: no memory for %s next to a MoE cache of %.2f MiB: %s\n", __func__, what, size/1048576.0, err.what());
             sched_need_reserve = true;
