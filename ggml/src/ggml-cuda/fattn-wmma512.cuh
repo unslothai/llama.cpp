@@ -2,7 +2,7 @@
 #pragma once
 
 // HIP RDNA3_0 (gfx1100-1103) and RDNA4 (gfx1200/1201): WMMA flash attention for the DKQ == DV == 512 prompt
-// tiles (Gemma 4 global-attention layers). GGML_HIP_FA_WMMA_512: unset = on for gfx1100 only, "1" = on for
+// tiles (Gemma 4 global-attention layers). GGML_HIP_FA_WMMA_512: unset = off, "1" = on for
 // RDNA3_0 (gfx1100-1103) and RDNA4, any other value = off; when off, the tile kernel keeps head 512 exactly as before (the kernel
 // guard and the config rows below are only reachable through this path).
 //
