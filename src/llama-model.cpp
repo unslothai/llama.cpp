@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-cparams.h"
+#include "llama-draft-head-budget.h"
 #include "llama-model-loader.h"
 
 #include "llama-kv-cache.h"
@@ -30,6 +31,7 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <regex>
 #include <sstream>
@@ -1530,6 +1532,9 @@ struct llama_model::impl {
     layer_dev dev_output = {};
     std::vector<layer_dev> dev_layer;
 
+    // the restricted MTP draft head, kept apart from the weights: it is accounted to the MTP context that made it
+    std::pair<ggml_context_ptr, ggml_backend_buffer_ptr> draft_head_buf;
+
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
@@ -2374,6 +2379,271 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
 
     return true;
+}
+
+// up to n_max token ids for a restricted draft head, sorted: every control / user-defined token, then the byte-level alphabet
+// and the BPE tokens by merge rank (an earlier merge joined a more frequent pair), or SPM / UGM tokens by score
+static std::vector<llama_token> llama_draft_vocab(const llama_vocab & vocab, int32_t n_max) {
+    const int32_t n_vocab = (int32_t) vocab.n_tokens();
+    std::vector<char> in(n_vocab, 0);
+    std::vector<llama_token> ids;
+    auto add = [&](llama_token t) {
+        if (t >= 0 && t < n_vocab && !in[t]) {
+            in[t] = 1;
+            ids.push_back(t);
+        }
+    };
+    for (llama_token t = 0; t < n_vocab; ++t) {
+        if (vocab.token_get_attr(t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) {
+            add(t);
+        }
+    }
+    std::vector<llama_token> ranked;
+    if (vocab.get_type() == LLAMA_VOCAB_TYPE_BPE) {
+        std::vector<char> merged(n_vocab, 0);
+        for (const std::string & m : vocab.get_bpe_merges()) {
+            const size_t sp = m.find(' ');
+            if (sp == std::string::npos) {
+                continue;
+            }
+            const llama_token t = vocab.text_to_token(m.substr(0, sp) + m.substr(sp + 1));
+            if (t >= 0 && t < n_vocab && !merged[t]) {
+                merged[t] = 1;
+                ranked.push_back(t);
+            }
+        }
+        for (llama_token t = 0; t < n_vocab; ++t) {
+            if (!merged[t] && (vocab.token_get_attr(t) & LLAMA_TOKEN_ATTR_NORMAL) && strlen(vocab.token_get_text(t)) <= 4) {
+                add(t);
+            }
+        }
+    } else if (vocab.get_type() == LLAMA_VOCAB_TYPE_SPM || vocab.get_type() == LLAMA_VOCAB_TYPE_UGM) {
+        for (llama_token t = 0; t < n_vocab; ++t) {
+            if (vocab.token_get_attr(t) & LLAMA_TOKEN_ATTR_NORMAL) {
+                ranked.push_back(t);
+            }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [&](llama_token a, llama_token b) {
+            return vocab.token_get_score(a) > vocab.token_get_score(b);
+        });
+    } else {
+        return {};
+    }
+    for (size_t i = 0; i < ranked.size() && (int32_t) ids.size() < n_max; ++i) {
+        add(ranked[i]);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+// the MTP draft step of these models projects onto the whole vocabulary (248k rows) at every drafted token; a copy of the rows of
+// the most frequent tokens makes it a fraction of that, and the target still verifies every draft. Made on first use, so a target
+// next to a separate drafter holds none; with no_alloc (--fit) it is sized like the weights.
+const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w) const {
+    return get_draft_head(w, 0);
+}
+
+// n_ubatch: the ubatch size of the MTP context whose graph asks first, priced by the free-memory check of init_draft_head
+const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_tensor * w, uint32_t n_ubatch) const {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!draft_head_done) {
+        draft_head_n_ubatch = n_ubatch;
+        ggml_tensor * src = draft_head_source();
+        if (src == nullptr || src != w) {
+            return nullptr;
+        }
+        draft_head_done = true;
+        init_draft_head(src);
+    }
+    return draft_head.w != nullptr && draft_head.src == w ? &draft_head : nullptr;
+}
+
+ggml_tensor * llama_model::draft_head_source() const {
+    if (arch != LLM_ARCH_QWEN35 && arch != LLM_ARCH_QWEN35MOE && arch != LLM_ARCH_QWEN4EXP) {
+        return nullptr;
+    }
+    ggml_tensor * src = nullptr;
+    for (const auto & layer : layers) {
+        if (layer.nextn.eh_proj) {
+            src = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : output;
+        }
+    }
+    return src;
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_model::draft_head_memory() const {
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    const auto & [ctx, buf] = pimpl->draft_head_buf;
+    if (ctx && buf) {
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf.get());
+        ret[buft] += no_alloc() ? ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft) : ggml_backend_buffer_get_size(buf.get());
+    }
+    return ret;
+}
+
+void llama_model::init_draft_head(ggml_tensor * src) const {
+    const char * env = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    const int32_t n_max = env ? atoi(env) : 98304;
+    if (n_max <= 0 || hparams.n_layer_nextn == 0 || params.split_mode == LLAMA_SPLIT_MODE_ROW) {
+        return;
+    }
+    const int32_t n_vocab = (int32_t) vocab.n_tokens();
+    if (src->buffer == nullptr || src->extra != nullptr || src->ne[1] != n_vocab || ggml_n_dims(src) != 2 || !ggml_is_contiguous(src)) {
+        return;
+    }
+    // rows are sliced from ranged reads, so only buffers that store and return plain rows qualify: the plain CPU buffer and the
+    // CUDA / ROCm / MUSA / Vulkan device buffers (SYCL, OpenCL and CANN can keep quantized weights in a reordered layout)
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    bool plain = buft == ggml_backend_cpu_buffer_type();
+    if (!plain && !ggml_backend_buft_is_host(buft) && dev != nullptr &&
+            (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
+        const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+        plain = reg == "CUDA" || reg == "ROCm" || reg == "MUSA" || reg == "Vulkan";
+    }
+    if (!plain) {
+        return;
+    }
+    const std::vector<llama_token> ids = llama_draft_vocab(vocab, n_max);
+    const int64_t n_sub = (int64_t) ids.size();
+    if (n_sub == 0 || n_sub * 10 > (int64_t) n_vocab * 9) {
+        return;
+    }
+    // the copy only speeds up drafting: on a nearly full card keep the full head rather than take memory that runs after it. The
+    // target KV cache and compute buffers are already allocated here, but the draft context's own compute buffer is not (it is
+    // reserved right after this graph), and the first prompt-sized ubatch still grows the backend scratch of both contexts (on
+    // ROCm a Q6_K weight is dequantized to F16 for the BLAS path of a 512-token ubatch). A flat 512 MiB margin let a 24 GB
+    // RX 7900 XTX at -c 100000 keep the 394 MiB copy and then abort with out of memory on the first 8K-token prompt.
+    // So the margin is priced (llama-draft-head-budget.h): draft compute at n_ubatch + per-context ubatch scratch + backend
+    // runtime, never under LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB (default 512; 0: no check). LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB sets
+    // the margin directly; LLAMA_MTP_DRAFT_HEAD_PRICED=0 goes back to the flat LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB check.
+    // A --fit load already counts the copy and its compute, so it only fires there when the fit target is below the price.
+    if (!no_alloc() && dev != nullptr && !ggml_backend_buft_is_host(buft)) {
+        const char * mf = getenv("LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB");
+        const char * rv = getenv("LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB");
+        const char * pr = getenv("LLAMA_MTP_DRAFT_HEAD_PRICED");
+        llama_draft_head_budget bud;
+        bud.min_free     = (int64_t) (mf ? atoll(mf) : 512) << 20;
+        bud.reserve_over = rv && *rv ? (int64_t) atoll(rv) << 20 : -1;
+        bud.priced       = !(pr && atoi(pr) == 0);
+        bud.head         = n_sub * (int64_t) src->nb[1] + n_sub * (int64_t) sizeof(int64_t);
+        bud.n_ubatch     = draft_head_n_ubatch > 0 ? draft_head_n_ubatch : 512;
+        bud.n_embd       = hparams.n_embd;
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            bud.n_ff = std::max<int64_t>(bud.n_ff, std::max(hparams.n_ff(il), hparams.n_ff_exp(il)));
+        }
+        bud.n_ff = std::max<int64_t>(bud.n_ff, hparams.n_ff_shexp);
+        for (const auto & [name, t] : tensors_by_name) {
+            if (t == src || t == output || t == tok_embd || t->buffer == nullptr || ggml_n_dims(t) < 2 || t->ne[1] == n_vocab ||
+                    t->ne[0] == n_vocab || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer)) != dev) {
+                continue;
+            }
+            bud.max_w_elems = std::max<int64_t>(bud.max_w_elems, t->ne[0] * t->ne[1]);
+        }
+        // CUDA takes MMQ for every quantized batch on Turing and newer: no whole-weight dequantization
+        bud.dequant_scratch = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) != std::string("CUDA");
+        size_t free = 0;
+        size_t total = 0;
+        if (bud.min_free > 0) {
+            ggml_backend_dev_memory(dev, &free, &total);
+        }
+        bud.free  = (int64_t) free;
+        bud.total = (int64_t) total;
+        const llama_draft_head_price price = llama_draft_head_decide(bud);
+        if (bud.min_free > 0 && total > 0) {
+            LLAMA_LOG_INFO("%s: %s: %.1f MiB free, restricted head %.1f MiB, must stay free %.1f MiB (draft compute %.1f + ubatch "
+                    "scratch %.1f + runtime %.1f at n_ubatch %lld%s) -> %s\n", __func__, ggml_backend_dev_name(dev), free / 1048576.0,
+                    bud.head / 1048576.0, price.reserve / 1048576.0, price.draft_compute / 1048576.0, price.scratch / 1048576.0,
+                    bud.priced && bud.reserve_over < 0 ? bud.runtime / 1048576.0 : 0.0, (long long) bud.n_ubatch,
+                    !bud.priced ? ", flat LLAMA_MTP_DRAFT_HEAD_PRICED=0" : bud.reserve_over >= 0 ? ", LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB" : "",
+                    price.keep ? "restricted head" : "full head");
+        }
+        if (!price.keep) {
+            LLAMA_LOG_INFO("%s: keeping the full MTP draft head: %s has %.1f MiB free, the restricted head needs %.1f MiB and %.1f MiB "
+                    "must stay free (LLAMA_MTP_DRAFT_HEAD_RESERVE_MIB / LLAMA_MTP_DRAFT_HEAD_MIN_FREE_MIB)\n", __func__,
+                    ggml_backend_dev_name(dev), free / 1048576.0, bud.head / 1048576.0, price.reserve / 1048576.0);
+            return;
+        }
+    }
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    ggml_tensor * sub = ggml_new_tensor_2d(ctx.get(), src->type, src->ne[0], n_sub);
+    ggml_set_name(sub, "draft_head.weight");
+    ggml_tensor * d2t = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_sub);
+    ggml_set_name(d2t, "draft_head.d2t");
+
+    ggml_backend_buffer_ptr buf;
+    if (no_alloc()) {
+        buf.reset(ggml_backend_buft_alloc_buffer(buft, 0)); // sized by memory_breakdown, as the other weights
+        if (buf) {
+            sub->buffer = buf.get();
+            d2t->buffer = buf.get();
+        }
+    } else {
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+    }
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: cannot allocate the MTP draft head on %s, keeping the full head\n", __func__, ggml_backend_buft_name(buft));
+        return;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (!no_alloc()) {
+        const size_t rs = src->nb[1];
+        const int64_t chunk = std::max<int64_t>(1, (64u << 20) / rs);
+        std::vector<uint8_t> rows((size_t) n_sub * rs);
+        std::vector<uint8_t> tmp;
+        size_t i = 0;
+        for (int64_t r0 = 0; r0 < n_vocab && i < ids.size(); r0 += chunk) {
+            const int64_t r1 = std::min<int64_t>(n_vocab, r0 + chunk);
+            if (ids[i] >= r1) {
+                continue;
+            }
+            tmp.resize((size_t) (r1 - r0) * rs);
+            ggml_backend_tensor_get(src, tmp.data(), (size_t) r0 * rs, tmp.size());
+            for (; i < ids.size() && ids[i] < r1; ++i) {
+                memcpy(rows.data() + i * rs, tmp.data() + (size_t) (ids[i] - r0) * rs, rs);
+            }
+        }
+        ggml_backend_tensor_set(sub, rows.data(), 0, rows.size());
+        const std::vector<int64_t> map(ids.begin(), ids.end());
+        ggml_backend_tensor_set(d2t, map.data(), 0, map.size() * sizeof(int64_t));
+    }
+    LLAMA_LOG_INFO("%s: MTP draft head restricted to %lld of %d tokens, %.1f MiB on %s (LLAMA_MTP_DRAFT_VOCAB=0: full head)\n",
+            __func__, (long long) n_sub, n_vocab, ggml_nbytes(sub) / 1048576.0, ggml_backend_buft_name(buft));
+    draft_head.src = src;
+    draft_head.w   = sub;
+    draft_head.d2t = d2t;
+    draft_head.in.assign(n_vocab, 0);
+    for (const llama_token t : ids) {
+        draft_head.in[t] = 1;
+    }
+    pimpl->draft_head_buf = { std::move(ctx), std::move(buf) };
+}
+
+// tokens outside the subset the restricted head really carries (its membership bitmap, not an id cutoff); builds the head on
+// first use like a graph would
+int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
+    ggml_tensor * src = draft_head_source();
+    const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
+    if (dh == nullptr || dh->in.empty()) {
+        return 0;
+    }
+    int32_t n_out = 0;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const llama_token t = tokens[i];
+        n_out += t < 0 || t >= (llama_token) dh->in.size() || !dh->in[t];
+    }
+    return n_out;
+}
+
+int32_t llama_model_draft_head_n_outside(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
+    return model->draft_head_n_outside(tokens, n_tokens);
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
