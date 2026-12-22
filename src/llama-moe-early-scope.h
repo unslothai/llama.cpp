@@ -10,7 +10,7 @@
 // greedy text drifts. This is not a race or stale cache state: the result does not change with any of the switches below,
 // and the verify checks find no mismatch. So the default (safe) scope keeps the stock single pass for
 //   - contexts that export layer inputs to a DFlash / DSpark drafter (cparams.embeddings_layer_inp[_dev]), and
-//   - multi-token ubatches of cache groups with looped visits (a layer reading the slots of an earlier owner layer).
+//   - multi-token ubatches of cache groups with looped visits (a layer that reads the expert weights of an earlier layer).
 //
 // LLAMA_MOE_CACHE_EARLY_SCOPE=all lifts both limits. It is NOT exact on looped models with multi-token ubatches (output
 // differs from the stock path); use it only for experiments.
@@ -65,7 +65,7 @@ static inline const llama_moe_early_opts & llama_moe_early_opts_get() {
 
 // true if the early two-pass lookup may serve a ubatch of n_tokens tokens
 //   exports_layer_inp: the context writes layer inputs for a DFlash / DSpark drafter
-//   looped:            the cache group has a layer that reads the slots of another (owner) layer
+//   looped:            the cache group has a layer that reads the expert weights of another layer
 static inline bool llama_moe_early_scope_ok(bool scope_all, bool exports_layer_inp, bool looped, int64_t n_tokens) {
     if (scope_all) {
         return true;
