@@ -358,6 +358,7 @@ private:
         bool     stuck       = false; // the last growth failed for want of memory, the KV kept its size
         int64_t  t_stuck_us  = 0;     // when: no other try for a moment, each one empties the MoE cache
         size_t   cache_want  = 0;     // MoE cache size to go back to once there is memory again, 0 = it has its size
+        size_t   free_keep   = 0;     // device memory a rebuilt MoE cache leaves free
         bool     lm_off      = false; // layer-major prompts were turned off with the MoE cache
         bool     broken      = false; // no memory for the compute buffers (or a MoE cache the model needs): nothing can be decoded
         llama_memory_params mem_params = {};
@@ -386,6 +387,7 @@ private:
     bool     kv_lend_rebuild(size_t cache_size);
     size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;
     size_t   kv_lend_dev_compute() const;
+    size_t   kv_lend_dev_free() const;
 
     // the state reads without the KV lend retry (a sequence longer than the allocated cells grows the KV and is read again)
     size_t state_set_data_once    (const uint8_t * src, size_t size);
