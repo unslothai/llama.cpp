@@ -137,6 +137,13 @@ public:
 
     void count_upload(const ggml_tensor * w, size_t n_experts, size_t bytes);
 
+    // true if w is a later visit of a looped layer whose experts are cached: large batches copy them on the device
+    // these visits never seed the cache, so its contents do not change; LLAMA_MOE_CACHE_LOOP_COPY=0 uploads all of their experts
+    bool has_loop_copies(const ggml_tensor * w) const;
+
+    // statistics of the copies of such a visit
+    void count_loop_copies(const ggml_tensor * w, const std::vector<ggml_backend_copy_region> & regions, bool batched);
+
     // must be called for each expert tensor of the layer after dst is filled, the slots are filled from dst
     void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged);
 
