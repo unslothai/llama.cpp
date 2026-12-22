@@ -2855,6 +2855,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    ggml_cuda_internal_mailbox_end(*cuda_ctx);
 
 #if defined(GGML_USE_HIP)
     ggml_cuda_internal_async_idle(*cuda_ctx);
@@ -3740,6 +3741,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
+        ggml_cuda_internal_mailbox_begin(*cuda_ctx);
 #if defined(GGML_USE_HIP)
         ggml_cuda_internal_async_serve(*cuda_ctx); // the host thread of the calls gets ready, it does not wait
 #endif
