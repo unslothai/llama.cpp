@@ -234,6 +234,12 @@ public:
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
 
+    // split a batch of one sequence set as if it had been submitted in pieces of n_stride tokens (0 = off); init() resets it.
+    // The ubatches (n_keep_tail included) are those of the pieces, so a caller that grows n_batch to a multiple of the old one
+    // keeps the old ubatch boundaries (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE). Other batches are not changed.
+    void set_ubatch_stride(uint32_t n_stride) { ubatch_stride = n_stride; }
+    uint32_t get_ubatch_stride() const { return ubatch_stride; }
+
     // split a batch of one sequence set as if it had been submitted in two pieces, [0, n_cut) and [n_cut, n_tokens)
     // (0 = off); init() resets it. The ubatches, n_keep_tail included, are those the two batches gave one by one, so a
     // caller that merges two batches into one decode keeps their ubatch boundaries and outputs bit-identical
@@ -264,6 +270,11 @@ private:
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
     llama_ubatch ubatch_add(const std::vector<int32_t> & idxs, uint32_t n_seqs, bool equal_seqs);
+
+    // with a stride: the n_ubatch and n_keep_tail that give the ubatch of the current piece (false: the stride does not apply)
+    bool stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
+
+    uint32_t ubatch_stride = 0;
 
     // for debugging, start with LLAMA_BATCH_DEBUG=2
     void ubatch_print(const llama_ubatch & ubatch, int debug);

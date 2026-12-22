@@ -62,6 +62,7 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
+    uint32_t n_ubatch_stride; // see llama_context_params, 0 = off (a multiple of n_batch's pieces, below n_batch)
     uint32_t kv_resident; // see llama_context_params, 0 = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
