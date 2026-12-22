@@ -5581,7 +5581,8 @@ private:
             return;  // --preempt-ram 0, or no shared pool of cells: retry ladder only
         }
 
-        const int32_t n_cells = kv_cells_now();
+        const int32_t n_ctx = kv_cells_now(); // in place of the member
+        const int32_t n_cells = n_ctx;
 
         // nobody parked: nothing to resume
         while (any_out) {
@@ -6632,7 +6633,12 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
-                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, kv_cells_now())) {
+                    // the same with the cells there are while KV lending cannot grow the cache
+                    if (kv_cells_now() < n_ctx && !slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, kv_cells_now())) {
+                        return;
+                    }
+
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
 
@@ -7476,7 +7482,8 @@ private:
 
         preempt_rewound = true;
 
-        const int32_t n_cells  = kv_cells_now();
+        const int32_t n_ctx = kv_cells_now(); // in place of the member
+        const int32_t n_cells  = n_ctx;
         int32_t       n_parked = 0;
 
         for (;;) {

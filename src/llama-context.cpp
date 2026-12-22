@@ -8123,11 +8123,19 @@ bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, 
                     cells.emplace_back(kv, kv->lend_cells());
                 }
             }
-            for (llama_context * d : kv_lend.deps) {
-                llama_memory_params pm = d->kv_lend_dep_params;
-                pm.mem_other = mem_new.get();
-                views.emplace_back(d->model.create_memory(pm, d->cparams));
+            // a view is made of llama_get_memory(ctx_other) (create_memory): the new memory stands in for the old one meanwhile
+            std::swap(memory, mem_new);
+            try {
+                for (llama_context * d : kv_lend.deps) {
+                    llama_memory_params pm = d->kv_lend_dep_params;
+                    pm.mem_other = memory.get();
+                    views.emplace_back(d->model.create_memory(pm, d->cparams));
+                }
+            } catch (...) {
+                std::swap(memory, mem_new);
+                throw;
             }
+            std::swap(memory, mem_new);
             cells_back();
         }
     } catch (const std::exception & err) {
