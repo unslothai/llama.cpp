@@ -18181,6 +18181,17 @@ static int ggml_vk_qk_rms_span(ggml_backend_vk_context * ctx, const ggml_cgraph 
     return !scheduling && ggml_vk_tensors_overlap(oq, ok, false) ? 0 : j + 1 - i;
 }
 
+// True if a generated epilogue must leave the RMS_NORM at node_idx to the Q/K pair: RMS_NORM+SCALE on each of the two norms would
+// take both dispatches that the pair replaces. While the graph is being ordered the pair is not adjacent yet, so the shape decides.
+bool ggml_vk_qk_rms_keeps(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, bool plan) {
+    const ggml_tensor * norm = cgraph->nodes[node_idx];
+    const ggml_tensor * view = norm->src[0];
+    const bool pair_on = ctx->device->pipeline_qk_rms && !ctx->device->disable_fusion && norm->op == GGML_OP_RMS_NORM;
+    const bool qk_view = pair_on && view->type == GGML_TYPE_F32 && view->view_src && view->ne[0] == 128 && view->ne[1] == 16 &&
+        view->ne[2] >= 1 && view->ne[2] <= 4 && view->ne[3] == 1 && view->nb[1] == 128*sizeof(float) && view->nb[2] == 8192*sizeof(float);
+    return qk_view && (plan || ggml_vk_qk_rms_span(ctx, cgraph, node_idx) > 0);
+}
+
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor *rms = cgraph->nodes[node_idx + 0];

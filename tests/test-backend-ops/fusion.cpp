@@ -4132,12 +4132,18 @@ struct test_qk_rms_pair : public test_case {
         ggml_tensor * k = ggml_view_3d(ctx, x, 128, 16, n, 128*sizeof(float), 8192*sizeof(float), 2048*sizeof(float));
         ggml_tensor * qn = ggml_rms_norm(ctx, q, 1e-6f);
         ggml_tensor * kn = ggml_rms_norm(ctx, k, 1e-6f);
+        // the views first: a VIEW between the two norms splits the pair
+        ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, k);
         ggml_build_forward_expand(gf, qn);
         ggml_build_forward_expand(gf, kn);
         qs = ggml_scale(ctx, qn, 0.08838834764831845f);
         ks = ggml_scale(ctx, kn, 0.08838834764831845f);
         ggml_build_forward_expand(gf, qs);
         ggml_build_forward_expand(gf, ks);
+        // both stay visible: a generated epilogue may otherwise store only the CONCAT of a result
+        ggml_set_output(qs);
+        ggml_set_output(ks);
         return ggml_concat(ctx, qs, ks, 0);
     }
 };
