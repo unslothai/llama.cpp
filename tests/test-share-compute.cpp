@@ -1,4 +1,5 @@
-// a draft context allocates its graphs in the compute buffers of its target (see llama_context::sched_shared_parent)
+// with LLAMA_SHARE_COMPUTE_BUFFERS=1 a draft context allocates its graphs in the compute buffers of its target
+// (see llama_context::sched_shared_parent), by default each context has its own
 //
 // the draft logits checks need a device that counts as a GPU: an RPC server on the CPU, started in this process
 
@@ -54,7 +55,11 @@ static void set_env(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value);
 #else
-    setenv(name, value, 1);
+    if (*value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
 #endif
 }
 
@@ -174,9 +179,40 @@ static bool collect_buffers(ggml_tensor * t, bool ask, void * user_data) {
     return false;
 }
 
-// the draft has a scheduler for its token batches and one for the batches of target features, both share the buffers of the target
-static bool check_graph_kinds() {
-    const char * name = "every graph kind of a draft shares";
+static size_t compute_size(const llama_context * ctx) {
+    size_t res = 0;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        res += mb.compute;
+    }
+    return res;
+}
+
+// what the memory fitting counts for the pair: contexts without allocations, the larger buffers if both can share, else both
+static size_t compute_counted(const llama_model_params & mparams, llama_context_params cp, uint32_t n_ubatch_dft) {
+    llama_model_params mp = mparams;
+    mp.no_alloc = true;
+    mp.load_mode = LLAMA_LOAD_MODE_NONE;
+    gguf_context_ptr meta = llama_meta(false);
+    llama_model_ptr model_tgt(llama_model_init_from_user(meta.get(), set_tensor, nullptr, mp));
+    llama_model_ptr model_dft = dflash_model(mp);
+    llama_context_ptr target(model_tgt ? llama_init_from_model(model_tgt.get(), cp) : nullptr);
+    cp.n_batch   = n_ubatch_dft;
+    cp.n_ubatch  = n_ubatch_dft;
+    cp.ctx_other = target.get();
+    llama_context_ptr draft(target && model_dft ? llama_init_from_model(model_dft.get(), cp) : nullptr);
+    if (!draft) {
+        return 0;
+    }
+    const size_t a = compute_size(target.get());
+    const size_t b = compute_size(draft.get());
+    return llama_get_compute_shareable(target.get()) && llama_get_compute_shareable(draft.get()) ? std::max(a, b) : a + b;
+}
+
+// the draft has a scheduler for its token batches and one for the batches of target features: both use the buffers of the target
+// (shared) or one set of buffers of the draft (default), and what is allocated in the end is what the fitting counts
+static bool check_graph_kinds(bool shared) {
+    const char * name = shared ? "=1: both graph kinds of a draft share" : "unset: the draft has one own buffer";
+    set_env("LLAMA_SHARE_COMPUTE_BUFFERS", shared ? "1" : "");
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     gguf_context_ptr meta = llama_meta(false);
@@ -195,6 +231,7 @@ static bool check_graph_kinds() {
     cp.n_threads_batch   = 2;
     cp.cb_eval           = collect_buffers;
     cp.cb_eval_user_data = &bufs[0];
+    const size_t counted = compute_counted(mp, cp, 32);
     llama_context_ptr target(llama_init_from_model(model_tgt.get(), cp));
     cp.n_batch           = 32;
     cp.n_ubatch          = 32;
@@ -227,10 +264,13 @@ static bool check_graph_kinds() {
     if (!ok) {
         return report(name, false, "decode failed");
     }
-    auto shares = [&](int i) {
-        return std::any_of(bufs[i].begin(), bufs[i].end(), [&](ggml_backend_buffer_t b) { return bufs[0].count(b) > 0; });
+    auto shares = [&](int i, int j) {
+        return std::any_of(bufs[i].begin(), bufs[i].end(), [&](ggml_backend_buffer_t b) { return bufs[j].count(b) > 0; });
     };
-    return report(name, shares(1) && shares(2), "tokens " + std::to_string(shares(1)) + ", features " + std::to_string(shares(2)));
+    const size_t actual = compute_size(target.get()) + compute_size(draft.get());
+    ok = shares(1, 0) == shared && shares(2, 0) == shared && shares(1, 2) && counted == actual && actual > 0;
+    return report(name, ok, "in the target's buffer: tokens " + std::to_string(shares(1, 0)) + ", features " + std::to_string(shares(2, 0)) +
+        "; one buffer for both: " + std::to_string(shares(1, 2)) + "; counted " + std::to_string(counted) + ", allocated " + std::to_string(actual) + " bytes");
 }
 
 // an RPC server of this process on the CPU device, nullptr if there is none
@@ -562,21 +602,13 @@ static bool check_stress(const stress_models & models) {
         const char * name;
         const char * share;
         const char * kv_lend;
-    } modes[] = { { "shared buffers", "", "0" }, { "own buffers", "0", "0" }, { "own buffers, lent KV", "", "256" } };
+    } modes[] = { { "shared buffers", "1", "0" }, { "own buffers", "", "0" }, { "own buffers, lent KV", "", "256" } };
     bool res = true;
     for (int m = 0; m < 3; m++) {
         if (env_mode != nullptr && atoi(env_mode) != m) {
             continue;
         }
-        if (*modes[m].share) {
-            set_env("LLAMA_SHARE_COMPUTE_BUFFERS", modes[m].share);
-        } else {
-#ifdef _WIN32
-            _putenv_s("LLAMA_SHARE_COMPUTE_BUFFERS", "");
-#else
-            unsetenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-#endif
-        }
+        set_env("LLAMA_SHARE_COMPUTE_BUFFERS", modes[m].share);
         set_env("LLAMA_KV_LEND", modes[m].kv_lend);
         g_n_child = g_n_kv = g_n_group = n_read = n_bad = 0;
         err.clear();
@@ -619,6 +651,7 @@ static bool check_draft_logits() {
     std::vector<float> ref;
     std::vector<float> out;
     size_t lent = 0;
+    set_env("LLAMA_SHARE_COMPUTE_BUFFERS", "1");
     if (!draft_logits(model.get(), BETWEEN_NOTHING, ref, lent)) {
         return report("draft logits", false, "the reference run failed");
     }
@@ -651,7 +684,7 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
-    bool ok = getenv("LLAMA_TEST_STRESS_ONLY") != nullptr || check_graph_kinds();
+    bool ok = getenv("LLAMA_TEST_STRESS_ONLY") != nullptr || (check_graph_kinds(true) & check_graph_kinds(false));
     ok &= check_draft_logits();
 
     printf("%s\n", ok ? "OK" : "FAIL");

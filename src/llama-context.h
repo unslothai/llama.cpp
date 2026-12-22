@@ -427,6 +427,9 @@ private:
     // self: the caller is not a decode, which replaces the outputs of this context, so its own rows are parked too
     void compute_bufs_claim(bool self);
 
+    // whether each graph kind (sched_slots) keeps compute buffers of its own
+    bool sched_slots_own_bufs() const;
+
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
     bool     logits_topk_reserving = false;

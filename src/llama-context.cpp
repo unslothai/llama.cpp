@@ -1188,9 +1188,11 @@ void llama_context::sched_select(int kind) {
 
         LLAMA_LOG_DEBUG("%s: new scheduler for graph kind %d\n", __func__, kind);
 
-        // every graph kind of a child allocates in the compute buffers of the parent, the memory fitting counts none of its own
-        sched.reset(sched_child
-            ? ggml_backend_sched_new_child(ctx_parent->sched.get(),
+        // the graph kinds of a context share one set of compute buffers (of the parent if this context is a child): the memory
+        // fitting counts the buffers of one scheduler per context
+        ggml_backend_sched_t sched_bufs = sched_child ? ctx_parent->sched.get() : sched_slots_own_bufs() ? nullptr : sched_slots[0].sched.get();
+        sched.reset(sched_bufs != nullptr
+            ? ggml_backend_sched_new_child(sched_bufs,
                     backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
             : ggml_backend_sched_new(
                     backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
@@ -1203,6 +1205,11 @@ void llama_context::sched_select(int kind) {
         }
         gf_res_prev_active = nullptr;
     }
+}
+
+// the meta backend recycles the per-device tensors in the compute buffer, see sched_shared_parent
+bool llama_context::sched_slots_own_bufs() const {
+    return model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
 }
 
 void llama_context::sched_slots_free() {
@@ -1262,8 +1269,9 @@ bool llama_context::sched_shareable() const {
     }
 
     {
+        // off by default, LLAMA_SHARE_COMPUTE_BUFFERS=1 turns it on; the memory fitting asks here too (llama_get_compute_shareable)
         const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
-        if (env && atoi(env) == 0) {
+        if (env == nullptr || atoi(env) == 0) {
             return false;
         }
     }
@@ -7263,7 +7271,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
             for (const auto & slot : sched_slots) {
-                if (slot.sched) {
+                if (slot.sched && sched_slots_own_bufs()) {
                     ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
                 }
             }
