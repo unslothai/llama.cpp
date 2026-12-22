@@ -23,7 +23,7 @@ static bool dsv41_env_on(const char * name) {
 void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
     llama_model_deepseek4::load_arch_hparams(ml);
 
-    hparams.n_embd_out_impl = hparams.n_embd; // no hc_head
+    hparams.n_embd_nextn_impl = 0; // no hc_head
     if (hparams.indexer_top_k == 0) {
         throw std::runtime_error("DeepSeek-V4.1 indexer top_k must be > 0");
     }
@@ -420,8 +420,10 @@ void llm_graph_input_dsv41::set_input(const llama_ubatch * ubatch) {
         for (int64_t i = 0; i < (int64_t) ubatch->n_tokens; ++i) {
             const int64_t nv = plan.n_visible[i];
             if (nv > 0) {
-                GGML_ASSERT((nv - 1)/bs < n_blk);
-                pin[i*n_blk + (nv - 1)/bs] = 1e30f;
+                // the block of the newest visible row: in a unified cache its row in the shared stream
+                const int64_t row = plan.phys_row((uint32_t) i, nv - 1);
+                GGML_ASSERT(row >= 0 && row/bs < n_blk);
+                pin[i*n_blk + row/bs] = 1e30f;
             }
         }
         ggml_backend_tensor_set(cand_pin, pin.data(), 0, pin.size()*sizeof(float));
@@ -520,7 +522,7 @@ bool llm_graph_input_dsv41::can_reuse(const llm_graph_params & params) {
         res &= t->type == GGML_TYPE_F32 ? t->ne[1] == (int64_t) params.ubatch.n_tokens
                                         : t->ne[0] == (int64_t) model.hparams.ple_n_heads*params.ubatch.n_tokens;
     }
-    res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.embd != nullptr);
+    res &= (engram_keep != nullptr) == (!engram_ids.empty() && params.ubatch.has_embd());
     if (engram_keep) {
         res &= engram_keep->ne[2] == (int64_t) params.ubatch.n_tokens;
     }
@@ -1051,7 +1053,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
         engram_rows.push_back(rows);
     }
     ggml_tensor * engram_keep = nullptr;
-    if (hparams.ple_n_heads > 0 && ubatch.token && ubatch.embd) {
+    if (hparams.ple_n_heads > 0 && ubatch.token && ubatch.has_embd()) {
         engram_keep = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, 1, n_tokens);
         ggml_set_input(engram_keep);
         ggml_set_name(engram_keep, "engram_keep");
@@ -1110,6 +1112,9 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
                     inp41_ptr->full_raw_mask->ne[0], n_slice_rows, 1, n_stream);
             ggml_set_input(inp41_ptr->out_raw_mask);
 
+            // the cached masks contain the window mask that is replaced here
+            gather_mask_of.clear();
+
             auto raw_pruned = std::make_unique<llm_graph_input_dsv4_raw>(*inp_dsv4->get_raw());
             raw_pruned->self_attn_mask.raw = inp41_ptr->out_raw_mask;
 
@@ -1167,7 +1172,6 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
                 gather_k_of.clear();
                 gather_sel_of.clear();
-                gather_mask_of.clear();
             }
 
             inp_dsv4 = inp_dsv4_pruned.get();
@@ -1228,7 +1232,7 @@ llama_model_deepseek41::graph::graph(const llm_graph_params & params) :
 
         // image (embedding) tokens use the vision router bias, as DeepSeek-V4
         ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
-        if (ubatch.embd != nullptr && layer.ffn_exp_probs_b_vl) {
+        if (ubatch.has_embd() && layer.ffn_exp_probs_b_vl) {
             exp_probs_b = layer.ffn_exp_probs_b_vl;
         }
 

@@ -10,6 +10,8 @@
 #include "hash/hash.h"
 
 #include "server-common.h"
+#include "server-slot-sched.h"
+#include "../../src/llama-ext.h" // staging API: llama_model_n_devices, llama_model_get_device
 
 #include <cpp-httplib/httplib.h>
 
@@ -53,6 +55,8 @@
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <mach-o/dyld.h>
 #include <limits.h>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #else
 #include <unistd.h>
 #endif
@@ -243,6 +247,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_LFM2_D1:
         case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+        case COMMON_DECISION_TYPE_NEMOTRON_DECISION:
         case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
         case COMMON_DECISION_TYPE_LFM3_D1:
         case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
@@ -532,7 +537,6 @@ server_tokens::server_tokens(mtmd::input_chunks & mtmd_chunks, bool has_mtmd) : 
 }
 
 server_tokens::server_tokens(const llama_tokens & tokens, bool has_mtmd) : has_mtmd(has_mtmd), tokens(tokens) {
-    update_hashes();
 }
 
 llama_pos server_tokens::pos_next(int64_t n_tokens) const {
@@ -636,6 +640,12 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
+size_t server_tokens::chunk_n_tokens_at(size_t idx) const {
+    auto it = map_idx_to_media.find(idx);
+
+    return it == map_idx_to_media.end() ? 0 : mtmd_input_chunk_get_n_tokens(it->second.get());
+}
+
 std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
@@ -649,7 +659,6 @@ void server_tokens::push_back(llama_token tok) {
         throw std::runtime_error("Invalid token");
     }
     tokens.emplace_back(tok);
-    update_hashes();
 }
 
 void server_tokens::push_back(const mtmd_input_chunk * chunk) {
@@ -663,7 +672,6 @@ void server_tokens::push_back(const mtmd_input_chunk * chunk) {
         }
         mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
         map_idx_to_media[start_idx] = std::move(new_chunk);
-        update_hashes();
     } else if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
         size_t n_tokens;
         const auto * text_tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
@@ -687,7 +695,6 @@ void server_tokens::push_back_placeholder(const mtmd_input_chunk * chunk) {
             tokens.emplace_back(LLAMA_TOKEN_NULL);
         }
         map_idx_to_media[start_idx] = std::move(new_chunk);
-        update_hashes();
     } else {
         push_back(chunk);
     }
@@ -712,7 +719,6 @@ void server_tokens::push_back(server_tokens & tokens) {
 
 void server_tokens::insert(const llama_tokens & inp_tokens) {
     tokens.insert(tokens.end(), inp_tokens.begin(), inp_tokens.end());
-    update_hashes();
 }
 
 const llama_tokens & server_tokens::get_tokens() const {
@@ -780,10 +786,6 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
         result.map_idx_to_media[start_idx] = std::move(chunk);
     }
 
-    // the hashes from the constructor do not include the media chunks
-    result.hashes.clear();
-    result.update_hashes();
-
     if (reader.remaining() >= sizeof(llama_token)) {
         throw std::runtime_error("Trailing data in server tokens state");
     }
@@ -805,7 +807,6 @@ llama_tokens server_tokens::get_text_tokens() const {
 void server_tokens::set_token(llama_pos pos, llama_token id) {
     GGML_ASSERT(!has_mtmd); // only allow this if mtmd is disabled
     tokens[pos] = id;
-    hashes.resize(std::min(hashes.size(), (size_t) pos / hash_block_size));
 }
 
 void server_tokens::keep_first(size_t n) {
@@ -839,7 +840,6 @@ void server_tokens::keep_first(size_t n) {
         }
     }
     tokens.resize(n);
-    hashes.resize(std::min(hashes.size(), n / hash_block_size));
 }
 
 std::string server_tokens::detokenize(const llama_context * ctx, bool special) const {
@@ -856,11 +856,8 @@ std::string server_tokens::detokenize(const llama_context * ctx, bool special) c
 size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     const size_t max_idx = std::min(tokens.size(), b.tokens.size());
 
-    // the blocks with equal hashes are not compared again
-    const size_t min_idx = get_common_prefix_lower(b.get_prefix_hashes());
-
     if (!has_mtmd) {
-        for (size_t i = min_idx; i < max_idx; ++i) {
+        for (size_t i = 0; i < max_idx; ++i) {
             if (tokens[i] == b.tokens[i]) {
                 continue;
             }
@@ -871,7 +868,7 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
         return max_idx;
     }
 
-    for (size_t i = min_idx; i < max_idx; ++i) {
+    for (size_t i = 0; i < max_idx; ++i) {
         const llama_token ai =   tokens[i];
         const llama_token bi = b.tokens[i];
 
@@ -906,64 +903,25 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
-void server_tokens::update_hashes() {
-    const size_t n_blocks = tokens.size() / hash_block_size;
-
+server_tokens::prompt_hash server_tokens::get_hash() const {
     std::string buf;
     const auto append = [&buf](const void * data, size_t len) {
         buf.append((const char *) data, len);
     };
 
-    for (size_t k = hashes.size(); k < n_blocks; k++) {
-        const size_t i_begin = k * hash_block_size;
-        const size_t i_end   = i_begin + hash_block_size;
+    // the size first, so the media fields cannot pass for tokens
+    const uint64_t n_tokens = tokens.size();
+    append(&n_tokens, sizeof(n_tokens));
+    append(tokens.data(), tokens.size() * sizeof(llama_token));
 
-        // the previous hash comes first, zeros for the first block
-        const prefix_hash prev = k > 0 ? hashes[k - 1] : prefix_hash{};
-
-        buf.clear();
-        append(prev.data(), prev.size());
-        append(tokens.data() + i_begin, hash_block_size * sizeof(llama_token));
-
-        // a media chunk is hashed in the block of its first token, it can span over many blocks
-        for (auto it = map_idx_to_media.lower_bound(i_begin); it != map_idx_to_media.end() && it->first < i_end; ++it) {
-            const std::string_view id = mtmd_input_chunk_get_id(it->second.get());
-            const uint64_t fields[]   = { it->first, mtmd_input_chunk_get_n_tokens(it->second.get()), id.size() };
-            append(fields, sizeof(fields));
-            append(id.data(), id.size());
-        }
-
-        hashes.push_back(hash_sha256(buf.data(), buf.size()));
-    }
-}
-
-size_t server_tokens::get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const {
-    const auto & a_hashes = hashes;
-
-    // a hash covers all the tokens before it, so the equal entries come first
-    size_t lo = 0;
-    size_t hi = std::min(a_hashes.size(), b_hashes.size());
-    while (lo < hi) {
-        const size_t mid = lo + (hi - lo) / 2;
-        if (a_hashes[mid] == b_hashes[mid]) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+    for (const auto & [idx, chunk] : map_idx_to_media) {
+        const std::string_view id = mtmd_input_chunk_get_id(chunk.get());
+        const uint64_t fields[]   = { idx, mtmd_input_chunk_get_n_tokens(chunk.get()), id.size() };
+        append(fields, sizeof(fields));
+        append(id.data(), id.size());
     }
 
-    size_t n = lo * hash_block_size;
-
-    // do not cut a media chunk, go back to its start
-    auto it = map_idx_to_media.upper_bound(n);
-    if (it != map_idx_to_media.begin()) {
-        --it;
-        if (it->first < n && n < it->first + mtmd_input_chunk_get_n_tokens(it->second.get())) {
-            n = it->first;
-        }
-    }
-
-    return n;
+    return hash_sha256(buf.data(), buf.size());
 }
 
 common_chat_msg_spans server_tokens::find_message_spans(const common_chat_msg_delimiters & delims) const {
@@ -1014,7 +972,6 @@ server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
     res.tokens   = tokens;
-    res.hashes   = hashes;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
         const mtmd::input_chunk_ptr & chunk = it->second;
@@ -1169,68 +1126,6 @@ static void load_mtmd_bitmaps(
     }
 }
 
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder) {
-    const std::string text = session.prompt().str();
-    const std::string & marker = session.media_marker();
-
-    // the marker is new for each request, so user text cannot contain it
-    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
-    struct segment {
-        bool        is_media;
-        std::string text;
-    };
-    std::vector<segment> segs;
-    size_t start = 0;
-    if (!marker.empty()) {
-        size_t pos;
-        while ((pos = text.find(marker, start)) != std::string::npos) {
-            if (pos > start) {
-                segs.push_back({ false, text.substr(start, pos - start) });
-            }
-            segs.push_back({ true, "" });
-            start = pos + marker.size();
-        }
-    }
-    if (start < text.size()) {
-        segs.push_back({ false, text.substr(start) });
-    }
-
-    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
-    if (n_media != files.size()) {
-        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
-    }
-
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
-    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
-
-    std::vector<mtmd_input_text> texts(segs.size());
-    std::vector<mtmd_input_part> parts(segs.size());
-    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
-    size_t i_bm = 0;
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (segs[i].is_media) {
-            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
-        } else {
-            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
-            parts[i] = { &texts[i], nullptr };
-        }
-        parts_ptr[i] = &parts[i];
-    }
-
-    mtmd::input_chunks chunks(mtmd_input_chunks_init());
-    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
-        throw std::runtime_error("Failed to tokenize prompt");
-    }
-    return server_tokens(chunks, true);
-}
-
 server_tokens process_mtmd_prompt(
         mtmd_context * mctx,
         const std::string & prompt,
@@ -1262,6 +1157,90 @@ server_tokens process_mtmd_prompt(
     }
     auto result = server_tokens(chunks, true);
     return result;
+}
+
+server_tokens tokenize_chat_prompt(
+        const llama_vocab * vocab,
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        bool chat_input_special,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    // with chat_input_special, the whole prompt is one template part
+    const common_chat_prompt prompt = chat_input_special ? common_chat_prompt(session.prompt().str()) : session.prompt();
+
+    if (mctx == nullptr) {
+        // BOS and EOS go around the whole sequence, not around each part (same as mtmd_tokenize)
+        llama_tokens tokens;
+        if (llama_vocab_get_add_bos(vocab)) {
+            tokens.push_back(llama_vocab_bos(vocab));
+        }
+        for (const auto & part : prompt.parts) {
+            auto tmp = common_tokenize(vocab, part.text, /* add_special */ false, /* parse_special */ !part.is_input());
+            tokens.insert(tokens.end(), tmp.begin(), tmp.end());
+        }
+        if (llama_vocab_get_add_eos(vocab)) {
+            tokens.push_back(llama_vocab_eos(vocab));
+        }
+        return server_tokens(tokens, false);
+    }
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the text of every part: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        std::string text;
+        bool        is_input;
+        bool        is_media;
+    };
+    std::vector<segment> segs;
+    const std::string & marker = session.media_marker();
+    for (const auto & part : prompt.parts) {
+        size_t start = 0;
+        if (!marker.empty()) {
+            size_t pos;
+            while ((pos = part.text.find(marker, start)) != std::string::npos) {
+                if (pos > start) {
+                    segs.push_back({ part.text.substr(start, pos - start), part.is_input(), false });
+                }
+                segs.push_back({ "", false, true });
+                start = pos + marker.size();
+            }
+        }
+        if (start < part.text.size()) {
+            segs.push_back({ part.text.substr(start), part.is_input(), false });
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos);
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ false, /* parse_special */ !segs[i].is_input };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
 }
 
 /**
@@ -1490,7 +1469,7 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false, bool allow_thinking = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "media_marker" && allow_media_marker_parts) {
@@ -1541,7 +1520,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             p.erase("input_video");
             p.erase("video_url");
 
-        } else if (type != "text" && type != "tool_reference") {
+        } else if (type != "text" && type != "tool_reference" && !(type == "thinking" && allow_thinking)) {
             throw std::invalid_argument("unsupported content[].type");
         }
     }
@@ -1668,7 +1647,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, role == "assistant");
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -2518,6 +2497,206 @@ std::string server_get_model_name(const common_params & params) {
     }
     // fallback: derive model name from file name
     return std::filesystem::path(params.model.path).filename().string();
+}
+
+int64_t server_cgroup_headroom(const std::string & proc_cgroup, const std::string & mountinfo, const std::string & root, int64_t & limit_out) {
+    limit_out = -1;
+    // a controller is bound to one hierarchy only: a v1 line that lists "memory" means v2 has no memory accounting
+    std::istringstream lines(proc_cgroup);
+    std::string line;
+    std::string v2_path;
+    std::string v1_path;
+    bool v1_memory = false;
+    while (std::getline(lines, line)) {
+        const size_t a = line.find(':');
+        const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
+        if (b == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = line.substr(a + 1, b - a - 1);
+        if (line.substr(0, a) == "0" && ctrl.empty()) {
+            v2_path = line.substr(b + 1);
+        } else if (("," + ctrl + ",").find(",memory,") != std::string::npos) {
+            v1_path   = line.substr(b + 1);
+            v1_memory = true;
+        }
+    }
+    if (!v1_memory && v2_path.empty()) {
+        return -1;
+    }
+    auto read_i64 = [](const std::filesystem::path & path, int64_t & out) {
+        std::ifstream in(path);
+        std::string v;
+        if (!(in >> v) || v == "max") {
+            return false;
+        }
+        try {
+            out = std::stoll(v);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    };
+    int64_t headroom = -1;
+    auto consider = [&](int64_t limit, int64_t usage) {
+        // v1 reports no limit as a value near INT64_MAX
+        if (limit <= 0 || limit >= (int64_t(1) << 60)) {
+            return;
+        }
+        const int64_t h = std::max<int64_t>(0, limit - usage);
+        headroom  = headroom  < 0 ? h     : std::min(headroom, h);
+        limit_out = limit_out < 0 ? limit : std::min(limit_out, limit);
+    };
+    // find where the hierarchy is mounted (hybrid systems mount v2 at /sys/fs/cgroup/unified) and which cgroup is its mount root (a container sees its own cgroup there)
+    std::filesystem::path base = v1_memory ? std::filesystem::path(root) / "memory" : std::filesystem::path(root);
+    std::string cg_path = v1_memory ? v1_path : v2_path;
+    std::istringstream mounts(mountinfo);
+    while (std::getline(mounts, line)) {
+        // id parent major:minor root mount_point options [optional fields] - fstype source super_options
+        std::istringstream fields(line);
+        std::string id, parent, dev, mnt_root, mnt_point, opts, field;
+        if (!(fields >> id >> parent >> dev >> mnt_root >> mnt_point >> opts)) {
+            continue;
+        }
+        while (fields >> field && field != "-") {
+        }
+        std::string fstype, source, super_opts;
+        if (!(fields >> fstype >> source >> super_opts)) {
+            continue;
+        }
+        const bool match = v1_memory ? fstype == "cgroup" && ("," + super_opts + ",").find(",memory,") != std::string::npos : fstype == "cgroup2";
+        if (!match) {
+            continue;
+        }
+        base = mnt_point;
+        if (mnt_root != "/") {
+            // the process cgroup relative to the mount root, the mount point itself when it is not below it
+            const bool below = cg_path.compare(0, mnt_root.size(), mnt_root) == 0 && (cg_path.size() == mnt_root.size() || cg_path[mnt_root.size()] == '/');
+            cg_path = below ? cg_path.substr(mnt_root.size()) : "/";
+        }
+        break;
+    }
+    // walk from the cgroup of this process up to the root of the hierarchy, a limit on any ancestor applies too
+    const std::filesystem::path rel = std::filesystem::path(cg_path).relative_path();
+    std::vector<std::filesystem::path> dirs = { base };
+    for (const auto & part : rel) {
+        dirs.push_back(dirs.back() / part);
+    }
+    for (const auto & dir : dirs) {
+        int64_t usage = 0;
+        if (v1_memory) {
+            int64_t limit = 0;
+            if (read_i64(dir / "memory.usage_in_bytes", usage) && read_i64(dir / "memory.limit_in_bytes", limit)) {
+                consider(limit, usage);
+            }
+        } else if (read_i64(dir / "memory.current", usage)) {
+            for (const char * name : { "memory.max", "memory.high" }) {
+                int64_t limit = 0;
+                if (read_i64(dir / name, limit)) {
+                    consider(limit, usage);
+                }
+            }
+        }
+    }
+    return headroom;
+}
+
+bool server_model_uses_mmap(const llama_model * model, llama_load_mode load_mode) {
+    if (!llama_supports_mmap()) {
+        return false;
+    }
+    if (load_mode == LLAMA_LOAD_MODE_MMAP) {
+        return true;
+    }
+    if (load_mode != LLAMA_LOAD_MODE_AUTO) {
+        return false;
+    }
+    // same rule as llama_model_base::load_tensors: auto turns mmap off when a device of the model has no mmap support
+    for (int i = 0; i < llama_model_n_devices(model); i++) {
+        ggml_backend_dev_props props;
+        ggml_backend_dev_get_props(llama_model_get_device(model, i), &props);
+        if (!props.caps.mmap_support) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void server_cache_ram_auto_reload(std::unique_ptr<server_prompt_cache> & cache, bool & cache_idle_slots, bool cache_idle_slots_requested, int32_t cache_ram_mib) {
+    cache.reset();
+    cache_idle_slots = cache_idle_slots_requested && cache_ram_mib != 0;
+}
+
+server_host_memory server_get_host_memory(int64_t page_cache_bytes) {
+    server_host_memory mem;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        mem.total = (int64_t) status.ullTotalPhys;
+        // ullAvailPhys counts the standby and free lists only, mapped pages in a working set (the weights after warmup) are not in it, so page_cache_bytes is not taken off again
+        (void) page_cache_bytes;
+        mem.avail = (int64_t) status.ullAvailPhys;
+    }
+#elif defined(__APPLE__) && defined(__MACH__)
+    uint64_t memsize = 0;
+    size_t   len     = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0) {
+        mem.total = (int64_t) memsize;
+    }
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 0;
+    if (host_page_size(mach_host_self(), &page_size) == KERN_SUCCESS &&
+        host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vmstat, &count) == KERN_SUCCESS) {
+        // free + inactive + purgeable leaves out active pages, where the mapped weights sit after warmup, so page_cache_bytes is not taken off again
+        (void) page_cache_bytes;
+        mem.avail = (int64_t) (vmstat.free_count + vmstat.inactive_count + vmstat.purgeable_count) * (int64_t) page_size;
+    }
+#else
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    int64_t     kb = 0;
+    std::string unit;
+    while (f >> key >> kb) {
+        std::getline(f, unit);
+        if (key == "MemTotal:") {
+            mem.total = kb * 1024;
+        } else if (key == "MemAvailable:") {
+            mem.avail = std::max<int64_t>(0, kb * 1024 - page_cache_bytes);
+        }
+    }
+    auto read_text = [](const char * path) {
+        std::ifstream in(path);
+        std::stringstream text;
+        text << in.rdbuf();
+        return text.str();
+    };
+    int64_t cg_limit = -1;
+    const int64_t cg_headroom = server_cgroup_headroom(read_text("/proc/self/cgroup"), read_text("/proc/self/mountinfo"), "/sys/fs/cgroup", cg_limit);
+    if (cg_limit >= 0) {
+        mem.total = mem.total < 0 ? cg_limit : std::min(mem.total, cg_limit);
+    }
+    if (cg_headroom >= 0) {
+        mem.avail = mem.avail < 0 ? cg_headroom : std::min(mem.avail, cg_headroom);
+    }
+#endif
+    return mem;
+}
+
+int32_t server_cache_ram_auto_mib(int64_t avail_bytes, int64_t total_bytes) {
+    const int32_t cap_mib = 8192; // the --cache-ram default, auto never raises it
+    if (avail_bytes < 0 || total_bytes <= 0) {
+        return cap_mib;
+    }
+    // keep max(2 GiB, 1/8 of RAM) for the OS and other programs, then give the prompt cache a quarter of the rest: context checkpoints, speculative decoding and the HTTP layer also grow after the model loads
+    const int64_t mib     = 1024 * 1024;
+    const int64_t reserve = std::max<int64_t>(2048 * mib, total_bytes / 8);
+    const int64_t size    = std::max<int64_t>(0, avail_bytes - reserve) / 4 / mib;
+    if (size < 256) {
+        return 0; // too small to hold a useful prompt state
+    }
+    return (int32_t) std::min<int64_t>(cap_mib, size);
 }
 
 bool server_role::is_managed_by_router() {

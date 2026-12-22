@@ -511,7 +511,7 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     q = q + (il/4) * 32 + 16 * (il&1);
     il = il & 3;
     const uchar2 sc = get_scale_min_k4_just2(is, il/2, xb->scales);
-    const float d   = il < 2 ? xb->d : xb->d / 16.h;
+    const float d   = il < 2 ? xb->d : float(xb->d) / 16.0f;
     const float min = xb->dmin;
     const float dl = d * sc[0];
     const float ml = min * sc[1];
@@ -789,6 +789,38 @@ void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 
         reg[i][2] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[2]]);
         reg[i][3] = (typename value_type<type4x4>::type) (d * kvalues_iq4nl_f[q8[3]]);
     }
+}
+
+template <typename type4x4>
+void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+    const int pow3[5] = {1, 3, 9, 27, 81};
+    float4x4 reg_f;
+    const int base = il * 16;
+    for (int k = 0; k < 16; k++) {
+        const int r = base + k;
+        int trit;
+        if (r < 160) {
+            const int n = r >> 5;   // group of 32 elements (0..4)
+            const int j = r & 31;
+            const uint8_t q = (uint8_t)((int) xb->qs[j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        } else if (r < 240) {
+            const int s = r - 160;
+            const int n = s >> 4;   // group of 16 elements (0..4)
+            const int j = s & 15;
+            const uint8_t q = (uint8_t)((int) xb->qs[32 + j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        } else {
+            const int s = r - 240;
+            const int n = s >> 2;   // group of 4 elements (0..3)
+            const int j = s & 3;
+            const uint8_t q = (uint8_t)((int) xb->qh[j] * pow3[n]);
+            trit = (((int) q * 3) >> 8) - 1;
+        }
+        reg_f[k/4][k%4] = d * (float) trit;
+    }
+    reg = (type4x4) reg_f;
 }
 
 template <typename type4x4>
