@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // the most rows one batched argmax launch takes
 #define GGML_CUDA_ARGMAX_ROWS_MAX 16
