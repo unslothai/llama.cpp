@@ -320,13 +320,15 @@ int main() {
         }
         const run ref = run_pair(model.get(), "", "0");
         ok &= check("neither",                  ref,                              ref, false, false);
-        ok &= check("sharing",                  run_pair(model.get(), "",    ""),  ref, false, true);
+        ok &= check("default",                  run_pair(model.get(), "",    ""),  ref, false, false);
+        ok &= check("sharing",                  run_pair(model.get(), "",    "1"), ref, false, true);
         ok &= check("lending",                  run_pair(model.get(), "256", ""),  ref, true,  false);
         ok &= check("lending, sharing asked for", run_pair(model.get(), "256", "1"), ref, false, true);
         ok &= check("lending, sharing off",     run_pair(model.get(), "256", "0"), ref, true,  false);
     }
     ok &= check_view("a draft that reads the target's KV");
-    ok &= check_fit("fit: sharing",                    meta.get(), "",    "",  true);
+    ok &= check_fit("fit: default",                    meta.get(), "",    "",  false);
+    ok &= check_fit("fit: sharing",                    meta.get(), "",    "1", true);
     ok &= check_fit("fit: lending",                    meta.get(), "256", "",  false);
     ok &= check_fit("fit: lending, sharing asked for", meta.get(), "256", "1", true);
 
