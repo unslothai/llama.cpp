@@ -169,9 +169,7 @@ std::vector<size_t> lora_get_enabled_ids(const std::vector<common_adapter_lora_i
 struct server_tokens {
     bool has_mtmd = false;
 
-    static constexpr size_t hash_block_size = 64;
-
-    using prefix_hash = std::array<uint8_t, 32>; // SHA-256
+    using prompt_hash = std::array<uint8_t, 32>; // SHA-256
 
 private: // disallow accessing these members directly, risking out-of-sync
 
@@ -191,12 +189,6 @@ private: // disallow accessing these members directly, risking out-of-sync
     // idx  0   1   2   3   4   5      6      7      8      9      10
     // pos  0   1   2   3   4   5      5      5      7      7      7
     // map_idx_to_media will contain: {5, img0}, {8, img1}
-
-    // chained hashes: entry k covers the first (k + 1) * hash_block_size tokens
-    // set_token() drops the entries after the change, the next append brings them back
-    std::vector<prefix_hash> hashes;
-
-    void update_hashes();
 
 public:
     server_tokens() = default;
@@ -228,6 +220,11 @@ public:
     size_t size_up_to_pos(llama_pos max_pos) const;
 
     const mtmd::input_chunk_ptr & find_chunk(size_t idx) const;
+
+    size_t n_media() const { return map_idx_to_media.size(); }
+
+    // tokens of the media chunk that starts at idx, 0 if none starts there
+    size_t chunk_n_tokens_at(size_t idx) const;
 
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
@@ -266,7 +263,6 @@ public:
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
-        hashes.clear();
     }
 
     void keep_first(size_t n);
@@ -275,11 +271,8 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
-    const std::vector<prefix_hash> & get_prefix_hashes() const { return hashes; }
-
-    // lower bound of get_common_prefix(), b is known only by its prefix hashes
-    // the result is less than one block plus one media chunk below the exact value
-    size_t get_common_prefix_lower(const std::vector<prefix_hash> & b_hashes) const;
+    // hash of the text tokens and the media ids
+    prompt_hash get_hash() const;
 
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
@@ -341,17 +334,20 @@ server_tokens process_mtmd_prompt(
                                          const mtmd_helper_init_opt & init_opt,
                                           bool is_placeholder = false);
 
-// same as process_mtmd_prompt(), but takes the prompt of the chat session
-// only the session's media marker is replaced by files, other markers are normal text
-server_tokens process_mtmd_chat_prompt(
-        mtmd_context * mctx,
-        const common_chat_session & session,
-        const std::vector<raw_buffer> & files,
-        const mtmd_helper_init_opt & init_opt,
-        bool is_placeholder = false);
-
 // decode one media url (http/file/data-uri) into out_files; throws on failure
 void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool allow_private_urls);
+
+// tokenize a rendered chat prompt, user input parts are tokenized without special tokens unless chat_input_special is set
+// only the session's media marker is replaced by files, other markers are normal text
+// see process_mtmd_prompt() for is_placeholder
+server_tokens tokenize_chat_prompt(
+                                        const llama_vocab * vocab,
+                                        mtmd_context * mctx,
+                                        const common_chat_session & session,
+                                        const std::vector<raw_buffer> & files,
+                                        bool chat_input_special,
+                                        const mtmd_helper_init_opt & init_opt,
+                                        bool is_placeholder = false);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -535,6 +531,25 @@ struct server_slot_stats {
     json to_json() const;
 };
 
+// for /metrics, the counters restart when the model is loaded again after sleeping
+struct server_prompt_cache_disk_stats {
+    uint64_t n_saves      = 0; // files written
+    uint64_t n_loads      = 0; // files read
+    uint64_t n_evictions  = 0; // files removed to stay under the size limit
+
+    uint64_t n_skips_lora       = 0;
+    uint64_t n_skips_min_tokens = 0;
+    uint64_t n_skips_quota      = 0;
+    uint64_t size_saved   = 0; // in bytes
+    uint64_t size_loaded  = 0; // in bytes
+    uint64_t t_save       = 0; // in microseconds
+    uint64_t t_load       = 0; // in microseconds
+
+    // current state of the directory, the files of other models included
+    uint64_t n_files = 0;
+    uint64_t size    = 0; // in bytes
+};
+
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_metrics {
@@ -573,6 +588,15 @@ struct server_metrics {
 
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;
+
+    uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
+    uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
+
+    uint64_t n_preempt = 0;
+    uint64_t n_resume  = 0;
+
+    // [TAG_PREEMPT] parks that dropped their cells: those resumes re-prefill, and a re-prefill is not bit-for-bit the state that left
+    uint64_t n_preempt_recompute = 0;
 
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
@@ -865,6 +889,31 @@ static inline server_state server_state_from_str(const std::string & str) {
 
 // the model name reported by the server: the first alias, else the model's repo or path
 std::string server_get_model_name(const common_params & params);
+
+// host memory for --cache-ram auto, in bytes, -1 if unknown
+struct server_host_memory {
+    int64_t total = -1; // physical RAM, or the cgroup limit when it is lower
+    int64_t avail = -1; // RAM available to new allocations, or the cgroup headroom when it is lower
+};
+
+// page_cache_bytes: file-backed memory (mmap-ed weights) that counts as available but has to stay resident, it is taken off the system figure only, the cgroup headroom already charges the pages this cgroup faulted in; ignored on Windows and macOS, where resident mapped pages are not counted as available
+server_host_memory server_get_host_memory(int64_t page_cache_bytes = 0);
+
+// smallest headroom (limit - usage) of the memory cgroup in proc_cgroup (the text of /proc/self/cgroup) and its ancestors, -1 if no limit; limit_out gets the smallest limit
+// the hierarchy that holds the memory controller is used: v1 when a v1 line lists it, else v2
+// its mount point and mount root come from mountinfo (the text of /proc/self/mountinfo), root (v2) or root/memory (v1) when it has no such mount
+int64_t server_cgroup_headroom(const std::string & proc_cgroup, const std::string & mountinfo, const std::string & root, int64_t & limit_out);
+
+// true if the loader memory-maps the model file for this load_mode (mmap-mlock pages are locked, so they do not count)
+bool server_model_uses_mmap(const llama_model * model, llama_load_mode load_mode);
+
+struct server_prompt_cache;
+
+// --cache-ram auto on a reload after sleep: init() does not run again, so drop the old cache (load_model makes a new one when the limit is not 0) and make idle-slot caching follow the new limit
+void server_cache_ram_auto_reload(std::unique_ptr<server_prompt_cache> & cache, bool & cache_idle_slots, bool cache_idle_slots_requested, int32_t cache_ram_mib);
+
+// --cache-ram auto: min(8192, (avail - max(2 GiB, total/8)) / 4) MiB, 0 below 256 MiB, 8192 if avail or total is unknown
+int32_t server_cache_ram_auto_mib(int64_t avail_bytes, int64_t total_bytes);
 
 // the role of this process and, when it is a child of a router, its side of the protocol
 struct server_role {

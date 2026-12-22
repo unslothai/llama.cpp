@@ -49,6 +49,10 @@ GGML_API ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft);
 GGML_API ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs);
 GGML_API void           ggml_gallocr_free(ggml_gallocr_t galloc);
 
+// computing a node in place over a view parent (a view at offset 0 of a tensor with no other users) is on by default; a backend
+// whose fused kernels read and write such aliased tensors at once can turn it off for its buffer (GGML_ALLOC_VIEW_REUSE=1 forces it on, =0 off, for every buffer)
+GGML_API void           ggml_gallocr_set_view_parent_reuse(ggml_gallocr_t galloc, int buffer_id, bool enable);
+
 // pre-allocate buffers from a measure graph - does not allocate or modify the graph
 // call with a worst-case graph to avoid buffer reallocations
 // not strictly required for single buffer usage: ggml_gallocr_alloc_graph will reallocate the buffers automatically if needed
@@ -81,8 +85,20 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 // changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
 GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
-// free the buffers (the generation changes); the next ggml_gallocr_alloc_graph / reserve allocates them again at the size it needs
+// free the device buffers (the generation changes); the next ggml_gallocr_alloc_graph / reserve allocates them again at the size it needs.
+// CPU and pinned host buffers are kept for the next reserve (GGML_GALLOCR_RELEASE_HOST=1 frees them too)
 GGML_API void ggml_gallocr_release(ggml_gallocr_t galloc);
+// after ggml_gallocr_release: allocate buffer_id again as one chunk of size bytes (e.g. the size of the first reserve), so that
+// the next graphs that fit in it are planned without reallocating; false if the buffer is in use, chunked, or the allocation failed
+GGML_API bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t size);
+
+// create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
+// and are freed with the last of these allocators
+// graphs of allocators that share buffers must not be computed at the same time, the caller orders them
+GGML_API ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent);
+
+// false if not allocated yet, or if an allocator that uses the same buffers reallocated them (or reset them, when the reset frees tensor state) since
+GGML_API bool ggml_gallocr_can_reuse(ggml_gallocr_t galloc);
 
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context

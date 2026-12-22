@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include "llama-arch.h"
 #include "llama-cparams.h"
@@ -34,6 +35,12 @@ struct llama_ubatch {
         return type != nullptr;
     }
 
+    bool has_embd() const {
+        return embd || (data && data->embd_tensor);
+    }
+
+    void set_input_embd(ggml_tensor * dst) const;
+
     uint32_t b_equal_seqs; // note: this is a boolean, but we use an int32_t for alignment
                            //       otherwise address sanitizer complains
     // TODO: whole_seqs for embeddings?
@@ -65,6 +72,7 @@ struct llama_ubatch {
     int32_t      *  attn_scope; // [n_tokens], NULL if no entry has one, see llama_batch_ext_set_attn_scope()
 
     struct data_t {
+        const ggml_tensor * embd_tensor = nullptr;
         std::vector<llama_token>    token;
         std::vector<float>          embd;
         std::vector<float>          embd_state;
@@ -109,7 +117,7 @@ struct llama_hparams;
 // Other batches carry token embeddings (n_embd_inp size).
 size_t llama_batch_ext_select_n_embd_inp(llama_context_type ctx_type, llm_arch arch, const llama_hparams & hparams);
 
-// MTP contexts also take the target model's hidden state (n_embd_out size), 0 = no state input
+// MTP contexts also take the target model's hidden state (n_embd_nextn size), 0 = no state input
 size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const llama_hparams & hparams);
 
 struct llama_batch_ext {
@@ -128,7 +136,7 @@ struct llama_batch_ext {
 
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
-        bool         has_embd = false; // whether embd_off is set
+        bool         has_embd = false;
         size_t       embd_off = 0; // index offset in the embd array
         bool         has_state = false; // whether state_off is set
         size_t       state_off = 0; // index offset in the state array
@@ -141,6 +149,14 @@ struct llama_batch_ext {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos = {0, 0, 0, 0};
     };
     std::vector<token> tokens;
+    ggml_backend_dev_t embd_dev = nullptr;
+    ggml_context_ptr embd_ctx;
+    ggml_backend_buffer_ptr embd_buf;
+    ggml_tensor * embd_tensor = nullptr;
+
+    bool has_device_embd() const {
+        return embd_tensor && ggml_backend_buffer_get_type(embd_buf.get()) != ggml_backend_cpu_buffer_type();
+    }
     std::vector<float> embd;
     std::vector<float> state;
     std::unordered_map<int32_t, int32_t> span_types; // span id -> llama_pool_span_type, default if missing
@@ -224,12 +240,32 @@ public:
     void set_ubatch_stride(uint32_t n_stride) { ubatch_stride = n_stride; }
     uint32_t get_ubatch_stride() const { return ubatch_stride; }
 
+    // split a batch of one sequence set as if it had been submitted in two pieces, [0, n_cut) and [n_cut, n_tokens)
+    // (0 = off); init() resets it. The ubatches, n_keep_tail included, are those the two batches gave one by one, so a
+    // caller that merges two batches into one decode keeps their ubatch boundaries and outputs bit-identical
+    // (llama_set_ubatch_cut, LLAMA_SERVER_LM_TAIL_MERGE). Batches of several sequence sets are not changed.
+    void     set_ubatch_cut(uint32_t n_cut) { ubatch_cut = n_cut; }
+    // LLAMA_BATCH_CUTS_BALANCE: with n > 0 the first piece of the cut ends without a ubatch of fewer than n tokens after a
+    // full one (its last two ubatches in halves instead), so the piece does not leave a layer-major group; 0 = the two-batch split
+    void     set_ubatch_cut_min_piece(uint32_t n) { ubatch_cut_min_piece = n; }
+    uint32_t get_ubatch_cut() const { return ubatch_cut; }
+
+    // the batch index of the token of seq_id at position pos when the batch holds one sequence set and that token is
+    // not its first one, else 0; passed is set when the batch holds seq_id at pos or later
+    uint32_t find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const;
+
     // a helper method for creating a well-defined ubatch of tokens
     // TODO: support embeddings if needed in the future
     llama_ubatch ubatch_reserve(uint32_t n_seq_tokens, uint32_t n_seqs);
 
 private:
     void clear();
+
+    // with a cut: the n_ubatch and n_keep_tail that give the next ubatch of the first piece (false: the cut does not apply)
+    bool cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const;
+
+    uint32_t ubatch_cut = 0;
+    uint32_t ubatch_cut_min_piece = 0; // see set_ubatch_cut_min_piece()
 
     // create the next ubatch based on the provided batch indices (idxs) and the number of sequence sets (n_seqs)
     // return llama_ubatch.n_tokens == 0 if the entire batch was consumed
@@ -261,6 +297,7 @@ private:
 
     std::vector<llama_token>    token_vec;    // owned token IDs built from llama_batch_ext
     std::vector<float>          embd_vec;     // owned embeddings built from llama_batch_ext
+    const ggml_tensor *         embd_tensor = nullptr;
     std::vector<int8_t>         is_embd_vec;  // mixed batch only (= 1 if embd, 0 if text token)
     std::vector<float>          state_vec;    // owned state embeddings built from llama_batch_ext, llama_batch has no slot for them
     std::vector<int32_t>        embd_row_vec; // owned embd rows built from llama_batch_ext, llama_batch has no slot for them

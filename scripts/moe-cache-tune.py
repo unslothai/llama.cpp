@@ -5,6 +5,7 @@
 # routing through a copy of the cache logic (src/llama-moe-cache.cpp) to predict other sizes and shares.
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -48,7 +49,7 @@ def pad(x, n):
 
 class Group:
     n_expert: int
-    layers: list
+    layers: dict  # layer -> owner, the layer whose cache slots it shares (itself unless it reads the experts of an earlier layer)
     split: float
     split_sum: float
     host_bytes: int
@@ -61,7 +62,8 @@ class Group:
 def read_trace(path):
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"MCT1":
+    version = data[:4]
+    if version not in (b"MCT1", b"MCT2"):
         sys.exit(f"{path}: not a MoE cache trace")
     pos = 4
 
@@ -76,7 +78,10 @@ def read_trace(path):
     for _ in range(n_group):
         g = Group()
         _, g.n_expert, n_layers = take("3I")
-        g.layers = list(take(f"{n_layers}I"))
+        if version == b"MCT2":
+            g.layers = dict(take("2I") for _ in range(n_layers))
+        else:
+            g.layers = {il: il for il in take(f"{n_layers}I")}
         g.split, g.split_sum = take("2d")
         g.host_bytes, g.dev_host_bytes, g.alignment = take("3Q")
         (n_tensors,) = take("I")
@@ -106,6 +111,11 @@ def trace_tokens(trace):
 
 # cache simulation, mirrors src/llama-moe-cache.cpp
 
+def n_owners(g):
+    """layers with their own experts, the cache holds each of their experts once"""
+    return len(set(g.layers.values()))
+
+
 def n_slots_of(g, size_mib, n_zero, n_expert_used):
     budget = int(float(size_mib * 1024 * 1024) * g.split / g.split_sum * float(g.host_bytes) / float(g.dev_host_bytes))
 
@@ -114,7 +124,7 @@ def n_slots_of(g, size_mib, n_zero, n_expert_used):
 
     if alloc(0) > budget:
         return 0
-    lo, hi = 0, len(g.layers) * g.n_expert
+    lo, hi = 0, n_owners(g) * g.n_expert
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if alloc(mid) <= budget:
@@ -130,7 +140,7 @@ def full_mib(trace, share):
     n_zero = min(n_expert_used, 64) if f32(share) > 0.0 else 0
     res = 0.0
     for g in groups:
-        alloc = sum(pad(nb2 * (len(g.layers) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
+        alloc = sum(pad(nb2 * (n_owners(g) * g.n_expert + n_zero + 1), g.alignment) for nb2 in g.nb2)
         res = max(res, alloc / (g.split / g.split_sum * g.host_bytes / g.dev_host_bytes))
     return math.ceil(res / 2**20) + 1
 
@@ -214,8 +224,8 @@ class ClassLRU:
             raise RuntimeError("no MoE cache victim")
         return res
 
-    def plan(self, il, ids, n_used, n_zero, n_cpu):
-        """returns (uploaded, computed on the CPU)"""
+    def plan(self, il, ids, n_used, n_zero, n_cpu, tick=True):
+        """returns (uploaded, computed on the CPU); tick: advance the clock of il (only the owner's lookup does)"""
         self.seen_gen += 1
         seen, gen = self.seen, self.seen_gen
         uniq = []
@@ -277,7 +287,8 @@ class ClassLRU:
             self.key_of[s] = key
             slots[e] = s
             self.move(s, self.class_of(key))
-        self.clock[il] += n_tokens
+        if tick:
+            self.clock[il] += n_tokens
         return len(misses), n_cpu_done
 
 
@@ -290,7 +301,7 @@ def replay(trace, size_mib, share, skip_tokens):
     caches, group_of = [], {}
     for ig, g in enumerate(groups):
         n = n_slots_of(g, size_mib, n_zero, n_expert_used)
-        caches.append(ClassLRU(g.layers, g.n_expert, n) if n > 0 else None)
+        caches.append(ClassLRU(set(g.layers.values()), g.n_expert, n) if n > 0 else None)
         group_of.update((il, ig) for il in g.layers)
 
     first = min(il for il, _, _ in records)
@@ -314,7 +325,8 @@ def replay(trace, size_mib, share, skip_tokens):
             acc[il] = v & 0xFFFF
             return v >> 16
 
-        n_fill, n_c = c.plan(il, ids, n_used, n_zero, n_cpu)
+        owner = g.layers[il]  # the layers that share the experts of an owner plan in its slots
+        n_fill, n_c = c.plan(owner, ids, n_used, n_zero, n_cpu, tick=owner == il)
         if count:
             up += n_fill * g.expert_bytes
             cpu += n_c * g.expert_bytes
@@ -403,9 +415,32 @@ GGUF_SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 1
 EXPS_RE = re.compile(r"\.ffn_(up|down|gate|gate_up)_(ch|)exps")  # LLM_FFN_EXPS_REGEX
 
 
-def model_files(path):
+def shard_args(cmd):
+    env = [os.environ["LLAMA_ARG_SHARD"]] if os.environ.get("LLAMA_ARG_SHARD") else []
+    vals = env + [cmd[i + 1] for i, a in enumerate(cmd[:-1]) if a in ("--ple", "--shard")]
+    return [s for v in vals for row in csv.reader([v]) for s in row if s]
+
+
+def is_ple_only(path):
+    return tuple(gguf_tensor_sizes(path)) == ("per_layer_token_embd.weight",)
+
+
+def model_files(path, shards=()):
     m = re.match(r"(.*)-(\d{5})-of-(\d{5})\.gguf$", path)
-    return [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)] if m else [path]
+    backbone = [f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf" for i in range(1, int(m.group(3)) + 1)] if m else [path]
+    by_name = {os.path.basename(b): j for j, b in enumerate(backbone)} if m else {}
+    extras = []
+    for s in dict.fromkeys(shards):
+        if s == path:
+            continue
+        j = by_name.get(os.path.basename(s))
+        if j is not None:
+            backbone[j] = s
+        else:
+            extras.append(s)
+    if any(is_ple_only(e) for e in extras):
+        backbone = [backbone[0]] + [b for b in backbone[1:] if os.path.isfile(b) and not is_ple_only(b)]
+    return backbone + extras
 
 
 def gguf_tensor_sizes(path):
@@ -451,9 +486,9 @@ def gguf_tensor_sizes(path):
     return {name: (infos[i + 1][0] if i + 1 < len(infos) else end) - off for i, (off, name) in enumerate(infos)}
 
 
-def expert_mib(path):
+def expert_mib(path, shards=()):
     sizes = {}
-    for p in model_files(path):
+    for p in model_files(path, shards):
         sizes.update(gguf_tensor_sizes(p))
     return sum(v for k, v in sizes.items() if EXPS_RE.search(k)) / 2**20
 
@@ -551,13 +586,15 @@ def tune(cmd, out, max_mib):
             os.remove(os.path.join(out, f))
     open(command, "w").write(shlex.join(cmd))
 
+    shards = shard_args(cmd)
+    files = model_files(model, shards)
     load_mode = next((cmd[i + 1] for i, a in reversed(list(enumerate(cmd[:-1]))) if a in ("-lm", "--load-mode")), os.environ.get("LLAMA_ARG_LOAD_MODE", "auto"))
     warmed = []
 
     def warm():
         # read an mmap'd model once, so that no run reads it from disk
         if not warmed and load_mode in ("auto", "mmap", "mmap+mlock"):
-            for p in model_files(model):
+            for p in files:
                 with open(p, "rb") as f:
                     while f.read(64 << 20):
                         pass
@@ -567,7 +604,7 @@ def tune(cmd, out, max_mib):
         return max(64, int(x) // 64 * 64)
 
     n = 2 * len(CALIB_SHARES)
-    small = rnd(0.10 * expert_mib(model))
+    small = rnd(0.10 * expert_mib(model, shards))
     runs = [run_server(cmd, out, small, 0.0, N_FIRST, 1, f"1/{n}", warm)]
     host, dev, free, used = device_room(open(os.path.join(out, f"run-{small}-0.log"), errors="replace").read())
     room = int(free - used - 512)

@@ -183,6 +183,51 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus an indexer cache.
+    // The NextN block is never attended by the trunk graph
+    llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {
+        return il < hparams.n_layer() && !hparams.is_recr(il);
+    };
+    llama_memory_hybrid_idx::layer_filter_cb filter_idx = [&](uint32_t il) {
+        return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
+    };
+    llama_memory_hybrid_idx::layer_filter_cb filter_recr = [&](uint32_t il) {
+        return il < hparams.n_layer() && hparams.is_recr(il);
+    };
+
+    // the draft head is a single DSA layer
+    if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        if (hparams.n_layer_nextn == 0) {
+            throw std::runtime_error("GLM5-Next MTP requires the NextN block, convert without --no-mtp");
+        }
+        filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+        filter_idx  = [&](uint32_t il) { return il >= hparams.n_layer(); };
+        filter_recr = [&](uint32_t)    { return false; };
+    }
+
+    return new llama_memory_hybrid_idx(
+        /* model             */ *this,
+        /* no_alloc          */ params.no_alloc,
+        /* attn_type_k       */ params.type_k,
+        /* attn_type_v       */ params.type_v,
+        /* attn_v_trans      */ !cparams.flash_attn,
+        /* attn_kv_size      */ cparams.n_ctx_seq,
+        /* attn_n_swa        */ hparams.n_swa,
+        /* attn_swa_type     */ hparams.swa_type,
+        /* recurrent_type_r  */ GGML_TYPE_F32,
+        /* recurrent_type_s  */ GGML_TYPE_F32,
+        /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
+        /* n_seq_max         */ cparams.n_seq_max,
+        /* n_rs_seq          */ cparams.n_rs_seq,
+        /* rs_replay         */ cparams.rs_replay,
+        /* offload           */ cparams.offload_kqv,
+        /* unified           */ cparams.kv_unified,
+        /* filter_attn       */ std::move(filter_attn),
+        /* filter_recr       */ std::move(filter_recr),
+        /* filter_idx        */ std::move(filter_idx));
+}
+
 std::unique_ptr<llm_graph_context> llama_model_glm5_next::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
@@ -268,6 +313,9 @@ public:
     // n_new is never below 1, see build_inp_kpool
     ggml_tensor * new_pool_idxs = nullptr; // I32     [kpool*n_new]    members of the pools completed this ubatch
     ggml_tensor * new_pool_rep  = nullptr; // I64     [n_new]          cell to write each new pooled key into
+
+    // Built once per graph: the scheduler copies every view of a host input to device on its own, so per-layer views cost a copy per layer.
+    std::vector<ggml_tensor *> new_pool_idxs_chunks;
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
@@ -548,7 +596,7 @@ llama_model_glm5_next::graph_mtp::graph_mtp(const llm_graph_params & params) :
     GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm &&
                 "GLM5-Next MTP block is missing - load the model with MTP enabled");
 
-    GGML_ASSERT(hparams.n_embd_out() == (uint32_t) n_embd && "GLM5-Next MTP hidden width mismatch");
+    GGML_ASSERT(hparams.n_embd_nextn() == (uint32_t) n_embd && "GLM5-Next MTP hidden width mismatch");
 
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(mctx);
 
@@ -907,21 +955,37 @@ ggml_tensor * llama_model_glm5_next::graph::build_kpool_select(
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     // Pool the entries completed by this ubatch. The last one is a dummy when the ubatch completes none.
-    ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_idxs);
-    rows = ggml_reshape_3d(ctx0, rows, 2*n_embd_indexer, kpool, n_new);
+    // Chunked: unchunked, every new pool's f32 [head_dim, kpool] intermediates are live at once (GiBs at long context).
+    const int64_t n_new_chunk = 16384;
+    ggml_tensor * pooled_new = nullptr;
+    if (inp_kpool->new_pool_idxs_chunks.empty()) {
+        for (int64_t i0 = 0; i0 < n_new; i0 += n_new_chunk) {
+            const int64_t nc = std::min(n_new_chunk, n_new - i0);
+            inp_kpool->new_pool_idxs_chunks.push_back(nc == n_new ? inp_kpool->new_pool_idxs :
+                    ggml_view_1d(ctx0, inp_kpool->new_pool_idxs, kpool*nc, i0*kpool*ggml_element_size(inp_kpool->new_pool_idxs)));
+        }
+    }
+    for (int64_t i0 = 0, ic = 0; i0 < n_new; i0 += n_new_chunk, ++ic) {
+        const int64_t nc = std::min(n_new_chunk, n_new - i0);
 
-    ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], 0);
-    ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, n_new, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
+        ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_idxs_chunks[ic]);
+        rows = ggml_reshape_3d(ctx0, rows, 2*n_embd_indexer, kpool, nc);
 
-    ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
-    logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3)); // [kpool, head_dim, n_new]
-    // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
-    ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*n_new));
-    probs = ggml_reshape_3d(ctx0, probs, kpool, n_embd_indexer, n_new);
+        ggml_tensor * pk = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, nc, rows->nb[1], rows->nb[2], 0);
+        ggml_tensor * pg = ggml_view_3d(ctx0, rows, n_embd_indexer, kpool, nc, rows->nb[1], rows->nb[2], ggml_row_size(rows->type, n_embd_indexer));
 
-    pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
-    ggml_tensor * pooled_new = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk)); // [1, head_dim, n_new]
-    pooled_new = ggml_reshape_2d(ctx0, pooled_new, n_embd_indexer, n_new);
+        ggml_tensor * logits = ggml_add(ctx0, pg, layer.indexer_kpool_ape);
+        logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3));
+        // fold the pool axis into rows, soft_max maps ne[2] to CUDA gridDim.y which caps at 65535
+        ggml_tensor * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, kpool, n_embd_indexer*nc));
+        probs = ggml_reshape_3d(ctx0, probs, kpool, n_embd_indexer, nc);
+
+        pk = ggml_cont(ctx0, ggml_permute(ctx0, pk, 1, 0, 2, 3));
+        ggml_tensor * chunk = ggml_sum_rows(ctx0, ggml_mul(ctx0, probs, pk));
+        chunk = ggml_reshape_2d(ctx0, chunk, n_embd_indexer, nc);
+
+        pooled_new = pooled_new ? ggml_concat(ctx0, pooled_new, chunk, 1) : chunk;
+    }
     cb(pooled_new, "indexer_pool_k_new", il);
 
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
