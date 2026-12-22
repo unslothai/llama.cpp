@@ -178,7 +178,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--preempt-policy {fcfs}` | which slot is parked when the cache fills: fcfs parks the most recently arrived request and resumes in arrival order (default: fcfs)<br/>(env: LLAMA_ARG_PREEMPT_POLICY) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
-| `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
+| `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: enabled, but off with context shift; requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |

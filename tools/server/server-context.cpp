@@ -2422,6 +2422,18 @@ private:
                 SRV_INF("%s", "preemption: --preempt-ram parks slots, so the pause and recompute of --kv-unified-preempt is off\n");
                 params_base.kv_unified_preempt = false;
             }
+
+            // A paused request resumes when enough of the others end, and no request starts before that. With context shift a request
+            // without a limit never ends, so the server would wait for good: there a full cache ends one request, as without the pause.
+            // An explicit --kv-unified-preempt is kept.
+            if (params_base.kv_unified_preempt && params_base.kv_unified && params_base.ctx_shift && slots.size() >= 2) {
+                if (params_base.kv_unified_preempt_set) {
+                    SRV_WRN("%s", "--kv-unified-preempt with context shift: a paused request and all new ones can wait forever\n");
+                } else {
+                    SRV_INF("%s", "context shift is on, so a full KV cache does not pause requests (--kv-unified-preempt turns the pause on)\n");
+                    params_base.kv_unified_preempt = false;
+                }
+            }
         }
 
         {

@@ -712,6 +712,7 @@ struct common_params {
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
+    bool    kv_unified_preempt_set = false; // --kv-unified-preempt was given: it also holds where a paused request can wait forever
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
