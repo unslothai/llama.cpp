@@ -1,5 +1,10 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "llama-impl.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
@@ -203,11 +208,35 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
                 cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             }
         } else {
+            if (il == n_layer - 1 && n_outputs == 0 && n_tokens >= 32 && crop_before_nextn(inp_out_ids)) {
+                static const bool enabled = [] {
+                    const char * value = std::getenv("LLAMA_Q35_ORDER");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                defer_attn_compute = enabled && model.arch == LLM_ARCH_QWEN35 && model.n_devices() <= 1 &&
+                    ubatch.token && cparams.causal_attn && !cparams.training && !cparams.cb_eval &&
+                    !cparams.embeddings && !cparams.embeddings_nextn && !moe_cache &&
+                    std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+                                 [](bool requested) { return requested; });
+            }
             // Full attention layer
             cur = build_layer_attn(inp->get_attn(), cur, inp_pos, crop_last ? inp_out_ids : nullptr, il);
         }
 
         if (crop_last) {
+            if (defer_attn_compute) {
+                // K/V stores were expanded normally, including any shared QKV producer.
+                // Keep gate and projection in the allocation plan. Feed the zero-row
+                // gather from the same-shaped residual so it cannot reactivate Q or MHA.
+                ggml_build_forward_order(gf, cur);
+                cur = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+                defer_attn_compute = false;
+                static const bool logged = [] {
+                    LLAMA_LOG_INFO("%s", "Qwen35 output-free prompt, final attention deferred (LLAMA_Q35_ORDER=1)\n");
+                    return true;
+                }();
+                (void) logged;
+            }
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
 
