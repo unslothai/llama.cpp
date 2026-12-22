@@ -163,6 +163,15 @@ common_device_memory_data_vec common_get_device_memory_data(
 // resident bytes are subtracted from dev_free instead)
 int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
 
+// unified memory: the part of an integrated GPU's memory that cannot be host RAM, a BIOS carve-out (dedicated VRAM, e.g. 96 GB of a
+// 128 GB Strix Halo given to the GPU in firmware, so the OS sees 32 GB). The GPU's reported total then exceeds the host's total
+// memory, and at least the difference is device memory the host input layer does not compete for. Counted only when the excess is
+// at least max(4 GiB, host_total / 8); 0 = no carve-out (or unknown)
+int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total);
+
+// common_fit_uma_free for a device with `dedicated` bytes of carve-out: only the rest of its free memory is capped by the host
+int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident);
+
 // unified memory: whether the load maps the input-layer weights instead of holding them resident (then common_fit_uma_free is not
 // applied). auto_maps: load mode auto maps on these devices; mlock_maps: mmap+mlock counts as mapped (its lazily read tables are
 // never locked)
