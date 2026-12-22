@@ -624,6 +624,13 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  513, 2, 2, false, 8, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, 2048, 1, 3, false, 4, false));
+    // 24-head GDP prefill, including the pipeline threshold, a partial tail and two fallbacks.
+    for (int n : { 191, 192, 195, 1536, 4608 }) {
+        test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, n, 1, 1, false, 9, false));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, 193, 2, 1, false, 9, false));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, 194, 1));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, 195, 1, 1, true));
     // RDNA3 needs at least 4096 tokens for the chunked kernel.
     test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 4097, 2, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
@@ -778,6 +785,11 @@ void add_perf_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 8192, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 1536, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 20, 128, 2048, 1));
+    // Nano GDP with 512 or 1536 input tokens and three updates per token.
+    for (int n : { 1536, 4608 }) {
+        test_cases.emplace_back(new test_gated_delta_net_replay(24, 128, n, 1, 1, false, 9, false));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, n, 1));
+    }
     // GDN replay of pending tokens (27B shape): decode, MTP verify (keep), prefill
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   1, 1, 3, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   4, 1, 3, false, 4, true));
