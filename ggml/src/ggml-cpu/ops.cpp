@@ -12264,9 +12264,15 @@ static const struct {
 //   src[1] dynamic F32 [2 * kernel_size * n_groups, n_tokens]
 //   src[2] base    F32 [hidden_size, kernel_size, 2]
 //   op_params[GGML_INTERNAL_OP_PARAMS + 0..3] = { n_blocks, kernel_size, group_size, side }
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off"))) // the unfused graph rounds after each multiplication
+#endif // dflash2 conv
 static void ggml_compute_forward_internal_dflash2_conv(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif // dflash2 conv
     const ggml_tensor * hidden  = dst->src[0];
     const ggml_tensor * dynamic = dst->src[1];
     const ggml_tensor * base    = dst->src[2];
