@@ -297,6 +297,11 @@ set_tests_properties(
     PROPERTIES FIXTURES_SETUP speculative-model
 )
 
+# rejection verify across checkpoint restores (LLAMA_SPEC_REJECT_RNG_CARRY): the emitted tokens follow the target
+llama_build_and_test(test-spec-reject-rng-carry.cpp ARGS
+    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-spec-reject-rng-carry PROPERTIES FIXTURES_REQUIRED speculative-model)
+
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
