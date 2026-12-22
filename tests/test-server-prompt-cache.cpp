@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//
+// server_prompt_cache::alloc with LLAMA_SERVER_CACHE_CKPT_TRIM and LLAMA_SERVER_CACHE_KEEP_NEXT (both default off).
+// the switches are read into ckpt_trim / keep_next when the cache is built; this test sets the fields directly,
+// so the off path (today's behaviour) and the on path are checked in one process. no model required.
+
+#include "testing.h"
+
+#include "../tools/server/server-common.h"
+#include "../tools/server/server-slot-sched.h"
+
+#include <cstdlib>
+#include <memory>
+#include <string>
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+// sizes are in bytes: limit_size is set directly instead of through the MiB constructor argument
+static server_prompt make_prompt(int n_tokens, int first_token, const std::vector<size_t> & ckpt_sizes) {
+    llama_tokens tokens;
+    for (int i = 0; i < n_tokens; ++i) {
+        tokens.push_back(first_token + i);
+    }
+
+    server_prompt prompt;
+    prompt.tokens = server_tokens(tokens, false);
+
+    for (size_t i = 0; i < ckpt_sizes.size(); ++i) {
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = (int64_t) i; // marks the checkpoint's age: 0 = oldest
+        ckpt->pos_min  = 0;
+        ckpt->pos_max  = 0;
+        ckpt->data_tgt.resize(ckpt_sizes[i]);
+        prompt.checkpoints.push_back(ckpt);
+    }
+
+    return prompt;
+}
+
+static server_prompt_cache make_cache(size_t limit_bytes, bool ckpt_trim, bool keep_next) {
+    server_prompt_cache cache(0, 0);
+    cache.limit_size = limit_bytes;
+    cache.ckpt_trim  = ckpt_trim;
+    cache.keep_next  = keep_next;
+    return cache;
+}
+
+static void test_ckpt_trim(testing & t) {
+    // state 100 + checkpoints 3 x 60 = 280 > 200
+    const auto prompt = make_prompt(50, 1000, { 60, 60, 60 });
+
+    {
+        auto cache = make_cache(200, false, false);
+        t.assert_true("off: over-limit prompt is not cached", cache.alloc(prompt, 100, 0) == nullptr);
+        t.assert_equal("off: cache stays empty", (size_t) 0, cache.states.size());
+    }
+    {
+        auto cache = make_cache(200, true, false);
+        const auto * cur = cache.alloc(prompt, 100, 0);
+        t.assert_true("on: prompt is cached", cur != nullptr);
+        if (cur != nullptr) {
+            t.assert_equal("on: one checkpoint kept", (size_t) 1, cur->prompt.checkpoints.size());
+            t.assert_equal("on: the newest is kept", (int64_t) 2, cur->prompt.checkpoints.front()->n_tokens);
+            t.assert_true("on: entry fits", cache.size() <= cache.limit_size);
+            t.assert_equal("on: tokens unchanged", (size_t) 50, cur->prompt.tokens.size());
+        }
+        t.assert_equal("on: the source prompt keeps all checkpoints", (size_t) 3, prompt.checkpoints.size());
+    }
+    {
+        // the state alone does not fit: not cached either way
+        auto cache = make_cache(90, true, false);
+        t.assert_true("on: state over the limit is not cached", cache.alloc(prompt, 100, 0) == nullptr);
+    }
+    {
+        // fits without trimming: all checkpoints kept, same as off
+        auto cache = make_cache(400, true, false);
+        const auto * cur = cache.alloc(prompt, 100, 0);
+        t.assert_true("on, fits: cached", cur != nullptr && cur->prompt.checkpoints.size() == 3);
+    }
+    {
+        // no limit: nothing trimmed
+        auto cache = make_cache(0, true, false);
+        const auto * cur = cache.alloc(prompt, 100, 0);
+        t.assert_true("on, no limit: cached with all checkpoints", cur != nullptr && cur->prompt.checkpoints.size() == 3);
+    }
+}
+
+static void test_keep_next(testing & t) {
+    // A: a long agent prompt (state 150), H: a short helper prompt (state 100), limit 200: only one fits
+    const auto agent  = make_prompt(1000, 1, {});
+    const auto helper = make_prompt(10, 100000, {});
+
+    {
+        auto cache = make_cache(200, false, false);
+        cache.alloc(agent, 150, 0);
+        t.assert_true("off: helper is cached", cache.alloc(helper, 100, 0) != nullptr);
+        t.assert_equal("off: agent evicted", (size_t) 1, cache.states.size());
+        t.assert_equal("off: only the helper is left", 10, cache.states.front().prompt.n_tokens());
+    }
+    {
+        auto cache = make_cache(200, false, true);
+        cache.alloc(agent, 150, 0);
+        cache.keep = &cache.states.front();
+        t.assert_true("on: helper is not cached", cache.alloc(helper, 100, 0) == nullptr);
+        t.assert_equal("on: agent kept", (size_t) 1, cache.states.size());
+        t.assert_equal("on: agent kept (tokens)", 1000, cache.states.front().prompt.n_tokens());
+    }
+    {
+        // A then B in the cache, limit 250: the save of H must evict one of them
+        const auto other = make_prompt(20, 200000, {});
+
+        auto off = make_cache(250, false, false);
+        off.alloc(agent, 150, 0);
+        off.alloc(other, 40, 0);
+        off.alloc(helper, 100, 0);
+        t.assert_equal("off: oldest (agent) evicted first", 20, off.states.front().prompt.n_tokens());
+
+        auto on = make_cache(250, false, true);
+        on.alloc(agent, 150, 0);
+        on.alloc(other, 40, 0);
+        on.keep = &on.states.front();
+        t.assert_true("on: helper cached", on.alloc(helper, 100, 0) != nullptr);
+        t.assert_equal("on: two entries", (size_t) 2, on.states.size());
+        t.assert_equal("on: agent kept", 1000, on.states.front().prompt.n_tokens());
+        t.assert_equal("on: helper stored", 10, on.states.back().prompt.n_tokens());
+    }
+    {
+        // the protected entry is shorter than the prompt being saved: the protected one goes
+        const auto small = make_prompt(10, 300000, {});
+        auto cache = make_cache(200, false, true);
+        cache.alloc(small, 150, 0);
+        cache.keep = &cache.states.front();
+        t.assert_true("on: longer prompt cached", cache.alloc(agent, 100, 0) != nullptr);
+        t.assert_equal("on: shorter protected entry evicted", (size_t) 1, cache.states.size());
+        t.assert_equal("on: longer prompt stored", 1000, cache.states.front().prompt.n_tokens());
+        t.assert_true("on: keep cleared once evicted", cache.keep == nullptr);
+    }
+}
+
+static void test_both(testing & t) {
+    // the agent loop that motivated the switches: the agent prompt only fits with its checkpoints trimmed, and a
+    // helper request saved between two agent turns must not push it out
+    const auto agent  = make_prompt(1000, 1, { 60, 60, 60 });
+    const auto helper = make_prompt(10, 100000, {});
+
+    for (int arm = 0; arm < 4; ++arm) {
+        const bool trim = arm & 1;
+        const bool keep = arm & 2;
+
+        auto cache = make_cache(250, trim, keep);
+        cache.alloc(agent, 150, 0);
+        if (keep && !cache.states.empty()) {
+            cache.keep = &cache.states.front();
+        }
+        cache.alloc(helper, 100, 0);
+        cache.keep = nullptr;
+
+        bool agent_cached = false;
+        for (const auto & s : cache.states) {
+            agent_cached = agent_cached || s.prompt.n_tokens() == 1000;
+        }
+        t.assert_equal("agent prompt survives (trim=" + std::to_string(trim) + ", keep=" + std::to_string(keep) + ")",
+                trim && keep, agent_cached);
+    }
+}
+
+static void test_env(testing & t) {
+    // run in this order: each setenv is read by the next make_cache
+    set_env("LLAMA_SERVER_CACHE_CKPT_TRIM", nullptr);
+    set_env("LLAMA_SERVER_CACHE_KEEP_NEXT", nullptr);
+    set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", nullptr);
+    {
+        server_prompt_cache cache(1, 0);
+        t.assert_true("unset: both off", !cache.ckpt_trim && !cache.keep_next);
+    }
+    set_env("LLAMA_SERVER_CACHE_CKPT_TRIM", "0");
+    {
+        server_prompt_cache cache(1, 0);
+        t.assert_true("=0: off", !cache.ckpt_trim);
+    }
+    set_env("LLAMA_SERVER_CACHE_CKPT_TRIM", "1");
+    {
+        server_prompt_cache cache(1, 0);
+        t.assert_true("trim only", cache.ckpt_trim && !cache.keep_next);
+    }
+    set_env("LLAMA_SERVER_CACHE_CKPT_TRIM", nullptr);
+    set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", "1");
+    {
+        server_prompt_cache cache(1, 0);
+        t.assert_true("hybrid keep: both on", cache.ckpt_trim && cache.keep_next);
+    }
+    set_env("LLAMA_SERVER_CACHE_HYBRID_KEEP", nullptr);
+}
+
+int main(int argc, char ** argv) {
+    testing t;
+
+    const char * verbose = getenv("LLAMA_TEST_VERBOSE");
+    if (verbose) {
+        t.verbose = std::string(verbose) == "1";
+    }
+
+    if (argc > 1) {
+        t.set_filter(argv[1]);
+    }
+
+    t.test("ckpt_trim", test_ckpt_trim);
+    t.test("keep_next", test_keep_next);
+    t.test("both",      test_both);
+    t.test("env",       test_env);
+
+    return t.summary();
+}

@@ -2883,7 +2883,18 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        // LLAMA_SERVER_CACHE_KEEP_NEXT: the slot's prompt is saved before the task's best cached prompt is restored,
+        // and making room for the save evicted the oldest entry first. with --cache-ram near one long state, a short
+        // request between two agent turns pushed out the state the next turn was about to restore.
+        if (prompt_cache->keep_next) {
+            int lcp = 0;
+            const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp);
+            prompt_cache->keep = it_next != prompt_cache->states.cend() ? &*it_next : nullptr;
+        }
+
         slot.prompt_save(*prompt_cache);
+
+        prompt_cache->keep = nullptr;
 
         const auto lora = get_task_lora(task);
 

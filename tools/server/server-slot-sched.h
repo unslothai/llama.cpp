@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <list>
 #include <memory>
@@ -90,6 +91,17 @@ struct server_prompt_cache_state {
         return res;
     }
 };
+
+// value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
+static inline bool server_prompt_cache_env(const char * name) {
+    for (const char * var : { name, "LLAMA_SERVER_CACHE_HYBRID_KEEP" }) {
+        const char * env = getenv(var);
+        if (env != nullptr && atoi(env) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
@@ -184,6 +196,22 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
+    // both are default off, and with both off the cache behaves exactly as before.
+
+    // env: LLAMA_SERVER_CACHE_CKPT_TRIM=1
+    // when a prompt's state plus its context checkpoints exceeds limit_size but the state alone fits, alloc()
+    // drops the oldest checkpoints from the cached copy until it fits, instead of not caching the prompt at all
+    bool ckpt_trim = server_prompt_cache_env("LLAMA_SERVER_CACHE_CKPT_TRIM");
+
+    // env: LLAMA_SERVER_CACHE_KEEP_NEXT=1
+    // update_prompt_cache sets `keep` to the entry the next task on the slot restores, around the slot's save
+    bool keep_next = server_prompt_cache_env("LLAMA_SERVER_CACHE_KEEP_NEXT");
+
+    // an entry alloc() must not evict to make room (nullptr = none). if it is the only entry left to evict,
+    // the one with fewer tokens goes: either the new prompt is not cached, or `keep` is evicted
+    const server_prompt_cache_state * keep = nullptr;
 
     size_t size() const;
 
