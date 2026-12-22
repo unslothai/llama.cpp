@@ -1155,6 +1155,11 @@ void llama_context::sched_select(int kind) {
         return;
     }
 
+    // the kinds share the compute buffers: the last graph of the other kind may still read what this one writes
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
     {
         auto & slot = sched_slots[sched_kind];
         std::swap(slot.sched,              sched);
