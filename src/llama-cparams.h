@@ -34,6 +34,7 @@ struct llama_cparams {
     float yarn_beta_slow;
 
     bool embeddings;
+    bool embeddings_input_dev;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
@@ -62,10 +63,11 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
-    bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
-    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
-    uint32_t logits_topk;          // device top-k of small decodes, see llama_set_logits_topk()
-    bool     logits_bsum;          // LLAMA_LOGITS_BSUM=1: also the row max and block sums of exp, see llama_get_logits_bsum_ith()
+    bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
+    bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    uint32_t logits_topk;           // device top-k of small decodes, see llama_set_logits_topk()
+    bool     logits_bsum;           // LLAMA_LOGITS_BSUM=1: also the row max and block sums of exp, see llama_get_logits_bsum_ith()
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
