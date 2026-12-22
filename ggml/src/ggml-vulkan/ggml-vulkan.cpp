@@ -18192,6 +18192,86 @@ bool ggml_vk_qk_rms_keeps(ggml_backend_vk_context * ctx, const ggml_cgraph * cgr
     return qk_view && (plan || ggml_vk_qk_rms_span(ctx, cgraph, node_idx) > 0);
 }
 
+// In one graph with all layers the ordering window puts nodes of other branches between the two norms and their scales, so the pair
+// is put together here: the K view chain, both norms and both scales move up to the Q norm. Everything that reads them comes later.
+static void ggml_vk_group_qk_rms(ggml_backend_vk_context * ctx, ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
+    const int window = 64;
+    auto const is_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+    };
+    auto const scale_of = [&](int from, const ggml_tensor * norm) {
+        for (int j = from + 1; j < std::min(from + window, g->n_nodes); ++j) {
+            if (g->nodes[j]->op == GGML_OP_SCALE && g->nodes[j]->src[0] == norm) {
+                return j;
+            }
+        }
+        return -1;
+    };
+    for (int i = 0; i + 3 < g->n_nodes; ++i) {
+        if (!ggml_vk_qk_rms_keeps(ctx, g, i, true)) {
+            continue;
+        }
+        ggml_tensor * q = g->nodes[i];
+        const ggml_tensor * base = q->src[0]->view_src;
+        const int iq = scale_of(i, q);
+        int k = -1;
+        for (int j = i + 1; j < std::min(i + window, g->n_nodes) && k < 0; ++j) {
+            if (ggml_vk_qk_rms_keeps(ctx, g, j, true) && g->nodes[j]->src[0]->view_src == base) {
+                k = j;
+            }
+        }
+        const int ik = k < 0 ? -1 : scale_of(k, g->nodes[k]);
+        if (iq < 0 || ik < 0) {
+            continue;
+        }
+        // nodes that move up, in their new order: views the K norm reads, then the pair
+        std::vector<int> group;
+        bool ok = true;
+        const ggml_tensor * need = g->nodes[k]->src[0];
+        for (int j = k - 1; j > i; --j) {
+            if (g->nodes[j] == need) {
+                ok = ok && is_view(need);
+                group.insert(group.begin(), j);
+                need = need->src[0];
+            } else if (!is_view(g->nodes[j]) && (g->nodes[j] == base || g->nodes[j]->view_src == base)) {
+                ok = false; // the storage of Q and K is written between the norms
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        const int n_views = (int) group.size();
+        for (int idx : { i, k, iq, ik }) {
+            group.push_back(idx);
+        }
+        const int last = std::max(iq, ik);
+        std::vector<ggml_tensor *> order;
+        for (int idx : group) {
+            order.push_back(g->nodes[idx]);
+        }
+        for (int j = i; j <= last; ++j) {
+            if (std::find(group.begin(), group.end(), j) == group.end()) {
+                order.push_back(g->nodes[j]);
+            }
+        }
+        const std::vector<ggml_tensor *> before(g->nodes + i, g->nodes + last + 1);
+        std::copy(order.begin(), order.end(), g->nodes + i);
+        const int first = i + n_views;
+        const int nodes[] = { first, first + 1, first + 2, first + 3 };
+        const ggml_op ops[] = { GGML_OP_RMS_NORM, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_SCALE };
+        if (!ggml_can_fuse_subgraph_ext(g, nodes, 4, ops, nodes + 2, 2)) {
+            std::copy(before.begin(), before.end(), g->nodes + i); // another user of a norm
+            continue;
+        }
+        if (params && params->add_alloc_dep) {
+            // Q and K stay live until both outputs are allocated
+            params->add_alloc_dep(params->user_data, g->nodes[first]->src[0], g->nodes[first + 3]);
+            params->add_alloc_dep(params->user_data, g->nodes[first + 1]->src[0], g->nodes[first + 3]);
+        }
+        i = first + 3;
+    }
+}
+
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor *rms = cgraph->nodes[node_idx + 0];
@@ -19545,6 +19625,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 std::rotate(graph->nodes + i, graph->nodes + i + 2, graph->nodes + i + 3);
             }
         }
+        ggml_vk_group_qk_rms(ctx, graph, params);
     }
 }
 
