@@ -387,6 +387,10 @@ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
+# GGML_CUDA_POOL_CROSS_FLUSH bookkeeping (ggml/src/ggml-cuda/pool-peers.h), header only, no GPU needed
+llama_build_and_test(test-cuda-pool-peers.cpp LABEL "main behavior" LINK Threads::Threads)
+target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 
