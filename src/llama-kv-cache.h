@@ -50,6 +50,10 @@ struct llama_kv_cache_global_rows_scope {
 // their cache for it before creating it)
 bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
 
+// cells a failed state read of this thread wanted (a sequence longer than the cache, or no free slot), 0 if none
+// the context uses it to grow a lent KV (LLAMA_KV_LEND) and read the state again
+extern thread_local uint32_t llama_kv_cache_restore_need;
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -197,6 +201,25 @@ public:
     //
 
     uint32_t get_size()     const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of src (same layers, types and streams) takes its cells and K/V at the same
+    // cell indices, so the cell layout (and with it the attention over the cells) is the one an unlent cache would have;
+    // false if the caches differ in a way the copy does not handle
+    bool lend_copy_from(const llama_kv_cache & src);
+
+    // KV lend: whether lend_copy_from(src) would copy (it changes nothing when it would not), so a memory that grows
+    // two caches together (llama_memory_hybrid_idx: attention KV and indexer) can copy both or neither
+    bool lend_can_copy_from(const llama_kv_cache & src) const;
+
+    // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
+    // largest over the streams of max(head, last used cell + 1)
+    uint32_t lend_extent() const;
+
+    // KV lend: a copy of the cells and setting them back; a cache made to share these cells (a Gemma4 assistant's view)
+    // resets them in its constructor, which is harmless only while they are empty
+    llama_kv_cells_vec lend_cells() const { return v_cells; }
+    void lend_set_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
+
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
