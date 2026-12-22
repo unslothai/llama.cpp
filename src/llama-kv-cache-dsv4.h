@@ -3,10 +3,70 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <bitset>
 #include <map>
+#include <set>
 #include <memory>
 #include <unordered_map>
 #include <vector>
+
+//
+// llama_dsv4_row_pool
+//
+
+// Unified-KV row pool for one DSV4 compressed K cache. With --kv-unified and several sequences the cache is
+// one stream of rows shared by all sequences instead of one full-size stream per sequence. Rows are handed out
+// in pages of `page_size` rows. A sequence's logical compressed row r (= its block index) lives at
+//     table[seq][r/page_size]*page_size + r%page_size
+// Pages are taken lowest-first, so a lone sequence gets physical row == logical row. After seq_cp the source
+// and destination share their pages; a write into a shared page first copies it (copy-on-write).
+class llama_dsv4_row_pool {
+public:
+    using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+
+    llama_dsv4_row_pool(uint32_t n_rows, uint32_t page_size, uint32_t n_seq_max);
+
+    uint32_t get_page_size() const { return page_size; }
+    uint32_t get_n_pages()   const { return (uint32_t) owners.size(); }
+
+    // physical row of a logical row, -1 if the page is not mapped
+    int64_t row(llama_seq_id seq_id, int64_t lrow) const;
+
+    // largest physical row + 1 among the logical rows [0, n_lrows) of seq_id (0 if none)
+    int64_t row_end(llama_seq_id seq_id, int64_t n_lrows) const;
+
+    // map the page holding lrow for writing: allocates a free page, or copies a shared one;
+    // the copies (src page, dst page) are appended to cow; false if the pool is full
+    bool prepare_write(llama_seq_id seq_id, int64_t lrow, std::vector<std::pair<uint32_t, uint32_t>> & cow);
+
+    // whether writing lrow needs a free page (unmapped or shared page)
+    bool needs_page(llama_seq_id seq_id, int64_t lrow) const;
+
+    uint32_t get_n_free() const { return (uint32_t) free_pages.size(); }
+
+    // map the logical rows [0, n_lrows) of seq_id to free pages (state read); false if the pool is full
+    bool prepare_rows(llama_seq_id seq_id, int64_t n_lrows);
+
+    void seq_rm  (llama_seq_id seq_id);
+    void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst);
+    void seq_keep(llama_seq_id seq_id);
+    void clear();
+
+    const std::vector<int32_t> & get_table(llama_seq_id seq_id) const { return table[seq_id]; }
+
+    void state_write(llama_io_write_i & io) const;
+    void state_read (llama_io_read_i  & io);
+
+private:
+    uint32_t page_size;
+
+    std::vector<seq_set_t> owners;            // [n_pages] sequences that map the page
+    std::vector<std::vector<int32_t>> table;  // [n_seq_max] logical page -> physical page, -1 = unmapped
+    std::set<uint32_t> free_pages;
+
+    int32_t alloc_page();
+    void    release(llama_seq_id seq_id, uint32_t page);
+};
 
 class llama_dsv4_comp_state {
 public:
@@ -84,7 +144,8 @@ private:
 // DSV4 uses a normal raw/SWA token cache plus compressed K-only block caches.
 // The compressed caches are storage only; DSV4-specific visibility and block
 // planning are handled by llama_kv_cache_dsv4_context / llm_graph_input_dsv4.
-// FIXME: currently the cache only supports non-unified mode even if unified flag is passed
+// With unified KV and n_seq_max > 1 the compressed K caches are one stream shared through llama_dsv4_row_pool
+// (LLAMA_DSV4_UNIFIED_KV=0 keeps one full-size stream per sequence); the compressor state stays per sequence.
 // FIXME: we currently conflate token_pos and buffer contents. See https://github.com/ggml-org/llama.cpp/pull/25521#discussion_r3558173819
 
 class llama_kv_cache_dsv4 : public llama_memory_i {
@@ -121,6 +182,21 @@ public:
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     bool get_can_shift() const override;
+
+#ifndef LLAMA_DSV4_NO_PREEMPT_POOL
+    // [TAG_PREEMPT_DSV4_POOL] With --kv-unified and several sequences the row-pool layout (llama_dsv4_row_pool) puts every
+    // sequence on the raw cache's one pool of cells, and each compressed pool keeps n_seq_max spare pages, so the raw cells
+    // bound all of them: parking a sequence frees room for another. True only for that layout, and only while
+    // LLAMA_DSV4_PREEMPT_POOL is unset or non-zero (=0 is the kill switch). Any other layout, or a tree without the row
+    // pools: false, as below.
+    bool shares_cells() const override;
+
+    // [TAG_PREEMPT_DSV4_POOL] the raw cache's cells when shares_cells(), else -1 (cannot tell)
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override;
+#else
+    // [TAG_PREEMPT] a raw and a compressed stream per sequence, even when unified: parking one frees nothing for another
+    bool shares_cells() const override { return false; }
+#endif
 
     void clear(bool data) override;
 
@@ -159,6 +235,11 @@ public:
 
     uint32_t get_n_seq_max() const;
 
+    // unified compressed caches: the row pools, nullptr in the per-sequence stream layout
+    const llama_dsv4_row_pool * get_csa_pool() const;
+    const llama_dsv4_row_pool * get_hca_pool() const;
+    const llama_dsv4_row_pool * get_lid_pool() const;
+
     // copy the sources into their mirrors after a state read
     void refill_comp_mirrors();
 
@@ -193,7 +274,18 @@ private:
     std::unique_ptr<llama_dsv4_comp_state> hca_state;
     std::unique_ptr<llama_dsv4_comp_state> lid_state;
 
+    std::unique_ptr<llama_dsv4_row_pool> csa_pool;
+    std::unique_ptr<llama_dsv4_row_pool> hca_pool;
+    std::unique_ptr<llama_dsv4_row_pool> lid_pool;
+
+    // map the compressed rows the ubatches complete; false (nothing changed) if a pool is full
+    bool prepare_pools(const std::vector<llama_ubatch> & ubatches);
+
+    void pool_copy_pages(llama_kv_cache * kv, uint32_t page_size, const std::vector<std::pair<uint32_t, uint32_t>> & cow);
+
     void clear_compressed(llama_seq_id seq_id, bool data);
+
+    friend class llama_kv_cache_dsv4_context;
 };
 
 // DSV4 raw attention only uses the SWA half of kv_raw. The base half is kept
@@ -341,6 +433,16 @@ public:
         // Graph-width for compressed rows. This can be larger than n_visible
         // so masked padding rows do not force a new graph at every CSA block.
         int64_t n_kv = 0;
+
+        // Unified compressed cache: the row pool and the sequence of each token (its first seq id).
+        // nullptr: per-sequence streams, visible rows are [0, n_visible) of the token's stream.
+        const llama_dsv4_row_pool * pool = nullptr;
+        std::vector<llama_seq_id> seq;
+
+        // physical row of logical compressed row lrow as seen by token i
+        int64_t phys_row(uint32_t i, int64_t lrow) const {
+            return pool ? pool->row(seq[i], lrow) : lrow;
+        }
     };
 
     llama_kv_cache_dsv4_context(llama_memory_status status);

@@ -1334,6 +1334,19 @@ bool common_arg_utils::is_autoy(const std::string & value) {
     return value == "auto" || value == "-1";
 }
 
+// Split at the last colon to preserve Windows drive prefixes.
+static std::pair<std::string, float> parse_fname_scale(const std::string & item, const char * format_error) {
+    const auto sep = item.rfind(':');
+    if (sep == std::string::npos) {
+        throw std::invalid_argument(format_error);
+    }
+    try {
+        return { item.substr(0, sep), std::stof(item.substr(sep + 1)) };
+    } catch (const std::exception &) {
+        throw std::invalid_argument(format_error);
+    }
+}
+
 // Simple CSV parser that handles quoted fields and escaped quotes
 // example:
 //    input:  value1,"value, with, commas","value with ""escaped"" quotes",value4
@@ -1382,6 +1395,12 @@ static std::vector<std::string> parse_csv_row(const std::string& input) {
     return fields;
 }
 
+// skip optimization here to reduce compile time, especially with ASan
+#if defined(__clang__)
+__attribute__((optnone))
+#elif defined(__GNUC__)
+__attribute__((optimize("O0")))
+#endif
 common_params_context common_params_parser_init(common_params & params, llama_example ex, void(*print_usage)(int, char **)) {
     // per-example default params
     // we define here to make sure it's included in llama-gen-docs
@@ -1512,6 +1531,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams.n_threads <= 0) {
                 params.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads = true;
         }
     ).set_env("LLAMA_ARG_THREADS"));
     add_opt(common_arg(
@@ -1522,6 +1542,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (params.cpuparams_batch.n_threads <= 0) {
                 params.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
+            params.moe_cache_fit_keep.threads_batch = true;
         }
     ));
     add_opt(common_arg(
@@ -1661,13 +1682,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
             params.n_batch = value;
+            params.moe_cache_fit_keep.n_batch = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
         {"-ub", "--ubatch-size"}, "N",
-        string_format("physical maximum batch size (default: %d)", params.n_ubatch),
+        string_format("physical maximum batch size (default: %d, MoE models without sliding-window attention with --fit: up to n_batch (max 4096) in free memory)", params.n_ubatch),
         [](common_params & params, int value) {
-            params.n_ubatch = value;
+            params.n_ubatch     = value;
+            params.n_ubatch_set = true;
+            params.moe_cache_fit_keep.n_ubatch = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -1704,14 +1728,83 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"-cram", "--cache-ram"}, "N",
-        string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
+        {"-cram", "--cache-ram"}, "N|auto",
+        string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable; "
+            "auto sizes it from host RAM available after the model loads: min(8192, (available - max(2 GiB, total/8)) / 4), "
+            "0 below 256 MiB, 8192 if host RAM is unknown)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
-        [](common_params & params, int value) {
-            params.cache_ram_mib = value;
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                // auto only sizes the cache, decision models keep it disabled
+                params.cache_ram_auto     = true;
+                params.cache_ram_explicit = false;
+                return;
+            }
+            params.cache_ram_mib      = std::stoi(value);
+            params.cache_ram_auto     = false;
             params.cache_ram_explicit = true;
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"-cdisk", "--cache-disk"}, "PATH",
+        "experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)",
+        [](common_params & params, const std::string & value) {
+            if (!fs_is_directory(value)) {
+                throw std::invalid_argument("not a directory: " + value);
+            }
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-max-size"}, "N",
+        string_format("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: %d, -1 - no limit)", params.cache_disk_max_size_mib),
+        [](common_params & params, int value) {
+            if (value == 0 || value < -1) {
+                throw std::invalid_argument("cache-disk-max-size must be positive or -1 (no limit)");
+            }
+            params.cache_disk_max_size_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MAX_SIZE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-min-tokens"}, "N",
+        string_format("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: %d)", params.cache_disk_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("cache-disk-min-tokens must be non-negative");
+            }
+            params.cache_disk_min_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIN_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--preempt-ram"}, "N",
+        string_format("with a unified KV cache, park a slot in host RAM instead of failing every slot when the cache fills; "
+            "N is the maximum host RAM for parked sequences in MiB, a value other than 0 turns off --kv-unified-preempt (default: %d - disabled, -1 - no limit)", params.preempt_ram_mib),
+        [](common_params & params, int value) {
+            params.preempt_ram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--preempt-policy"}, "{fcfs}",
+        string_format("which slot is parked when the cache fills: fcfs parks the most recently arrived request and resumes "
+            "in arrival order (default: %s)", COMMON_PREEMPT_POLICY_DEFAULT),
+        [](common_params & params, const std::string & value) {
+            if (value != "fcfs") {
+                throw std::invalid_argument("invalid value");
+            }
+            params.preempt_policy = value;
+        }
+    ).set_env("LLAMA_ARG_PREEMPT_POLICY").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--preempt-recompute"},
+        {"--no-preempt-recompute"},
+        string_format("when --preempt-ram cannot hold a generating sequence, park it by dropping its cells and re-prefilling its "
+            "tokens on resume; the output may then differ from an uninterrupted run. When disabled, only swap parks are used and "
+            "new requests wait in the queue while the budget could not swap them out (default: %s)",
+            params.preempt_recompute ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.preempt_recompute = value;
+        }
+    ).set_env("LLAMA_ARG_PREEMPT_RECOMPUTE").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
@@ -1728,6 +1821,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_idle_slots = value;
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-unified-preempt"},
+        {"--no-kv-unified-preempt"},
+        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_unified_preempt = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
@@ -1900,7 +2001,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) {
             params.conversation_mode = value ? COMMON_CONVERSATION_MODE_ENABLED : COMMON_CONVERSATION_MODE_DISABLED;
         }
-    ).set_examples({LLAMA_EXAMPLE_COMPLETION}));
+    ).set_examples({LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_DIFFUSION}));
     add_opt(common_arg(
         {"-st", "--single-turn"},
         "run conversation for a single turn only, then exit when done\n"
@@ -2114,6 +2215,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.sampling.penalty_freq = penalty_freq;
         }
     ).set_sampling().set_env("LLAMA_ARG_FREQUENCY_PENALTY"));
+    add_opt(common_arg(
+        {"--penalize-prompt"},
+        {"--no-penalize-prompt"},
+        string_format("whether prompt tokens count towards the repeat, presence, frequency and DRY penalties (default: %s)", params.sampling.penalize_prompt ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.sampling.penalize_prompt = value;
+        }
+    ).set_sampling().set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PENALIZE_PROMPT"));
     add_opt(common_arg(
         {"--dry-multiplier"}, "N",
         string_format("set DRY sampling multiplier (default: %.2f, 0.0 = disabled)", (double)params.sampling.dry_multiplier),
@@ -2430,6 +2539,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_HOST"));
     add_opt(common_arg(
+        {"--cpu-host-buffer"}, "MODE",
+        "where to store CPU weights on Vulkan iGPUs, whose host buffer shares the GTT pool with the device:\n"
+        "- auto: in CPU buffers (avoids exhausting GTT)\n"
+        "- on: in the Vulkan_Host buffer (large batches can be offloaded to the iGPU, needed by the MoE cache)\n"
+        "to disable host buffers for all devices, use --no-host\n"
+        "(default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.cpu_host_buffer = false;
+            } else if (value == "on") {
+                params.cpu_host_buffer = true;
+            } else {
+                throw std::invalid_argument("invalid value for --cpu-host-buffer: " + value + " (expected auto or on)");
+            }
+        }
+    ).set_env("LLAMA_ARG_CPU_HOST_BUFFER"));
+    add_opt(common_arg(
         {"-ctk", "--cache-type-k"}, "TYPE",
         string_format(
             "KV cache data type for K\n"
@@ -2691,6 +2817,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else if (value == "mmap+mlock") { params.load_mode = LLAMA_LOAD_MODE_MMAP_MLOCK; }
             else if (value == "dio")        { params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;  }
             else { throw std::invalid_argument("invalid value"); }
+            params.moe_cache_fit_keep.load_mode = true;
         }
     ).set_env("LLAMA_ARG_LOAD_MODE"));
     add_opt(common_arg(
@@ -2761,13 +2888,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
-        {"--moe-cache-mib"}, "N",
+        {"--moe-cache-mib"}, "N|auto",
+        "with 'auto', the size is chosen from the free VRAM after the fit (the context is reduced to --fit-ctx first if needed)\n"
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
-        [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("invalid value");
+        [](common_params & params, const std::string & value) {
+            const bool is_auto = value == "auto" || value == "-1";
+            long long  n       = 0;
+            if (!is_auto) {
+                size_t pos = 0;
+                n = std::stoll(value, &pos);
+                if (pos != value.size() || n < 0 || n > (long long) (SIZE_MAX >> 20)) {
+                    throw std::invalid_argument("invalid value");
+                }
             }
-            params.moe_cache_size = (size_t) value*1024*1024;
+            params.moe_cache_auto = is_auto;
+            params.moe_cache_size = (size_t) n*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
@@ -2779,8 +2914,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.moe_cache_cpu_share = share;
+            params.moe_cache_fit_keep.cpu_share = true;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--kv-resident"}, "N",
+        "resident KV window: keep only the N most recently written KV cells per sequence of the sparse-attention layers\n"
+        "(Qwen4 QSA) in device memory and the rest of the context in pinned host memory, so the freed device memory\n"
+        "can hold MoE experts; CUDA on Linux, one GPU, flash attention (default: 0, the whole cache in device memory)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_resident = value;
+        }
+    ).set_env("LLAMA_ARG_KV_RESIDENT"));
+    add_opt(common_arg(
+        {"--moe-cache-fit"},
+        "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
+        [](common_params & params) {
+            params.moe_cache_fit = true;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -2933,6 +3088,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT_CTX"));
     add_opt(common_arg(
+        { "-fitu", "--fit-ubatch" }, "[on|off]",
+        string_format("whether --fit may raise the ubatch size of MoE models into leftover device memory ('on' or 'off', default: '%s')", params.fit_ubatch ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.fit_ubatch = true;
+            } else if (is_falsey(value)) {
+                params.fit_ubatch = false;
+            } else {
+                throw std::runtime_error(
+                    string_format("error: unknown value for --fit-ubatch: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_FIT_UBATCH"));
+    add_opt(common_arg(
         {"--check-tensors"},
         string_format("check model tensor data for invalid values (default: %s)", params.check_tensors ? "true" : "false"),
         [](common_params & params) {
@@ -2975,11 +3144,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("lora-scaled format: FNAME:SCALE");
-                }
-                params.lora_adapters.push_back({ parts[0], std::stof(parts[1]), "", "", nullptr });
+                const auto [fname, scale] = parse_fname_scale(item, "lora-scaled format: FNAME:SCALE");
+                params.lora_adapters.push_back({ fname, scale, "", "", nullptr });
             }
         }
         // we define this arg on both COMMON and EXPORT_LORA, so when showing help message of export-lora, it will be categorized as "example-specific" arg
@@ -2999,11 +3165,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "note: use comma-separated values (format: FNAME:SCALE,...)",
         [](common_params & params, const std::string & value) {
             for (const auto & item : parse_csv_row(value)) {
-                auto parts = string_split<std::string>(item, ':');
-                if (parts.size() != 2) {
-                    throw std::invalid_argument("control-vector-scaled format: FNAME:SCALE");
-                }
-                params.control_vectors.push_back({ std::stof(parts[1]), parts[0] });
+                const auto [fname, scale] = parse_fname_scale(item, "control-vector-scaled format: FNAME:SCALE");
+                params.control_vectors.push_back({ scale, fname });
             }
         }
     ));
@@ -3232,6 +3395,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("parse special tokens (chat, tool, etc) (default: %s)", params.parse_special ? "true" : "false"),
         [](common_params & params) {
             params.parse_special = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--dkl-probe"},
+        string_format("measure the degrade-one delta-KL of each tensor (default: %s)", params.dkl_probe ? "true" : "false"),
+        [](common_params & params) {
+            params.dkl_probe = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
+    add_opt(common_arg(
+        {"--probe-chunks"}, "N",
+        string_format("number of chunks the probe scores per tensor (default: %d)", params.n_probe_chunks),
+        [](common_params & params, int value) {
+            params.n_probe_chunks = value;
         }
     ).set_examples({LLAMA_EXAMPLE_IMATRIX}));
     add_opt(common_arg(
@@ -3742,6 +3919,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MODELS_MEMORY_MARGIN"));
     add_opt(common_arg(
+        {"--service-sock"}, "PATH",
+        "for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            if (!string_ends_with(value, ".sock")) {
+                throw std::invalid_argument("--service-sock path must end with .sock");
+            }
+            // service.json keeps the path for clients started from any directory
+            params.service_sock = std::filesystem::absolute(value).string();
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_SERVICE_SOCK"));
+    add_opt(common_arg(
         {"--models-autoload"},
         {"--no-models-autoload"},
         string_format("for router server, whether to automatically load models (default: %s)", params.models_autoload ? "enabled" : "disabled"),
@@ -3874,6 +4062,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.prefill_assistant = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_ASSISTANT"));
+    add_opt(common_arg(
+        {"--chat-input-special"},
+        {"--no-chat-input-special"},
+        string_format("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: %s)\n"
+                      "note: this is not a security feature, do not rely on it to prevent prompt injection", params.chat_input_special ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.chat_input_special = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHAT_INPUT_SPECIAL"));
     add_opt(common_arg(
         {"-sps", "--slot-prompt-similarity"}, "SIMILARITY",
         string_format("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: %.2f, 0.0 = disabled)\n", params.slot_prompt_similarity),
@@ -4065,6 +4262,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "number of threads to use during generation (default: same as --threads)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams.n_threads = value;
+            params.speculative.draft.threads_set = true;
             if (params.speculative.draft.cpuparams.n_threads <= 0) {
                 params.speculative.draft.cpuparams.n_threads = std::thread::hardware_concurrency();
             }
@@ -4075,6 +4273,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "number of threads to use during batch and prompt processing (default: same as --threads-draft)",
         [](common_params & params, int value) {
             params.speculative.draft.cpuparams_batch.n_threads = value;
+            params.speculative.draft.threads_set = true;
             if (params.speculative.draft.cpuparams_batch.n_threads <= 0) {
                 params.speculative.draft.cpuparams_batch.n_threads = std::thread::hardware_concurrency();
             }
@@ -4226,6 +4425,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_set = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4292,6 +4492,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-adaptive"},
+        string_format("DFlash2: choose the draft length per sequence in [2, --spec-draft-n-max] from its recent acceptance, "
+                      "changing it only every few rounds (default: %s; env LLAMA_DFLASH2_ADAPT=0 turns it off)",
+                      params.speculative.draft.adaptive ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.speculative.draft.adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_ADAPTIVE"));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
@@ -4572,9 +4781,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, int value) { params.diffusion.steps = value; }
     ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
     add_opt(common_arg(
+        {"--diffusion-blocks"}, "N",
+        string_format("max block-autoregressive blocks for block-diffusion models (default: %d)", params.diffusion.blocks),
+        [](common_params & params, int value) { params.diffusion.blocks = value; }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
         {"--diffusion-visual"},
         string_format("enable visual diffusion mode (show progressive generation) (default: %s)", params.diffusion.visual_mode ? "true" : "false"),
         [](common_params & params) { params.diffusion.visual_mode = true; }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-visual-progress"},
+        string_format("show the step progress bar in visual mode (default: %s)", params.diffusion.visual_progress ? "true" : "false"),
+        [](common_params & params) { params.diffusion.visual_progress = true; }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-visual-interval"}, "N",
+        string_format("redraw the visual canvas every Nth step; all steps are still computed (default: %d)", params.diffusion.visual_interval),
+        [](common_params & params, int value) { params.diffusion.visual_interval = value; }
     ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
     add_opt(common_arg(
         {"--diffusion-eps"}, "F",
@@ -4608,6 +4832,79 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--diffusion-add-gumbel-noise"}, "F",
         string_format("add gumbel noise to the logits if temp > 0.0 (default: %s)", params.diffusion.add_gumbel_noise ? "true" : "false"),
         [](common_params & params, const std::string & value) { params.diffusion.add_gumbel_noise = std::stof(value); }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb"}, "MODE",
+        "entropy-bound decoder for canvas/block-diffusion models (DiffusionGemma): auto|on|off (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if      (value == "off")  { params.diffusion.eb_mode = 2; }
+            else if (value == "on")   { params.diffusion.eb_mode = 1; }
+            else if (value == "auto") { params.diffusion.eb_mode = 0; }
+            else { throw std::invalid_argument("--diffusion-eb must be auto|on|off"); }
+        }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-t-min"}, "F",
+        "entropy-bound: temperature at the last step (default: from model metadata, else 0.4)",
+        [](common_params & params, const std::string & value) { params.diffusion.eb_t_min = std::stof(value); }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-t-max"}, "F",
+        "entropy-bound: temperature at the first step (default: from model metadata, else 0.8)",
+        [](common_params & params, const std::string & value) { params.diffusion.eb_t_max = std::stof(value); }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-entropy-bound"}, "F",
+        "entropy-bound: accept lowest-entropy tokens within this MI bound (default: from model metadata, else 0.1)",
+        [](common_params & params, const std::string & value) { params.diffusion.eb_entropy_bound = std::stof(value); }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-stability"}, "N",
+        "entropy-bound: steps the argmax canvas must hold to stop (default: from model metadata, else 1)",
+        [](common_params & params, int value) { params.diffusion.eb_stability = value; }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-confidence"}, "F",
+        "entropy-bound: stop once mean canvas entropy drops below this (default: from model metadata, else 0.005)",
+        [](common_params & params, const std::string & value) { params.diffusion.eb_confidence = std::stof(value); }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-eb-max-steps"}, "N",
+        "entropy-bound: max denoising steps (default: from model metadata, else 48)",
+        [](common_params & params, int value) { params.diffusion.eb_max_steps = value; }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-kv-cache"}, "MODE",
+        "entropy-bound: prefix KV cache (PREFILL prompt once, decode canvas-only per step): auto|on|off "
+        "(default: auto = on for single-GPU canvas models)",
+        [](common_params & params, const std::string & value) {
+            if      (value == "off")  { params.diffusion.eb_kv_cache = 2; }
+            else if (value == "on")   { params.diffusion.eb_kv_cache = 1; }
+            else if (value == "auto") { params.diffusion.eb_kv_cache = 0; }
+            else { throw std::invalid_argument("--diffusion-kv-cache must be auto|on|off"); }
+        }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-gpu-sampling"}, "MODE",
+        "entropy-bound: device-resident self-conditioning (keep prev-step canvas logits on-device, no "
+        "per-step host upload): auto|on|off (default: auto = on for single-GPU canvas models)",
+        [](common_params & params, const std::string & value) {
+            if      (value == "off")  { params.diffusion.eb_gpu_sampling = 2; }
+            else if (value == "on")   { params.diffusion.eb_gpu_sampling = 1; }
+            else if (value == "auto") { params.diffusion.eb_gpu_sampling = 0; }
+            else { throw std::invalid_argument("--diffusion-gpu-sampling must be auto|on|off"); }
+        }
+    ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
+    add_opt(common_arg(
+        {"--diffusion-gpu-sample-reduce"}, "MODE",
+        "entropy-bound: Stage-1 device-side argmax/entropy/sampling reduction read straight from sc_dev "
+        "(needs --diffusion-gpu-sampling on): auto|on|off (default: auto = on for single-GPU canvas)",
+        [](common_params & params, const std::string & value) {
+            if      (value == "off")  { params.diffusion.eb_gpu_sample_reduce = 2; }
+            else if (value == "on")   { params.diffusion.eb_gpu_sample_reduce = 1; }
+            else if (value == "auto") { params.diffusion.eb_gpu_sample_reduce = 0; }
+            else { throw std::invalid_argument("--diffusion-gpu-sample-reduce must be auto|on|off"); }
+        }
     ).set_examples({ LLAMA_EXAMPLE_DIFFUSION }));
     add_opt(common_arg(
         { "-lr", "--learning-rate" }, "ALPHA",

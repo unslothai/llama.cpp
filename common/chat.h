@@ -345,6 +345,8 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
+    // tokenize the prompt per part, template text joined into the input (common_chat_session)
+    bool                                join_text_parts      = false;
 };
 
 struct common_chat_input {
@@ -464,6 +466,8 @@ class common_chat_session {
 
     bool has_template() const { return templated; }
 
+    bool tokenize_by_part() const { return by_part; }
+
     const common_chat_msg & feed(const common_chat_input & chunk);
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
@@ -486,6 +490,7 @@ class common_chat_session {
     common_chat_msg            result;
     bool                       templated = false;
     bool                       finished  = false;
+    bool                       by_part   = false;
 };
 
 // used by arg and server
