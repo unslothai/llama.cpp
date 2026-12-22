@@ -4113,7 +4113,7 @@ double llama_context::lm_cached_frac() const {
 std::mutex                   llama_context::lm_ctx_mtx;
 std::vector<llama_context *> llama_context::lm_ctxs;
 
-size_t llama_context::lm_lend_idle(size_t min_size) {
+size_t llama_context::lm_lend_idle() {
     std::vector<ggml_backend_dev_t> devs;
     for (auto & bk : backend_ptrs) {
         ggml_backend_dev_t dev = ggml_backend_get_device(bk);
@@ -4139,8 +4139,14 @@ size_t llama_context::lm_lend_idle(size_t min_size) {
                 size += ggml_backend_sched_get_buffer_size(o->sched.get(), bk);
             }
         }
-        if (size < min_size) {
+        if (size == 0) {
             continue;
+        }
+        if (size < (16u << 20)) {
+            // too little to be worth the new allocation, but a test lends any size
+            if (!lm_lend_any) {
+                continue;
+            }
         }
         // its next graph is built and allocated again (the kept graphs see the new allocator generation)
         ggml_backend_sched_release_buffers(o->sched.get());

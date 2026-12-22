@@ -237,7 +237,12 @@ struct llama_context {
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
-    size_t test_lend_idle() { return lm_lend_idle(1); }
+    size_t test_lend_idle() {
+        lm_lend_any = true;
+        const size_t freed = lm_lend_idle();
+        lm_lend_any = false;
+        return freed;
+    }
 
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
@@ -676,8 +681,9 @@ private:
     // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
-    // frees the compute buffers of the idle contexts that take at least min_size on the devices of this one, returns the freed size
-    size_t lm_lend_idle(size_t min_size = 16u << 20);
+    // frees the compute buffers of the idle contexts on the devices of this one (16 MiB or more each), returns the freed size
+    size_t lm_lend_idle();
+    bool lm_lend_any = false; // see test_lend_idle
     static std::mutex                   lm_ctx_mtx;
     static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
