@@ -1887,6 +1887,7 @@ static void common_params_fit_impl(
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
                 const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
                 host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights);
+                const ptrdiff_t MiB = 1024*1024; // not int64_t: on macOS size_t/int64_t is unsigned long long, which %zu does not take
                 LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
                     "compute %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
                     common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
