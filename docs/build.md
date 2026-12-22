@@ -329,6 +329,10 @@ The environment variable `GGML_CUDA_P2P` can be set to enable peer-to-peer acces
 Requires driver support (usually restricted to workstation/datacenter GPUs).
 May cause crashes or corrupted outputs for some motherboards and BIOS settings (e.g. IOMMU).
 
+### Simulating a smaller GPU (debug)
+
+The environment variable `GGML_CUDA_DEBUG_BALLAST_MIB=N` makes the CUDA backend allocate and write N MiB on every device when it initializes and keep it until the process exits (`N0,N1,...` gives one value per physical device; the last value repeats). Free memory as reported by `--list-devices` and as used by `--fit` drops by N, and the held memory is real, so going over the remaining memory behaves as it would on a smaller card (on Windows, the driver's system memory fallback). A separate process holding memory does not work for this on Windows, where each process sees its own video memory budget. `GGML_CUDA_DEBUG_BALLAST_TOUCH_MS=T` additionally re-writes a few KiB of every ballast chunk every T ms. Both are unset by default and have no effect then.
+
 ### Performance Tuning
 
 The following compilation options are also available to tweak performance:

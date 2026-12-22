@@ -1,6 +1,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
@@ -479,6 +480,26 @@ struct test_get_rows : public test_case {
         }
     }
 
+};
+
+struct test_get_rows_q4_k_small_scale : public test_get_rows {
+    test_get_rows_q4_k_small_scale() : test_get_rows(GGML_TYPE_Q4_K, 256, 1, 1) {}
+
+    std::string vars() override {
+        return test_get_rows::vars() + ",small_scale=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_get_rows::initialize_tensors(ctx);
+        ggml_tensor * in = ggml_get_tensor(ctx, "in");
+        std::vector<float> data(ggml_nelements(in));
+        for (size_t i = 0; i < data.size(); ++i) {
+            data[i] = i % 2 ? 0.0005f : 0.0f;
+        }
+        std::vector<uint8_t> dataq(ggml_nbytes(in));
+        ggml_quantize_chunk(in->type, data.data(), dataq.data(), 0, in->ne[1], in->ne[0], nullptr);
+        ggml_backend_tensor_set(in, dataq.data(), 0, dataq.size());
+    }
 };
 
 // GGML_OP_GET_ROWS on a weight also used by GGML_OP_MUL_MAT (tied embeddings)
@@ -1718,6 +1739,64 @@ struct test_dsv4_hc : public test_case {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             }
         }
+    }
+};
+
+// softplus vs a double log1p(exp(x)) reference: for x < -16.6 the naive log(1 + exp(x)) returns 0 in F32
+struct test_softplus_range : public test_case {
+    const int64_t n;
+    std::vector<float> x;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SOFTPLUS_RANGE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR1(n);
+    }
+
+    test_softplus_range(int64_t n = 4001) : n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * out = ggml_softplus(ctx, a);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        x.resize(n);
+        for (int64_t i = 0; i < n; i++) {
+            x[i] = -100.0f + 200.0f*(float) i/(float) (n - 1);
+        }
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        ggml_backend_tensor_set(a, x.data(), 0, ggml_nbytes(a));
+    }
+
+    // relative error vs the double reference; below FLT_MIN (x < -87.3) an absolute FLT_MIN error is allowed (FTZ)
+    // only the softplus output is scored, not the input or sentinels
+    double err(const float * a, const float * b, size_t nel) override {
+        if (nel != x.size() || memcmp(a, x.data(), nel*sizeof(float)) == 0) {
+            return 0.0;
+        }
+        double max_err = 0.0;
+        for (size_t i = 0; i < nel; i++) {
+            const double ref = std::log1p(std::exp((double) x[i]));
+            for (const float v : {a[i], b[i]}) {
+                const double d = std::fabs(v - ref);
+                const double e = ref < FLT_MIN ? (d <= FLT_MIN ? 0.0 : 1.0) : d/ref;
+                max_err = std::max(max_err, e);
+            }
+        }
+        return max_err;
+    }
+
+    double max_nmse_err() override {
+        return 1e-4;
     }
 };
 
@@ -3950,6 +4029,128 @@ struct test_falcon : public test_llm {
 #pragma optimize("", off)
 #endif
 
+// TOP_K of a LIGHTNING_INDEXER row, the QSA selection (backends may take a dedicated path for indexer rows):
+// integer inputs and a power of two weight keep every score exact, so the index sets (lowest columns win ties) must match
+struct test_indexer_top_k : public test_case {
+    const int64_t kv;    // scored pools
+    const int64_t nb;    // tokens
+    const int64_t k;     // picks
+    const int64_t n_inv; // trailing invisible (-inf) pools
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INDEXER_TOP_K";
+    }
+    std::string vars() override {
+        return VARS_TO_STR4(kv, nb, k, n_inv);
+    }
+
+    test_indexer_top_k(int64_t kv = 4160, int64_t nb = 1, int64_t k = 128, int64_t n_inv = 63)
+        : kv(kv), nb(nb), k(k), n_inv(n_inv) {}
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
+        std::vector<int32_t> i1(ggml_nelements(t1));
+        std::vector<int32_t> i2(ggml_nelements(t2));
+        ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
+        ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
+        if (t1->type != GGML_TYPE_I32) {
+            return i1 == i2;
+        }
+        for (size_t r = 0; r + k <= i1.size(); r += k) {
+            std::sort(i1.begin() + r, i1.begin() + r + k);
+            std::sort(i2.begin() + r, i2.begin() + r + k);
+        }
+        return i1 == i2;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        // the indices per row as sets
+        double diff = 0.0;
+        for (size_t r = 0; r + k <= n; r += k) {
+            std::vector<int32_t> ia(k), ib(k);
+            for (int64_t c = 0; c < k; ++c) {
+                ia[c] = (int32_t) a[r + c];
+                ib[c] = (int32_t) b[r + c];
+            }
+            std::sort(ia.begin(), ia.end());
+            std::sort(ib.begin(), ib.end());
+            diff += ia == ib ? 0.0 : 1.0;
+        }
+        return diff;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, nb, 1);
+        ggml_set_name(q, "q");
+        ggml_tensor * kk = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 1, kv, 1);
+        ggml_set_name(kk, "k");
+        ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, nb, 1, 1);
+        ggml_set_name(w, "w");
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx, q, kk, w, m);
+        ggml_set_name(score, "score");
+
+        ggml_tensor * out = ggml_top_k(ctx, score, k);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234 + kv + nb);
+        std::uniform_int_distribution<int> dist(-3, 3);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const int64_t n = ggml_nelements(t);
+            if (strcmp(t->name, "q") == 0) {
+                std::vector<float> v(n);
+                for (auto & x : v) { x = (float) dist(rng); }
+                ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(float));
+            } else if (strcmp(t->name, "k") == 0) {
+                std::vector<ggml_fp16_t> v(n);
+                for (auto & x : v) { x = ggml_fp32_to_fp16((float) dist(rng)); }
+                ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "w") == 0) {
+                std::vector<float> v(n, 0.125f);
+                ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(float));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> v(n);
+                for (int64_t i = 0; i < n; ++i) {
+                    v[i] = ggml_fp32_to_fp16(i % kv >= kv - n_inv ? -INFINITY : 0.0f);
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, n*sizeof(ggml_fp16_t));
+            }
+        }
+    }
+};
+
+// top_k of one row viewed out of an odd-width tensor, as backend sampling reads a logits row
+struct test_top_k_row_view : public test_top_k {
+    const int64_t row;
+
+    test_top_k_row_view(int64_t n, int64_t row, int k)
+        : test_top_k(GGML_TYPE_F32, {n, row + 1, 1, 1}, k, false), row(row) {}
+
+    std::string vars() override {
+        return test_top_k::vars() + ",row=" + std::to_string(row);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_set_name(a, "a");
+        input = a;
+
+        ggml_tensor * out = ggml_top_k(ctx, ggml_view_1d(ctx, a, ne[0], row * a->nb[1]), k);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // unary ops
@@ -3981,6 +4182,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 16, 4, 1, 1 }));
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
+
+    test_cases.emplace_back(new test_softplus_range());
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
@@ -4102,12 +4305,41 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             }
         }
     }
+    test_cases.emplace_back(new test_get_rows_q4_k_small_scale());
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, false));
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, true, 4));
     }
+    // rows shorter than a CUDA block
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32}) {
+        for (int n : {1, 3, 4, 8, 64, 65}) {
+            for (bool v : {false, true}) {
+                for (bool vs0 : {false, true}) {
+                    test_cases.emplace_back(new test_get_rows(type, n, 300, 200, 3, 2, v, vs0));
+                }
+            }
+        }
+        // src0 views with unaligned rows: not the vectorized copy (short rows: flat kernel, long rows: per-row kernels)
+        for (int n : {4, 8, 16, 64, 256}) {
+            test_cases.emplace_back(new test_get_rows(type, n, 300, 200, 3, 2, false, true, 1));
+        }
+        // long rows, enough of them for the vectorized copy (n = 258 is not a multiple of the vector width)
+        for (int n : {256, 258}) {
+            test_cases.emplace_back(new test_get_rows(type, n, 300, 200, 3, 2, false));
+        }
+    }
+
+    // MXFP8 is gather-only
+    for (int b : {1, 7}) {
+        for (bool v : {false, true}) {
+            for (bool vs0 : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(GGML_TYPE_MXFP8, 256, 5, 4, b, 1, v, vs0));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_MXFP8, 256, 1000, 24, 1, 1, false));
 
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 70000, 4, 1, false)); // row count > CUDA grid-y limit (65535)
@@ -4647,6 +4879,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // short rows with strided sources: a convolution window per channel and sequence
+    for (int v : { 0, 4, 8, 16 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 1024, 8, 1}, 1, 0, v));
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 2304, 4, 1}, 1, 0, v));
+    }
+
     // few long rows, which backends may split across workgroups
     for (int dim : { 0, 1 }) {
         test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {98304, 8, 1, 1}, dim == 0 ? 288 : 2, dim, 0));
@@ -4714,8 +4952,20 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {n, 2, 1, 3}, k, true));
         }
     }
+    for (int k : {1, 10, 40, 1023, 4000}) {
+        for (int64_t n : {1001, 248094}) {
+            if (k <= n) {
+                test_cases.emplace_back(new test_top_k_row_view(n, 1, k));
+                test_cases.emplace_back(new test_top_k_row_view(n, 3, k));
+            }
+        }
+    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    for (int64_t ncols : {8192, 16387, 32768}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 1, 1, 1}, 1024));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {ncols, 3, 1, 1}, 2048, true));
+    }
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -4737,6 +4987,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // the QSA selection top-k of decode / verify rows: below and above the one-block length, up to 128k context
+    for (int64_t kv : {2047, 2112, 4160, 8256, 16448, 33000}) {
+        for (int64_t nb : {1, 4, 6}) {
+            test_cases.emplace_back(new test_indexer_top_k(kv, nb, 128, 63));
+        }
+    }
+    test_cases.emplace_back(new test_indexer_top_k(4160, 1, 128, 4100)); // fewer visible pools than picks
+
     for (int k : {1, 2, 3, 7, 15}) {
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16, 10, 10, 10}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {60, 10, 10, 10}, k));
@@ -4744,6 +5002,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1024, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1025, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {16384, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 1, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32771, 3, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {4099, 3, 1, 1}, k, true));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {32768, 3, 1, 1}, k, true));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2047, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2048, 2, 1, 3}, k));
         test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {2049, 2, 1, 3}, k));
@@ -5024,6 +5286,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 #endif
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // short rows gathered for many tokens (router weights, sparse attention block selection)
+    for (int n : {1, 4, 16}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, n, 512, 512, 2048, 1, false));
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, n, 512, 512, 2048, 1, false));
+    }
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 256, 8, 2048, 1, false));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

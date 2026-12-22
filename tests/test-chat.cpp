@@ -3402,6 +3402,40 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        // Inkling 1, the template shipped in the GGUFs, on the shared Inkling parser
+        auto tst = peg_tester("models/templates/Inkling.jinja", detailed_debug);
+
+        const std::string H = "<|message_model|>";
+        const std::string E = "<|end_message|>";
+        const std::string CALL = "special_function<|content_invoke_tool_json|>{\"name\":\"special_function\",\"args\":{\"arg1\":1}}" + E;
+
+        tst.test("<|content_text|>Hello, world!\nWhat's up?" + E)
+            .expect(message_assist)
+            .run();
+
+        tst.test("<|content_thinking|>I'm\nthinking" + E + H + "<|content_text|>Hello, world!\nWhat's up?" + E)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<|content_thinking|>I'm\nthinking" + E + H + CALL)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_with_reasoning_and_tool_call("I'm\nthinking", "special_function", R"({"arg1":1})"))
+            .run();
+
+        tst.test(CALL + H + "python<|content_invoke_tool_json|>{\"name\":\"python\",\"args\":{\"code\":\"print('hey')\"}}" + E)
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, python_tool })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1":1})", "" },
+                { "python", "{\"code\":\"print('hey')\"}", "" },
+            })
+            .run();
+    }
+
+    {
         // Google Gemma 2 2B - does not support tool calling
         auto tst = peg_tester("models/templates/google-gemma-2-2b-it.jinja");
 
@@ -5105,10 +5139,9 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
 
     // DeepSeek V4.1: V4 behaviour, DSML tag names with a leading space
     {
-        auto tst = peg_tester("deepseek-v4.1-min",
-                              common_chat_templates_ptr(common_chat_templates_init(nullptr, DEEPSEEK_V4_1_MIN_TEMPLATE)),
-                              detailed_debug);
+        auto tst = peg_tester("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1017.jinja", detailed_debug);
 
+        // non-thinking mode: the generation prompt ends with </think>
         tst.test("Hello, world!\nWhat's up?")
             .enable_thinking(false)
             .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
@@ -8027,6 +8060,46 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .run();
     }
 
+    // Reflection Beam (Harmony with XML tool calls)
+    {
+        auto tst = peg_tester("models/templates/reflection-Beam-1.0-501B-A23B.jinja", detailed_debug);
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // empty analysis closed with <|constrain|><|constrain|> instead of <|end|><|start|>
+        tst.test("<|channel|>analysis<|message|><|constrain|><|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .run();
+
+        // a stray <|constrain|> at the start of the analysis stays reasoning
+        tst.test("<|channel|>analysis<|message|><|constrain|>I'm\nthinking<|end|><|start|>assistant<|channel|>final<|message|>Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("<|constrain|>I'm\nthinking")
+            .expect_content("Hello, world!\nWhat's up?")
+            .run();
+
+        // partial analysis ending in <|constrain|> is still reasoning while streaming
+        tst.test("<|channel|>analysis<|message|>I'm\nthinking<|constrain|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .is_partial(true)
+            .expect_reasoning("I'm\nthinking")
+            .run();
+    }
+
     // GPT-OSS format tests
     {
         auto tst = peg_tester("models/templates/openai-gpt-oss-120b.jinja", detailed_debug);
@@ -8662,6 +8735,182 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_content("Hello, world!\nWhat's up?")
             .run();
     }
+}
+
+// NemoChonk: prompts and parsing must match mistral_common (tokenizer v15), the model's reference encoder
+static void test_nemochonk_mistral_common() {
+    LOG_DBG("%s\n", __func__);
+
+    const std::string M = get_media_marker();
+    const std::string S = "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, read_file("models/templates/mistralai-NemoChonk.jinja"), "<s>", "</s>"));
+
+    auto user = [&](const std::vector<std::string> & parts) {
+        common_chat_msg msg;
+        msg.role = "user";
+        for (const auto & text : parts) {
+            msg.content_parts.push_back({ /* .type = */ text == M ? "media_marker" : "text", /* .text = */ text, /* .name = */ "" });
+        }
+        return msg;
+    };
+    auto msg = [](const std::string & role, const std::string & content, const std::string & reasoning = "") {
+        common_chat_msg m;
+        m.role              = role;
+        m.content           = content;
+        m.reasoning_content = reasoning;
+        return m;
+    };
+    auto render = [&](const std::vector<common_chat_msg> & msgs, const std::string & schema = "") {
+        common_chat_templates_inputs inputs;
+        inputs.messages    = msgs;
+        inputs.json_schema = schema;
+        if (msgs.back().role == "assistant") {
+            inputs.add_generation_prompt  = false;
+            inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    assert_equals(S + "[INST]" + M + "ab[/INST]", render({ user({ "a", "b", M }) }));
+    assert_equals(S + "[INST]a" + M + "b[/INST]", render({ user({ "a", M, "b" }) }));
+    assert_equals(S + "[INST]" + M + "a" + M + "[/INST]", render({ user({ M, "a", M }) }));
+    assert_equals(S + "[INST]" + M + "a[/INST]", render({ msg("user", "a"), user({ M }) }));
+    assert_equals(S + "[INST]a\n\nb[/INST]", render({ msg("user", "a"), msg("user", "b") }));
+    // a plain-text assistant turn loses its trailing spaces, one with reasoning keeps them
+    assert_equals(S + "[INST]q[/INST]answer</s>[INST]n[/INST]",
+                  render({ msg("user", "q"), msg("assistant", "answer  "), msg("user", "n") }));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]answer  </s>[INST]n[/INST]",
+                  render({ msg("user", "q"), msg("assistant", "answer  ", "r"), msg("user", "n") }));
+    assert_equals(S + "[INST]q[/INST]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ") }));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]Hello, ", render({ msg("user", "q"), msg("assistant", "Hello, ", "r") }));
+    assert_equals(std::string("<s>[MODEL_SETTINGS]{\"json_schema\": {\"type\": \"object\"}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]q[/INST]"),
+                  render({ msg("user", "q") }, R"({"type": "object"})"));
+
+    auto render_oai = [&](const char * messages, const char * tools = nullptr) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages));
+        if (tools) {
+            inputs.tools = common_chat_tools_parse_oaicompat(json::parse(tools));
+        }
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}, {"type": "text", "text": "a"}]},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]r[/THINK]a</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": "a", "reasoning_content": "r"},
+                                 {"role": "user", "content": "n"}])"));
+    assert_equals(S + "[INST]q[/INST][THINK]unfinishedtail</s>[INST]n[/INST]",
+                  render_oai(R"([{"role": "user", "content": "q"},
+                                 {"role": "assistant", "content": [{"type": "thinking", "thinking": "unfinished", "closed": false}, {"type": "text", "text": "tail"}]},
+                                 {"role": "user", "content": "n"}])"));
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "partial", "closed": false}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]partial", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([{"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "done"}]}])"));
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(S + "[INST]q[/INST][THINK]done[/THINK]", common_chat_templates_apply(tmpls.get(), inputs).prompt.str());
+    }
+    {
+        const char * tools_json = R"([{"type": "function", "function": {"name": "now", "description": "time", "parameters": {"type": "object", "properties": {}}}}])";
+        const std::string out = render_oai(R"([{"role": "user", "content": "q"},
+                                               {"role": "assistant", "content": [{"type": "thinking", "thinking": "r"}],
+                                                "tool_calls": [{"id": "abcdefghi", "type": "function", "function": {"name": "now", "arguments": ""}}]},
+                                               {"role": "tool", "tool_call_id": "abcdefghi", "content": "12:00"}])", tools_json);
+        const std::string tail = "[INST]q[/INST][THINK]r[/THINK][TOOL_CALLS]now[ARGS]{}</s>[TOOL_RESULTS]12:00[/TOOL_RESULTS]";
+        assert_equals(true, string_ends_with(out, tail));
+    }
+
+    auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", false);
+    const char * schema = R"({"type": "object", "properties": {"amount": {"type": "number"}}})";
+    tst.test(R"([THINK]Need JSON[/THINK]{"amount": 1.5})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .json_schema(schema)
+        .expect_reasoning("Need JSON")
+        .expect_content(R"({"amount": 1.5})")
+        .run();
+    tst.test(R"({"amount": 1.5})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .json_schema(schema)
+        .expect_content(R"({"amount": 1.5})")
+        .run();
+    tst.test("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect(message_assist_thoughts)
+        .run();
+    tst.test("[THINK]r[/THINK]   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_reasoning("r")
+        .expect_content("   leading spaces")
+        .run();
+    tst.test("   leading spaces")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect_content("   leading spaces")
+        .run();
+    {
+        common_chat_msg prefill;
+        prefill.role    = "assistant";
+        prefill.content = "Partial answer:";
+        tst.test(" 42")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(schema)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("Partial answer: 42")
+            .run();
+        prefill.content = "\"hel";
+        tst.test("lo\"")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .json_schema(R"({"type": "string"})")
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_CONTENT)
+            .expect_content("\"hello\"")
+            .run();
+    }
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { msg("user", "q"), msg("assistant", "\"hel") };
+        inputs.json_schema            = R"({"type": "string"})";
+        inputs.add_generation_prompt  = false;
+        inputs.continue_final_message = COMMON_CHAT_CONTINUATION_AUTO;
+        assert_equals(true, common_chat_templates_apply(tmpls.get(), inputs).grammar.find("root ::= space string") != std::string::npos);
+    }
+    {
+        common_chat_msg prefill;
+        prefill.role = "assistant";
+        prefill.content_parts.push_back({ /* .type = */ "thinking", /* .text = */ "partial", /* .name = */ "" });
+        tst.test(" more[/THINK]answer")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .messages({ message_user, prefill })
+            .add_generation_prompt(false)
+            .continue_final_message(COMMON_CHAT_CONTINUATION_AUTO)
+            .expect_reasoning("partial more")
+            .expect_content("answer")
+            .run();
+    }
+    tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"
+             R"([TOOL_CALLS]special_function_with_opt[ARGS]{"arg1": 1, "arg2": 2})")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .parallel_tool_calls(true)
+        .tools({ special_function_tool, special_function_tool_with_optional_param })
+        .expect_tool_calls({
+            { "special_function", R"({"arg1": 1})", {} },
+            { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+        })
+        .run();
 }
 
 // Inkling 2: each media marker moves out of the text block into its own message block
@@ -9482,6 +9731,69 @@ static void test_deepseek_v4_1_message_fields() {
     }
 }
 
+// DeepSeek V4.1 shipped template (models/templates): extra message keys (encoding.py golden cases 3 and 4) and "\n\n" around media markers
+static void test_deepseek_v4_1_shipped_template_fields() {
+    LOG_DBG("%s\n", __func__);
+
+    auto tmpls = read_templates("models/templates/deepseek-ai-DeepSeek-V4.1-Flash-1017.jinja");
+    auto render = [&](const char * messages_json, bool add_generation_prompt) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(messages_json));
+        inputs.add_generation_prompt = add_generation_prompt;
+        inputs.chat_template_kwargs["thinking_mode"] = "\"chat\"";
+        return common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+    };
+
+    assert_equals(std::string("<｜begin▁of▁sentence｜><｜User｜>q<｜Assistant｜></think><｜action｜>"),
+                  render(R"([{"role": "user", "content": "q", "task": "action"}])", false));
+
+    {
+        auto prompt = render(R"([
+            {"role": "system", "content": "a"},
+            {"role": "system", "content": "b", "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "", "tool_calls": [{"type": "function", "namespace": "ns", "function": {"name": "f", "arguments": {"x": 1}}}]}
+        ])", false);
+        assert_contains(prompt, "<｜System｜>b\n\n## Tools");
+        assert_contains(prompt, "{\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}");
+        assert_contains(prompt, "<｜DSML｜ invoke name=\"ns::f\">");
+    }
+
+    assert_equals(std::string("<｜begin▁of▁sentence｜><｜User｜>a\n\n<__media__>\n\nb<｜Assistant｜></think>"),
+                  render(R"([{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "media_marker", "text": "<__media__>"}, {"type": "text", "text": "b"}]}])", true));
+
+    // OpenAI reasoning_effort values never fail
+    for (const auto & [effort, budget] : std::vector<std::pair<std::string, std::string>>{
+             { "minimal", "50" }, { "low", "50" }, { "medium", "75" }, { "high", "75" }, { "xhigh", "100" }, { "max", "100" } }) {
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        inputs.add_generation_prompt = true;
+        inputs.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
+        auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt.str();
+        assert_contains(prompt, "<｜System｜>Reasoning Effort: " + budget + " (range 1-100");
+    }
+
+    {
+        common_chat_templates_inputs inputs;
+        inputs.messages = common_chat_msgs_parse_oaicompat(json::parse(R"([
+            {"role": "system", "content": "s", "tools": [{"type": "function", "function": {"name": "get_time",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]},
+            {"role": "user", "content": "q"}
+        ])"));
+        inputs.add_generation_prompt = true;
+        inputs.chat_template_kwargs["thinking_mode"] = "\"chat\"";
+        inputs.enable_thinking = false;
+        inputs.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+        common_chat_session session(tmpls.get(), nullptr, inputs, {});
+        const auto & msg = session.finish(common_chat_input(std::string(
+            "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_time\">\n"
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>")));
+        assert_equals(size_t(1), msg.tool_calls.size());
+        assert_equals(std::string("get_time"), msg.tool_calls[0].name);
+        assert_equals(std::string("{\"city\":\"Tokyo\"}"), msg.tool_calls[0].arguments);
+    }
+}
+
 // Raon-1 mini template (models/templates/KRAFTON-Raon-1-mini-preview.jinja) prompt rendering
 static void test_raon_prompt() {
     LOG_DBG("%s\n", __func__);
@@ -10155,8 +10467,10 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
+        test_deepseek_v4_1_shipped_template_fields();
         test_inkling2_media_blocks();
         test_media_marker_marks();
+        test_nemochonk_mistral_common();
         test_raon_prompt();
         test_template_generation_prompt();
         test_reasoning_effort_caps();

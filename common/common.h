@@ -45,6 +45,9 @@
 #define COM_ERR(fmt, ...) LOG_ERR("cmn  %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define COM_CNT(fmt, ...) LOG_CNT(""              fmt,               __VA_ARGS__)
 
+// --preempt-policy default: "fcfs" (park the newest arrival, resume in arrival order)
+#define COMMON_PREEMPT_POLICY_DEFAULT "fcfs"
+
 #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
 #define die_fmt(fmt, ...) do { fprintf(stderr, "error: " fmt "\n", __VA_ARGS__); exit(1); } while (0)
 
@@ -252,6 +255,7 @@ struct common_params_sampling {
     float   penalty_repeat     = 1.00f;  // 1.0 = disabled
     float   penalty_freq       = 0.00f;  // 0.0 = disabled
     float   penalty_present    = 0.00f;  // 0.0 = disabled
+    bool    penalize_prompt    = true;   // server: feed prompt tokens into the penalty and DRY history
     float   dry_multiplier     = 0.0f;   // 0.0 = disabled;      DRY repetition penalty for tokens extending repetition:
     float   dry_base           = 1.75f;  // 0.0 = disabled;      multiplier * base ^ (length of sequence before token - allowed length)
     int32_t dry_allowed_length = 2;      // tokens extending repetitions beyond this receive penalty
@@ -349,6 +353,7 @@ struct common_params_model {
 // draft-model-based speculative decoding parameters
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
+    bool    n_max_set = false; // n_max was given (--spec-draft-n-max or LLAMA_ARG_SPEC_DRAFT_N_MAX)
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
 
     float p_split = 0.1f; // speculative decoding split probability
@@ -357,6 +362,8 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+
+    bool adaptive = false; // DFlash2: pick the draft length per sequence in [2, n_max] from its recent acceptance
 
     common_params_model mparams;
 
@@ -376,8 +383,11 @@ struct common_params_speculative_draft {
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
+    bool threads_set = false; // -td / -tbd given: keep them, see common_speculative_size_block_threads
 
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
+
+    float tensor_split[128] = {0}; // split of the draft model over its devices, all 0 = the target's (--fit sets the one it measured)
 
     std::vector<llama_model_tensor_buft_override> tensor_buft_overrides;
 };
@@ -424,6 +434,9 @@ struct common_params_speculative {
         return synth_len != -1.0 || !synth_rates.empty();
     }
 
+    // LLAMA_SPEC_EXTEND=N: rows a lookup extension may append to a model draft (0: off), see speculative.h
+    static uint32_t extend_rows();
+
     uint32_t need_n_rs_seq() const {
         bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
             return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
@@ -434,13 +447,20 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
+        // the extension rows are verified with the draft, so they need the same rollback room
+        if (needs_rs_seq) {
+            return draft.n_max + extend_rows();
+        }
         return needs_rs_seq ? draft.n_max : 0u;
     }
 };
 
 struct common_params_diffusion {
     int32_t steps         = 128;
+    int32_t blocks        = 1;        // max block-autoregressive denoising blocks (block-diffusion models)
     bool    visual_mode   = false;
+    bool    visual_progress = false;  // show the step progress bar in visual mode (default: hidden)
+    int32_t visual_interval = 1;      // redraw the visual canvas every Nth step (all steps still computed)
 
     float   eps           = 0;        // epsilon for timesteps
     int32_t block_length  = 0;        // block length for generation
@@ -450,6 +470,18 @@ struct common_params_diffusion {
 
     float   cfg_scale     = 0;        // classifier-free guidance scale
     bool    add_gumbel_noise = false; // add gumbel noise to the logits if temp > 0.0
+
+    // entropy-bound decoder (DiffusionGemma canvas models); params default to GGUF metadata, then reference
+    int32_t eb_mode          = 0;     // 0=auto (on for canvas models), 1=force on, 2=off
+    float   eb_t_min         = -1.0f; // <0 / <=0 -> not overridden on the command line
+    float   eb_t_max         = -1.0f;
+    float   eb_entropy_bound = -1.0f;
+    int32_t eb_stability     = -1;
+    float   eb_confidence    = -1.0f;
+    int32_t eb_max_steps     = -1;
+    int32_t eb_kv_cache      = 0;     // prefix KV cache: 0=auto (on for single-GPU canvas), 1=on, 2=off
+    int32_t eb_gpu_sampling  = 0;     // device-resident SC: 0=auto (on for single-GPU canvas), 1=on, 2=off
+    int32_t eb_gpu_sample_reduce = 0; // Stage-1 device argmax/entropy/sample reduction: 0=auto (on for single-GPU), 1=on, 2=off
 };
 
 // reasoning API response format (not to be confused as chat template's reasoning format)
@@ -488,6 +520,8 @@ struct common_params {
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
+    bool    n_ubatch_grown        = false; // --fit grew n_ubatch from the default, a refit starts again from the default
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -514,6 +548,7 @@ struct common_params {
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
     bool    fit_params_print   = false; // print the estimated required memory to run the model
     int32_t fit_params_min_ctx = 4096;  // minimum context size to set when trying to reduce memory use
+    bool    fit_ubatch         = true;  // whether --fit may raise n_ubatch of MoE models into leftover device memory
 
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
@@ -619,6 +654,7 @@ struct common_params {
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
     bool no_host           = false; // bypass host buffer allowing extra buffers to be used
+    bool cpu_host_buffer   = false; // also store CPU weights in the host buffer of Vulkan iGPUs (--cpu-host-buffer on)
     bool load_mtp          = false; // load MTP/NextN layers
 
     bool single_turn       = false; // single turn chat conversation
@@ -626,8 +662,11 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
+    bool   moe_cache_auto      = false; // let --fit choose the MoE cache size
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
     // parameters set by the user, which moe_cache_fit keeps
@@ -684,7 +723,11 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    int32_t preempt_ram_mib     = 0;     // host RAM for parked (preempted) sequences: 0 = preemption off (the default), -1 = no limit
+    std::string preempt_policy  = COMMON_PREEMPT_POLICY_DEFAULT;  // victim choice: "fcfs"
+    bool        preempt_recompute = false;  // allow parks that drop a generating sequence's cells and re-prefill them (not token-exact on GPU)
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+    bool    cache_ram_auto      = false; // --cache-ram auto: size the cache from the host RAM available after the model loads
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
     int32_t cache_disk_max_size_mib = -1;       // -1 = no limit
     int32_t cache_disk_min_tokens = 1024;          // shorter prompts are not saved to disk
@@ -1045,6 +1088,7 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
+    uint32_t             n_expert      = 0;                            // 0 if unknown or not a MoE model
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };
 
@@ -1071,6 +1115,7 @@ private:
 using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
+
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
@@ -1361,6 +1406,9 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+void * common_state_alloc(size_t size);
+void   common_state_free(void * ptr, size_t size);
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1384,6 +1432,9 @@ struct common_no_init_allocator : std::allocator<T> {
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
     }
+#else
+    T *  allocate(size_t n)          { return static_cast<T *>(common_state_alloc(n * sizeof(T))); }
+    void deallocate(T * p, size_t n) { common_state_free(p, n * sizeof(T)); }
 #endif
 };
 

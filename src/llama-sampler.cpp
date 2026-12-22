@@ -3152,6 +3152,75 @@ struct llama_sampler_grammar {
     std::string grammar_root;
 
     struct llama_grammar * grammar;
+
+    // Opt-in (LLAMA_GRAMMAR_STATE_MASK=1): reuse the last four full masks by exact stack state.
+    // A miss costs an extra clean pass, so it stays off by default.
+    // Stack pointers are valid only for this grammar. Clones start empty.
+    struct mask_entry {
+        llama_grammar_stacks stacks;
+        std::vector<uint64_t> rejected;
+    };
+    std::vector<mask_entry> masks = {};
+    size_t next_mask = 0;
+
+    bool apply_mask(llama_token_data_array * row) {
+        static const bool enabled = [] {
+            const char * v = std::getenv("LLAMA_GRAMMAR_STATE_MASK");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (!enabled || grammar->awaiting_trigger || grammar->partial_utf8.n_remain != 0 ||
+                row->size != size_t(llama_vocab_n_tokens(vocab)) || grammar->stacks.size() > 32) {
+            return false;
+        }
+        for (const auto & stack : grammar->stacks) {
+            if (stack.size() > 32) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if (row->data[i].id != llama_token(i)) {
+                return false;
+            }
+        }
+
+        const mask_entry * mask = nullptr;
+        for (const auto & entry : masks) {
+            if (entry.stacks == grammar->stacks) {
+                mask = &entry;
+                break;
+            }
+        }
+        if (!mask) {
+            // Incoming logits can already be suppressed. Build a grammar-only
+            // mask, independent of all earlier filters and of the model scores.
+            std::vector<llama_token_data> clean(row->size);
+            for (size_t i = 0; i < row->size; ++i) {
+                clean[i].id = llama_token(i);
+            }
+            llama_token_data_array tmp = { clean.data(), clean.size(), -1, false };
+            llama_grammar_apply_impl(*grammar, &tmp);
+            mask_entry entry = { grammar->stacks, std::vector<uint64_t>((row->size + 63) / 64) };
+            for (size_t i = 0; i < row->size; ++i) {
+                if (clean[i].logit == -INFINITY) {
+                    entry.rejected[i / 64] |= uint64_t(1) << (i % 64);
+                }
+            }
+            if (masks.size() < 4) {
+                masks.push_back(std::move(entry));
+                mask = &masks.back();
+            } else {
+                masks[next_mask] = std::move(entry);
+                mask = &masks[next_mask];
+                next_mask = (next_mask + 1) % masks.size();
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if ((mask->rejected[i / 64] >> (i % 64)) & 1) {
+                row->data[i].logit = -INFINITY;
+            }
+        }
+        return true;
+    }
 };
 
 static const char * llama_sampler_grammar_name(const struct llama_sampler * /*smpl*/) {
@@ -3168,6 +3237,9 @@ static void llama_sampler_grammar_accept_impl(struct llama_sampler * smpl, llama
 static void llama_sampler_grammar_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (ctx->grammar) {
+        if (cur_p->size >= 1024 && ctx->apply_mask(cur_p)) {
+            return;
+        }
         llama_grammar_apply_impl(*ctx->grammar, cur_p);
     }
 }
@@ -3199,6 +3271,8 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
                                                  ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
                                                  ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
 
+    ctx->masks.clear();
+    ctx->next_mask = 0;
     llama_grammar_free_impl(ctx->grammar);
     ctx->grammar = grammar_new;
 }
@@ -3408,26 +3482,52 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    auto penalize = [ctx](llama_token_data & cand, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (cand.logit <= 0) {
+            cand.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            cand.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        cand.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // token_count holds at most penalty_last_n entries, so walking it is much cheaper than probing it once per candidate.
+    // This needs cur_p to still be the untouched candidate array, where a token id is its own index and appears once.
+    // The check is a compare per candidate, against a map probe per candidate, and it stops at the first mismatch.
+    bool by_index = cur_p->size == (size_t) ctx->n_vocab;
+
+    if (by_index) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].id != (llama_token) i) {
+                by_index = false;
+                break;
+            }
+        }
+    }
+
+    // Apply frequency and presence penalties to the cur_p
+    if (by_index) {
+        for (const auto & it : ctx->token_count) {
+            // the history can hold ids outside the candidates (e.g. a truncated list or LLAMA_TOKEN_NULL)
+            if (it.first < 0 || (size_t) it.first >= cur_p->size) {
+                continue;
+            }
+            penalize(cur_p->data[it.first], it.second);
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter == ctx->token_count.end()) {
+                continue;
+            }
+
+            penalize(cur_p->data[i], token_iter->second);
+        }
     }
 
     cur_p->sorted = false;

@@ -226,7 +226,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const float promote) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -309,6 +309,14 @@ static __global__ void cache_assign(
             const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             n_keep    = (int) min(acc >> 16, (uint64_t) n);
+            if (promote > 0.0f && *st.n_filled == st.n_slots) {
+                // LLAMA_MOE_CPU_POOL_PROMOTE: the misses whose CRF (updated above for this use) reaches the threshold are copied,
+                // the host computes the others
+                n_keep = 0;
+                for (int i = 0; i < n; ++i) {
+                    n_keep += st.crf[(int64_t) il*st.n_expert + s_uniq[s_miss[i]]] < promote;
+                }
+            }
         }
         if (n_keep > 0) {
             // the misses with the lowest CRF, all the misses are used at the same clock
@@ -478,6 +486,15 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
 
+// param 5 (with a share): the CRF a miss needs to be copied once every slot is filled (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+static float promote_of(const ggml_tensor * op) {
+    float p = 0.0f;
+    if (op->src[7] != nullptr) {
+        memcpy(&p, &op->op_params[GGML_INTERNAL_OP_PARAMS + 5], sizeof(float));
+    }
+    return p > 0.0f && p < 1e30f ? p : 0.0f;
+}
+
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids   = dst->src[0];
     const ggml_tensor * carry = dst->src[7];
@@ -489,7 +506,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], promote_of(dst));
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -1091,6 +1108,119 @@ struct ggml_cuda_internal_op {
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+#define CUDA_DFLASH2_CONV_BLOCK_SIZE 256
+
+static __global__ void dflash2_conv_f32(
+        const float * __restrict__ hidden,
+        const float * __restrict__ dynamic,
+        const float * __restrict__ base,
+        float       * __restrict__ dst,
+        const int32_t hidden_size,
+        const int32_t block_size,
+        const int32_t kernel_size,
+        const int32_t group_size,
+        const int32_t n_groups,
+        const int32_t n_taps,
+        const int32_t side) {
+    const int32_t d   = (int32_t) (blockIdx.x * CUDA_DFLASH2_CONV_BLOCK_SIZE + threadIdx.x);
+    const int32_t tok = (int32_t) blockIdx.y;
+    if (d >= hidden_size) {
+        return;
+    }
+
+    const int32_t grp      = d / group_size;
+    const int32_t t_in_blk = tok % block_size;
+    const int64_t dyn_base = (int64_t) (tok * 2 + side) * kernel_size * n_groups + grp;
+    const int64_t bas_base = (int64_t) side * kernel_size * hidden_size + d;
+    const int64_t hid_idx  = (int64_t) tok * hidden_size + d;
+
+    // explicit _rn intrinsics: no FMA contraction, so the result matches the unfused ADD, MUL and ADD kernels bit for bit
+    float acc = __fmul_rn(__fadd_rn(dynamic[dyn_base], base[bas_base]), hidden[hid_idx]);
+    if (n_taps == 2) {
+        if (t_in_blk >= 1) {
+            const float w1 = __fadd_rn(dynamic[dyn_base + n_groups], base[bas_base + hidden_size]);
+            acc = __fadd_rn(acc, __fmul_rn(w1, hidden[hid_idx - hidden_size]));
+        }
+    } else {
+        for (int32_t tap = 1; tap < n_taps; ++tap) {
+            if (t_in_blk >= tap) {
+                const float w = __fadd_rn(dynamic[dyn_base + (int64_t) tap * n_groups], base[bas_base + (int64_t) tap * hidden_size]);
+                acc = __fadd_rn(acc, __fmul_rn(w, hidden[hid_idx - (int64_t) tap * hidden_size]));
+            }
+        }
+    }
+    dst[hid_idx] = acc;
+}
+
+static bool ggml_cuda_internal_dflash2_conv_supported(const ggml_tensor * op) {
+    const ggml_tensor * hidden  = op->src[0];
+    const ggml_tensor * dynamic = op->src[1];
+    const ggml_tensor * base    = op->src[2];
+    if (hidden == nullptr || dynamic == nullptr || base == nullptr) {
+        return false;
+    }
+    if (hidden->type != GGML_TYPE_F32 || dynamic->type != GGML_TYPE_F32 ||
+            base->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(hidden) || !ggml_is_contiguous(dynamic) ||
+            !ggml_is_contiguous(base) || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    if (op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+
+    int32_t op_p[4];
+    memcpy(op_p, &op->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(op_p));
+    const int64_t n_blocks    = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    if (n_blocks <= 0 || kernel_size <= 0 || group_size <= 0 || (side != 0 && side != 1)) {
+        return false;
+    }
+    const int64_t hidden_size = op->ne[0];
+    const int64_t n_tokens    = op->ne[1];
+    if (hidden_size <= 0 || n_tokens <= 0 || hidden_size % group_size != 0 || n_tokens % n_blocks != 0) {
+        return false;
+    }
+    const int64_t n_groups = hidden_size / group_size;
+    return hidden->ne[0] == hidden_size && hidden->ne[1] == n_tokens &&
+           dynamic->ne[0] == 2 * kernel_size * n_groups && dynamic->ne[1] == n_tokens &&
+           base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2;
+}
+
+static void ggml_cuda_internal_dflash2_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    int32_t op_p[4];
+    memcpy(op_p, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(op_p));
+    const int64_t n_blocks    = op_p[0];
+    const int64_t kernel_size = op_p[1];
+    const int64_t group_size  = op_p[2];
+    const int64_t side        = op_p[3];
+
+    const int64_t hidden_size = dst->ne[0];
+    const int64_t n_tokens    = dst->ne[1];
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = hidden_size / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const dim3 grid((unsigned int) ((hidden_size + CUDA_DFLASH2_CONV_BLOCK_SIZE - 1) / CUDA_DFLASH2_CONV_BLOCK_SIZE),
+                    (unsigned int) n_tokens, 1u);
+    dflash2_conv_f32<<<grid, CUDA_DFLASH2_CONV_BLOCK_SIZE, 0, ctx.stream()>>>(
+        (const float *) hidden->data,
+        (const float *) dynamic->data,
+        (const float *) base->data,
+        (float *) dst->data,
+        (int32_t) hidden_size, (int32_t) block_size, (int32_t) kernel_size,
+        (int32_t) group_size, (int32_t) n_groups, (int32_t) n_taps, (int32_t) side);
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
@@ -1101,6 +1231,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif
+    { "ggml_internal_dflash2_conv", ggml_cuda_internal_dflash2_conv_supported, ggml_cuda_internal_dflash2_conv },
 };
 
 static const ggml_cuda_internal_op * ggml_cuda_internal_op_find(const ggml_tensor * op) {

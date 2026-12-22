@@ -80,6 +80,7 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_ZONOS3            = 67,
     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
     LLAMA_VOCAB_PRE_TYPE_BILGE             = 69,
+    LLAMA_VOCAB_PRE_TYPE_INKLING           = 70,
 };
 
 // HF Metaspace pre-tokenizer prepend_scheme
@@ -99,6 +100,20 @@ llama_vocab_bpe_pre llama_vocab_get_bpe_pre(enum llama_vocab_pre_type type);
 
 struct LLM_KV;
 struct llama_model_loader;
+
+// A shallow radix tree over complete UTF-8 pieces. Every subtree occupies
+// a contiguous interval of ids, including when the walk stops early.
+struct llama_grammar_index {
+    struct node {
+        uint8_t byte;
+        size_t begin, end;
+        std::vector<node> children;
+    };
+    node root = {};
+    std::vector<llama_token> ids;
+    std::vector<llama_token> special; // EOG, empty, NUL, partial or malformed
+    std::vector<llama_token> escaped; // ordinary pieces outside the plain JSON string alphabet
+};
 
 struct llama_vocab {
     struct token_data {
@@ -125,6 +140,7 @@ struct llama_vocab {
     enum llama_vocab_type     get_type()     const;
     enum llama_vocab_pre_type get_pre_type() const;
 
+    const llama_grammar_index & grammar_index() const;
     uint32_t n_tokens() const;
     uint32_t n_token_types() const;
 

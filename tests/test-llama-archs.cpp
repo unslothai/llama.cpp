@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -329,7 +330,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+// looped: an inkling2 file in the earlier looped layout (one block per visit), loaded as inkling2_loop
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const bool looped = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -362,11 +364,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_ff    = 1024;
         n_layer = 4;
     } else if (arch == LLM_ARCH_DEEPSEEK41) {
-        // window-only, Engram, ratio-2 and ratio-1 sources, top-k reuse and a candidate-masked index layer
+        // window-only, Engram, ratio-2 and ratio-1 sources, top-k reuse (also after the last KV source) and a candidate-masked index layer
         n_embd  = 512;
         n_head  = 8;
         n_ff    = 1024;
-        n_layer = 6;
+        n_layer = 7;
     } else if (arch == LLM_ARCH_STEP35 || arch == LLM_ARCH_LAGUNA) {
         n_embd = 160; // exercise per-head tensor split granularity with head size 80
     } else if (arch == LLM_ARCH_QWEN3 || arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_AFMOE || arch == LLM_ARCH_MINICPM5_MOE || arch == LLM_ARCH_RICURSIVE) {
@@ -420,7 +422,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd  = 128;
         n_head  = 4;
         n_ff    = 24;
-        n_layer = 3;
+        n_layer = looped ? 4 : 3; // looped: prelude, two visits of the core, coda
     }
 
     uint32_t n_head_kv = n_head;
@@ -813,10 +815,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     if (arch == LLM_ARCH_DEEPSEEK41) {
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_GROUP_COUNT,          uint32_t(8));
         ms.add_kv(LLM_KV_ATTENTION_OUTPUT_LORA_RANK,            uint32_t(32));
-        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             std::vector<uint32_t>({0, 0, 2, 2, 1, 1}));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,             std::vector<uint32_t>({0, 0, 2, 2, 1, 1, 1}));
         ms.add_kv(LLM_KV_ATTENTION_COMPRESS_ROPE_FREQ_BASE,     160000.0f);
         ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_LAYERS,            std::vector<uint32_t>({2, 4}));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, 5}));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_SOURCE_LAYERS,       std::vector<uint32_t>({2, 4, 6}));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_SOURCE_LAYER, int32_t(4));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_TOP_K_BLOCKS, uint32_t(4096));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_CANDIDATE_BLOCK_SIZE,   uint32_t(4));
@@ -901,6 +903,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
             ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
             ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
             ms.add_kv(LLM_KV_LOOP_VARYING,   false);
+        } else if (looped) {
+            // the same model in the earlier layout, the second visit of the core is stored as block 2
+            ms.add_kv(LLM_KV_LOOP_CORE_START, uint32_t(1));
+            ms.add_kv(LLM_KV_LOOP_CORE_END,   uint32_t(2));
+            ms.add_kv(LLM_KV_NUM_LOOPS,       uint32_t(2));
+            ms.add_kv(LLM_KV_LOOP_GATE_RANK,  uint32_t(8));
         }
         ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(4));
         ms.add_kv(LLM_KV_VOCAB_SIZE,                  n_vocab + 2);
@@ -913,7 +921,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,           uint32_t(2));
         std::vector<bool> pattern(n_layer);
         for (uint32_t i = 0; i < n_layer; ++i) {
-            pattern[i] = i % 2 == 0;
+            const uint32_t phys = looped && i >= 2 ? i - 1 : i;
+            pattern[i] = phys % 2 == 0;
         }
         std::vector<uint8_t> values(pattern.begin(), pattern.end());
         gguf_set_arr_data(ret.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN).c_str(), GGUF_TYPE_BOOL, values.data(), values.size());
@@ -1040,11 +1049,43 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_EXP,   clamp_exp);
         ms.add_kv(LLM_KV_SWIGLU_CLAMP_SHEXP, clamp_shexp);
     }
+    if (arch == LLM_ARCH_INKLING) {
+        // all required: load_arch_hparams asserts each is nonzero
+        ms.add_kv(LLM_KV_INKLING_D_REL,               uint32_t(16));
+        ms.add_kv(LLM_KV_INKLING_REL_EXTENT,          uint32_t(8));
+        ms.add_kv(LLM_KV_INKLING_REL_EXTENT_SWA,      uint32_t(4));
+        ms.add_kv(LLM_KV_INKLING_SHORTCONV_KERNEL,    uint32_t(3));
+        ms.add_kv(LLM_KV_INKLING_DENSE_BLOCK_COUNT,   uint32_t(1));
+        ms.add_kv(LLM_KV_INKLING_LOGIT_SCALE_DENOM,   16.0f);
+        ms.add_kv(LLM_KV_INKLING_LOG_SCALING_N_FLOOR, uint32_t(n_ctx));
+        ms.add_kv(LLM_KV_INKLING_LOG_SCALING_ALPHA,   0.0f);
+        ms.add_kv(LLM_KV_INKLING_UNPADDED_VOCAB_SIZE, n_vocab);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,        1.0f);
+    }
+    if (arch == LLM_ARCH_DIFFUSION_GEMMA) {
+        // ISWA: the loader reads the SWA head lengths unconditionally, and they
+        // are separate keys from the non-SWA pair above.
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_SWA,   n_embd/n_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_SWA, n_embd/n_head);
+        // canvas_length splits the forward at P = n_tokens - canvas_length and
+        // the loader rejects anything <= 0. Kept well under the 128 tokens the
+        // backend comparison decodes, so both halves of that split are exercised.
+        ms.add_kv(LLM_KV_DIFFUSION_CANVAS_LENGTH, uint32_t(16));
+        // diffusion-gemma needs a mix: with every layer sliding, the non-SWA mask
+        // is built and used by nothing, so ggml-alloc never gives it a buffer and
+        // set_input dereferences a null one. A real model has both kinds of layer.
+        std::vector<uint32_t> pattern;
+        pattern.reserve(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            pattern.push_back(il % 2);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, pattern);
+    }
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,               n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,           uint32_t(3));
     ms.add_kv(LLM_KV_RESIDUAL_SCALE,              3.5565588200778455f);
     // the inkling2_loop core boundaries must be multiples of the block size
-    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP ? 1 : 12));
+    ms.add_kv(LLM_KV_ATTN_RES_BLOCK_SIZE,         uint32_t(arch == LLM_ARCH_INKLING2_LOOP || looped ? 1 : 12));
     ms.add_kv(LLM_KV_ACTIVATION_SITU_BETA,        4.0f);
     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
@@ -1332,6 +1373,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_CLEF2:
         case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_INKLING:
         case LLM_ARCH_CLOVER_MOE:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_PHIMOE:
@@ -1342,6 +1384,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_DEEPSEEK2:
         case LLM_ARCH_DEEPSEEK32:
         case LLM_ARCH_DOTS3NOTE:
+        case LLM_ARCH_DIFFUSION_GEMMA:
         case LLM_ARCH_DEEPSEEK4:
         case LLM_ARCH_DEEPSEEK41:
         case LLM_ARCH_XING4_0:
@@ -1682,25 +1725,30 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             continue;
         }
 
-        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        // diffusion-gemma belongs here for the same reason as the other diffusion
+        // decoders: it sets causal_attn = false, so the whole batch is one
+        // encoder pass and n_ubatch must not be capped below n_tokens.
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_COHERE_ASR_V2 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1 || arch == LLM_ARCH_DIFFUSION_GEMMA;
         for (bool moe : {false, true}) {
             if (moe && !moe_implemented(arch)) {
                 continue;
             }
-            if (!moe && moe_mandatory(arch)) {
+            // inkling2 has no dense config, that pass runs the earlier looped layout
+            const bool looped = !moe && arch == LLM_ARCH_INKLING2;
+            if (!moe && moe_mandatory(arch) && !looped) {
                 continue;
             }
-            const std::string config_name = moe ? "MoE" : "Dense";
+            const std::string config_name = looped ? "Looped" : moe ? "MoE" : "Dense";
             // the router picks the same experts for every token (see fill_exp_probs_b) and the layers share the MoE cache:
             // the experts of 3 MoE layers do not fit, so the cache fills and evicts
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, moe && host_experts_test(arch) ? 4 : 0);
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe || looped, moe && host_experts_test(arch) ? 4 : 0, looped);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }
             std::pair<llama_model_ptr, llama_context_ptr> model_and_ctx_cpu;
             std::vector<float> logits_cpu;
             for (device_config & dc : dev_configs) {
-                if (dc.experts && (!moe || !host_experts_test(arch))) {
+                if (dc.experts && (!(moe || looped) || !host_experts_test(arch))) {
                     continue;
                 }
                 const llama_model_tensor_buft_override * overrides = dc.experts;
@@ -1724,6 +1772,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 if (!skip) {
                     if (logits_cpu.empty()) {
                         model_and_ctx_cpu = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        if (looped) {
+                            char desc[128];
+                            llama_model_desc(model_and_ctx_cpu.first.get(), desc, sizeof(desc));
+                            if (std::string(desc).rfind("inkling2_loop ", 0) != 0) {
+                                throw std::runtime_error("the looped inkling2 layout did not load as inkling2_loop: " + std::string(desc));
+                            }
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
@@ -1795,8 +1850,11 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
 
                         // the k-pool layout is updated in place when drafts are rejected
                         // TODO: the meta backend aborts with n_rs_seq > 0 (view of permuted tensor not implemented)
+                        // LLAMA_NEMOCHONK_RS_ROLLBACK=0 keeps the NemoChonk checkpoint path, which has no in-place rollback to check
+                        const char * rs_rollback_env = getenv("LLAMA_NEMOCHONK_RS_ROLLBACK");
+                        const bool   rs_rollback     = rs_rollback_env == nullptr || atoi(rs_rollback_env) != 0;
                         if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
-                                 arch == LLM_ARCH_NEMOCHONK) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                                 (arch == LLM_ARCH_NEMOCHONK && rs_rollback)) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
@@ -1807,7 +1865,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
                     }
 
-                    if (llama_arch_supports_save(arch) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                    // the looped layout loads as inkling2_loop, which is not saved
+                    if (llama_arch_supports_save(arch) && !looped && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                         test_executed = true;
                         GGML_ASSERT(model_and_ctx_dev.first && model_and_ctx_dev.second);
                         // FIXME: when adding a tensor to a gguf_context a copy is made, this changes the pointer which the meta backend
@@ -2179,6 +2238,84 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// GGUFs written by converters that predate an upstream arch name use the old name as general.architecture and KV prefix.
+// Such a file must still load, and give the same CPU logits as the canonical fixture.
+static gguf_context_ptr rename_arch_kv(const gguf_context * src, const char * canonical, const char * legacy) {
+    gguf_context_ptr ret(gguf_init_empty());
+    const std::string prefix = std::string(canonical) + ".";
+    for (int64_t i = 0; i < gguf_get_n_kv(src); i++) {
+        std::string key = gguf_get_key(src, i);
+        if (key.compare(0, prefix.size(), prefix) == 0) {
+            key = std::string(legacy) + "." + key.substr(prefix.size());
+        }
+        const gguf_type type = gguf_get_kv_type(src, i);
+        if (key == "general.architecture") {
+            gguf_set_val_str(ret.get(), key.c_str(), legacy);
+        } else if (type == GGUF_TYPE_STRING) {
+            gguf_set_val_str(ret.get(), key.c_str(), gguf_get_val_str(src, i));
+        } else if (type == GGUF_TYPE_ARRAY && gguf_get_arr_type(src, i) == GGUF_TYPE_STRING) {
+            std::vector<const char *> tmp(gguf_get_arr_n(src, i));
+            for (size_t j = 0; j < tmp.size(); j++) {
+                tmp[j] = gguf_get_arr_str(src, i, j);
+            }
+            gguf_set_arr_str(ret.get(), key.c_str(), tmp.data(), tmp.size());
+        } else if (type == GGUF_TYPE_ARRAY) {
+            gguf_set_arr_data(ret.get(), key.c_str(), gguf_get_arr_type(src, i), gguf_get_arr_data(src, i), gguf_get_arr_n(src, i));
+        } else {
+            switch (type) {
+                case GGUF_TYPE_UINT8:   gguf_set_val_u8  (ret.get(), key.c_str(), gguf_get_val_u8  (src, i)); break;
+                case GGUF_TYPE_INT8:    gguf_set_val_i8  (ret.get(), key.c_str(), gguf_get_val_i8  (src, i)); break;
+                case GGUF_TYPE_UINT16:  gguf_set_val_u16 (ret.get(), key.c_str(), gguf_get_val_u16 (src, i)); break;
+                case GGUF_TYPE_INT16:   gguf_set_val_i16 (ret.get(), key.c_str(), gguf_get_val_i16 (src, i)); break;
+                case GGUF_TYPE_UINT32:  gguf_set_val_u32 (ret.get(), key.c_str(), gguf_get_val_u32 (src, i)); break;
+                case GGUF_TYPE_INT32:   gguf_set_val_i32 (ret.get(), key.c_str(), gguf_get_val_i32 (src, i)); break;
+                case GGUF_TYPE_FLOAT32: gguf_set_val_f32 (ret.get(), key.c_str(), gguf_get_val_f32 (src, i)); break;
+                case GGUF_TYPE_UINT64:  gguf_set_val_u64 (ret.get(), key.c_str(), gguf_get_val_u64 (src, i)); break;
+                case GGUF_TYPE_INT64:   gguf_set_val_i64 (ret.get(), key.c_str(), gguf_get_val_i64 (src, i)); break;
+                case GGUF_TYPE_FLOAT64: gguf_set_val_f64 (ret.get(), key.c_str(), gguf_get_val_f64 (src, i)); break;
+                case GGUF_TYPE_BOOL:    gguf_set_val_bool(ret.get(), key.c_str(), gguf_get_val_bool(src, i)); break;
+                default: GGML_ABORT("unexpected gguf type");
+            }
+        }
+    }
+    return ret;
+}
+
+static int test_legacy_arch_names(const std::string & arch_filter, const size_t seed, const float stdev) {
+    const struct {
+        llm_arch     arch;
+        const char * legacy;
+    } cases[] = {
+        { LLM_ARCH_GLM5_NEXT, "glm5next" },
+    };
+    const std::regex re(arch_filter.empty() ? std::string(".*") : arch_filter);
+    const std::vector<llama_token> tokens = get_tokens(128, 128, seed);
+    const std::vector<ggml_backend_dev_t> cpu = { ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) };
+    int n_failed = 0;
+    for (const auto & c : cases) {
+        const char * canonical = llama_arch_name(c.arch);
+        if (!std::regex_search(canonical, re)) {
+            continue;
+        }
+        const bool moe = moe_mandatory(c.arch);
+        try {
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, moe);
+            gguf_context_ptr gguf_legacy = rename_arch_kv(gguf_ctx.get(), canonical, c.legacy);
+            auto mc_ref = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, cpu);
+            auto mc_old = get_model_and_ctx(gguf_legacy.get(), nullptr, seed, stdev, cpu);
+            const double err = nmse(get_logits(mc_ref.first.get(), mc_ref.second.get(), tokens),
+                                    get_logits(mc_old.first.get(), mc_old.second.get(), tokens));
+            const bool ok = err <= 1e-4;
+            LOG_INF("%s: %s loaded as %s on CPU: NMSE %.2e %s\n", __func__, c.legacy, canonical, err, ok ? "OK" : "FAIL");
+            n_failed += ok ? 0 : 1;
+        } catch (const std::exception & err) {
+            LOG_ERR("%s: %s: %s\n", __func__, c.legacy, err.what());
+            n_failed++;
+        }
+    }
+    return n_failed;
+}
+
 // LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
 static int test_llama4_rope_pattern(const size_t seed, const float stdev, const int verbosity) {
@@ -2305,8 +2442,8 @@ int main(int argc, char ** argv) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
                 if (llama_arch_from_string(arch_name) != LLM_ARCH_UNKNOWN) {
-                    // exact architecture name
-                    arch_filter = "^" + arch_name + "$";
+                    // exact architecture name, by its canonical name so a legacy alias selects the same cases
+                    arch_filter = "^" + std::string(llama_arch_name(llama_arch_from_string(arch_name))) + "$";
                 } else {
                     try {
                         std::regex re(arch_name);
@@ -2393,6 +2530,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (target_backend == nullptr && test_legacy_arch_names(arch_filter, seed, stdev) != 0) {
+            return 1;
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

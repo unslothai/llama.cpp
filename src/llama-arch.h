@@ -71,6 +71,7 @@ enum llm_arch {
     LLM_ARCH_GEMMA3N,
     LLM_ARCH_GEMMA4,
     LLM_ARCH_GEMMA4_ASSISTANT,
+    LLM_ARCH_DIFFUSION_GEMMA,
     LLM_ARCH_GEMMA_EMBEDDING,
     LLM_ARCH_GEMMA_EMBEDDING2,
     LLM_ARCH_STARCODER2,
@@ -184,6 +185,7 @@ enum llm_arch {
     LLM_ARCH_MINIMAX_M3,
     LLM_ARCH_DFLASH,
     LLM_ARCH_NANBEIGE,
+    LLM_ARCH_INKLING,
     LLM_ARCH_QWEN3TTS,
     LLM_ARCH_POCKETTTS,
     LLM_ARCH_MOSHI,
@@ -309,6 +311,8 @@ enum llm_kv {
     LLM_KV_LOOP_COUNT,
     LLM_KV_LOOP_GATE_RANK,
     LLM_KV_LOOP_VARYING,
+    LLM_KV_LOOP_CORE_START,
+    LLM_KV_LOOP_CORE_END,
     LLM_KV_METIS_PASS_COUNT,
     LLM_KV_METIS_MEMORY_LENGTH,
     LLM_KV_METIS_ROUTE_LENGTH,
@@ -528,6 +532,19 @@ enum llm_kv {
 
     LLM_KV_SHORTCONV_L_CACHE,
 
+    // inkling (private arch)
+    LLM_KV_INKLING_D_REL,
+    LLM_KV_INKLING_REL_EXTENT,
+    LLM_KV_INKLING_REL_EXTENT_SWA,
+    LLM_KV_INKLING_SHORTCONV_KERNEL,
+    LLM_KV_INKLING_DENSE_BLOCK_COUNT,
+    LLM_KV_INKLING_LOGIT_SCALE_DENOM,
+    LLM_KV_INKLING_LOG_SCALING_N_FLOOR,
+    LLM_KV_INKLING_LOG_SCALING_ALPHA,
+    LLM_KV_INKLING_UNPADDED_VOCAB_SIZE,
+
+    LLM_KV_DIFFUSION_CANVAS_LENGTH,
+
     LLM_KV_XIELU_ALPHA_N,
     LLM_KV_XIELU_ALPHA_P,
     LLM_KV_XIELU_BETA,
@@ -631,6 +648,10 @@ enum llm_tensor {
     LLM_TENSOR_FFN_DOWN_CHEXPS,
     LLM_TENSOR_FFN_GATE_CHEXPS,
     LLM_TENSOR_FFN_UP_CHEXPS,
+    // Inkling: same GGUF names as *_SHEXP but registered as MUL_MAT_ID (3D shared-expert bank via ggml_mul_mat_id)
+    LLM_TENSOR_FFN_DOWN_SHEXPS,
+    LLM_TENSOR_FFN_GATE_SHEXPS,
+    LLM_TENSOR_FFN_UP_SHEXPS,
     LLM_TENSOR_FFN_EXP_PROBS_B,
     LLM_TENSOR_FFN_EXP_PROBS_B_VL,
     LLM_TENSOR_FFN_LATENT_DOWN,
@@ -650,6 +671,20 @@ enum llm_tensor {
     LLM_TENSOR_LOOP_FFN_CTRL_DOWN,
     LLM_TENSOR_LOOP_FFN_CTRL_GAIN,
     LLM_TENSOR_LOOP_FFN_CTRL_FORGET,
+    LLM_TENSOR_LOOP_RES_QUERY,
+    LLM_TENSOR_LOOP_KV_RES_QUERY,
+    LLM_TENSOR_LOOP_ATTN_DOWN,
+    LLM_TENSOR_LOOP_ATTN_GAIN,
+    LLM_TENSOR_LOOP_ATTN_FORGET,
+    LLM_TENSOR_LOOP_K_DOWN,
+    LLM_TENSOR_LOOP_K_GAIN,
+    LLM_TENSOR_LOOP_K_FORGET,
+    LLM_TENSOR_LOOP_V_DOWN,
+    LLM_TENSOR_LOOP_V_GAIN,
+    LLM_TENSOR_LOOP_V_FORGET,
+    LLM_TENSOR_LOOP_MLP_DOWN,
+    LLM_TENSOR_LOOP_MLP_GAIN,
+    LLM_TENSOR_LOOP_MLP_FORGET,
     LLM_TENSOR_STREAM_EMBD,
     LLM_TENSOR_DEPTH_MEM_STATE_WRITE,
     LLM_TENSOR_DEPTH_MEM_META_WRITE,
@@ -691,6 +726,11 @@ enum llm_tensor {
     LLM_TENSOR_ATTN_K_NORM,
     LLM_TENSOR_LAYER_OUT_NORM,
     LLM_TENSOR_LAYER_OUT_SCALE,
+    LLM_TENSOR_ENC_LAYER_OUT_SCALE, // diffusion-gemma (encoder-mode per-layer scalar)
+    LLM_TENSOR_SC_PRE_NORM,         // diffusion-gemma self-conditioning
+    LLM_TENSOR_SC_GATE,             // diffusion-gemma self-conditioning
+    LLM_TENSOR_SC_UP,               // diffusion-gemma self-conditioning
+    LLM_TENSOR_SC_DOWN,             // diffusion-gemma self-conditioning
     LLM_TENSOR_ATTN_VRES_LAMBDA,
     LLM_TENSOR_PER_LAYER_TOKEN_EMBD, // gemma3n
     LLM_TENSOR_PER_LAYER_MODEL_PROJ, // gemma3n
@@ -901,6 +941,14 @@ enum llm_tensor {
     LLM_TENSOR_SHORTCONV_CONV,
     LLM_TENSOR_SHORTCONV_INPROJ,
     LLM_TENSOR_SHORTCONV_OUTPROJ,
+    // inkling (private arch)
+    LLM_TENSOR_ATTN_R,
+    LLM_TENSOR_ATTN_REL_PROJ,
+    LLM_TENSOR_SHORTCONV_K,
+    LLM_TENSOR_SHORTCONV_V,
+    LLM_TENSOR_SHORTCONV_ATTN,
+    LLM_TENSOR_SHORTCONV_MLP,
+    LLM_TENSOR_FFN_GSCALE,
     LLM_TENSOR_VISEXP_ATTN_QKV,
     LLM_TENSOR_VISEXP_ATTN_OUT,
     LLM_TENSOR_VISEXP_FFN_GATE,
@@ -946,6 +994,10 @@ enum llm_tensor {
     LLM_TENSOR_DSPARK_MASK_EMBD,
     LLM_TENSOR_DSPARK_MARKOV_CTX_MIX,
     LLM_TENSOR_DSPARK_MARKOV_CTX_NORM,
+    LLM_TENSOR_DSPARK_FUSE,
+    LLM_TENSOR_DSPARK_NORM,
+    LLM_TENSOR_DSPARK_HIDDEN_OUT,
+    LLM_TENSOR_DFLARE_NORM,
     LLM_TENSOR_ENGRAM_KV,
     LLM_TENSOR_ENGRAM_GATE,
     LLM_TENSOR_ENGRAM_KV_B,          // hy_v4_flash: bias on the fused key/value projections
@@ -1000,10 +1052,11 @@ enum llm_tensor_layer {
 };
 
 struct LLM_KV {
-    LLM_KV(llm_arch arch, const char * suffix = nullptr);
+    LLM_KV(llm_arch arch, const char * suffix = nullptr, const char * prefix = nullptr);
 
     llm_arch arch;
     const char * suffix;
+    const char * prefix; // KV prefix as written in the file (differs from the arch name for legacy names)
 
     std::string operator()(llm_kv kv) const;
 };

@@ -43,6 +43,13 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MV_SCALE_SILU, // Q8_0 one-row MUL_MAT + SCALE + VIEW + SILU
+    GGML_METAL_FUSION_HC_POST_NORM_MUL,  // DSV4_HC_POST (no comb) + RMS_NORM + MUL
+    GGML_METAL_FUSION_HC_TAIL_ATTN,      // UNARY (sigmoid) + SCALE making the hc_post weights, then HC_POST_NORM_MUL
+    GGML_METAL_FUSION_NORM_MUL_SIGMUL,   // RMS_NORM + MUL + UNARY (sigmoid) + MUL (the gated norm of the linear attention)
+    GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token
+    GGML_METAL_FUSION_GDN_DELTA_STEP,    // ADD + UNARY (softplus) + MUL + UNARY (sigmoid) (gates) + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
+    GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
@@ -51,6 +58,9 @@ typedef struct ggml_metal_fusion ggml_metal_fusion;
 
 // access the fusion identifier without exposing the full pattern definition
 ggml_metal_fusion_id ggml_metal_fusion_get_id(const struct ggml_metal_fusion * fusion);
+
+// a gated DSV4_HC_PRE and a GATED_DELTA_NET: only qwen4exp graphs have both, so its fusions never apply to other models
+bool ggml_metal_fusion_graph_is_qwen4exp(const struct ggml_cgraph * gf);
 
 // apply any alloc-dependencies required by the fused kernels during graph optimize
 void ggml_metal_fusion_add_alloc_deps(

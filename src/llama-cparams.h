@@ -62,6 +62,8 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
+    uint32_t kv_resident; // see llama_context_params, 0 = off
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
@@ -70,13 +72,18 @@ struct llama_cparams {
     bool     logits_bsum;           // LLAMA_LOGITS_BSUM=1: also the row max and block sums of exp, see llama_get_logits_bsum_ith()
 
     enum llama_context_type ctx_type;
+    bool draft_head_full = false; // MTP: skip the restricted draft head for this ubatch, see llama_set_draft_head_full()
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;
+    bool dflash2_head_full = false; // DFlash2: skip the restricted draft head for this ubatch, see llama_set_dflash2_head_full()
 
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+    const llama_model * model_tgt; // target lending token_embd/output to a draft head without them
+    ggml_tensor * tok_embd_tgt;    // token_embd of model_tgt, or an unallocated placeholder while fitting without a target
+    ggml_tensor * output_tgt;      // output of model_tgt, or an unallocated placeholder while fitting without a target
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;
