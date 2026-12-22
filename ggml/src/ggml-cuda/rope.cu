@@ -80,12 +80,12 @@ static __global__ void rope_norm(const T *            x,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int       idst = i0 + i1 * s1  + i2 * s2  + i3 * s3;
+    int64_t   idst = i0 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
     const int ix   = i0 + i1 * s01 + i2 * s02 + i3 * s03;
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0;
+        idst = (int64_t) i1 * s1 + i0;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -163,14 +163,14 @@ static __global__ void rope_neox(const T *            x,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int       idst = i0 / 2 + i1 * s1  + i2 * s2  + i3 * s3;
+    int64_t   idst = i0 / 2 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
     const int ix   = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
     ggml_cuda_pdl_sync();
 
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0 / 2;
+        idst = (int64_t) i1 * s1 + i0 / 2;
         idst += row_indices[i2] * set_rows_stride;
     }
 
@@ -271,7 +271,7 @@ static __global__ void rope_multi(const T *            x,
     const uint32_t i2 = (row_dst - i3 * ne01 * ne02) / ne01;
     const uint32_t i1 = row_dst - i3 * ne01 * ne02 - i2 * ne01;
 
-    int       idst = i0 / 2 + i1 * s1  + i2 * s2  + i3 * s3;
+    int64_t   idst = i0 / 2 + (int64_t) i1 * s1  + (int64_t) i2 * s2  + (int64_t) i3 * s3;
     const int ix   = i0 / 2 + i1 * s01 + i2 * s02 + i3 * s03;
 
     ggml_cuda_pdl_sync();
@@ -279,7 +279,7 @@ static __global__ void rope_multi(const T *            x,
     // Fusion optimization: ROPE + VIEW + SET_ROWS.
     // The rope output is viewed as a 1D tensor and offset based on a row index in row_indices.
     if (set_rows_stride != 0) {
-        idst = i1 * s1 + i0 / 2;
+        idst = (int64_t) i1 * s1 + i0 / 2;
         idst += row_indices[i2] * set_rows_stride;
     }
 
