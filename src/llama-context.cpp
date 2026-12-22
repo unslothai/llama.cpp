@@ -3973,6 +3973,10 @@ size_t llama_context::lm_lend_idle() {
         if (!ol.owns_lock()) {
             continue;
         }
+        // it allocates in the compute buffers of this context: freeing them lends nothing (kind 0 is the scheduler that shares)
+        if (o->sched_kind == 0 && (o->sched_child ? o->ctx_parent : o) == (sched_child ? ctx_parent : this)) {
+            continue;
+        }
         size_t size = 0;
         for (auto & bk : o->backend_ptrs) {
             ggml_backend_dev_t dev = ggml_backend_get_device(bk);
