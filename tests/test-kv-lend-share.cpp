@@ -112,11 +112,20 @@ struct run {
     std::vector<float> logits; // of the target and the draft
 };
 
+// LLAMA_SHARE_COMPUTE_BUFFERS of a check. "": the check asks for the sharing (1), with lending the variable is not set. "unset": not set
+static const char * share_value(const char * lend, const char * share) {
+    if (strcmp(share, "unset") == 0) {
+        return "";
+    }
+    return *share == '\0' && *lend == '\0' ? "1" : share;
+}
+
 // a target and a draft context take turns, past several growths of a lent KV
 static run run_pair(llama_model * model, const char * lend, const char * share) {
     run r;
     const int on0 = g_n_on, grow0 = g_n_grow, share0 = g_n_share;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    share = share_value(lend, share);
     set_env("LLAMA_SHARE_COMPUTE_BUFFERS", share);
     set_env("LLAMA_KV_LEND",               lend);
     set_env("LLAMA_KV_LEND_ANY_DEVICE",    *lend ? "1" : "");
@@ -291,6 +300,7 @@ static bool check_fit(const char * name, const gguf_context * meta, const char *
         printf("%-34s FAIL: no model\n", name);
         return false;
     }
+    share = share_value(lend, share);
     set_env("LLAMA_SHARE_COMPUTE_BUFFERS", share);
     set_env("LLAMA_KV_LEND",               lend);
     set_env("LLAMA_KV_LEND_ANY_DEVICE",    *lend ? "1" : "");
@@ -320,15 +330,15 @@ int main() {
         }
         const run ref = run_pair(model.get(), "", "0");
         ok &= check("neither",                  ref,                              ref, false, false);
-        ok &= check("default",                  run_pair(model.get(), "",    ""),  ref, false, false);
-        ok &= check("sharing",                  run_pair(model.get(), "",    "1"), ref, false, true);
+        ok &= check("default",                  run_pair(model.get(), "",    "unset"), ref, false, false);
+        ok &= check("sharing",                  run_pair(model.get(), "",    ""),  ref, false, true);
         ok &= check("lending",                  run_pair(model.get(), "256", ""),  ref, true,  false);
         ok &= check("lending, sharing asked for", run_pair(model.get(), "256", "1"), ref, false, true);
         ok &= check("lending, sharing off",     run_pair(model.get(), "256", "0"), ref, true,  false);
     }
     ok &= check_view("a draft that reads the target's KV");
-    ok &= check_fit("fit: default",                    meta.get(), "",    "",  false);
-    ok &= check_fit("fit: sharing",                    meta.get(), "",    "1", true);
+    ok &= check_fit("fit: default",                    meta.get(), "",    "unset", false);
+    ok &= check_fit("fit: sharing",                    meta.get(), "",    "",  true);
     ok &= check_fit("fit: lending",                    meta.get(), "256", "",  false);
     ok &= check_fit("fit: lending, sharing asked for", meta.get(), "256", "1", true);
 
