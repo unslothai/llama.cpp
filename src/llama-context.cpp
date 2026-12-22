@@ -3143,6 +3143,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     return res;
 }
 
+// LLAMA_LOGITS_BSUM: the block sums for a graph that computes the device top-k only when an output row of the ubatch belongs
+// to a sequence whose host chain draws from them, as its owner declared when it set the chain up (llama_set_logits_bsum_seq,
+// once per request, never per step). A greedy, top-k, penalty or backend-sampled chain is never declared, so its graphs are
+// the ones LLAMA_LOGITS_BSUM unset builds from its first decode on (no ops, no readback, no extra graph rebuild). A draw
+// whose decode has no block sums reads the row, the same token as before. The reserve keeps them, so the compute buffers
+// cover the graphs that do compute them.
+bool llama_context::logits_bsum_for(const llama_ubatch & ubatch, uint32_t topk) const {
+    if (!cparams.logits_bsum || topk == 0) {
+        return false;
+    }
+    if (logits_topk_reserving || ubatch.output == nullptr) {
+        return true;
+    }
+    return llama_ubatch_output_seq_any(ubatch, logits_bsum_seq);
+}
+
+void llama_context::set_logits_bsum_seq(llama_seq_id seq_id, bool want) {
+    if (seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
+        return;
+    }
+    if (logits_bsum_seq.size() < cparams.n_seq_max) {
+        logits_bsum_seq.resize(cparams.n_seq_max, 0);
+    }
+    logits_bsum_seq[seq_id] = want ? 1 : 0;
+}
+
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -3480,32 +3506,6 @@ uint32_t llama_context::logits_topk_for(const llama_ubatch & ubatch) const {
         return cparams.logits_topk;
     }
     return needs_raw_logits(ubatch, sampling.samplers, sampling.parked) ? cparams.logits_topk : 0;
-}
-
-// LLAMA_LOGITS_BSUM: the block sums for a graph that computes the device top-k only when an output row of the ubatch belongs
-// to a sequence whose host chain draws from them, as its owner declared when it set the chain up (llama_set_logits_bsum_seq,
-// once per request, never per step). A greedy, top-k, penalty or backend-sampled chain is never declared, so its graphs are
-// the ones LLAMA_LOGITS_BSUM unset builds from its first decode on (no ops, no readback, no extra graph rebuild). A draw
-// whose decode has no block sums reads the row, the same token as before. The reserve keeps them, so the compute buffers
-// cover the graphs that do compute them.
-bool llama_context::logits_bsum_for(const llama_ubatch & ubatch, uint32_t topk) const {
-    if (!cparams.logits_bsum || topk == 0) {
-        return false;
-    }
-    if (logits_topk_reserving || ubatch.output == nullptr) {
-        return true;
-    }
-    return llama_ubatch_output_seq_any(ubatch, logits_bsum_seq);
-}
-
-void llama_context::set_logits_bsum_seq(llama_seq_id seq_id, bool want) {
-    if (seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
-        return;
-    }
-    if (logits_bsum_seq.size() < cparams.n_seq_max) {
-        logits_bsum_seq.resize(cparams.n_seq_max, 0);
-    }
-    logits_bsum_seq[seq_id] = want ? 1 : 0;
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
