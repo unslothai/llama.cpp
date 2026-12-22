@@ -243,6 +243,25 @@ int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_r
     return std::min(dev_free, std::max<int64_t>(host_avail - host_resident, 0));
 }
 
+int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total) {
+    if (dev_total <= 0 || host_total <= 0) {
+        return 0;
+    }
+    // only a clear excess counts: rounding, a small carve-out next to a GTT limit at the RAM size or a driver that reports a little
+    // more than the RAM it maps keep the old cap
+    const int64_t excess = dev_total - host_total;
+    const int64_t min_excess = std::max<int64_t>(int64_t(4) << 30, host_total / 8);
+    return excess >= min_excess ? excess : 0;
+}
+
+int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident) {
+    const int64_t capped = common_fit_uma_free(dev_free, host_avail, host_resident);
+    if (dedicated <= 0) {
+        return capped;
+    }
+    return std::min(dev_free, std::max<int64_t>(dedicated, 0) + capped);
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -388,12 +407,22 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         size_t input = 0;
         size_t lazy  = 0;
         llama_model_host_fixed_weights(model, &input, &lazy);
+        // a BIOS carve-out (the GPU reports more memory than the host has) is dedicated VRAM: only the rest is capped by the host.
+        // LLAMA_FIT_UMA_DEDICATED=0: cap all of it, as before
+        static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
         if (uma_input && all_igpu && !mapped && input > 0 && sum_free > 0) {
             const int64_t host_avail = common_fit_host_avail();
             for (size_t i = 0; i < nd; i++) {
                 const double  share = double(ret[i].free) / double(sum_free);
                 const int64_t avail = host_avail < 0 ? -1 : int64_t(double(host_avail) * share);
-                const int64_t cap   = common_fit_uma_free(int64_t(ret[i].free), avail, int64_t(double(input) * share));
+                const int64_t dedicated = uma_dedicated ? common_fit_uma_dedicated(int64_t(ret[i].total), int64_t(ret.back().total)) : 0;
+                const int64_t cap   = common_fit_uma_free_dedicated(int64_t(ret[i].free), dedicated, avail, int64_t(double(input) * share));
+                if (dedicated > 0) {
+                    LOG_INF("%s: %s reports %" PRId64 " MiB total vs. %" PRId64 " MiB of system memory: %" PRId64 " MiB is dedicated "
+                            "(BIOS carve-out) and not capped by free system memory (LLAMA_FIT_UMA_DEDICATED=0 caps it)\n", __func__,
+                            ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].total)/(1024*1024),
+                            int64_t(ret.back().total)/(1024*1024), dedicated/(1024*1024));
+                }
                 LOG_DBG("%s: unified memory: %s reports %" PRId64 " MiB free, %zu MiB of input-layer weights resident on the host "
                         "(%zu MiB lazy), host memory available %" PRId64 " MiB -> %" PRId64 " MiB\n", __func__,
                         ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].free)/(1024*1024), input/(1024*1024),
