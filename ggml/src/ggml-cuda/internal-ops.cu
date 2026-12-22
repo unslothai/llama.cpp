@@ -982,11 +982,22 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
 
 #if CUDART_VERSION >= 13040
-    // the runtime spins while it waits for the copy, the function starts a few us earlier than with cudaLaunchHostFunc
-    CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
-#else
-    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
+    // A 13.4 runtime can run with a 13.0 driver, which lacks cuLaunchHostFunc_v13010.
+    static const bool spin_wait = [] {
+        const char * guard = getenv("GGML_CUDA_HOST_CALL_GUARD");
+        if (guard && guard[0] == '0' && guard[1] == 0) {
+            return true; // original unguarded v2 path
+        }
+        int driver = 0;
+        CUDA_CHECK(cudaDriverGetVersion(&driver));
+        return driver >= 13010;
+    }();
+    if (spin_wait) {
+        CUDA_CHECK(cudaLaunchHostFunc_v2(side, host_call_gate, req, cudaHostTaskSpinWait));
+        return;
+    }
 #endif // CUDART_VERSION >= 13040
+    CUDA_CHECK(cudaLaunchHostFunc(side, host_call_gate, req));
 #endif // defined(GGML_USE_HIP)
 }
 
