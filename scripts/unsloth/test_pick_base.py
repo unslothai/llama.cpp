@@ -19,6 +19,9 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pick_base  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "pick_base.py"
 WORKFLOW = HERE.parent.parent / ".github/workflows/unsloth-prebuilt.yml"
@@ -280,6 +283,24 @@ def main():
     check("every refusing pin is listed, cascades are not", r["report"].get("blockers") == ["unslothai/llama.cpp#1", "unslothai/llama.cpp#4"],
           r["report"])
     check("checkout restored after listing the pins", restored(repo, head))
+
+    # Upstream deletes a file: both pins that edit it are listed (#1, #3), the one that only contains such an edit (#2) is not.
+    git(repo, "checkout", "-q", "-b", "with_old", "b1")
+    commit(repo, {"src/old.cpp": "int a;\nint b;\nint c;\nint d;\nint e;\n"}, "old")
+    git(repo, "checkout", "-q", "-b", "deleted", "with_old")
+    git(repo, "rm", "-q", "src/old.cpp")
+    git(repo, "commit", "-qm", "upstream deletes old.cpp")
+    shas = []
+    for name, start, files in (("d1", "with_old", {"src/old.cpp": "int a1;\nint b;\nint c;\nint d;\nint e;\n"}), ("d2", "d1", {"src/d2.cpp": "int d2;\n"}),
+                               ("d3", "d1", {"src/old.cpp": "int a1;\nint b;\nint c;\nint d;\nint e3;\n"})):
+        git(repo, "checkout", "-q", "-b", name, start)
+        commit(repo, files, name)
+        shas.append(git(repo, "rev-parse", "HEAD"))
+    git(repo, "checkout", "-q", "--detach", "deleted")
+    dels = [dict(prs[0], number=n, sha=s) for n, s in enumerate(shas, 1)]
+    check("a file upstream deleted does not cascade", pick_base.refusing_pins(repo, "deleted", dels)
+          == ["unslothai/llama.cpp#1", "unslothai/llama.cpp#3"])
+    git(repo, "checkout", "-q", "fork")
 
     # Depth bounds the walk: depth 1 tries b5 and b4 only.
     r = run(repo, prs, "--first", "b5", "--depth", "1", published=own("b1-mix-abcdef0"))

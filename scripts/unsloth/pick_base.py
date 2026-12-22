@@ -74,12 +74,8 @@ def candidates_from_releases(releases: list, first: str, depth: int, cutoff: flo
 
 def published_floor(own: list) -> int | None:
     """Base number of the most recently published release of ours; 0 when there is none yet."""
-    rel = [r for r in own if not r.get("draft") and OWN_TAG_RE.match(r.get("tag_name", ""))
-           and r.get("published_at")]
-    if not rel:
-        return 0
-    last = max(rel, key=lambda r: epoch(r["published_at"]))
-    return int(OWN_TAG_RE.match(last["tag_name"]).group(1))
+    last = newest_published(own)
+    return int(OWN_TAG_RE.match(last).group(1)) if last else 0
 
 
 def newest_published(own: list) -> str | None:
@@ -133,11 +129,14 @@ def run_check(script: str, *args: str, cwd: Path) -> tuple[bool, str]:
     return r.returncode == 0, (r.stdout + r.stderr).strip()[-2000:]
 
 
-def merge_pin(repo: Path, p: dict, *extra: str) -> bool:
+def start_merge(repo: Path, p: dict, *extra: str) -> bool:
+    return git(repo, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", *extra,
+               "-m", f"Merge {p['repo']}#{p['number']} @ {p['sha']}", p["sha"], check=False).returncode == 0
+
+
+def merge_pin(repo: Path, p: dict) -> bool:
     """Merge one pin the way resolve does. False = refused; the conflicted merge is left in place."""
-    r = git(repo, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", *extra,
-            "-m", f"Merge {p['repo']}#{p['number']} @ {p['sha']}", p["sha"], check=False)
-    if r.returncode == 0:
+    if start_merge(repo, p):
         return True
     ok, _ = run_check("additive_merge.py", cwd=repo)
     if ok and not git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip():
@@ -147,8 +146,8 @@ def merge_pin(repo: Path, p: dict, *extra: str) -> bool:
 
 
 def refusing_pins(repo: Path, ref: str, pins: list[dict]) -> list[str]:
-    """Every pin that does not merge onto `ref`, not only the first one. A refused pin is forced in with its own side of each conflict, so a
-    later pin that contains it is judged on its own lines; one that cannot be forced (a file upstream deleted) is left out."""
+    """Every pin that does not merge onto `ref`, not only the first one. A refused pin is forced in, so a later pin that contains it is judged
+    on its own lines: its side wins each conflict, and a file deleted on either side stays deleted, so each pin that edits it is listed."""
     git(repo, "checkout", "-q", "--detach", "--force", ref)
     out = []
     for p in pins:
@@ -156,8 +155,11 @@ def refusing_pins(repo: Path, ref: str, pins: list[dict]) -> list[str]:
             continue
         out.append(f"{p['repo']}#{p['number']}")
         git(repo, "merge", "--abort", check=False)
-        if not merge_pin(repo, p, "-X", "theirs"):
-            git(repo, "merge", "--abort", check=False)
+        if not start_merge(repo, p, "-X", "theirs"):
+            left = git(repo, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0")[:-1]
+            if left:
+                git(repo, "rm", "-qf", "--", *left)
+            git(repo, "commit", "-q", "--no-edit")
     return out
 
 
@@ -301,7 +303,10 @@ def main() -> int:
             kept = last
             name, ref = cands[0]
             if refused[0]["check"] == "merge":
-                blockers = refusing_pins(repo, f"refs/tags/{name}" if ref == name else ref, pins)
+                try:
+                    blockers = refusing_pins(repo, f"refs/tags/{name}" if ref == name else ref, pins)
+                except RuntimeError as e:  # the list is only a report, the release is kept without it
+                    log(f"::warning::could not list every refusing pin: {e}")
         base = kept.split("-mix-")[0] if kept else chosen
         if base and base != first and all(ref == name for name, ref in cands):
             behind = lag(repo, first, base, a.upstream)
