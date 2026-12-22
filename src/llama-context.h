@@ -328,6 +328,7 @@ public:
     bool     kv_lend_on()    const { return kv_lend.active; }
     uint32_t kv_lend_cells() const { return kv_lend.active ? kv_lend.n_phys : 0; }
     int      kv_lend_grows() const { return kv_lend.n_grow; }
+    uint32_t kv_lend_stuck() const { return kv_lend.active && kv_lend.stuck ? kv_lend.n_phys : 0; }
 
     // llama_set_ubatch_cut / llama_layer_major_prompts
     void set_ubatch_cut(llama_seq_id seq_id, llama_pos pos) {
@@ -347,9 +348,15 @@ private:
         size_t   compute_max = 0; // device compute bytes the budget keeps for the logical size
         size_t   lent_kv     = 0;
         size_t   lent_compute = 0;
+        size_t   compute_log  = 0; // this context's own device compute buffers at the logical size
         size_t   lent_deps   = 0; // compute buffers of the dependent contexts at their lent size
         int      n_grow      = 0;
         double   t_grow_ms   = 0.0;
+        bool     stuck       = false; // the last growth failed for want of memory, the KV kept its size
+        int64_t  t_stuck_us  = 0;     // when: no other try for a moment, each one empties the MoE cache
+        size_t   cache_want  = 0;     // MoE cache size to go back to once there is memory again, 0 = it has its size
+        bool     lm_off      = false; // layer-major prompts were turned off with the MoE cache
+        bool     broken      = false; // no memory for the compute buffers (or a MoE cache the model needs): nothing can be decoded
         llama_memory_params mem_params = {};
         std::unique_ptr<llama_memory_i> mem_log; // the logical memory without allocation (no device memory), for the compute measurements
         std::vector<llama_context *> deps; // contexts whose memory views this context's KV (Gemma4 assistant)
@@ -372,7 +379,8 @@ private:
     uint32_t kv_lend_used() const;
     uint32_t kv_lend_extent() const;
     bool     kv_lend_grow(uint32_t need, const char * why);
-    void     kv_lend_rebind();
+    bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
+    bool     kv_lend_rebuild(size_t cache_size);
     size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;
     size_t   kv_lend_dev_compute() const;
 
