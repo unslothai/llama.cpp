@@ -202,6 +202,31 @@ def test_draft_n_ubatch_smaller_than_target():
     assert res_small.body["tokens"] == res_default.body["tokens"]
 
 
+def test_stop_on_last_context_token():
+    # Use the 128-token Stories fixture as the only model. No draft is needed.
+    server.model_file = server.model_draft
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_draft = server.spec_type = None
+    server.n_slots = 1
+    server.n_ctx = 256
+    server.enable_ctx_shift = False
+    server.start()
+    seed = server.make_request("POST", "/tokenize", data={
+        "content": "Once upon a time there was a little girl", "add_special": True,
+    }).body["tokens"]
+    prompt = seed[:1] + (seed[1:] * 128)[:123]
+    req = {"prompt": prompt, "temperature": 0.0, "n_predict": 8, "cache_prompt": False}
+    ref = server.make_request("POST", "/completion", data=req).body
+    assert ref["tokens_predicted"] == 4 and ref["content"]
+    assert ref["stop_type"] == "limit" and ref["truncated"]
+    req["stop"] = [ref["content"]]
+    res = server.make_request("POST", "/completion", data=req).body
+    assert res["content"] == "" and res["stopping_word"] == ref["content"]
+    assert res["stop_type"] == "word" and not res["truncated"]
+    chunks = list(server.make_stream_request("POST", "/v1/completions", data={**req, "stream": True}))
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
 def test_slot_ctx_not_exceeded():
     global server
     server.n_ctx = 256

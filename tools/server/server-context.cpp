@@ -2459,8 +2459,15 @@ private:
             slot.has_next_token = true;
         }
 
+        // A matched stop already ended the reply, even if the next decode would have no room.
+        static const bool keep_matched_stop = [] {
+            const char * env = getenv("LLAMA_SERVER_KEEP_MATCHED_STOP");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_ahead + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_ahead + 1 >= slot.n_ctx &&
+                (slot.stop != STOP_TYPE_WORD || !keep_matched_stop)) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
