@@ -7666,8 +7666,12 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 // KV lend: a state read that failed for want of cells (llama_kv_cache_restore_need) grows the KV and reads it again
+bool llama_context::kv_lend_restore_can_retry() const {
+    return kv_lend.active && kv_lend.n_phys < kv_lend.n_logical && llama_kv_cache_restore_need > 0;
+}
+
 bool llama_context::kv_lend_restore_retry(const char * what) {
-    if (!kv_lend.active || kv_lend.n_phys >= kv_lend.n_logical || llama_kv_cache_restore_need == 0) {
+    if (!kv_lend_restore_can_retry()) {
         return false;
     }
     const uint32_t need = llama_kv_cache_restore_need;
@@ -7694,19 +7698,40 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    // the file readers throw where the host readers return 0: a read that failed for want of cells is tried again as well
+    const auto load = [&]() {
+        try {
+            return state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+        } catch (const std::exception &) {
+            if (!kv_lend_restore_can_retry()) {
+                throw;
+            }
+            return false;
+        }
+    };
     llama_kv_cache_restore_need = 0;
-    bool res = state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+    bool res = load();
     while (!res && kv_lend_restore_retry("state file restore")) {
-        res = state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+        res = load();
     }
     return res;
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    const auto load = [&]() -> size_t {
+        try {
+            return state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+        } catch (const std::exception &) {
+            if (!kv_lend_restore_can_retry()) {
+                throw;
+            }
+            return 0;
+        }
+    };
     llama_kv_cache_restore_need = 0;
-    size_t res = state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+    size_t res = load();
     while (res == 0 && kv_lend_restore_retry("sequence state file restore")) {
-        res = state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+        res = load();
     }
     return res;
 }
