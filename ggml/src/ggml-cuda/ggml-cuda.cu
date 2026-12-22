@@ -217,6 +217,39 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+#if defined(GGML_USE_HIP)
+// hipFree returns before the driver has given the memory back (4 to 9 ms for 500 MiB, about 110 ms for 10 GiB on an R9700), so a buffer
+// that is freed and made again can find the card full although it fits. A device allocation that fails soon after a free is asked for
+// again every ms, until GGML_HIP_ALLOC_RETRY_MS (default 300, 0 = never) after that free. All other failures return at once.
+static std::atomic<int64_t> ggml_hip_free_us { 0 }; // the last device free
+
+static cudaError_t ggml_hip_free(void * ptr) {
+    const cudaError_t err = cudaFree(ptr);
+    ggml_hip_free_us = ggml_time_us();
+    return err;
+}
+#undef  cudaFree
+#define cudaFree ggml_hip_free // every device free below
+
+static cudaError_t ggml_hip_malloc_retry(void ** ptr, size_t size, cudaError_t err) {
+    static const int64_t wait_us = 1000 * (int64_t) std::max(0, ggml_cuda_env_int("GGML_HIP_ALLOC_RETRY_MS", 300));
+    static std::atomic<int> n_waits { 0 };
+    const int64_t t_free = ggml_hip_free_us;
+    int n = 0;
+    while (err == cudaErrorMemoryAllocation && t_free > 0 && ggml_time_us() - t_free < wait_us) {
+        (void)cudaGetLastError(); // needed: HIP keeps the error of the failed hipMalloc, and the next kernel launch would report it and abort the server
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        err = cudaMalloc(ptr, size);
+        n++;
+    }
+    if (n > 0) {
+        GGML_LOG_DEBUG("%s: wait %d: %.2f MiB %s after %d retries, %.1f ms after the last free (GGML_HIP_ALLOC_RETRY_MS)\n", __func__, ++n_waits,
+            size/1024.0/1024.0, err == cudaSuccess ? "allocated" : "still not free", n, (ggml_time_us() - t_free)/1000.0);
+    }
+    return err;
+}
+#endif
+
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
@@ -243,6 +276,9 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
 #endif // defined(GGML_USE_HIP)
     } else {
         err = cudaMalloc(ptr, size);
+#if defined(GGML_USE_HIP)
+        err = ggml_hip_malloc_retry(ptr, size, err);
+#endif
     }
     return err;
 }
