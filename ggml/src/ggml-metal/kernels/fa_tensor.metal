@@ -10,6 +10,8 @@ constant bool FC_flash_attn_ext_tensor_has_rel   [[function_constant(FC_FLASH_AT
 constant bool FC_flash_attn_ext_tensor_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 5)]];
 
 constant int32_t FC_flash_attn_ext_tensor_rel_type [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 6)]];
+// indexed bias: rel is the F32 table [n_bins, n_head, ne01*ne03], ib the bins [ne11, ne01*ne03]
+constant bool    FC_flash_attn_ext_tensor_has_ib   [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 7)]];
 
 static inline float flash_attn_ext_tensor_rel_load(device const char * rel, int32_t i) {
     if (FC_flash_attn_ext_tensor_rel_type == 2) {
@@ -41,6 +43,7 @@ kernel void kernel_flash_attn_ext_tensor(
         device       char * dst,
         device const char * pad,
         device const char * rel,
+        device const char * ib,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
@@ -231,6 +234,23 @@ kernel void kernel_flash_attn_ext_tensor(
 
                         if (d >= 0 && d < args.ne_r0) {
                             s[ii] += flash_attn_ext_tensor_rel_load(pr, d);
+                        }
+                    }
+                }
+            }
+
+            // indexed bias: column ic + ii*NW + tiisg, before the row max like rel
+            if (FC_flash_attn_ext_tensor_has_ib && iq1 + j < args.ne01) {
+                device const float   * pr = (device const float   *) (rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3);
+                device const int32_t * pb = (device const int32_t *) (ib + (iq1 + j)*args.nb_i1 + iq3*args.nb_i3);
+
+                FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+                    const int ik = ic + ii*NW + tiisg;
+
+                    if (ik < args.ne11) {
+                        const int32_t b = pb[ik];
+                        if ((uint) b < (uint) args.ne_r0) {
+                            s[ii] += pr[b];
                         }
                     }
                 }
