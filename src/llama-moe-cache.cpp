@@ -663,6 +663,33 @@ static bool llama_moe_cache_is_cpu_extra_buft(ggml_backend_buffer_type_t buft) {
 }
 
 // weights in CPU memory: host weights are uploaded from their data, the others are read with ggml_backend_tensor_get
+// the weight behind a view of the whole tensor: llama_model_shared_host_views gives each later visit of a looped layer its own
+// view of the shared weights and scales, so the physical owner lookup compares the weights behind the views
+static const ggml_tensor * llama_moe_cache_view_root(const ggml_tensor * t) {
+    while (t != nullptr && t->view_src != nullptr && t->view_offs == 0 && t->view_src->type == t->type &&
+            ggml_are_same_shape(t, t->view_src) && ggml_are_same_stride(t, t->view_src)) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+static bool llama_moe_cache_same_roots(const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const ggml_tensor * x, const ggml_tensor * y) {
+        return llama_moe_cache_view_root(x) == llama_moe_cache_view_root(y);
+    });
+}
+
+static bool llama_moe_cache_same_roots(const std::vector<llama_moe_cache_scales> & a, const std::vector<llama_moe_cache_scales> & b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const llama_moe_cache_scales & x, const llama_moe_cache_scales & y) {
+        for (size_t k = 0; k < x.size(); ++k) {
+            if (llama_moe_cache_view_root(x[k]) != llama_moe_cache_view_root(y[k])) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
 static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
     if (t->buffer == nullptr || ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         return false;
@@ -1811,9 +1838,9 @@ struct llama_moe_cache::impl {
                 }
             }
 
-            auto & owners = phys_owners[experts[0]];
+            auto & owners = phys_owners[llama_moe_cache_view_root(experts[0])];
             const auto it_owner = std::find_if(owners.begin(), owners.end(), [&](const physical_owner & owner) {
-                return owner.id == id && owner.experts == experts && owner.scales == scales;
+                return owner.id == id && llama_moe_cache_same_roots(owner.experts, experts) && llama_moe_cache_same_roots(owner.scales, scales);
             });
             if (it_owner != owners.end()) {
                 layers[il].phys_il = it_owner->il;
@@ -1841,6 +1868,18 @@ struct llama_moe_cache::impl {
                     (scale_rows[ip][0] + scale_rows[ip][1]) * experts[ip]->ne[2] * sizeof(float);
                 it->host_bytes += bytes;
                 devices[id].host_bytes += bytes;
+            }
+        }
+        {
+            // looped layers (inkling2_loop): the visits that read the slots of their first visit (phys_il)
+            int n_visits = 0;
+            int n_phys   = 0;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                n_visits += layers[il].phys_il >= 0;
+                n_phys   += layers[il].phys_il == (int32_t) il;
+            }
+            if (n_visits > n_phys) {
+                LLAMA_LOG_INFO("%s: MoE cache for %d layers (%d visits): a looped layer reads the slots of its first visit\n", __func__, n_phys, n_visits);
             }
         }
         if (groups.empty()) {
@@ -3381,7 +3420,11 @@ struct llama_moe_cache::impl {
     }
 
     const binding * find_binding_dev(const ggml_tensor * w, int32_t id) const {
-        const auto it = bindings.find(w);
+        auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            // a later visit of a looped layer reads the experts through its own view (llama_model_shared_host_views)
+            it = bindings.find(llama_moe_cache_view_root(w));
+        }
         if (it == bindings.end()) {
             return nullptr;
         }

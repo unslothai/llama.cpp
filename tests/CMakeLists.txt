@@ -459,6 +459,7 @@ llama_build(test-qsa-compact-indexer.cpp)
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
+llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-dev-share.cpp)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
