@@ -488,9 +488,10 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     const bool causal_seqs = inp->banded && cparams.n_seq_max > 1 && cparams.kv_unified && inp->banded_pos != 0 &&
         cparams.causal_attn && n_tokens <= 65535 && causal_devs && inkling2_banded_causal_enabled() &&
         inkling2_banded_causal_seqs_enabled();
-    const bool causal_ok = inp->banded && (cparams.n_seq_max == 1 || causal_seqs) && cparams.causal_attn && n_tokens <= 65535 &&
+    const bool causal_ok = inp->banded && cparams.n_seq_max == 1 && cparams.causal_attn && n_tokens <= 65535 &&
         causal_devs && inkling2_banded_causal_enabled();
     inp->banded_causal_ok = causal_ok;
+    inp->banded_causal_ok = inp->banded_causal_ok || causal_seqs;
     inp->banded_causal_seqs = causal_seqs;
     // the cells of each cache and whether they take the positions, the decision can_reuse() repeats
     bool use_pos[2];
@@ -530,7 +531,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
             inp->n_kv_banded[0] == (uint32_t) ubatch.pos[n_tokens - 1] + 1));
     // several sequences: only with the keys of each sequence
     if (causal_seqs) {
-        banded_causal = banded_causal && inp->self_q_seq;
+        banded_causal = inp->self_q_seq != nullptr && inp->n_kv_banded[0] > 0;
         // not in the memory probes of a model loaded without buffers (--fit), which run with the log silenced
         static bool logged = false;
         if (banded_causal && !logged && !model.no_alloc()) {
