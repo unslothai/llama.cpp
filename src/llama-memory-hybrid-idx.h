@@ -94,6 +94,19 @@ public:
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
 
+    // Storage of the per-ubatch k-pool state, handed from one batch context to the next (off with LLAMA_QSA_KPOOL_REUSE=0).
+    // The generation tags in it never need a clear, but a fresh context zero-fills one tag per cell on every decode.
+    struct kpool_scratch {
+        std::vector<uint32_t> is_new;
+        std::vector<uint32_t> rep_gen;
+        uint32_t generation = 0;
+
+        uint64_t n_take  = 0; // batch contexts that took the scratch
+        uint64_t n_reuse = 0; // of those, the ones that found it already sized
+    };
+
+    kpool_scratch & kpool_scratch_get() { return kpool_scr; }
+
     // Most pools the layout can hold, the graph reserve is made for it.
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
@@ -131,6 +144,8 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    kpool_scratch kpool_scr;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -250,6 +265,9 @@ private:
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
+
+    // Whether kpool_st holds the memory's scratch, given back on destruction (off with LLAMA_QSA_KPOOL_REUSE=0).
+    bool kpool_lent = false;
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
