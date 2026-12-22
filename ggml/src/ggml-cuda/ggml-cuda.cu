@@ -1017,6 +1017,8 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES] = {};
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -3451,18 +3453,26 @@ static void ggml_backend_cuda_host_unmap(void * buffer) {
     if (it == mappings.end() || --it->second.refs > 0) {
         return;
     }
+    const ggml_cuda_host_mapping m = it->second;
     mappings.erase(it);
-    // another context may have queued copies from this memory (ggml_backend_cuda_copy_regions_async): they finish first, and new ones
-    // cannot be queued from it while the lock is held
-    int cur = 0;
-    CUDA_CHECK(cudaGetDevice(&cur));
+    // another context may have queued copies from this memory (ggml_backend_cuda_copy_regions_async) or kernels that read it: they finish
+    // first, and new copies cannot be queued from it while the lock is held
+    // the other devices are left alone: cudaSetDevice creates a context on them, and fails if another process has one in exclusive mode
+    const int cur = ggml_cuda_get_device(); // physical
+    bool restore = false;
     for (int id = 0; id < ggml_cuda_info().device_count; id++) {
+        if (m.dev_ptr[id] == nullptr && !ggml_cuda_device_has_stream[id].load()) {
+            continue;
+        }
+        restore = restore || ggml_cuda_get_physical_device(id) == cur;
         ggml_cuda_set_device(id);
         CUDA_CHECK(cudaDeviceSynchronize());
     }
-    ggml_cuda_set_device(cur);
     if (cudaHostUnregister(buffer) != cudaSuccess) {
         (void)cudaGetLastError();
+    }
+    if (restore) {
+        CUDA_CHECK(cudaSetDevice(cur));
     }
 }
 
