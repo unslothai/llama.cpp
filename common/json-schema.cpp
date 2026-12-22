@@ -5,6 +5,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -137,7 +138,15 @@ class common_chat_schema_builder {
         auto node = std::make_unique<T>();
         size_t i = 0;
         for (const auto & alt : alts) {
+            if (alt == false && std::is_same<T, common_chat_schema_any_of>::value) {
+                // a false alternative matches nothing, so it adds nothing to the union
+                i++;
+                continue;
+            }
             node->children.push_back(build_node(alt, path + "/" + std::to_string(i++)));
+        }
+        if (node->children.empty()) {
+            fail(path, "false schema is not supported");
         }
         return node;
     }
@@ -159,7 +168,15 @@ class common_chat_schema_builder {
             if (!properties.is_object()) {
                 fail(path, "properties must be an object");
             }
+            const bool open = schema.contains("additionalProperties") && schema.at("additionalProperties") != false;
             for (const auto & [name, prop] : properties.items()) {
+                if (prop == false) {
+                    // a false property must be absent: left out, unless it is required or extra keys could still name it
+                    if (open || required.count(name) > 0) {
+                        fail(path + "/properties/" + name, "false schema is not supported");
+                    }
+                    continue;
+                }
                 node->properties.push_back({name, build_node(prop, path + "/properties/" + name), required.count(name) > 0});
             }
         }
@@ -185,6 +202,24 @@ class common_chat_schema_builder {
 
     common_chat_schema_ptr build_array(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_array>();
+        if (schema.contains("items") && schema.at("items") == false) {
+            // "items": false allows no items past "prefixItems": emit the longest prefix maxItems permits
+            const int min_items = get_count(schema, "minItems", path, 0);
+            const int max_items = get_count(schema, "maxItems", path, -1);
+            auto tuple = std::make_unique<common_chat_schema_tuple>();
+            if (schema.contains("prefixItems") && schema.at("prefixItems").is_array()) {
+                for (const auto & item : schema.at("prefixItems")) {
+                    if (max_items >= 0 && tuple->items.size() >= (size_t) max_items) {
+                        break;
+                    }
+                    tuple->items.push_back(build_node(item, path + "/prefixItems/" + std::to_string(tuple->items.size())));
+                }
+            }
+            if (tuple->items.size() < (size_t) min_items) {
+                fail(path, "minItems is more than \"items\": false allows");
+            }
+            return tuple;
+        }
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
             const std::string key = schema.contains("items") ? "items" : "prefixItems";
