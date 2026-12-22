@@ -4017,6 +4017,11 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    // allocating the graph again would not help: its tensors keep the addresses in the freed buffers
+    if (sched->is_alloc && !ggml_gallocr_can_reuse(sched->galloc)) {
+        GGML_LOG_ERROR("%s: a scheduler that shares the compute buffers replaced them after this graph was allocated\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }

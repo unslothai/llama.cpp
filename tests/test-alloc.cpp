@@ -2015,6 +2015,7 @@ static void test_sched_share_buffers_release() {
 // its tensors point to the freed buffer
 static void test_sched_share_buffers_stale_plan() {
     dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_SUCCESS; };
     ggml_backend_t             backend_ptr = &backend.context->backend;
     ggml_backend_buffer_type_t buft        = &backend.buffer_type;
 
@@ -2039,6 +2040,10 @@ static void test_sched_share_buffers_stale_plan() {
         GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a));
 
         ggml_backend_sched_plan_t plan_late = ggml_backend_sched_plan_save(sched_a);
+
+        // computing the graph would read and write the freed buffer
+        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_a, graph_a) == GGML_STATUS_FAILED);
+        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_b, graph_b) == GGML_STATUS_SUCCESS);
 
         // A allocates another graph in the grown buffer, then selects the kept one again and sets its input
         auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
