@@ -6,6 +6,7 @@
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/pool-peers.h"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -549,6 +550,35 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+// GGML_CUDA_POOL_CROSS_FLUSH=1: an allocation that runs out of device memory also frees the idle cached pool buffers
+// of the other backend contexts (text model, MTP / draft, mtmd encoder) on the device and retries once, see
+// pool-peers.h. Off (unset or 0): no context registers and nothing changes
+static bool ggml_cuda_pool_cross_flush_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_POOL_CROSS_FLUSH");
+    return enabled;
+}
+
+static ggml_cuda_pool_peer_registry<ggml_backend_cuda_context> & ggml_cuda_pool_peers() {
+    static ggml_cuda_pool_peer_registry<ggml_backend_cuda_context> registry;
+    return registry;
+}
+
+// the context whose graph this thread computes: its mutex is held, so it is never try_locked from this thread
+static thread_local ggml_backend_cuda_context * ggml_cuda_cross_flush_self = nullptr;
+
+// returns the bytes freed in the other contexts, logs every engagement
+static size_t ggml_cuda_pool_cross_flush(int device, const ggml_backend_cuda_context * self, const char * what, size_t size) {
+    if (!ggml_cuda_pool_cross_flush_enabled()) {
+        return 0;
+    }
+    const auto res = ggml_cuda_pool_peers().flush_others(device, self, ggml_cuda_cross_flush_self);
+    GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: %s of %.2f MiB failed, freed %.2f MiB of idle "
+        "pool buffers in %d of %d other contexts (%d busy)\n", device, what, size/1024.0/1024.0, res.freed/1024.0/1024.0,
+        res.n_flushed, res.n_peers, res.n_busy);
+    ggml_cuda_set_device(device);
+    return res.freed;
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -666,6 +696,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
+            }
+        }
+        if (err == cudaErrorMemoryAllocation && ggml_cuda_pool_cross_flush_enabled()) {
+            (void)cudaGetLastError();
+            if (ggml_cuda_pool_cross_flush(device, &ctx, "pool alloc", look_ahead_size) > 0) {
+                err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+                GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: pool alloc retry %s\n", device,
+                    err == cudaSuccess ? "succeeded" : "failed");
             }
         }
         CUDA_CHECK(err);
@@ -906,6 +944,24 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+    if (ggml_cuda_pool_cross_flush_enabled()) {
+        ggml_cuda_pool_peers().add(this);
+        cross_flush_registered = true;
+    }
+}
+
+// called by another context with cross_flush_mutex held: this context is not computing a graph
+size_t ggml_backend_cuda_context::peer_flush(int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    size_t freed = 0;
+    for (int is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+        if (pools[dev][is] != nullptr) {
+            freed += pools[dev][is]->flush_cached();
+        }
+    }
+    return freed;
 }
 
 // GGML_CUDA_BLAS_FALLBACK=0: abort when the cuBLAS handle or workspace can not be allocated, as before
@@ -1166,6 +1222,11 @@ static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    if (cross_flush_registered) {
+        // before anything is destroyed: a flush in progress holds the registry mutex until it is done with this context
+        ggml_cuda_pool_peers().remove(this);
+        cross_flush_registered = false;
+    }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -1559,6 +1620,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err == cudaErrorMemoryAllocation && ggml_cuda_pool_cross_flush_enabled()) {
+        (void)cudaGetLastError();
+        if (ggml_cuda_pool_cross_flush(buft_ctx->device, nullptr, "buffer alloc", size) > 0) {
+            err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+            GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: buffer alloc retry %s\n", buft_ctx->device,
+                err == cudaSuccess ? "succeeded" : "failed");
+        }
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -3062,7 +3131,23 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// GGML_CUDA_POOL_CROSS_FLUSH: a computing context holds its mutex, so other contexts do not flush its pool meanwhile
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!cuda_ctx->cross_flush_registered) {
+        return ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    }
+    std::lock_guard<std::mutex> lock(cuda_ctx->cross_flush_mutex);
+    ggml_backend_cuda_context * prev_self = ggml_cuda_cross_flush_self;
+    ggml_cuda_cross_flush_self = cuda_ctx;
+    const enum ggml_status status = ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    ggml_cuda_cross_flush_self = prev_self;
+    return status;
+}
+
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);

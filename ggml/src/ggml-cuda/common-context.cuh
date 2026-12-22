@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -300,4 +301,13 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // GGML_CUDA_POOL_CROSS_FLUSH (pool-peers.h): held for the whole graph compute while the switch is on, so another
+    // context that runs out of memory flushes the idle cached buffers of this one only while it is idle
+    std::mutex cross_flush_mutex;
+    bool       cross_flush_registered = false;
+
+    bool   peer_try_lock() { return cross_flush_mutex.try_lock(); }
+    void   peer_unlock()   { cross_flush_mutex.unlock(); }
+    size_t peer_flush(int device);
 };
