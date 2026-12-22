@@ -5,8 +5,7 @@ name: Unsloth prebuilt dead-man check
 
 # Watches the output, not the process: a run can go green while publishing
 # nothing, which no failure-triggered alert can see. Upstream cuts releases
-# several times a day, so two days of silence here is a fault, not a quiet
-# upstream.
+# several times a day, so days of silence here are a fault, not a quiet upstream.
 
 on:
   schedule:
@@ -18,7 +17,7 @@ permissions:
   issues: write
 
 env:
-  STALE_DAYS: '2'
+  STALE_DAYS: '3'
 
 jobs:
   deadman:
@@ -81,3 +80,10 @@ jobs:
           title: 'No llama.cpp prebuilt release published recently'
           details: ${{ steps.c.outputs.details }}
           token: ${{ github.token }}
+
+      # The alert opens an issue, but issues are disabled here: without this step a stale release stays green.
+      - name: Fail the run when the newest release is stale
+        if: ${{ steps.c.outputs.status == 'failure' }}
+        run: |
+          echo "::error::no prebuilt release was published within ${STALE_DAYS} days; see the run summary"
+          exit 1

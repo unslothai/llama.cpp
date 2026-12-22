@@ -347,7 +347,8 @@ jobs:
             PHASE='base-tag fallback'
             OWN="${RUNNER_TEMP}/own.json"; gh_retry api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > "$OWN" || rm -f "$OWN"
             B="$(python3 "${RUNNER_TEMP}/us/pick_base.py" --first "$BASE" --depth "$FB_N" --releases "$REL" ${CUTOFF:+--cutoff "$CUTOFF"} \
-                   --published "$OWN" --prs-json "$PRS" --note "${RUNNER_TEMP}/fallback.txt")" && BASE="$B" \
+                   --published "$OWN" --prs-json "$PRS" --note "${RUNNER_TEMP}/fallback.txt" \
+                   ${{ github.event_name == 'schedule' && '--published-set "$SETHASH"' || '' }})" && BASE="$B" \
               || echo "::warning::pick_base.py failed; building $BASE with no fallback"
             BASE_FALLBACK="$(cat "${RUNNER_TEMP}/fallback.txt" 2>/dev/null || true)"
             TAG="${BASE}-mix-${SETHASH}"; ! published "$TAG" || EXISTS=true
@@ -1671,8 +1672,8 @@ jobs:
         with:
           status: ${{ needs.resolve.outputs.base_fallback != '' && 'failure' || 'success' }}
           key: llama-prebuilt-base-fallback
-          title: 'Nightly llama.cpp prebuilt fell back to an older base tag'
-          headline: 'resolve fell back to an older base tag: the newest aged tag refuses a pin.'
+          title: 'Nightly llama.cpp prebuilt: the newest base tag refuses a pin'
+          headline: 'resolve built an older base tag, or kept the published release: the newest aged tag refuses a pin.'
           details: ${{ needs.resolve.outputs.base_fallback && format('{0}. Repin the refusing pins (see the run summary) so the newest tag builds again.', needs.resolve.outputs.base_fallback) || '' }}
           token: ${{ github.token }}
 
