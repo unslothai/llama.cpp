@@ -200,10 +200,7 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
-/**
- * Returns number of CPUs on system that are useful for math.
- */
-int32_t common_cpu_get_num_math() {
+static int32_t common_cpu_get_num_math_uncapped() {
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
     int n_cpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (n_cpu < 1) {
@@ -246,6 +243,123 @@ int32_t common_cpu_get_num_math() {
     return phy_cpus * std::min(smt_factor, 2);
 #endif
     return common_cpu_get_num_physical_cores();
+}
+
+#if defined(__linux__)
+#include <sched.h>
+#include <cstdlib>
+
+// CPUs allowed by the tightest cgroup CPU quota on the path from this process's cgroup up to its mount root, rounded down
+// (a partly paid thread is the one CFS throttles); 0 = no quota. Mounts come from mountinfo: v1 "cpu" may be mounted only as
+// "cpu,cpuacct", and a mount may expose a subtree of the hierarchy.
+static int32_t common_cgroup_quota_cpus() {
+    std::vector<std::pair<std::string, std::string>> mounts[2]; // (root, mount point); [0] = v1 cpu, [1] = v2
+    std::ifstream mi("/proc/self/mountinfo");
+    std::string line;
+    while (std::getline(mi, line)) {
+        std::istringstream ss(line);
+        std::vector<std::string> t;
+        for (std::string w; ss >> w;) {
+            t.push_back(w);
+        }
+        const auto sep = std::find(t.begin(), t.end(), "-");
+        if (t.size() < 5 || t.end() - sep < 4) {
+            continue;
+        }
+        const std::string & fs = sep[1];
+        const int v = fs == "cgroup2" ? 1 : fs == "cgroup" && ("," + sep[3] + ",").find(",cpu,") != std::string::npos ? 0 : -1;
+        if (v >= 0) {
+            mounts[v].emplace_back(t[3], t[4]);
+        }
+    }
+    int32_t res = 0;
+    std::ifstream f("/proc/self/cgroup");
+    while (std::getline(f, line)) {
+        const size_t a = line.find(':');
+        const size_t b = a == std::string::npos ? a : line.find(':', a + 1);
+        if (b == std::string::npos) {
+            continue;
+        }
+        const std::string ctrl = line.substr(a + 1, b - a - 1);
+        const int v = line.compare(0, a, "0") == 0 && ctrl.empty() ? 1 : ("," + ctrl + ",").find(",cpu,") != std::string::npos ? 0 : -1;
+        if (v < 0) {
+            continue;
+        }
+        const std::string full = line.substr(b + 1);
+        const std::string * mnt = nullptr;
+        std::string path;
+        for (const auto & [r, m] : mounts[v]) {
+            if (r == "/") {
+                mnt = &m; path = full;
+                break;
+            }
+            if (full.compare(0, r.size(), r) == 0 && (full.size() == r.size() || full[r.size()] == '/')) {
+                mnt = &m; path = full.substr(r.size());
+                break;
+            }
+        }
+        if (mnt == nullptr) {
+            continue;
+        }
+        while (true) {
+            const std::string dir = *mnt + (path == "/" ? "" : path);
+            long long quota  = -1;
+            long long period = 0;
+            if (v == 1) {
+                std::ifstream fm(dir + "/cpu.max");
+                std::string q;
+                if (fm >> q >> period && q != "max") {
+                    quota = std::atoll(q.c_str());
+                }
+            } else {
+                std::ifstream fq(dir + "/cpu.cfs_quota_us");
+                std::ifstream fp(dir + "/cpu.cfs_period_us");
+                if (!(fq >> quota) || !(fp >> period)) {
+                    quota = -1;
+                }
+            }
+            if (quota > 0 && period > 0) {
+                const int32_t n = (int32_t) std::max<long long>(1, quota / period);
+                res = res == 0 ? n : std::min(res, n);
+            }
+            const size_t p = path.find_last_of('/');
+            if (p == std::string::npos || path == "/") {
+                break;
+            }
+            path = p == 0 ? "/" : path.substr(0, p);
+        }
+    }
+    return res;
+}
+#endif
+
+/**
+ * Returns number of CPUs on system that are useful for math.
+ */
+// Linux: capped by the affinity mask and the cgroup CPU quota, since sysfs / cpuinfo show a container the host's cores.
+// An explicit -t is unaffected; LLAMA_CPU_QUOTA_CAP=0 restores the uncapped default.
+int32_t common_cpu_get_num_math() {
+    const int32_t n = common_cpu_get_num_math_uncapped();
+#if defined(__linux__)
+    const char * e = getenv("LLAMA_CPU_QUOTA_CAP");
+    if (e != nullptr && atoi(e) == 0) {
+        return n;
+    }
+    int32_t usable = 0;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        usable = CPU_COUNT(&set);
+    }
+    const int32_t q = common_cgroup_quota_cpus();
+    if (q > 0) {
+        usable = usable > 0 ? std::min(usable, q) : q;
+    }
+    if (usable > 0 && usable < n) {
+        return usable;
+    }
+#endif
+    return n;
 }
 
 // Helper for setting process priority
