@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+// Host token-only draw for a chain of empty stages followed by dist.
+// LLAMA_TOKEN_NULL declines before consuming RNG. Does not accept the token.
+LLAMA_API llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n);
+
 //
 // llama architecture queries
 //
@@ -125,6 +129,7 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    bool prefer_loop_experts = false; // single-device fit can prioritize repeatedly visited expert banks
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
@@ -133,6 +138,11 @@ struct llama_device_memory_data {
 
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
+
+// the bytes of the model's weights in host buffer types that no placement moves (also of a no_alloc measurement): input = the
+// input-layer tensors (token_embd, per_layer_token_embd, ...) not read lazily, lazy = the tensors read on demand from a mapping
+// (TENSOR_READ_LAZY, never resident)
+LLAMA_API void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy);
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
@@ -171,6 +181,14 @@ struct llama_test_moe_cache_borrow_info {
 };
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// LLAMA_KV_LEND: the cells the KV holds while it cannot grow to the size of the context for want of device memory, 0 if nothing is wrong
+// llama_decode returns 1 (no memory slot) for the batches that do not fit in them
+LLAMA_API uint32_t llama_kv_lend_stuck_cells(const struct llama_context * ctx);
+
+// free the compute buffers of the idle contexts on the devices of this one, as a layer-major prompt group that does not fit does
+// returns the freed size. Useful for testing purposes.
+LLAMA_API size_t llama_test_lend_idle(struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
@@ -220,6 +238,17 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Run a pending scheduler reserve now instead of on the next decode, e.g. so that the memory breakdown of an
+// allocation-free context reflects flags that change the graph shape
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
+// device holding the output layer of the model (where the speculative decoder keeps its layer-input buffer), nullptr for the CPU
+LLAMA_API ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model);
+
+// bytes of the weights read on demand from a mapping (TENSOR_READ_LAZY, e.g. a per-layer embedding table with --lazy-mode on,
+// or auto and larger than 4 GiB), also of a no_alloc load: they sit in a host buffer type but are never resident
+LLAMA_API size_t llama_model_lazy_bytes(const struct llama_model * model);
+
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
@@ -258,3 +287,16 @@ LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_t
 LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
 
 LLAMA_API uint64_t llama_moe_cache_available_memory(void);
+
+//
+// MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
+//
+
+// whether the env opt-in is set (read once per process)
+LLAMA_API bool llama_mtp_verify_kv_requested();
+
+// process-wide gate under the opt-in; --fit turns it off when the move would cost a target layer
+LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
+
+// opt-in set and allowed
+LLAMA_API bool llama_mtp_verify_kv_enabled();

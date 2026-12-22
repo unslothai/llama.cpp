@@ -262,6 +262,23 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    // --cache-ram: N, -1 and 0 are explicit sizes, auto is sized by the server and keeps the decision-model default
+    {
+        common_params cram_params;
+        assert(cram_params.cache_ram_mib == 8192 && !cram_params.cache_ram_auto && !cram_params.cache_ram_explicit);
+        argv = {"binary_name", "--cache-ram", "auto"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), cram_params, LLAMA_EXAMPLE_SERVER));
+        assert(cram_params.cache_ram_auto && !cram_params.cache_ram_explicit && cram_params.cache_ram_mib == 8192);
+        for (const auto & [value, expected] : std::vector<std::pair<std::string, int>>{{"512", 512}, {"-1", -1}, {"0", 0}}) {
+            common_params p;
+            argv = {"binary_name", "-cram", value};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+            assert(!p.cache_ram_auto && p.cache_ram_explicit && p.cache_ram_mib == expected);
+        }
+        argv = {"binary_name", "--cache-ram", "lots"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), cram_params, LLAMA_EXAMPLE_SERVER));
+    }
+
     {
         auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
             common_params shard_params;
@@ -285,6 +302,22 @@ static void test(void) {
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);
+
+    {
+        // an explicit -ub, even at the default, keeps --fit from growing the ubatch of a MoE model
+        common_params ub_params;
+        assert(!ub_params.n_ubatch_set && ub_params.fit_ubatch);
+        argv = {"binary_name", "-m", "model.gguf", "-ub", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), ub_params, LLAMA_EXAMPLE_COMMON));
+        assert(ub_params.n_ubatch == 512 && ub_params.n_ubatch_set);
+
+        common_params fitu_params;
+        argv = {"binary_name", "-m", "model.gguf", "-fitu", "off"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), fitu_params, LLAMA_EXAMPLE_COMMON));
+        assert(!fitu_params.fit_ubatch && !fitu_params.n_ubatch_set);
+        argv = {"binary_name", "-m", "model.gguf", "--fit-ubatch", "maybe"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), fitu_params, LLAMA_EXAMPLE_COMMON));
+    }
 
     argv = {"binary_name", "--verbose"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
@@ -394,6 +427,31 @@ static void test(void) {
 
         argv = {"binary_name", "-m", "model.gguf", "-fitt", ts_too_many};
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_fitt, LLAMA_EXAMPLE_COMMON));
+    }
+
+    for (const char * flag : {"--lora-scaled", "--control-vector-scaled"}) {
+        const bool lora = std::string(flag) == "--lora-scaled";
+        common_params scaled;
+        argv = {"binary_name", flag, R"("C:\My Adapters\a,b.gguf:0.25",relative.gguf:-0.5)"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        if (lora) {
+            assert(scaled.lora_adapters.size() == 2);
+            assert(scaled.lora_adapters[0].path == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.lora_adapters[0].scale == 0.25f);
+            assert(scaled.lora_adapters[1].path == "relative.gguf");
+            assert(scaled.lora_adapters[1].scale == -0.5f);
+        } else {
+            assert(scaled.control_vectors.size() == 2);
+            assert(scaled.control_vectors[0].fname == R"(C:\My Adapters\a,b.gguf)");
+            assert(scaled.control_vectors[0].strength == 0.25f);
+            assert(scaled.control_vectors[1].fname == "relative.gguf");
+            assert(scaled.control_vectors[1].strength == -0.5f);
+        }
+
+        for (const char * invalid : {"a.gguf", "a.gguf:", R"(C:\dir\a.gguf)", R"(C:\dir\a.gguf:bad)", "a.gguf:1e999"}) {
+            argv = {"binary_name", flag, invalid};
+            assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), scaled, LLAMA_EXAMPLE_SERVER));
+        }
     }
 
 // skip this part on windows, because setenv is not supported

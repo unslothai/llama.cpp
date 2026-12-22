@@ -5,9 +5,13 @@
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
 #include "fattn-mma-f16.cuh"
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-verify6.cuh"
+#endif
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "qsa-topk-sparse.cuh"
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
@@ -251,15 +255,23 @@ static __global__ void flash_attn_mask_to_sparse_indices(
         }
 #pragma unroll
         for (int l = 0; l < nload; ++l) {
-            uint32_t sel_l = 0;
+            // A half is non-finite iff all 5 exponent bits (0x7c00) are set, so a column is
+            // selected by at least one query iff the bitwise AND across queries clears at least
+            // one exponent bit. Folding across queries first also avoids a ptxas 12.x bug that
+            // miscompiles multi-query bit-OR packing into P2R.B1 (dropping q=1 lanes 0 and 1).
+            uint32_t w[4] = {0x7c007c00u, 0x7c007c00u, 0x7c007c00u, 0x7c007c00u};
 #pragma unroll
             for (int q = 0; q < ncols1; ++q) {
-                const int w[4] = {tmp[q][l].x, tmp[q][l].y, tmp[q][l].z, tmp[q][l].w};
+                w[0] &= (uint32_t) tmp[q][l].x;
+                w[1] &= (uint32_t) tmp[q][l].y;
+                w[2] &= (uint32_t) tmp[q][l].z;
+                w[3] &= (uint32_t) tmp[q][l].w;
+            }
+            uint32_t sel_l = 0;
 #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    sel_l |= uint32_t((w[k] & 0x00007c00) != 0x00007c00) << (2*k + 0);
-                    sel_l |= uint32_t((w[k] & 0x7c000000) != 0x7c000000) << (2*k + 1);
-                }
+            for (int k = 0; k < 4; ++k) {
+                sel_l |= uint32_t((w[k] & 0x00007c00u) != 0x00007c00u) << (2*k + 0);
+                sel_l |= uint32_t((w[k] & 0x7c000000u) != 0x7c000000u) << (2*k + 1);
             }
             sel_lds[l*nthreads + tid] = sel_l;
         }
@@ -333,16 +345,389 @@ static void launch_mask_to_sparse_indices(
         launch_mask_to_sparse_indices<aligned, 1024>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
     }
 }
+
+static __device__ __forceinline__ bool fattn_half_bits_is_finite(const uint16_t bits) {
+    // IEEE 754 binary16: the exponent bits are all set only for +/-inf and NaN
+    return (bits & 0x7C00u) != 0x7C00u;
+}
+
+// bit k is set if the k-th of the eight halfs in v is finite. The halfs are taken from the 32-bit words of v with 32-bit
+// compares: with per-half 16-bit compares (a uint16_t view of the int4) ptxas 12.8 packs the bits of the second and later
+// mask rows into bits 8-9 instead of 0-1 (P2R.B1) on sm_75 to sm_90, so the count and compact kernels listed wrong cells.
+static __device__ __forceinline__ uint32_t fattn_int4_finite_bits(const int4 v) {
+    const uint32_t w[4] = {(uint32_t) v.x, (uint32_t) v.y, (uint32_t) v.z, (uint32_t) v.w};
+    uint32_t bits = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        bits |= uint32_t(fattn_half_bits_is_finite(uint16_t(w[k/2] >> (16*(k%2))))) << k;
+    }
+    return bits;
+}
+
+// The multi-block compaction for long masks: the single-block kernel above walks the whole row in one block, which at 64k
+// cells and 8 queries per list costs over 100 us per layer. Pass 1 counts the selected cells of each chunk, pass 2 prefix sums
+// the chunk counts and writes the indices of its chunk. The lists, counts and -1 padding are the ones the single-block kernel
+// writes (ascending, the first n_kv_max selected cells). GGML_CUDA_FA_COMPACT_CHUNKS=0: off.
+// Pass 1 of multi-block sparse mask compaction: count selected columns per chunk in parallel across SMs.
+template <int ncols1, bool oob, bool vec>
+__launch_bounds__(256, 2)
+static __global__ void flash_attn_mask_count_chunks(
+        const half * mask_ptr, int32_t * chunk_counts_ptr, const int ne30, const int n_queries,
+        const int chunk_size, const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int chunk    = blockIdx.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int q0 = group*ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
+    const int nq = q1 - q0;
+
+    const int c_beg = chunk * chunk_size;
+    const int c_end = min(c_beg + chunk_size, ne30);
+
+    const uint16_t * mask = (const uint16_t *) (mask_ptr + sequence*s33 + q0*s31);
+
+    int thread_count = 0;
+    if constexpr (vec) {
+        for (int i = c_beg + 8*tid; i < c_end; i += 8*256) {
+            if (i + 8 > c_end) {
+                for (int ii = i; ii < c_end; ++ii) {
+                    bool selected = false;
+#pragma unroll
+                    for (int q = 0; q < ncols1; ++q) {
+                        if (!oob || q < nq) {
+                            selected |= fattn_half_bits_is_finite(mask[q*s31 + ii]);
+                        }
+                    }
+                    thread_count += (int) selected;
+                }
+                break;
+            }
+            int4 v[ncols1];
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                v[q] = !oob || q < nq ? *(const int4 *) (mask + q*s31 + i) : make_int4(-1, -1, -1, -1);
+            }
+            uint32_t selected = 0;
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                selected |= fattn_int4_finite_bits(v[q]);
+            }
+            thread_count += __popc(selected);
+        }
+    } else {
+        for (int i = c_beg + tid; i < c_end; i += 256) {
+            bool selected = false;
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                if (!oob || q < nq) {
+                    selected |= fattn_half_bits_is_finite(mask[q*s31 + i]);
+                }
+            }
+            thread_count += (int) selected;
+        }
+    }
+
+    int warp_sum = warp_reduce_sum(thread_count);
+    __shared__ int warp_sums[256/warp_size];
+    if (lane == 0) {
+        warp_sums[warp] = warp_sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int total = 0;
+#pragma unroll
+        for (int iw = 0; iw < 256/warp_size; ++iw) {
+            total += warp_sums[iw];
+        }
+        const int64_t list_idx = int64_t(sequence)*gridDim.y + group;
+        chunk_counts_ptr[list_idx*gridDim.x + chunk] = total;
+    }
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+}
+
+// Pass 2 of multi-block sparse mask compaction: prefix-sum chunk counts and scatter selected indices in ascending order.
+template <int ncols1, bool oob, bool vec>
+__launch_bounds__(256, 2)
+static __global__ void flash_attn_mask_compact_chunks(
+        const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int32_t * chunk_counts_ptr,
+        const int ne30, const int n_queries, const int n_kv_max, const int chunk_size, const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int values_per_lane = 8;
+    const int tid      = threadIdx.x;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int chunk    = blockIdx.x;
+    const int n_chunks = gridDim.x;
+    const int group    = blockIdx.y;
+    const int sequence = blockIdx.z;
+    const int64_t list_idx = int64_t(sequence)*gridDim.y + group;
+
+    static_assert(FATTN_COMPACT_MASK_MAX_CHUNKS <= 256, "one chunk count per thread");
+    __shared__ int warp_offsets[256/warp_size];
+    __shared__ int warp_before[256/warp_size];
+    __shared__ int warp_total[256/warp_size];
+    __shared__ int row_count;
+    __shared__ int chunk_count;
+    __shared__ int my_count_s;
+    __shared__ int total_count_s;
+
+    {
+        const int cnt    = tid < n_chunks ? chunk_counts_ptr[list_idx*n_chunks + tid] : 0;
+        const int before = warp_reduce_sum(tid < chunk ? cnt : 0);
+        const int total  = warp_reduce_sum(cnt);
+        if (tid == chunk) {
+            my_count_s = cnt;
+        }
+        if (lane == 0) {
+            warp_before[warp] = before;
+            warp_total[warp]  = total;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int my_off = 0;
+            int off    = 0;
+#pragma unroll
+            for (int iw = 0; iw < 256/warp_size; ++iw) {
+                my_off += warp_before[iw];
+                off    += warp_total[iw];
+            }
+            row_count     = my_off;
+            total_count_s = off;
+        }
+        __syncthreads();
+    }
+
+    int32_t * indices = indices_ptr + list_idx*n_kv_max;
+    const int count = min(total_count_s, n_kv_max);
+    if (chunk == 0 && tid == 0) {
+        counts_ptr[list_idx] = count;
+    }
+    // Distribute trailing -1 padding across all chunks instead of bottlenecking chunk 0.
+    for (int i = count + chunk * blockDim.x + tid; i < n_kv_max; i += n_chunks * blockDim.x) {
+        indices[i] = -1;
+    }
+
+    // Empty chunks (most chunks for sparse masks) and chunks past n_kv_max exit without touching mask memory.
+    if (my_count_s == 0 || row_count >= n_kv_max) {
+        __syncthreads();
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const int q0 = group*ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
+    const int nq = q1 - q0;
+
+    const int c_beg = chunk * chunk_size;
+    const int c_end = min(c_beg + chunk_size, ne30);
+
+    const uint16_t * mask = (const uint16_t *) (mask_ptr + sequence*s33 + q0*s31);
+
+    if constexpr (vec) {
+        for (int i0 = c_beg; i0 < c_end; i0 += 256*8) {
+            if (row_count >= n_kv_max) {
+                break;
+            }
+            const int col0 = i0 + 8*tid;
+            uint32_t sel_bits = 0;
+            if (col0 + 8 <= c_end) {
+                int4 v[ncols1];
+#pragma unroll
+                for (int q = 0; q < ncols1; ++q) {
+                    v[q] = !oob || q < nq ? *(const int4 *) (mask + q*s31 + col0) : make_int4(-1, -1, -1, -1);
+                }
+#pragma unroll
+                for (int q = 0; q < ncols1; ++q) {
+                    sel_bits |= fattn_int4_finite_bits(v[q]);
+                }
+            } else if (col0 < c_end) {
+                for (int k = 0; k < c_end - col0; ++k) {
+                    bool selected = false;
+#pragma unroll
+                    for (int q = 0; q < ncols1; ++q) {
+                        if (!oob || q < nq) {
+                            selected |= fattn_half_bits_is_finite(mask[q*s31 + col0 + k]);
+                        }
+                    }
+                    sel_bits |= uint32_t(selected) << k;
+                }
+            }
+
+            const int cnt = __popc(sel_bits);
+            int warp_incl = cnt;
+#pragma unroll
+            for (int off = 1; off < warp_size; off <<= 1) {
+                const int other = ggml_cuda_shfl_up(warp_incl, off, warp_size);
+                if (lane >= off) {
+                    warp_incl += other;
+                }
+            }
+            const int lane_excl = warp_incl - cnt;
+            if (lane == warp_size - 1) {
+                warp_offsets[warp] = warp_incl;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int offset = 0;
+#pragma unroll
+                for (int iw = 0; iw < 256/warp_size; ++iw) {
+                    const int c = warp_offsets[iw];
+                    warp_offsets[iw] = offset;
+                    offset += c;
+                }
+                chunk_count = offset;
+            }
+            __syncthreads();
+
+            if (chunk_count > 0) {
+                int dst = row_count + warp_offsets[warp] + lane_excl;
+                while (sel_bits) {
+                    const int b = __ffs(sel_bits) - 1;
+                    sel_bits &= sel_bits - 1;
+                    if (dst < n_kv_max) {
+                        indices[dst] = col0 + b;
+                    }
+                    ++dst;
+                }
+                if (i0 + 256*8 < c_end) {
+                    __syncthreads();
+                    if (tid == 0) {
+                        row_count += chunk_count;
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+    } else {
+        const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : ((ggml_cuda_thread_mask_t)1 << lane) - 1;
+
+        for (int i0 = c_beg; i0 < c_end; i0 += blockDim.x*values_per_lane) {
+            if (row_count >= n_kv_max) {
+                break;
+            }
+            ggml_cuda_thread_mask_t selected_warp[values_per_lane];
+            int warp_count = 0;
+#pragma unroll
+            for (int item = 0; item < values_per_lane; ++item) {
+                const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+                bool selected = false;
+                if (i < c_end) {
+#pragma unroll
+                    for (int q = 0; q < ncols1; ++q) {
+                        if (!oob || q < nq) {
+                            selected |= fattn_half_bits_is_finite(mask[q*s31 + i]);
+                        }
+                    }
+                }
+                selected_warp[item] = ggml_cuda_ballot((int) selected);
+                warp_count += ggml_cuda_popc(selected_warp[item]);
+            }
+
+            if (lane == 0) {
+                warp_offsets[warp] = warp_count;
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int offset = 0;
+#pragma unroll
+                for (int iw = 0; iw < 256/warp_size; ++iw) {
+                    const int count_w = warp_offsets[iw];
+                    warp_offsets[iw] = offset;
+                    offset += count_w;
+                }
+                chunk_count = offset;
+            }
+            __syncthreads();
+
+            if (chunk_count > 0) {
+                int warp_item_offset = 0;
+#pragma unroll
+                for (int item = 0; item < values_per_lane; ++item) {
+                    const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+                    const int dst = row_count + warp_offsets[warp] + warp_item_offset + ggml_cuda_popc(selected_warp[item] & lane_mask);
+                    if ((selected_warp[item] & ((ggml_cuda_thread_mask_t)1 << lane)) && dst < n_kv_max) {
+                        indices[dst] = i;
+                    }
+                    warp_item_offset += ggml_cuda_popc(selected_warp[item]);
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    row_count += chunk_count;
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+}
 #endif // !defined(GGML_USE_MUSA)
 
+// NVIDIA only: HIP and MUSA keep the single-block compaction, the chunked one was not run there
+bool ggml_cuda_fattn_compact_chunks_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_FA_COMPACT_CHUNKS");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return enabled;
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        int32_t * chunk_counts) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream, chunk_counts);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
+    if (ggml_cuda_qsa_topk_sparse_compact(mask, indices, counts, n_queries, ncols1, n_kv_max, stream)) {
+        return;
+    }
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+
+    const int ne30 = int(mask->ne[0]);
+    if (chunk_counts != nullptr && ne30 >= FATTN_COMPACT_MASK_MIN_NE && ggml_cuda_fattn_compact_chunks_enabled()) {
+        const int n_groups   = (n_queries + ncols1 - 1)/ncols1;
+        const int chunk_size = (((ne30 + FATTN_COMPACT_MASK_MAX_CHUNKS - 1) / FATTN_COMPACT_MASK_MAX_CHUNKS) + 255) & ~255;
+        const int n_chunks   = (ne30 + chunk_size - 1) / chunk_size;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(n_chunks, n_groups, mask->ne[3]), dim3(256, 1, 1), 0, stream);
+
+        const bool vec = s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % sizeof(int4) == 0;
+        const auto count_kernel = ncols1 == 1        ? (vec ? flash_attn_mask_count_chunks<1, false, true> : flash_attn_mask_count_chunks<1, false, false>) :
+                                  n_queries % 8 != 0 ? (vec ? flash_attn_mask_count_chunks<8, true,  true> : flash_attn_mask_count_chunks<8, true,  false>) :
+                                                       (vec ? flash_attn_mask_count_chunks<8, false, true> : flash_attn_mask_count_chunks<8, false, false>);
+        ggml_cuda_kernel_launch(count_kernel, launch_params,
+            (const half *) mask->data, chunk_counts, ne30, n_queries, chunk_size, s31, s33);
+
+        const auto compact_kernel = ncols1 == 1        ? (vec ? flash_attn_mask_compact_chunks<1, false, true> : flash_attn_mask_compact_chunks<1, false, false>) :
+                                    n_queries % 8 != 0 ? (vec ? flash_attn_mask_compact_chunks<8, true,  true> : flash_attn_mask_compact_chunks<8, true,  false>) :
+                                                         (vec ? flash_attn_mask_compact_chunks<8, false, true> : flash_attn_mask_compact_chunks<8, false, false>);
+        ggml_cuda_kernel_launch(compact_kernel, launch_params,
+            (const half *) mask->data, indices, counts, chunk_counts, ne30, n_queries, n_kv_max, chunk_size, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     // the last group of queries is partial only if ncols1 does not divide n_queries
     GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
@@ -473,10 +858,25 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
+    // NVIDIA: the dense pass must read twice the gathered rows before the per-query gather wins for one query.
+    // For a speculative verify batch (2-4 queries, D 256) the gather wins from the 4096-cell floor on: the dense
+    // small-batch tile reads the whole cache, the gather only the picks. Qwen4-35B-A3B (GQA 8, 2051 picks) with
+    // 3 MTP drafts decodes 2-9% faster on an RTX 5090 and 1-3% faster on an RTX 3090 at 6K-16K cells.
+    // GGML_CUDA_FA_SPARSE_BATCH=0 keeps the 2x rule for these batches.
+    static const bool sparse_batch = [] {
+        const char * env = getenv("GGML_CUDA_FA_SPARSE_BATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    // measured with an f16 cache only: a quantized K/V keeps the 2x rule
+    const bool    kv_f16       = (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_BF16) &&
+                                 (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_BF16);
+    const bool    verify_batch = sparse_batch && kv_f16 && ncols1 == 1 && Q->ne[0] == 256 && Q->ne[1] >= 2 && Q->ne[1] <= 4;
+    const int64_t n_dense_min  = verify_batch ? 0 : 2*n_gather;
+
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? n_dense_min : 2LL*n_kv_max);
 #endif // !defined(GGML_USE_MUSA)
 }
 
@@ -489,7 +889,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        // Turing builds never take the wide tile below, so a q8_0 / q4_0 cache keeps the per-query gather there
+        const bool wide_dense_only = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING &&
+            ggml_cuda_fattn_sparse_qkv_enabled() && ggml_cuda_fattn_sparse_qkv_types(dst);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2 && !wide_dense_only) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -748,7 +1151,308 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "kv-resident.cuh"
+
+static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+static bool ggml_cuda_kv_resident_gather_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_KV_RESIDENT_GATHER");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+// K/V laid out like the KV cache: one stream, each cell one contiguous row of ne[0]*ne[2] elements (all heads)
+static bool ggml_cuda_kv_resident_is_cell_rows(const ggml_tensor * t) {
+    return t->ne[3] == 1 && ggml_is_contiguously_allocated(t) &&
+        t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
+}
+
+static bool ggml_cuda_tensor_is_kv_resident(const ggml_tensor * t) {
+    const ggml_backend_buffer_t buf = t->buffer ? t->buffer : (t->view_src ? t->view_src->buffer : nullptr);
+    if (buf == nullptr) {
+        return false;
+    }
+    const ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    return buft != nullptr && ggml_backend_buft_is_cuda_kv_resident(buft);
+}
+
+// Pass 1: deduplicate positive cell ids in kv_rows into dense slots [1 .. n_unique], reserving slot 0 for cell 0
+// so negative (-1) padding clamped via max(row, 0) reads real cell 0 identically to the ungathered path.
+static __global__ void fattn_kv_resident_dedup_mark(
+        const int32_t * __restrict__ kv_rows,
+        int32_t       * __restrict__ cell_slot,
+        int32_t       * __restrict__ unique_cells,
+        int32_t       * __restrict__ n_unique,
+        const int64_t n_entries,
+        const int32_t n_kv) {
+    const int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_entries) {
+        return;
+    }
+    if (k == 0) {
+        cell_slot[0]    = 1;
+        unique_cells[0] = 0;
+    }
+    const int32_t c = kv_rows[k];
+    if (c > 0 && c < n_kv) {
+        if (atomicCAS(&cell_slot[c], 0, -1) == 0) {
+            const int32_t slot = 1 + atomicAdd(n_unique, 1);
+            cell_slot[c]       = slot + 1;
+            unique_cells[slot] = c;
+        }
+    }
+}
+
+// Pass 2: rewrite kv_rows from full-cache cell ids to compact VRAM staging slot ids (preserving negative padding).
+static __global__ void fattn_kv_resident_remap_rows(
+        const int32_t * __restrict__ kv_rows_in,
+        const int32_t * __restrict__ cell_slot,
+        int32_t       * __restrict__ kv_rows_out,
+        const int64_t n_entries,
+        const int32_t n_kv) {
+    const int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_entries) {
+        return;
+    }
+    const int32_t c = kv_rows_in[k];
+    if (c < 0) {
+        kv_rows_out[k] = c;
+    } else if (c == 0 || c >= n_kv) {
+        kv_rows_out[k] = 0;
+    } else {
+        kv_rows_out[k] = cell_slot[c] - 1;
+    }
+}
+
+static __device__ __forceinline__ void fattn_kv_resident_copy_row_warp(
+        char * __restrict__ dst, const char * __restrict__ src, const size_t row_bytes, const int lane) {
+    if (((row_bytes | (uintptr_t) src | (uintptr_t) dst) & 15) == 0) {
+        const int4 * s4 = (const int4 *) src;
+        int4       * d4 = (int4 *) dst;
+        const size_t n4 = row_bytes >> 4;
+        for (size_t i = (size_t) lane; i < n4; i += WARP_SIZE) {
+            d4[i] = s4[i];
+        }
+    } else {
+        for (size_t i = (size_t) lane; i < row_bytes; i += WARP_SIZE) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+// Pass 3: one warp per unique cell copies K[c] (and V[c] if distinct) once from the VMM buffer into VRAM staging.
+static __global__ void fattn_kv_resident_gather_rows(
+        const int32_t * __restrict__ unique_cells,
+        const int32_t * __restrict__ n_unique,
+        const char    * __restrict__ K_src,
+        char          * __restrict__ K_dst,
+        const size_t                 K_row_bytes,
+        const char    * __restrict__ V_src,
+        char          * __restrict__ V_dst,
+        const size_t                 V_row_bytes,
+        const int32_t                n_stage_cap) {
+    const int32_t total_unique = 1 + *n_unique;
+    const int32_t slot = (int32_t) (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE);
+    if (slot >= total_unique || slot >= n_stage_cap) {
+        return;
+    }
+    const int lane = threadIdx.x & (WARP_SIZE - 1);
+    const int32_t c = unique_cells[slot];
+    fattn_kv_resident_copy_row_warp(K_dst + (size_t) slot * K_row_bytes, K_src + (size_t) c * K_row_bytes, K_row_bytes, lane);
+    if (V_dst != nullptr) {
+        fattn_kv_resident_copy_row_warp(V_dst + (size_t) slot * V_row_bytes, V_src + (size_t) c * V_row_bytes, V_row_bytes, lane);
+    }
+}
+
+// Called first by the vec and mma launchers. The staged K/V carry no buffer, so the launcher called below does not
+// gather again.
+static bool ggml_cuda_fattn_kv_resident_gather_dispatch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst, const bool use_vec) {
+    if (!ggml_cuda_kv_resident_gather_enabled()) {
+        return false;
+    }
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!K || !V || !kv_rows || kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows)) {
+        return false;
+    }
+    if (!ggml_cuda_tensor_is_kv_resident(K) && !ggml_cuda_tensor_is_kv_resident(V)) {
+        return false;
+    }
+    if (!ggml_cuda_kv_resident_is_cell_rows(K) || !ggml_cuda_kv_resident_is_cell_rows(V) ||
+            K->ne[1] != V->ne[1] || K->ne[1] <= 0 || K->ne[1] > INT32_MAX) {
+        return false;
+    }
+
+    const int64_t n_entries = ggml_nelements(kv_rows);
+    const int64_t n_kv      = K->ne[1];
+    if (n_entries <= 0) {
+        return false;
+    }
+    const int64_t n_stage_cap = std::min<int64_t>(n_kv, n_entries + 1);
+    if (n_stage_cap > 65536) {
+        return false;
+    }
+
+    const bool   V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const size_t K_row_bytes = K->nb[1];
+    const size_t V_row_bytes = V->nb[1];
+    const size_t stage_bytes = (size_t) n_stage_cap * (K_row_bytes + (V_is_K_view ? 0 : V_row_bytes));
+    if (stage_bytes > (64ULL << 20)) {
+        return false;
+    }
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("CUDA: kv-resident QSA GPU gather active (GGML_CUDA_KV_RESIDENT_GATHER=1, n_kv=%lld, n_stage_cap=%lld, stage_mib=%.2f)\n",
+            (long long) n_kv, (long long) n_stage_cap, (double) stage_bytes / (1024.0 * 1024.0));
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+
+    ggml_cuda_pool_alloc<char>    K_stage(pool, (size_t) n_stage_cap * K_row_bytes);
+    ggml_cuda_pool_alloc<char>    V_stage(pool);
+    if (!V_is_K_view) {
+        V_stage.alloc((size_t) n_stage_cap * V_row_bytes);
+    }
+    ggml_cuda_pool_alloc<int32_t> kv_rows_stage(pool, (size_t) n_entries);
+
+    {
+        // Dedup scratch freed in LIFO order before FA kernel allocates its own pool scratch.
+        ggml_cuda_pool_alloc<int32_t> cell_slot_and_cnt(pool, (size_t) n_kv + 1);
+        ggml_cuda_pool_alloc<int32_t> unique_cells(pool, (size_t) n_stage_cap);
+
+        CUDA_CHECK(cudaMemsetAsync(cell_slot_and_cnt.ptr, 0, ((size_t) n_kv + 1) * sizeof(int32_t), stream));
+
+        constexpr int threads = 256;
+        const int blocks_entries = (int) ((n_entries + threads - 1) / threads);
+        fattn_kv_resident_dedup_mark<<<blocks_entries, threads, 0, stream>>>(
+            (const int32_t *) kv_rows->data, cell_slot_and_cnt.ptr, unique_cells.ptr,
+            cell_slot_and_cnt.ptr + n_kv, n_entries, (int32_t) n_kv);
+        CUDA_CHECK(cudaGetLastError());
+
+        fattn_kv_resident_remap_rows<<<blocks_entries, threads, 0, stream>>>(
+            (const int32_t *) kv_rows->data, cell_slot_and_cnt.ptr, kv_rows_stage.ptr, n_entries, (int32_t) n_kv);
+        CUDA_CHECK(cudaGetLastError());
+
+        constexpr int warps_per_block = threads / WARP_SIZE;
+        const int blocks_gather = (int) ((n_stage_cap + warps_per_block - 1) / warps_per_block);
+        fattn_kv_resident_gather_rows<<<blocks_gather, threads, 0, stream>>>(
+            unique_cells.ptr, cell_slot_and_cnt.ptr + n_kv,
+            (const char *) K->data, K_stage.ptr, K_row_bytes,
+            V_is_K_view ? nullptr : (const char *) V->data, V_is_K_view ? nullptr : V_stage.ptr, V_row_bytes,
+            (int32_t) n_stage_cap);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    ggml_tensor K_tmp       = *K;
+    ggml_tensor V_tmp       = *V;
+    ggml_tensor kv_rows_tmp = *kv_rows;
+    ggml_tensor dst_tmp     = *dst;
+
+    K_tmp.buffer    = nullptr;
+    K_tmp.data      = K_stage.ptr;
+    K_tmp.ne[1]     = n_stage_cap;
+    K_tmp.nb[3]     = (size_t) n_stage_cap * K_tmp.nb[1];
+    K_tmp.view_src  = nullptr;
+    K_tmp.view_offs = 0;
+
+    V_tmp.buffer    = nullptr;
+    V_tmp.data      = V_is_K_view ? K_stage.ptr : V_stage.ptr;
+    V_tmp.ne[1]     = n_stage_cap;
+    V_tmp.nb[3]     = (size_t) n_stage_cap * V_tmp.nb[1];
+    V_tmp.view_src  = V_is_K_view ? &K_tmp : nullptr;
+    V_tmp.view_offs = 0;
+
+    kv_rows_tmp.data      = kv_rows_stage.ptr;
+    kv_rows_tmp.view_src  = nullptr;
+    kv_rows_tmp.view_offs = 0;
+
+    dst_tmp.src[1] = &K_tmp;
+    dst_tmp.src[2] = &V_tmp;
+    dst_tmp.src[5] = &kv_rows_tmp;
+
+    if (use_vec) {
+        ggml_cuda_flash_attn_ext_vec(ctx, &dst_tmp);
+    } else {
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, &dst_tmp);
+    }
+    return true;
+}
+#endif
+
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Only reached after the normal MMA selection. Keep its allocation so fit,
+// graph reuse and other kernels see the original amount of workspace.
+static bool fattn_gemma_q8_decode(int device, const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    if (q->ne[0] != 512 || q->ne[1] < 1 || q->ne[1] > 3 || q->ne[2] != 16 || q->ne[3] != 1) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_Q8_INLINE");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT || q->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    if (info.device_count != 1 || info.physical_device_count != 1 || device != 0 ||
+            !turing_mma_available(info.devices[device].cc)) {
+        return false;
+    }
+    const int64_t nk = dst->src[1]->ne[1];
+    const auto * m = dst->src[3];
+    if (nk < 4096 || nk > 262144 || nk % FATTN_KQ_STRIDE || !m || m->type != GGML_TYPE_F16 ||
+            m->ne[0] != nk || m->ne[1] < q->ne[1] || m->ne[2] != 1 || m->ne[3] != 1 ||
+            ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return false;
+        }
+    }
+    for (const auto * t : {dst->src[1], dst->src[2]}) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != nk || t->ne[2] != 2 || t->ne[3] != 1 ||
+                t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544 ||
+                t->nb[3] % sizeof(block_q8_0) || (uintptr_t) t->data % 4) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, false)) {
+        return;
+    }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (fattn_gemma_q8_decode(ctx.device, dst)) {
+        const int64_t n = dst->src[0]->ne[1];
+        if (n == 1) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else if (n == 2) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        }
+        return;
+    }
+#endif
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
@@ -857,6 +1561,11 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
 }
 
 static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, true)) {
+        return;
+    }
+#endif
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -875,6 +1584,85 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     GGML_ASSERT(vec_case != nullptr);
     vec_case(ctx, dst);
 }
+
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Reuse one K/V conversion for each GQA group in turn. Keep room for the ordinary
+// path through 32K even when sizing a longer graph. Fit has no device addresses.
+static size_t fattn_serial_kv_size(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_SERIAL_KV");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return 0;
+    }
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    constexpr int64_t limit = 32768;
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 512 || q->ne[1] < 1 || q->ne[1] > 2048 ||
+            q->ne[2] != 16 || q->ne[3] != 1 || q->nb[0] != 4 || q->nb[1] != 32768 || q->nb[2] != 2048 ||
+            k->ne[1] <= limit || k->ne[1] > 262144 || k->ne[1] % 256 ||
+            !mask || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || mask->ne[0] != k->ne[1] ||
+            mask->ne[1] < q->ne[1] || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != 512 ||
+            dst->ne[1] != 16 || dst->ne[2] != q->ne[1] || dst->ne[3] != 1 ||
+            ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return 0;
+    }
+    // If V aliases K the ordinary conversion already needs only one array.
+    if (v == k || (v->view_src && (v->view_src == k || (v->view_src == k->view_src && v->view_offs == k->view_offs)))) {
+        return 0;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return 0;
+        }
+    }
+    for (const auto * t : {k, v}) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != k->ne[1] || t->ne[2] != 2 ||
+                t->ne[3] != 1 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544) {
+            return 0;
+        }
+    }
+    const auto & info = ggml_cuda_info();
+    if (device != 0 || info.device_count != 1 || info.physical_device_count != 1 ||
+            !ampere_mma_available(info.devices[device].cc)) {
+        return 0;
+    }
+    // Output, packed output of eight heads, then two [512, n_kv] half arrays.
+    // All offsets are multiples of 128. Split-D can still run first for 1-3 rows.
+    static_assert(3*16*256*(512*sizeof(float) + sizeof(float2)) <= 4096*limit, "split-D scratch");
+    const size_t out = ggml_nbytes(dst);
+    return out + std::max(size_t(4096)*limit, out/2 + size_t(2048)*k->ne[1]);
+}
+
+static __global__ void fattn_store_kv_group(const float * src, float * dst, int group) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    dst[(i/4096*2 + group)*4096 + i%4096] = src[i];
+}
+
+static void fattn_serial_kv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    // Keep the original token pitch. The non-contiguous Q8 converter reads
+    // every other head and writes a dense half array for the existing MMA op.
+    for (int group = 0; group < 2; ++group) {
+        ggml_tensor q = *dst->src[0], k = *dst->src[1], v = *dst->src[2], part = *dst;
+        for (auto * t : {&q, &k, &v}) {
+            t->ne[2] /= 2;
+            t->data = (char *) t->data + group*t->ne[2]*t->nb[2];
+        }
+        part.src[0] = &q;
+        part.src[1] = &k;
+        part.src[2] = &v;
+        part.ne[1] /= 2;
+        part.nb[2] /= 2;
+        part.nb[3] /= 2;
+        part.data = (char *) dst->data + ggml_nbytes(dst);
+        ggml_cuda_flash_attn_ext_mma_f16(ctx, &part);
+        // A group is 4096 floats per query, exactly 16 blocks of 256.
+        fattn_store_kv_group<<<16*q.ne[1], 256, 0, ctx.stream()>>>((const float *) part.data, (float *) dst->data, group);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
@@ -900,6 +1688,70 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         default:
             return false;
     }
+}
+
+bool ggml_cuda_flash_attn_ext_banded_use_mma(const int device, const ggml_tensor * dst) {
+#ifndef FLASH_ATTN_AVAILABLE
+    // with GGML_CUDA_FA=OFF there is no MMA kernel to delegate to, use the standalone banded kernel
+    GGML_UNUSED(device); GGML_UNUSED(dst);
+    return false;
+#endif // FLASH_ATTN_AVAILABLE
+
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT_BANDED) {
+        return false;
+    }
+
+    const ggml_tensor * Q   = dst->src[0];
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
+    const ggml_tensor * rel = dst->src[6];
+
+    if (!Q || !K || !V || !rel) {
+        return false;
+    }
+
+    if (ggml_cuda_banded_mma_disabled()) {
+        return false;
+    }
+
+    // the MMA kernel passes rel in the sinks slot, and indexes it by cell distance only
+    if (dst->src[4] || dst->src[7]) {
+        return false;
+    }
+
+    // flash attention masks with the mask tensor only
+    if (ggml_flash_attn_ext_banded_is_causal(dst)) {
+        return false;
+    }
+
+    // flash attention reads a contiguous mask
+    if (dst->src[3] && !ggml_is_contiguous(dst->src[3])) {
+        return false;
+    }
+
+    // the MMA ABI indexes rel linearly and by Q's batch
+    if (rel->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel) ||
+        rel->ne[3] != Q->ne[3] || rel->ne[0] > (1 << 20)) {
+        return false;
+    }
+
+    if (K->type == GGML_TYPE_F32 || V->type == GGML_TYPE_F32) {
+        return false;
+    }
+
+    // F16 K/V are read in place with 16-byte loads, the banded kernels read other rows
+    for (const ggml_tensor * t : {K, V}) {
+        if (t->type == GGML_TYPE_F16 &&
+                ((uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0)) {
+            return false;
+        }
+    }
+
+    if ((Q->ne[0] != 64 && Q->ne[0] != 128) || V->ne[0] != Q->ne[0]) {
+        return false;
+    }
+
+    return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
@@ -930,12 +1782,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+    const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
+    if (pos_mask) {
+        if (kv_rows || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_i32(dst, 4) != 0 ||
+                max_bias != 0.0f || Q->ne[3] != 1 || !ggml_is_contiguous(mask) ||
+                mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+                mask->ne[0] < K->ne[1] + Q->ne[1] || K->ne[1] > INT32_MAX) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    }
+
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && pos_mask)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -947,6 +1809,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
+
+    if (ggml_cuda_flash_attn_ext_banded_use_mma(device, dst)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
 
     switch (K->ne[0]) {
         case  40:
@@ -1068,16 +1934,22 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // For small batch sizes the vector kernel may be preferable over the kernels optimized for large batch sizes:
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     // the vec kernel cases with an indexed bias are selected above
-    const bool can_use_vector_kernel = !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
+    const bool can_use_vector_kernel = !pos_mask && !bias_indexed && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
+        // B200-measured: vector kernel beats MMA up to 4 rows with a mask per head (no GQA packing); loses at 8.
+        static const bool dc_tuning_disabled = getenv("GGML_CUDA_DISABLE_BLACKWELL_DC_DECODE_TUNING") != nullptr;
+        if (!dc_tuning_disabled && GGML_CUDA_CC_HAS_SMALL_BATCH_TUNING(cc) && can_use_vector_kernel && !gqa_opt_applies &&
+                Q->ne[1] <= 4 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         if (can_use_vector_kernel) {
             const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
 
             // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
             const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
-                (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
+                (!quantized || (ggml_cuda_fattn_get_to_fp16_rows(K->type) && ggml_cuda_fattn_get_to_fp16_rows(V->type))) &&
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
             if (!quantized) {
@@ -1182,8 +2054,63 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// Only the split-D pin consumes the compressed cache at this shape. A build
+// without that implementation must always reserve both F16 conversions.
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include("fattn-split-d.cuh")
+#include "fattn-split-d.cuh"
+#define GGML_CUDA_SPLIT_D_RESERVE
+
+// Keep room for the normal MMA path at every depth below the split-D cutoff.
+// At longer depths a single query uses at most 16 * 256 partials and metadata.
+static constexpr size_t split_d_reserve = 2ull*16384*2*512*sizeof(half);
+static_assert(16ull*256*(512*sizeof(float) + sizeof(float2)) <= split_d_reserve, "split-D scratch");
+
+static bool compact_split_d(int device, const ggml_tensor * dst) {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_Q8_COMPACT_RESERVE");
+        const char * d = getenv("GGML_CUDA_FA_Q8_SPLIT_D");
+        return s && strcmp(s, "1") == 0 && d && strcmp(d, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    // Strict subset of fattn_split_d::try_launch. Only fixed, zero-offset
+    // cache views. During --fit the aligned CUDA storage has no address yet.
+    const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * mask = dst->src[3];
+    if (q->type != GGML_TYPE_F32 || q->ne[0] != 512 || q->ne[1] != 1 || q->ne[2] != 16 || q->ne[3] != 1 ||
+            q->nb[0] != 4 || q->nb[1] != 32768 || q->nb[2] != 2048 ||
+            k->ne[1] <= 16384 || k->ne[1] > 262144 || k->ne[1] % 256 ||
+            !mask || mask->op != GGML_OP_NONE || mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) ||
+            mask->ne[0] != k->ne[1] || mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || k->view_src == v->view_src) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    if (info.device_count != 1 || info.physical_device_count != 1 || device != 0 ||
+            !ampere_mma_available(info.devices[device].cc) || info.devices[device].nsm < 1) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return false;
+        }
+    }
+    for (const auto * t : {k, v}) {
+        if (!t->view_src || t->view_offs ||
+                t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != k->ne[1] || t->ne[2] != 2 ||
+                t->ne[3] != 1 || t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -1192,7 +2119,32 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
+    // the banded kernels read or convert K/V themselves; only the delegated FA kernel uses the F16 extra
+    if (dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED && !ggml_cuda_flash_attn_ext_banded_use_mma(device, dst)) {
+        return ggml_nbytes(dst);
+    }
+
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
+
+#ifdef GGML_CUDA_SPLIT_D_RESERVE
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && compact_split_d(device, dst)) {
+        static const bool logged = [] {
+            GGML_LOG_INFO("CUDA: compact Q8 split-D reserve active (64 MiB)\n");
+            return true;
+        }();
+        (void) logged;
+        return GGML_PAD(ggml_nbytes(dst), 128) + split_d_reserve;
+    }
+#endif
+
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16) {
+        const size_t bytes = fattn_serial_kv_size(device, dst);
+        if (bytes) {
+            return bytes;
+        }
+    }
+#endif
 
     bool need_f16_K = false;
     bool need_f16_V = false;
@@ -1221,9 +2173,27 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "fattn-split-d.cuh"
+#endif
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
-    switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+    const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+#ifdef GGML_CUDA_SPLIT_D_RESERVE
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && compact_split_d(ctx.device, dst)) {
+        // Never fall through to a full conversion on a shortened allocation.
+        const bool launched = fattn_split_d::try_launch(ctx, dst);
+        GGML_ASSERT(launched);
+        return;
+    }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (kernel == BEST_FATTN_KERNEL_MMA_F16 && dst->src[0]->ne[1] == 3 && fattn_verify6::try_launch(ctx, dst)) {
+        return;
+    }
+#endif
+    switch (kernel) {
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
@@ -1233,6 +2203,17 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (fattn_split_d::try_launch(ctx, dst)) {
+                break;
+            }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (fattn_serial_kv_size(ctx.device, dst)) {
+                fattn_serial_kv(ctx, dst);
+                break;
+            }
+#endif
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
