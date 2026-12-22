@@ -63,6 +63,10 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x, const i
     }
 }
 
+int ggml_cuda_mmq_q8_1_ds_layout_id(const ggml_type type_x, const int cc) {
+    return (int) mmq_get_q8_1_ds_layout(type_x, cc);
+}
+
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
 template <typename src_t>
 static __device__ __forceinline__ float4 quantize_load4(const src_t * x, const int64_t i) {
