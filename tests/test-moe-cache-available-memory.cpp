@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "../src/llama-ext.h"
 
 #include <cstdint>
