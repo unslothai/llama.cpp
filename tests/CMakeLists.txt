@@ -392,6 +392,14 @@ set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-
 llama_build_and_test(test-thread-safety.cpp  LABEL "main backend"  ARGS -m "${MODEL_DEST}" -ngl 99 -p "The meaning of life is" -n 128 -c 256 -ub 32 -np 4 -t 2)
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
+# [TAG_PREEMPT] the occupancy the server's preemption planner reads: shared cells counted once, and the cells only given sequences hold
+llama_build_and_test(test-memory-cells-used.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-memory-cells-used PROPERTIES FIXTURES_REQUIRED test-download-model)
+
+# [TAG_PREEMPT] a park frees the sequence's cells, another sequence may use them, and the restore continues bit for bit
+llama_build_and_test(test-memory-park.cpp LABEL "model" ARGS -m "${MODEL_DEST}")
+set_tests_properties(test-memory-park PROPERTIES FIXTURES_REQUIRED test-download-model)
+
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
 llama_build_and_test(test-mlock-budget.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)

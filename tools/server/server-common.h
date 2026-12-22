@@ -223,6 +223,9 @@ public:
 
     size_t n_media() const { return map_idx_to_media.size(); }
 
+    // tokens of the media chunk that starts at idx, 0 if none starts there
+    size_t chunk_n_tokens_at(size_t idx) const;
+
     // find next media chunk after idx
     // returns a pair of pointer to the chunk (nullptr if not found) and its start index in tokens
     std::pair<const mtmd::input_chunk_ptr *, size_t> find_next_media_chunk(size_t idx) const;
@@ -588,6 +591,12 @@ struct server_metrics {
 
     uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
     uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
+
+    uint64_t n_preempt = 0;
+    uint64_t n_resume  = 0;
+
+    // [TAG_PREEMPT] parks that dropped their cells: those resumes re-prefill, and a re-prefill is not bit-for-bit the state that left
+    uint64_t n_preempt_recompute = 0;
 
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
