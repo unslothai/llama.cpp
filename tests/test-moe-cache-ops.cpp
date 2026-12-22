@@ -920,7 +920,8 @@ static gguf_context_ptr borrow_model_meta() {
 // the cache is made and filled in other orders with these: the borrowed layers and the results have to stay right
 enum borrow_mode {
     BORROW_PLAIN,
-    BORROW_WARM, // LLAMA_MOE_CACHE_WARM: the cache is filled at load
+    BORROW_WARM,    // LLAMA_MOE_CACHE_WARM: the cache is filled at load
+    BORROW_KV_LEND, // LLAMA_KV_LEND: the cache is made again at load and at each growth of the KV cache
 };
 
 static void test_set_env(const char * name, const char * value) {
@@ -936,8 +937,9 @@ static void test_set_env(const char * name, const char * value) {
 }
 
 static void set_borrow_env(borrow_mode mode) {
-    test_set_env("LLAMA_MOE_CACHE_WARM",     mode == BORROW_WARM ? "1" : "");
-    test_set_env("LLAMA_MOE_CACHE_WARM_MIN", mode == BORROW_WARM ? "0" : "");
+    test_set_env("LLAMA_MOE_CACHE_WARM",     mode == BORROW_WARM    ? "1"   : "");
+    test_set_env("LLAMA_MOE_CACHE_WARM_MIN", mode == BORROW_WARM    ? "0"   : "");
+    test_set_env("LLAMA_KV_LEND",            mode == BORROW_KV_LEND ? "256" : "");
 }
 
 static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow_mode mode) {
@@ -961,7 +963,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow
     llama_context_params cp = llama_context_default_params();
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
-    cp.n_ctx           = 256;
+    cp.n_ctx           = mode == BORROW_KV_LEND ? 1024 : 256;
     cp.n_ubatch        = 64;
     set_borrow_env(BORROW_PLAIN);
     llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
@@ -1008,14 +1010,18 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow
 
     // 70 splits into 64 + 6, 33 overwrites the banks even when 32 tokens fit
     // the shift before the 9 runs a graph without the banks after lookups within the graph, then the 9 fills the banks and looks up the cache on the host
-    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
-    const size_t i_shift = std::size(chunks) - 2;
+    // KV lending: the KV cache grows past its first 256 cells in the prompts of 64, and the small ubatches after it need the banks again
+    std::vector<uint32_t> chunks = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
+    const size_t i_shift = chunks.size() - 2;
+    if (mode == BORROW_KV_LEND) {
+        chunks.insert(chunks.end(), { 64, 64, 1, 8, 1, 64, 1, 1 });
+    }
     const int shift = 3;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     int pos    = 0;
     int n_fill = 0;
     bool kept = false;
-    for (size_t c = 0; c < std::size(chunks); ++c) {
+    for (size_t c = 0; c < chunks.size(); ++c) {
         const uint32_t n = chunks[c];
         if (c == i_shift) {
             llama_memory_seq_add(llama_get_memory(ctx_cpu.get()), 0, 0, -1, shift);
@@ -1045,7 +1051,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow
             kept = small;
         }
         const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
-        if (info.n_layers == 0 || info.n_fill != n_fill) {
+        if (info.n_layers == 0 || (mode != BORROW_KV_LEND && info.n_fill != n_fill)) {
             err = "at position " + std::to_string(pos) + ": borrowed " + std::to_string(info.n_layers) + " layers, expected " +
                 std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
             return TEST_FAIL;
@@ -1119,7 +1125,7 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
 }
 
 static test_case borrow_case(borrow_mode mode) {
-    const char * names[] = { "borrow", "borrow: filled at load" };
+    const char * names[] = { "borrow", "borrow: filled at load", "borrow: KV lending" };
     return { names[mode], [mode](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
         return test_borrow(dev, err, mode);
     } };
@@ -1183,7 +1189,7 @@ int main(int argc, char ** argv) {
         const auto type = ggml_backend_dev_type(dev);
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
-            for (borrow_mode mode : { BORROW_PLAIN, BORROW_WARM }) {
+            for (borrow_mode mode : { BORROW_PLAIN, BORROW_WARM, BORROW_KV_LEND }) {
                 tests.push_back(borrow_case(mode));
             }
         }

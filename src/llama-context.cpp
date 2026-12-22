@@ -1002,9 +1002,9 @@ llama_context::llama_context(
                     moe_cache.reset();
                     cparams.moe_cache_size -= r.reserve;
                     moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
-                    moe_cache->warm();
                     sched_need_reserve = true;
                     sched_reserve();
+                    moe_cache->warm();
                     lm_buf_normal = 0;
                     lm_buf_normal_dev.clear();
                     for (auto & b : backend_ptrs) {
@@ -1342,7 +1342,7 @@ void llama_context::sched_slots_free() {
     }
 }
 
-std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx) {
+std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_reserve(const llama_memory_context_i * mctx, bool sched_created) {
     std::vector<std::pair<ggml_backend_t, size_t>> res;
 
     const std::vector<ggml_backend_t> backends = moe_cache->borrow_backends();
@@ -1365,15 +1365,16 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     // a ubatch of all the sequences works with a unified KV cache and with a stream per sequence, the size grows about linearly with its tokens
     const uint32_t n_seqs     = cparams.n_seq_max;
     const uint32_t n_measured = n_tokens/n_seqs*n_seqs;
-    // without allocations, the reserve gives the sizes that the buffers would have
+    // without allocations, the reserve gives the sizes that the buffers would have, also for a scheduler that already has buffers
+    const bool measure_only = model.no_alloc() || !sched_created;
     std::vector<size_t> sizes(backend_ptrs.size(), 0);
-    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+    if (!graph_reserve(n_measured, n_seqs, std::min(n_measured, cparams.n_outputs_max), mctx, measure_only, measure_only ? sizes.data() : nullptr)) {
         LLAMA_LOG_WARN("%s: the MoE cache does not use the compute buffer: failed to reserve a small ubatch graph\n", __func__);
         return res;
     }
     for (ggml_backend_t backend : backends) {
         const size_t ib   = std::find(backend_ptrs.begin(), backend_ptrs.end(), backend) - backend_ptrs.begin();
-        const size_t size = model.no_alloc() ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        const size_t size = measure_only ? sizes[ib] : ggml_backend_sched_get_buffer_size(sched.get(), backend);
         res.emplace_back(backend, (size_t) ((uint64_t) size*n_tokens/n_measured));
     }
     return res;
@@ -1541,8 +1542,10 @@ void llama_context::sched_reserve() {
     // only the main decoder uses the borrowed layers
     // without allocations nothing is borrowed, the cache only tells what it would borrow (see llama_get_moe_cache_borrow_size)
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
-    if (sched_created && !sched_child && moe_cache && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
-        borrow_need = moe_cache_borrow_reserve(mctx.get());
+    // a cache that was made again (KV lending, the layer-major reserve) borrows again, unless a draft context allocates in these buffers
+    const bool sched_lent_to_child = std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; });
+    if (!sched_child && !sched_lent_to_child && moe_cache && !moe_cache->borrow_asked() && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
+        borrow_need = moe_cache_borrow_reserve(mctx.get(), sched_created);
     }
 
     // reserve worst-case graph
@@ -7822,9 +7825,9 @@ void llama_context::kv_lend_take_dep(size_t delta) {
     moe_cache.reset();
     cparams.moe_cache_size += delta;
     moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type);
-    moe_cache->warm();
     sched_need_reserve = true;
     sched_reserve();
+    moe_cache->warm();
     lm_buf_normal = 0;
     lm_buf_normal_dev.clear();
     for (auto & b : backend_ptrs) {
@@ -7992,7 +7995,6 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
         cparams.moe_cache_size = cache_new;
         if (cache_new > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cache_new, cparams.moe_cache_cpu_share, cparams.ctx_type);
-            moe_cache->warm();
         } else {
             lm_enabled = false;
         }
@@ -8002,6 +8004,9 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     sched_reserve();
 
     // after the reserve: it makes the group that borrows the compute buffer, which needs the cache still empty
+    if (moe_cache) {
+        moe_cache->warm();
+    }
     if (moe_cache && !carry.groups.empty()) {
         const int64_t t_carry_us = ggml_time_us();
         size_t n_carried = 0;
