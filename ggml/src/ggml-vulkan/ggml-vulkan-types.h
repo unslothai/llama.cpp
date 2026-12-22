@@ -1166,6 +1166,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_conv_replay;
     vk_pipeline pipeline_opt_step_sgd_f32;
+    vk_pipeline pipeline_shexp_gate_add_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv2d_halo_f16_f32;
@@ -1612,6 +1613,7 @@ struct ggml_backend_vk_context {
     // If there's no fusion, bit 0 is still set.
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
+    bool fused_shexp_gate_add {};
     bool fused_topk_moe_scale {};
     bool fused_hc_up_pre {};
     // QSA indexer gather+add+top_k fused into one radix-select
