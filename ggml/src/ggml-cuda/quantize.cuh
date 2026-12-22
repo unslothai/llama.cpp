@@ -18,6 +18,9 @@ void quantize_row_q8_1_cuda(
         int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
+// the q8_1 ds layout quantize_mmq_q8_1_cuda writes for src0 of type_x, as an int (to key buffers of quantized src1)
+int ggml_cuda_mmq_q8_1_ds_layout_id(ggml_type type_x, int cc);
+
 void quantize_mmq_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy,
         ggml_type type_src0, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
