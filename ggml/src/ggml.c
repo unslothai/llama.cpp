@@ -3648,6 +3648,9 @@ struct ggml_tensor * ggml_moe_cache_lookup(
     // every distinct expert of the ids needs a slot, otherwise the eviction of the lookup cannot finish
     GGML_ASSERT(MIN(ggml_nelements(ids), map->ne[0]) <= n_slots && "more distinct experts than slots");
     for (int i = 0; i < n_banks; ++i) {
+        if (banks[i]->ne[2] > n_slots + 1 && banks[i]->ne[3] == 1 && ggml_is_contiguous(banks[i])) {
+            continue; // a bank with a CPU share: its zero slots come after the cached experts and the spare slot
+        }
         GGML_ASSERT(banks[i]->ne[2] == n_slots + 1 && banks[i]->ne[3] == 1);
         GGML_ASSERT(ggml_is_contiguous(banks[i]));
     }
