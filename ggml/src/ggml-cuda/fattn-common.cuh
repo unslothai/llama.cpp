@@ -581,9 +581,13 @@ template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_pos_mask_to_KV_max(
         const int32_t * __restrict__ mask_pos, int * __restrict__ KV_max,
-        const int iter_k, const int n_kv, const int n_q) {
+        const int iter_k, const int n_kv, const int n_q, const int64_t s3) {
     const int tid = threadIdx.x;
     const int jt  = blockIdx.x;
+
+    // kv_rows: one position list per slice (blockIdx.y), s3 int32 apart
+    mask_pos += blockIdx.y*s3;
+    KV_max   += blockIdx.y*gridDim.x;
 
     const int q0 = jt * ncols1;
     int32_t q_max = INT32_MIN;
@@ -1035,17 +1039,18 @@ void launch_fattn(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const bool scan_mask_pos = pos_mask && !bias_indexed && !use_sparse && !kv_rows &&
+    const bool scan_mask_pos = pos_mask && !bias_indexed && !use_sparse && (!kv_rows || mask->ne[3] == Q->ne[3]) &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && Q->ne[1] >= 256;
     if (scan_mask_pos) {
-        const dim3 blocks_num_KV_max(ntiles_x, 1, 1);
+        const int n_seq_pos = kv_rows ? int(mask->ne[3]) : 1;
+        const dim3 blocks_num_KV_max(ntiles_x, n_seq_pos, 1);
         const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
         const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
 
-        KV_max.alloc(ntiles_x);
+        KV_max.alloc(size_t(ntiles_x)*n_seq_pos);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         ggml_cuda_kernel_launch(flash_attn_pos_mask_to_KV_max<ncols1>, launch_params,
-            (const int32_t *) mask->data, KV_max.ptr, iter_k, int(n_kv_cols), int(Q->ne[1]));
+            (const int32_t *) mask->data, KV_max.ptr, iter_k, int(n_kv_cols), int(Q->ne[1]), int64_t(mask->nb[3] / sizeof(int32_t)));
         CUDA_CHECK(cudaGetLastError());
     }
 

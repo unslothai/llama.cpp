@@ -182,6 +182,10 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
             break;
         }
 
+        if (llama_kv_cache::fa_unified_mask_resplit(ubatches, kv_base->get_n_seq_max())) {
+            break;
+        }
+
         auto sinfos_base = kv_base->prepare(ubatches);
         if (sinfos_base.empty()) {
             break;

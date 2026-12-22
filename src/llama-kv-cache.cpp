@@ -1994,6 +1994,23 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     return 1;
 }
 
+bool llama_kv_cache::fa_unified_mask_resplit(const std::vector<llama_ubatch> & ubatches, uint32_t n_seq_max) {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_FA_UNIFIED_MASK");
+        return s != nullptr && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || n_seq_max < 2) {
+        return false;
+    }
+    for (const auto & ubatch : ubatches) {
+        // the same eligibility as use_fa_pos_rows_mask in llama-graph.cpp
+        if (ubatch.n_tokens > 8 && ubatch.n_seqs_unq > 1 && get_n_kv_slices(ubatch) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
 static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
     std::vector<llama_kv_rows_slice> res(n_slices);
