@@ -7666,6 +7666,13 @@ uint32_t llama_context::kv_lend_extent() const {
     return kv ? kv->lend_extent() : 0;
 }
 
+// while the MoE cache is made again, the host experts stay page-locked until the new cache has locked them too
+// (LLAMA_KV_LEND_KEEP_LOCKS=0: unlocked and locked again)
+static std::shared_ptr<void> llama_kv_lend_hold_locks(const llama_moe_cache * cache) {
+    const char * env = getenv("LLAMA_KV_LEND_KEEP_LOCKS");
+    return cache != nullptr && (env == nullptr || atoi(env) != 0) ? cache->hold_host_locks() : nullptr;
+}
+
 static bool llama_kv_lend_compact() {
     const char * env = getenv("LLAMA_KV_LEND_COMPACT");
     return env != nullptr && atoi(env) != 0;
@@ -7846,6 +7853,7 @@ void llama_context::kv_lend_measure_compute() {
         size_t c_phys = 0;
         size_t c_log  = 0;
         bool   ok     = false;
+        const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
         try {
             c_phys = kv_lend_measure(memory.get());
             c_log  = kv_lend_measure(kv_lend.mem_log.get());
@@ -7933,6 +7941,7 @@ void llama_context::kv_lend_take_dep(size_t delta) {
     if (!moe_cache) {
         return;
     }
+    const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
     synchronize();
     moe_cache.reset();
     cparams.moe_cache_size += delta;
@@ -8002,6 +8011,8 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     if (moe_cache && llama_kv_lend_carry()) {
         carry = moe_cache->carry_export();
     }
+
+    const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
 
     // the backend allocates too (CUDA graphs, streams) and cannot go on without it: a rebuilt cache leaves this much free
     if (kv_lend.cache_want == 0) {
