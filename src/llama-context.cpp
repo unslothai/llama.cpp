@@ -227,6 +227,10 @@ llama_context::llama_context(
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
+    if (model.arch == LLM_ARCH_NEMOCHONK && cparams.rs_replay) {
+        // also the marker Unsloth Studio reads from libllama to keep NemoChonk MTP in Auto
+        LLAMA_LOG_DEBUG("%s: NemoChonk GDP layers roll back rejected drafts in place\n", __func__);
+    }
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
