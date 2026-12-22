@@ -1784,10 +1784,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
     if (pos_mask) {
-        if (kv_rows || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_i32(dst, 4) != 0 ||
-                max_bias != 0.0f || Q->ne[3] != 1 || !ggml_is_contiguous(mask) ||
-                mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
-                mask->ne[0] < K->ne[1] + Q->ne[1] || K->ne[1] > INT32_MAX) {
+        // over kv_rows: one block of row keys then query keys per slice
+        const bool pos_rows_ok = kv_rows && mask->ne[3] == Q->ne[3] && mask->ne[0] >= n_kv + Q->ne[1];
+        if ((kv_rows && !pos_rows_ok) || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_i32(dst, 4) != 0 ||
+                max_bias != 0.0f || (!kv_rows && Q->ne[3] != 1) || !ggml_is_contiguous(mask) ||
+                mask->ne[1] != 1 || mask->ne[2] != 1 || (!kv_rows && mask->ne[3] != 1) ||
+                (!kv_rows && mask->ne[0] < K->ne[1] + Q->ne[1]) || K->ne[1] > INT32_MAX) {
             return BEST_FATTN_KERNEL_NONE;
         }
     }
@@ -1917,7 +1919,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
-        const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
+        const bool vec_rows = !pos_mask && n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
         if (vec_rows) {

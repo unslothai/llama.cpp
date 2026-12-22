@@ -99,6 +99,40 @@ static bool use_fa_pos_mask(
     return n_kv > 0 && (n_kv % 256) == 0;
 }
 
+static bool llama_fa_pos_mask_rows_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_FA_POS_MASK_ROWS");
+        return s != nullptr && strcmp(s, "1") == 0;
+    }();
+    return enabled;
+}
+
+// I32 position mask over the kv_rows slices: every query of a slice must belong to the same sequence,
+// decode ubatches (<= 8 tokens or one token per slice, the shape of the token generation reserve) keep the F16 mask
+static bool use_fa_pos_mask_rows(
+        const llm_attn_mask & attn_mask,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams) {
+    if (!attn_mask.allow_pos_mask_rows || !cparams.flash_attn) {
+        return false;
+    }
+    if (!cparams.causal_attn && !attn_mask.pos_mask_force_causal) {
+        return false;
+    }
+    const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
+    if (ubatch.n_tokens <= 8 || ubatch.n_tokens/n_slices <= 1) {
+        return false;
+    }
+    if (n_slices == 1 && ubatch.n_seqs_unq > 1) {
+        for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+            if (ubatch.seq_id[i][0] != ubatch.seq_id[0][0]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -133,6 +167,19 @@ static bool can_reuse_attn_mask(
         return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
     }
 
+    if (use_fa_pos_mask_rows(attn_mask, ubatch, cparams) != (attn_mask.raw->type == GGML_TYPE_I32)) {
+        return false;
+    }
+    if (attn_mask.raw->type == GGML_TYPE_I32) {
+        return attn_mask.n_kv == mctx->get_n_kv() &&
+               attn_mask.rows->ne[0] == n_kv_rows &&
+               attn_mask.rows->ne[1] == n_slices &&
+               attn_mask.raw->ne[0] == GGML_PAD((int64_t) n_kv_rows + n_tokens/n_slices, 4) &&
+               attn_mask.raw->ne[1] == 1 &&
+               attn_mask.raw->ne[2] == 1 &&
+               attn_mask.raw->ne[3] == n_slices;
+    }
+
     bool res = true;
     res &= attn_mask.n_kv == mctx->get_n_kv();
     res &= attn_mask.rows->ne[0] == n_kv_rows;
@@ -151,12 +198,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
         bool allow_pos_mask = false,
-        bool pos_mask_force_causal = false) {
+        bool pos_mask_force_causal = false,
+        bool allow_pos_mask_rows = false) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
     attn_mask.allow_pos_mask = allow_pos_mask;
     attn_mask.pos_mask_force_causal = pos_mask_force_causal;
+    attn_mask.allow_pos_mask_rows = allow_pos_mask_rows;
 
     const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
 
@@ -175,6 +224,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
         attn_mask.rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv_rows, n_slices);
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
+
+        // per slice: the key of each listed row, then the key of each query of the slice
+        if (use_fa_pos_mask_rows(attn_mask, ubatch, cparams)) {
+            attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, GGML_PAD((int64_t) n_kv_rows + ubatch.n_tokens/n_slices, 4), 1, 1, n_slices);
+            ggml_set_input(attn_mask.raw);
+            ggml_set_name(attn_mask.raw, "attn_inp_kq_pos_mask");
+            return attn_mask;
+        }
 
         attn_mask.raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_rows, ubatch.n_tokens/n_slices, 1, n_slices);
         ggml_set_input(attn_mask.raw);
@@ -3983,7 +4040,8 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
     const llama_cparams & cparams,
     const llama_kv_cache_context * mctx_cur,
     bool allow_pos_mask = false,
-    bool pos_mask_force_causal = false) {
+    bool pos_mask_force_causal = false,
+    bool allow_pos_mask_rows = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
 
@@ -3993,7 +4051,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, allow_pos_mask, pos_mask_force_causal);
+        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, allow_pos_mask, pos_mask_force_causal, allow_pos_mask_rows);
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -4670,6 +4728,46 @@ bool llm_graph_context::can_use_fa_pos_mask() const {
     return found_layer;
 }
 
+// the I32 position mask over the kv_rows slices of a unified cache, decided per model so that reserve and runtime agree
+// SWA, ALiBi, MLA and relative position buckets keep the F16 mask: their visibility is not a causal order of one key per cell
+bool llm_graph_context::can_use_fa_pos_mask_rows() const {
+    if (!llama_fa_pos_mask_rows_enabled() || !cparams.flash_attn || !cparams.fused_kv_rows) {
+        return false;
+    }
+    if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f || hparams.n_rel_attn_bkts != 0) {
+        return false;
+    }
+    if (hparams.swa_type != LLAMA_SWA_TYPE_NONE || hparams.is_mla()) {
+        return false;
+    }
+    if (hparams.n_layer_kv_from_start > 0 && hparams.n_layer_kv_from_start < (int32_t) hparams.n_layer()) {
+        return false;
+    }
+    bool found_layer = false;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (hparams.is_swa(il) || hparams.n_head(il) == 0 || hparams.n_head_kv(il) == 0) {
+            continue;
+        }
+        found_layer = true;
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "CPU";
+        if (strcmp(reg, "CUDA") != 0 && strcmp(reg, "CPU") != 0) {
+            return false;
+        }
+        const uint32_t dk  = hparams.n_embd_head_k(il);
+        const uint32_t dv  = hparams.n_embd_head_v(il);
+        const uint32_t gqa = hparams.n_head(il) / hparams.n_head_kv(il);
+        const bool ok_dim =
+            (dk == dv && (dk == 64 || dk == 80 || dk == 96 || dk == 112 || dk == 128 || dk == 256 || (dk == 512 && gqa >= 2))) ||
+            (dk == 192 && dv == 128 && gqa >= 2 && (gqa % 8) == 0) ||
+            (dk == 320 && dv == 256 && gqa >= 2 && (gqa % 32) == 0);
+        if (!ok_dim) {
+            return false;
+        }
+    }
+    return found_layer;
+}
+
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
 //       once sliding-window hybrid caches are a thing.
@@ -5046,7 +5144,9 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const bool allow_pos = can_use_fa_pos_mask();
     const bool force_causal = hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY;
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), allow_pos, force_causal);
+    // the hybrid memory splits a ubatch into sequence sets, so each kv_rows slice holds the queries of one sequence
+    const bool allow_pos_rows = can_use_fa_pos_mask_rows();
+    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), allow_pos, force_causal, allow_pos_rows);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
