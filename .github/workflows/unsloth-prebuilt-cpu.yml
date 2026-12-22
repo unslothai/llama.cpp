@@ -683,8 +683,7 @@ jobs:
           & "$rel\llama-server.exe" --version
           if ($LASTEXITCODE -ne 0) { Write-Error "llama-server --version failed: $LASTEXITCODE"; exit 1 }
 
-      # Verify the finished zip, not the build tree: packaging copies extra
-      # runtimes in afterwards, and only the archive shows what actually ships.
+      # Verify the finished zip, not the build tree: only the archive shows what actually ships.
       # Skipped on forks, which have no signing credentials and build unsigned.
       - name: Verify every binary in the bundle is signed
         if: ${{ steps.sign_windows.outputs.signed == 'true' }}
