@@ -1418,6 +1418,9 @@ void llama_context::sched_reserve() {
         return;
     }
 
+    // a reservation can reallocate the shared compute buffers: save the unfetched device logits of a parent/sibling first
+    logits_dev_preserve_family();
+
     sched_need_reserve = false;
 
     sampling.reserved_nodes.clear();
@@ -2832,7 +2835,97 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// LLAMA_SHARED_LOGITS_PRESERVE=0 disables preserving unfetched device logits across shared-compute-buffer siblings
+static bool llama_shared_logits_preserve_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SHARED_LOGITS_PRESERVE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+void llama_context::logits_dev_preserve() {
+    if (!logits_dev.on || logits_dev.t == nullptr || logits_dev.t == logits_dev.t_save) {
+        return;
+    }
+    bool any_unfetched = false;
+    for (uint8_t h : logits_dev.have) {
+        if (!h) {
+            any_unfetched = true;
+            break;
+        }
+    }
+    if (!any_unfetched) {
+        return;
+    }
+
+    const size_t nbytes = ggml_nbytes(logits_dev.t);
+    ggml_backend_buffer_t src_buf = logits_dev.t->buffer;
+    ggml_backend_buffer_type_t buft = src_buf ? ggml_backend_buffer_get_type(src_buf) : nullptr;
+    if (buft == nullptr || nbytes == 0) {
+        logits_dev_fetch(0, (int64_t) logits_dev.have.size());
+        return;
+    }
+
+    if (!logits_dev.buf_save || ggml_backend_buffer_get_type(logits_dev.buf_save.get()) != buft ||
+            ggml_backend_buffer_get_size(logits_dev.buf_save.get()) < nbytes) {
+        logits_dev.buf_save.reset();
+        logits_dev.ctx_save.reset();
+        ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+        logits_dev.ctx_save.reset(ggml_init(ip));
+        ggml_tensor * ts = ggml_new_tensor_1d(logits_dev.ctx_save.get(), GGML_TYPE_F32, (int64_t) (nbytes / sizeof(float)));
+        ggml_set_name(ts, "logits_dev_save");
+        logits_dev.buf_save.reset(ggml_backend_alloc_ctx_tensors_from_buft(logits_dev.ctx_save.get(), buft));
+        if (!logits_dev.buf_save) {
+            logits_dev.ctx_save.reset();
+            logits_dev.t_save = nullptr;
+            logits_dev_fetch(0, (int64_t) logits_dev.have.size());
+            return;
+        }
+        logits_dev.t_save = ts;
+    }
+
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        logits_dev.t_save->ne[d] = logits_dev.t->ne[d];
+        logits_dev.t_save->nb[d] = logits_dev.t->nb[d];
+    }
+
+    synchronize();
+    ggml_backend_t b = model.dev_output() ? backend_from_dev(model.dev_output()) : nullptr;
+    if (b != nullptr) {
+        ggml_backend_tensor_copy_async(b, b, logits_dev.t, logits_dev.t_save);
+        ggml_backend_synchronize(b);
+    } else {
+        ggml_backend_tensor_copy(logits_dev.t, logits_dev.t_save);
+    }
+    logits_dev.t = logits_dev.t_save;
+
+    static std::atomic<uint64_t> n_preserved{0};
+    if (n_preserved.fetch_add(1, std::memory_order_relaxed) == 0) {
+        LLAMA_LOG_INFO("%s: preserved %.2f MiB unfetched device logits before shared compute buffer reuse (LLAMA_SHARED_LOGITS_PRESERVE=1)\n",
+            __func__, nbytes / (1024.0 * 1024.0));
+    }
+}
+
+void llama_context::logits_dev_preserve_family() {
+    if ((!sched_child && ctx_children.empty()) || !llama_shared_logits_preserve_enabled()) {
+        return;
+    }
+    llama_context * root = sched_child ? ctx_parent : this;
+    if (root != this) {
+        root->logits_dev_preserve();
+    }
+    for (llama_context * child : root->ctx_children) {
+        if (child != this) {
+            child->logits_dev_preserve();
+        }
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // preserve any unfetched retained device logits of a shared-compute-buffer parent/sibling before overwriting the pool
+    logits_dev_preserve_family();
+
     // the graph kinds of a draft context alternate every draft step, see sched_slots
     const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.ctx_other != nullptr;
     if (is_draft && !graph_reuse_disable && !sched_params_cur.parallel) {
