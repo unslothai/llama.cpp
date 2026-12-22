@@ -237,6 +237,8 @@ struct llama_context {
 
     size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
 
+    size_t test_lend_idle() { return lm_lend_idle(1); }
+
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
@@ -407,7 +409,7 @@ private:
     static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
             ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
-    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx, bool sched_created);
 
     // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
@@ -685,7 +687,8 @@ private:
     // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
-    size_t lm_lend_idle();
+    // frees the compute buffers of the idle contexts that take at least min_size on the devices of this one, returns the freed size
+    size_t lm_lend_idle(size_t min_size = 16u << 20);
     static std::mutex                   lm_ctx_mtx;
     static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)

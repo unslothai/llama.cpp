@@ -1679,6 +1679,7 @@ struct llama_moe_cache::impl {
     // the banks of the graph being built: build_borrow sets it at the start of each graph, read it only until that graph is reset
     const borrow_input * borrow_build = nullptr;
     bool borrow_warned = false; // the banks moved between small ubatches
+    mutable bool borrow_was_asked = false; // see llama_moe_cache::borrow_asked
 
     int32_t n_layer_main = 0; // without the nextn layers
 
@@ -3935,6 +3936,10 @@ struct llama_moe_cache::impl {
             if (g.n_slots == 0 || g.lru.n_filled > 0 || g.dev_newer || g.layers.empty()) {
                 continue;
             }
+            // the banks of the borrowed layers exist only in the graphs of the small ubatches
+            if (is_borrowed(layers[g.layers[0]].ig)) {
+                continue;
+            }
             const double share = (double) g.n_slots/((double) g.layers.size()*g.ref[0]->ne[2]);
             if (share < min_share) {
                 LLAMA_LOG_INFO("%s: the MoE cache holds %.0f%% of the experts of %d layers, below %.0f%%: not filled at load\n",
@@ -4026,13 +4031,13 @@ struct llama_moe_cache::impl {
             if (g.n_slots == 0 || lru.n_filled > 0) {
                 continue;
             }
-            // the old groups whose layers this group holds: the group that borrowed the compute buffer of the old context is not made
-            // again before the first reserve, so its layers come back to the group they were moved from
+            // the old groups that share a layer with this group: the layers moved to the compute buffer can differ between the two caches,
+            // the experts of a layer that this group does not hold are left out below
             std::vector<const llama_moe_cache_carry::group *> src;
             for (const auto & cg : carry.groups) {
                 if (!cg.keys.empty() && !cg.layers.empty() && cg.n_expert == lru.n_expert && cg.crf.size() == lru.crf.size() &&
                         cg.last_use.size() == lru.last_use.size() && cg.clock.size() == lru.clock.size() &&
-                        std::all_of(cg.layers.begin(), cg.layers.end(), [&](int32_t il) {
+                        std::any_of(cg.layers.begin(), cg.layers.end(), [&](int32_t il) {
                             return std::find(g.layers.begin(), g.layers.end(), il) != g.layers.end();
                         })) {
                     src.push_back(&cg);
@@ -4229,6 +4234,7 @@ struct llama_moe_cache::impl {
     // with a limit, all chunks are reallocated when one grows, and some backends give all buffers the same address, so borrow_prepare would not see that the banks are lost
     std::vector<ggml_backend_t> borrow_backends() const {
         std::vector<ggml_backend_t> res;
+        borrow_was_asked = true;
         for (size_t id = 0; id < devices.size(); ++id) {
             if (std::none_of(groups.begin(), groups.end(), [&](const group & g) { return g.id == (int32_t) id && g.host && g.n_slots > 0; })) {
                 continue;
@@ -5047,6 +5053,10 @@ size_t llama_moe_cache::borrow_size(ggml_backend_dev_t dev) const {
 
 bool llama_moe_cache::borrow_active() const {
     return pimpl->borrow_active();
+}
+
+bool llama_moe_cache::borrow_asked() const {
+    return pimpl->borrow_was_asked;
 }
 
 void llama_moe_cache::borrow_invalidate() {

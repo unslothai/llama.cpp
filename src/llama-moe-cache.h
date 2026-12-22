@@ -186,6 +186,9 @@ public:
     void borrow(ggml_backend_t backend, size_t size, bool plan_only = false);
     bool borrow_active() const;
 
+    // the context asked this cache once (borrow_backends): a cache that is made again (KV lending, the layer-major reserve) asks again
+    bool borrow_asked() const;
+
     // size of the experts that the compute buffer of a device holds, nullptr for all the devices
     size_t borrow_size(ggml_backend_dev_t dev) const;
 
