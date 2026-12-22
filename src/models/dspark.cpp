@@ -192,9 +192,9 @@ void llama_model_dflash::load_tensors_layers_mistral_large4() {
 }
 
 // DSpark block [anchor, mask_1, ..., mask_k] per sequence: slot k > 0 uses mask row k - 1, the anchor uses its (normed) token embedding
-// LLAMA_DSPARK_ANCHOR_CONT=1: copy the strided anchor tokens to a contiguous tensor before the row lookups (the old path).
-// By default the rows of every token of the block are looked up and the anchor rows are a strided view of them, which avoids
-// a CPU copy of the token input in every draft graph
+// LLAMA_DSPARK_ANCHOR_CONT=1: the markov head copies the strided anchor tokens to a contiguous tensor before the row lookup (the old path).
+// By default it looks up the rows of every token of the block and takes the anchor rows from them, which avoids
+// a CPU copy of the token input in every draft graph (build_dspark_inp_block does the same for the token embeddings)
 static bool dspark_anchor_cont() {
     static const bool v = [] {
         const char * env = getenv("LLAMA_DSPARK_ANCHOR_CONT");
@@ -219,20 +219,13 @@ ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context
         return ggml_get_rows(ctx0, tok_embd, inp_tokens);
     }
 
-    ggml_tensor * anchors;
-    if (dspark_anchor_cont()) {
-        anchors = ggml_view_2d(ctx0, inp_tokens, 1, n_blocks, (size_t) block_drafts * inp_tokens->nb[0], 0);
-        anchors = ggml_get_rows(ctx0, tok_embd, ggml_cont_1d(ctx0, anchors, n_blocks));
-    } else {
-        // look up the whole block and view the anchor rows
-        ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
-        anchors = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
-    }
+    // look up the whole block and view the anchor rows
+    ggml_tensor * embd = ggml_get_rows(ctx0, tok_embd, inp_tokens);
+    ggml_tensor * cur  = ggml_view_3d(ctx0, embd, n_embd, 1, n_blocks, embd->nb[1], (size_t) block_drafts * embd->nb[1], 0);
     if (model.tok_norm) {
-        anchors = g.build_norm(anchors, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
+        cur = g.build_norm(cur, model.tok_norm, nullptr, LLM_NORM_RMS, -1);
     }
 
-    ggml_tensor * cur = ggml_reshape_3d(ctx0, anchors, n_embd, 1, n_blocks);
     if (block_drafts > 1) {
         ggml_tensor * masks = ggml_view_3d(ctx0, model.dspark_mask_embd, n_embd, block_drafts - 1, 1,
                 model.dspark_mask_embd->nb[1], model.dspark_mask_embd->nb[2], 0);
@@ -346,47 +339,41 @@ llama_model_dflash::graph_inkling2_head::graph_inkling2_head(const llm_graph_par
     res->add_input(std::move(inp));
 }
 
-// DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
-// rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
-//   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
-//   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
-// softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
-// true when no draft row of the ubatch asks for a draw: every draft row of the rnn state has 1/temp = 0 (the host
-// sets it only for probabilistic drafting). The chain then follows the argmax, which is the token a draw keeps on
-// greedy rows, so the top-k candidates and the packed draws can be skipped.
-static bool dspark_rnn_rows_greedy(const llama_ubatch & ubatch, int64_t n_embd, int64_t block_drafts, int64_t i_draft_beg) {
-    if (!ubatch.embd_state || block_drafts <= 0) {
+// true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
+static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
+    const int64_t n_blocks = ubatch.n_seqs_unq;
+    if (!ubatch.embd_state || n_blocks == 0 || ubatch.n_tokens % n_blocks != 0) {
         return false;
     }
-    for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
-        if ((int64_t) t % block_drafts >= i_draft_beg && ubatch.embd_state[(size_t) t*n_embd + 1] > 0.0f) {
+    const int64_t block_drafts = ubatch.n_tokens / n_blocks;
+    for (int64_t r = 0; r < ubatch.n_tokens; ++r) {
+        if (r % block_drafts != 0 && ubatch.embd_state[r*n_embd_state + 1] != 0.0f) {
             return false;
         }
     }
     return true;
 }
 
-// a greedy and a drawing graph differ in topology
-struct dspark_draw_mode_input : llm_graph_input_i {
-    dspark_draw_mode_input(bool greedy, int64_t n_embd, int64_t block_drafts, int64_t i_draft_beg)
-        : greedy(greedy), n_embd(n_embd), block_drafts(block_drafts), i_draft_beg(i_draft_beg) {}
-
-    void set_input(const llama_ubatch * /*ubatch*/) override {}
+// the rnn state input: a greedy graph has no draw chain, so it is reused only when the ubatch's greediness matches
+class llm_graph_input_dspark_state final : public llm_graph_input_embd_h {
+public:
+    llm_graph_input_dspark_state(int64_t n_embd, bool greedy) : llm_graph_input_embd_h(n_embd, n_embd), greedy(greedy) {}
 
     bool can_reuse(const llm_graph_params & params) override {
-        const int64_t n_blocks = params.ubatch.n_seqs_unq;
-        return n_blocks > 0 && (int64_t) params.ubatch.n_tokens == n_blocks*block_drafts &&
-            dspark_rnn_rows_greedy(params.ubatch, n_embd, block_drafts, i_draft_beg) == greedy;
+        return llm_graph_input_embd_h::can_reuse(params) && dspark_draws_greedy(params.ubatch, n_embd_state) == greedy;
     }
 
-    const bool    greedy;
-    const int64_t n_embd;
-    const int64_t block_drafts;
-    const int64_t i_draft_beg;
+    const bool greedy;
 };
 
+// DSpark (DFlash + Markov & Confidence head): Markov bias on the draft logits, chained per block position
+// rnn_state: [n_embd, n_tokens] per-token state of the Inkling2 rnn head (see llama_batch_ext_select_n_embd_state)
+//   anchor row: f_rnn, an extra rnn input; draft row i: [uniform | 1/temp | 0...] of its draw
+//   each step draws its token at 1/temp (0: argmax) and packs [token, k, ids, probs] into h_nextn
+// softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
+// greedy: every draw is argmax, h_nextn packs only [token]
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
-        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false) {
+        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -449,14 +436,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * f_rnn     = nullptr; // [n_embd, n_blocks]
     ggml_tensor * inv_temp  = nullptr; // [1, n_blocks]
     ggml_tensor * is_greedy = nullptr; // [1, n_blocks], 1 when inv_temp is 0
-    bool greedy_rows = false;          // no row draws: follow the argmax and skip the draws
     if (rnn_state) {
         // the anchor row holds f_rnn, so it cannot be a draft row
         GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
-        greedy_rows = dspark_rnn_rows_greedy(g.ubatch, n_embd, block_drafts, i_draft_beg);
-        res->add_input(std::make_unique<dspark_draw_mode_input>(greedy_rows, n_embd, block_drafts, i_draft_beg));
-        if (block_drafts > i_draft_beg && !greedy_rows) {
+        if (block_drafts > i_draft_beg && !greedy) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
         }
@@ -502,13 +486,16 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * cat_conf = nullptr;
     ggml_tensor * cat_draw = nullptr;
 
+    // the rnn head returns its tokens in h_nextn: build the block logits only when the ubatch has output rows
+    const bool out_logits = !rnn_state || g.n_outputs > 0;
+
     if (!sample_from_anchor) {
         // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
-        cat = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
+        cat = out_logits ? ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0)) : nullptr;
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
-        if (rnn_state && !greedy_rows) {
+        if (rnn_state) {
             cat_draw = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_blocks), 0.0f);
         }
     }
@@ -567,7 +554,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
         }
 
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        if (out_logits) {
+            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        }
 
         if (has_conf) {
             // confidence head input: predicts per-position acceptance
@@ -585,8 +574,14 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             cat_conf = cat_conf ? ggml_concat(ctx0, cat_conf, conf, 1) : conf;
         }
 
-        if (rnn_state && !greedy_rows) {
-            ggml_tensor * packed = draw(col, i, prev);
+        if (rnn_state) {
+            ggml_tensor * packed = nullptr;
+            if (greedy) {
+                prev   = ggml_argmax(ctx0, col);
+                packed = ggml_pad(ctx0, ggml_reshape_2d(ctx0, ggml_cast(ctx0, prev, GGML_TYPE_F32), 1, n_blocks), n_embd - 1, 0, 0, 0);
+            } else {
+                packed = draw(col, i, prev);
+            }
             cat_draw = cat_draw ? ggml_concat(ctx0, cat_draw, packed, 1) : packed;
         } else if (i + 1 < block_drafts) {
             prev = ggml_argmax(ctx0, col);
@@ -599,6 +594,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         draws = ggml_cont(ctx0, ggml_permute(ctx0, draws, 0, 2, 1, 3));
         res->t_h_nextn = ggml_reshape_2d(ctx0, draws, n_embd, n_tok);
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
+    }
+
+    // no output rows: nothing reads the block logits (the rnn head has no confidence head)
+    if (!out_logits) {
+        return;
     }
 
     // cat is position-major; restore ubatch block-major order
@@ -736,7 +736,7 @@ void llama_model_dflash::graph_dspark::build_inkling2_block(ggml_tensor * tokens
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         build_inject();
         return;
     }
@@ -744,12 +744,15 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     // the Inkling2 rnn head state arrives as the state embedding of the block tokens
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * rnn_state  = nullptr;
+    bool          greedy     = false;
     if (hparams.dspark_f_rnn && ubatch.embd_state) {
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp_tokens);
         res->t_inp_tokens = inp_tokens;
 
-        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
+        greedy = dspark_draws_greedy(ubatch, n_embd);
+
+        auto inp = std::make_unique<llm_graph_input_dspark_state>(n_embd, greedy);
         inp->tokens = inp_tokens;
         inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_input(inp->h);
@@ -781,22 +784,7 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
     if (!hparams.dspark_f_rnn) {
         build_dspark_markov_head(*this, model, inp_tokens);
     } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true);
-
-        // a block without output rows takes its draft tokens from h_nextn (common_speculative_impl_draft_dspark):
-        // if the head left no draws there (no row of the block draws), return each row's argmax as [token, 0...]
-        if (n_outputs == 0 && res->t_h_nextn == nullptr && res->t_logits != nullptr) {
-            static const bool logged = [] {
-                LLAMA_LOG_INFO("graph_dspark: DSpark greedy block without output rows: draft tokens from the in-graph argmax\n");
-                return true;
-            }();
-            GGML_UNUSED(logged);
-            ggml_tensor * tok = ggml_cast(ctx0, ggml_argmax(ctx0, res->t_logits), GGML_TYPE_F32); // [n_tokens]
-            tok = ggml_pad(ctx0, ggml_reshape_2d(ctx0, tok, 1, n_tokens), n_embd - 1, 0, 0, 0);
-            cb(tok, "dspark_argmax_tokens", -1);
-            res->t_h_nextn = tok;
-            ggml_build_forward_expand(gf, tok);
-        }
+        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy);
     }
 }
 
@@ -815,7 +803,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     // KV cache injection: fused target features from the encoder
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         ggml_tensor * inp_g = build_inject_inp(*this, model);
         cb(inp_g, "inp_g_embeddings", -1);
 
@@ -967,7 +955,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     };
 
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         ggml_tensor * inp_g = build_inject_inp(*this, model);
         cb(inp_g, "main_x", -1);
 
@@ -1191,7 +1179,7 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
     };
 
     ASSERT_EMBD_OR_TOKEN(ubatch);
-    if (ubatch.embd || ubatch.embd_row) {
+    if (ubatch.has_embd() || ubatch.embd_row) {
         ggml_tensor * inp_g = build_inject_inp(*this, model);
         cb(inp_g, "main_x", -1);
 

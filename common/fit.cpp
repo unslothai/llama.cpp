@@ -9,6 +9,7 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "fit-host-budget.h"
 
 #include "../src/llama-ext.h"
 #include "fit-fine.h"
@@ -63,6 +64,12 @@ static thread_local bool g_fit_error          = false; // the last fit ended wit
 struct common_fit_measure_guard {
     int n_uncaught = std::uncaught_exceptions();
     ~common_fit_measure_guard() { g_fit_measure_failed = std::uncaught_exceptions() > n_uncaught; }
+};
+// set around one measurement: receives llama_model_lazy_bytes of the measured model (weights read on demand, never resident)
+static size_t * g_fit_lazy_bytes_out = nullptr;
+struct common_fit_lazy_bytes_scope {
+    explicit common_fit_lazy_bytes_scope(size_t * out) { g_fit_lazy_bytes_out = out; }
+    ~common_fit_lazy_bytes_scope() { g_fit_lazy_bytes_out = nullptr; }
 };
 struct common_fit_impl_guard {
     int n_uncaught = std::uncaught_exceptions();
@@ -262,6 +269,25 @@ int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_r
     return std::min(dev_free, std::max<int64_t>(host_avail - host_resident, 0));
 }
 
+int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total) {
+    if (dev_total <= 0 || host_total <= 0) {
+        return 0;
+    }
+    // only a clear excess counts: rounding, a small carve-out next to a GTT limit at the RAM size or a driver that reports a little
+    // more than the RAM it maps keep the old cap
+    const int64_t excess = dev_total - host_total;
+    const int64_t min_excess = std::max<int64_t>(int64_t(4) << 30, host_total / 8);
+    return excess >= min_excess ? excess : 0;
+}
+
+int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident) {
+    const int64_t capped = common_fit_uma_free(dev_free, host_avail, host_resident);
+    if (dedicated <= 0) {
+        return capped;
+    }
+    return std::min(dev_free, std::max<int64_t>(dedicated, 0) + capped);
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -283,6 +309,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_model * model = common_model_load(paths_model, mparams_copy);
     if (model == nullptr) {
         throw std::runtime_error("failed to load model");
+    }
+    if (g_fit_lazy_bytes_out != nullptr) {
+        *g_fit_lazy_bytes_out = llama_model_lazy_bytes(model);
     }
 
     llama_context * ctx = llama_init_from_model(model, *cparams);
@@ -313,6 +342,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    ret.back().model_lazy = llama_model_lazy_size(model);
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = llama_get_compute_shareable(ctx);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -400,12 +437,22 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         size_t input = 0;
         size_t lazy  = 0;
         llama_model_host_fixed_weights(model, &input, &lazy);
+        // a BIOS carve-out (the GPU reports more memory than the host has) is dedicated VRAM: only the rest is capped by the host.
+        // LLAMA_FIT_UMA_DEDICATED=0: cap all of it, as before
+        static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
         if (uma_input && all_igpu && !mapped && input > 0 && sum_free > 0) {
             const int64_t host_avail = common_fit_host_avail();
             for (size_t i = 0; i < nd; i++) {
                 const double  share = double(ret[i].free) / double(sum_free);
                 const int64_t avail = host_avail < 0 ? -1 : int64_t(double(host_avail) * share);
-                const int64_t cap   = common_fit_uma_free(int64_t(ret[i].free), avail, int64_t(double(input) * share));
+                const int64_t dedicated = uma_dedicated ? common_fit_uma_dedicated(int64_t(ret[i].total), int64_t(ret.back().total)) : 0;
+                const int64_t cap   = common_fit_uma_free_dedicated(int64_t(ret[i].free), dedicated, avail, int64_t(double(input) * share));
+                if (dedicated > 0) {
+                    LOG_INF("%s: %s reports %" PRId64 " MiB total vs. %" PRId64 " MiB of system memory: %" PRId64 " MiB is dedicated "
+                            "(BIOS carve-out) and not capped by free system memory (LLAMA_FIT_UMA_DEDICATED=0 caps it)\n", __func__,
+                            ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].total)/(1024*1024),
+                            int64_t(ret.back().total)/(1024*1024), dedicated/(1024*1024));
+                }
                 LOG_DBG("%s: unified memory: %s reports %" PRId64 " MiB free, %zu MiB of input-layer weights resident on the host "
                         "(%zu MiB lazy), host memory available %" PRId64 " MiB -> %" PRId64 " MiB\n", __func__,
                         ggml_backend_dev_name(llama_model_get_device(model, i)), int64_t(ret[i].free)/(1024*1024), input/(1024*1024),
@@ -550,6 +597,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -796,8 +847,6 @@ static void common_params_fit_impl(
     dmds_t      dmds_extra;       // memory of the extra model, laid out on the devices of the main model
     uint32_t    n_ctx_extra = 0;  // context that memory was measured at
     std::string placement_extra;  // main model placement that memory was measured at, for a shared model
-    bool        share_compute_extra  = false; // extra model shares compute buffers with main model (same devices)
-    bool        logged_share_compute = false;
 
     // a context that shares the main model runs on its weights wherever the fit puts them, so its memory follows the placement of the main model as well as the context size
     auto placement_key = [&](const llama_model_params * mp) {
@@ -891,35 +940,23 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
-            // pipeline parallelism is only enabled for multi-GPU layer split without a MoE cache
-            const bool no_pp = devs.size() <= 1 || mp->split_mode != LLAMA_SPLIT_MODE_LAYER || cparams->moe_cache_size > 0;
-            share_compute_extra = extra->shares_compute && no_pp && devs_extra == devs;
             n_ctx_extra     = cparams->n_ctx;
             placement_extra = placement;
         }
 
-        size_t saved_dev_compute = 0;
         for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
             dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
         }
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            if (share_compute_extra) {
-                // the draft allocates its graphs in the compute buffers of the target: max(target, draft) instead of the sum
-                const size_t overlap = std::min(dmds[id].mb.compute, dmds_extra[id].mb.compute);
-                if (id < devs.size()) {
-                    saved_dev_compute += overlap;
-                }
-                dmds[id].mb.compute -= overlap;
-            }
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
-        }
-        if (share_compute_extra && !logged_share_compute && saved_dev_compute > 0) {
-            logged_share_compute = true;
-            LOG_INF("%s: draft shares compute buffers with target (LLAMA_SHARE_COMPUTE_BUFFERS=1): charging max(target, draft) compute, saving %.1f MiB VRAM\n",
-                __func__, saved_dev_compute / double(MiB));
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 
@@ -1831,21 +1868,39 @@ static void common_params_fit_impl(
             }
         }
         if (id == 0) {
-            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap)
+            // what this placement leaves in system memory (KV cache and compute buffers of layers on the CPU, weights unless mmap,
+            // without the weights read lazily: a per-layer embedding table read on demand from its mapping is never resident)
             const int64_t host_free = common_fit_host_free();
             int64_t host_need = -1;
             if (host_free >= 0) {
                 llama_model_params mparams_host = *mparams;
                 set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
-                const dmds_t dmds_host = common_get_device_memory_data_impl(
-                    paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                size_t host_lazy = 0;
+                dmds_t dmds_host;
+                {
+                    common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
+                    dmds_host = common_get_device_memory_data_impl(
+                        paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                }
+                // LLAMA_FIT_HOST_LAZY=0: count the lazily read weights as resident, as before (issue 24597)
+                static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
-                host_need = int64_t(host.context + host.compute + (common_fit_weights_mapped(mparams) ? 0 : host.model));
+                const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
+                host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights);
+                LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
+                    "compute %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
+                    common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
+                    size_t(host.context/MiB), size_t(host.compute/MiB), host_free/MiB);
             }
-            // an integrated GPU's buffers are system RAM too
+            // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
+            // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
+            static const bool uma_dedicated = getenv("LLAMA_FIT_UMA_DEDICATED") == nullptr || atoi(getenv("LLAMA_FIT_UMA_DEDICATED")) != 0;
             int64_t uma_used = 0;
             for (size_t jd = 0; jd < nd; jd++) {
-                uma_used += ggml_backend_dev_type(devs[jd]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? mem[jd] : 0;
+                if (ggml_backend_dev_type(devs[jd]) != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                uma_used += uma_dedicated ? common_fit_igpu_host_used(mem[jd], int64_t(dmds_full[jd].total), int64_t(dmds_full.back().total)) : mem[jd];
             }
             common_fit_check_shortfall(mparams, host_free, host_need, uma_used); // throws (and refuses the load) if nothing more can be done
         }
@@ -2202,10 +2257,8 @@ void common_fit_one_gpu(
         std::vector<ggml_backend_dev_t> devs_1;
         const std::vector<llama_device_memory_data> dm = common_get_device_memory_data_impl(
             params.model.get_paths(), &mp, &cparams, devs_1, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-        int64_t need_compute = 0;
         for (size_t i = 0; i + 1 < dm.size(); i++) {
             need += dm[i].mb.total();
-            need_compute += dm[i].mb.compute;
         }
 
         if (extra) {
@@ -2218,15 +2271,8 @@ void common_fit_one_gpu(
             std::vector<ggml_backend_dev_t> devs_dft;
             const std::vector<llama_device_memory_data> dd = common_get_device_memory_data_impl(
                 extra->paths_model, &mp_dft, &cp_dft, devs_dft, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
-            const bool share_cmp = extra->shares_compute && devs_dft == devs_1;
-            int64_t need_dft_compute = 0;
             for (size_t i = 0; i + 1 < dd.size(); i++) {
                 need_dft += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context + dd[i].mb.compute;
-                need_dft_compute += dd[i].mb.compute;
-            }
-            if (share_cmp) {
-                // the draft computes in the compute buffers of the target: only the part beyond them is extra
-                need_dft -= std::min(need_dft_compute, need_compute);
             }
         }
     } catch (const std::exception & e) {
@@ -2271,9 +2317,6 @@ static bool common_fit_loads_mapped(const llama_model_params * mparams, const st
     return mapped;
 }
 
-// set by common_fit_extra_memory: the extra model was measured on exactly the devices of the main model
-static thread_local bool common_fit_extra_same_devs = false;
-
 // memory of the extra model, laid out on the devices of the main model (as in common_params_fit_impl)
 // outside is set if the extra model also uses a device the main model does not
 static std::vector<llama_device_memory_data> common_fit_extra_memory(
@@ -2292,7 +2335,6 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     }
 
     outside = false;
-    common_fit_extra_same_devs = devs_extra == devs;
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
     ret.back().mb = measured.back().mb;
     // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
@@ -2400,15 +2442,9 @@ uint32_t common_fit_n_ubatch(
                 extra->cparams->n_ctx = cparams->n_ctx;
                 bool outside = false;
                 const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
-                const bool no_pp     = devs.size() <= 1 || mparams->split_mode != LLAMA_SPLIT_MODE_LAYER || cparams->moe_cache_size > 0;
-                const bool share_cmp = extra->shares_compute && no_pp && common_fit_extra_same_devs;
                 for (size_t id = 0; id < dmds.size(); id++) {
                     dmds[id].mb.model   += dmds_extra[id].mb.model;
                     dmds[id].mb.context += dmds_extra[id].mb.context;
-                    if (share_cmp) {
-                        // max(target, draft) instead of the sum, see common_params_fit_impl
-                        dmds[id].mb.compute -= std::min(dmds[id].mb.compute, dmds_extra[id].mb.compute);
-                    }
                     dmds[id].mb.compute += dmds_extra[id].mb.compute;
                 }
                 // a draft device outside the main model's (possibly the same GPU through another backend) has no margin checked here

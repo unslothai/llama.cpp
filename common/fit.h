@@ -16,13 +16,15 @@ enum common_params_fit_status {
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
 //   - backend_sampling adds the backend sampler of the speculative decoder to the measured draft graph
+//   - shares_compute tells the fit that its context is created with the context of the main model as its ctx_other: the two
+//     then use the same compute buffers if both can (see llama_get_compute_shareable), and only the larger ones are counted
 struct common_fit_extra_model {
     std::vector<std::string> paths_model;
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool shares_compute;
     bool backend_sampling = true; // the speculative decoder offloads draft sampling to the backend (its default)
-    bool shares_compute   = false; // draft context shares compute buffers with the target (LLAMA_SHARE_COMPUTE_BUFFERS=1)
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -178,6 +180,10 @@ struct common_device_memory_data {
     size_t  model;
     size_t  context;
     size_t  compute;
+    size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
+    uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
+    size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+    bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
@@ -198,6 +204,15 @@ common_device_memory_data_vec common_get_device_memory_data(
 // per-layer embedding table of 11-20 GB) are resident in the same memory. host_avail is the free host memory (-1 if unknown: the
 // resident bytes are subtracted from dev_free instead)
 int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
+
+// unified memory: the part of an integrated GPU's memory that cannot be host RAM, a BIOS carve-out (dedicated VRAM, e.g. 96 GB of a
+// 128 GB Strix Halo given to the GPU in firmware, so the OS sees 32 GB). The GPU's reported total then exceeds the host's total
+// memory, and at least the difference is device memory the host input layer does not compete for. Counted only when the excess is
+// at least max(4 GiB, host_total / 8); 0 = no carve-out (or unknown)
+int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total);
+
+// common_fit_uma_free for a device with `dedicated` bytes of carve-out: only the rest of its free memory is capped by the host
+int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident);
 
 // unified memory: whether the load maps the input-layer weights instead of holding them resident (then common_fit_uma_free is not
 // applied). auto_maps: load mode auto maps on these devices; mlock_maps: mmap+mlock counts as mapped (its lazily read tables are
