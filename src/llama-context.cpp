@@ -475,6 +475,14 @@ llama_context::llama_context(
         cparams.kv_resident = (uint32_t) std::max(0, atoi(env));
     }
 
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#endif
+        // the memory of the model decides which layers go to the file, see the check after create_memory
+        cparams.kv_offload_dir = params.kv_offload_dir;
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
@@ -794,6 +802,12 @@ llama_context::llama_context(
         llama_kv_resident_scope kvres_scope(kvres_params.n_cells > 0 ? &kvres_params : nullptr);
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
     }
 
     // init backends
@@ -1552,6 +1566,12 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+    }
+
+    // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+    if (sched_created && !sched_child && moe_cache && memory &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+        moe_cache->warmup();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -7562,6 +7582,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_resident                 =*/ 0,
+        /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
