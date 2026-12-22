@@ -2118,6 +2118,16 @@ void ggml_gemm_q4_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     }
 }
 
+void ggml_gemm_q4_K_8x8_q8_K_exact_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemm_q4_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+}
+
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__i386__) && !defined(_M_IX86)
+void ggml_gemm_q4_K_8x8_q8_K_exact(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    ggml_gemm_q4_K_8x8_q8_K_exact_generic(n, s, bs, vx, vy, nr, nc);
+}
+#endif
+
 void ggml_gemm_q2_K_8x8_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk = QK_K;
     const int nb = n / qk;
@@ -4697,6 +4707,57 @@ static constexpr bool ggml_repack_mmid_gemm_supported() {
     return (INTER_SIZE == 4 || INTER_SIZE == 8) && PARAM_TYPE == GGML_TYPE_Q8_0;
 }
 
+// GEMV-order width-routed Q4_K MUL_MAT_ID (GGML_CPU_REPACK_MMID_Q4K_EXACT=1)
+static bool ggml_repack_mmid_q4k_exact_enabled() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_CPU_REPACK_MMID_Q4K_EXACT");
+        return e != nullptr && strcmp(e, "1") == 0;
+    }();
+    return v;
+}
+
+static int64_t ggml_repack_mmid_q4k_min_rows() {
+    static const int64_t v = [] {
+        const char * e = getenv("GGML_CPU_REPACK_MMID_Q4K_MIN_ROWS");
+        if (e == nullptr || *e == '\0') {
+            e = getenv("GGML_CPU_REPACK_MMID_GEMM_MIN_ROWS");
+        }
+        const long n = (e != nullptr && *e != '\0') ? strtol(e, nullptr, 10) : 9;
+        return (int64_t) std::max(4L, n);
+    }();
+    return v;
+}
+
+static constexpr int64_t GGML_REPACK_MMID_Q4K_ROWS = 32;
+
+static void ggml_repack_interleave_q8_K_4x8(const block_q8_K * const * rows, block_q8_Kx4 * out, int64_t nb) {
+    for (int64_t b = 0; b < nb; ++b) {
+        block_q8_Kx4 & o = out[b];
+        for (int r = 0; r < 4; ++r) {
+            o.d[r] = rows[r][b].d;
+        }
+        for (int64_t c = 0; c < QK_K / 8; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                memcpy(o.qs + (c * 4 + r) * 8, rows[r][b].qs + c * 8, 8);
+            }
+        }
+        for (int sb = 0; sb < QK_K / 64; ++sb) {
+            for (int r = 0; r < 4; ++r) {
+                memcpy(o.bsums + 16 * sb + 4 * r, rows[r][b].bsums + 4 * sb, 4 * sizeof(int16_t));
+            }
+        }
+    }
+}
+
+template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
+static constexpr bool ggml_repack_mmid_q4k_exact_supported() {
+#if defined(__AVX2__)
+    return std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_K;
+#else
+    return false;
+#endif
+}
+
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
     bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
@@ -4725,6 +4786,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                         size += 64;
                         size += GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * op->src[0]->ne[1] * sizeof(float), 64);
                         size += (size_t) std::max(n_threads, 1) * GGML_PAD(GGML_REPACK_MMID_GEMM_ROWS * nbw1, 64);
+                    }
+                    if (ggml_repack_mmid_q4k_exact_supported<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>() &&
+                        ggml_repack_mmid_q4k_exact_enabled()) {
+                        const size_t nbw1 = ggml_row_size(PARAM_TYPE, op->src[1]->ne[0]);
+                        size += 64;
+                        size += GGML_PAD(GGML_REPACK_MMID_Q4K_ROWS * op->src[0]->ne[1] * sizeof(float), 64);
+                        size += (size_t) std::max(n_threads, 1) * GGML_PAD(GGML_REPACK_MMID_Q4K_ROWS * nbw1, 64);
                     }
 
                     return true;
@@ -5041,6 +5109,23 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
         GGML_UNUSED(gemm_out);
         GGML_UNUSED(gemm_act);
 
+        int64_t q4k_gemm_min_rows = 0;
+        float * q4k_gemm_out      = nullptr;
+        char  * q4k_gemm_act      = nullptr;
+        if constexpr (ggml_repack_mmid_q4k_exact_supported<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>()) {
+            if (ggml_repack_mmid_q4k_exact_enabled()) {
+                q4k_gemm_min_rows = ggml_repack_mmid_q4k_min_rows();
+                char * base = (char *) (matrix_rows + n_as * ne12);
+                base = (char *) GGML_PAD((uintptr_t) base, 64);
+                q4k_gemm_out = (float *) base;
+                base += GGML_PAD(GGML_REPACK_MMID_Q4K_ROWS * ne01 * sizeof(float), 64);
+                q4k_gemm_act = base + (size_t) ith * GGML_PAD(GGML_REPACK_MMID_Q4K_ROWS * nbw1, 64);
+                GGML_ASSERT(q4k_gemm_act + GGML_REPACK_MMID_Q4K_ROWS * nbw1 <= (char *) params->wdata + params->wsize);
+            }
+        }
+        GGML_UNUSED(q4k_gemm_out);
+        GGML_UNUSED(q4k_gemm_act);
+
         // compute each matrix multiplication in sequence
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
@@ -5115,6 +5200,59 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             }
 
             int64_t ir1 = 0;
+            ir1 = ir1_first_gemv; // the rows before it were computed by the width-routed gemm above
+            // GGML_CPU_Q4K_ROUTE4 is faster on its own shapes (AVX-512 VNNI builds), so leave those to it
+            bool q4k_route4_owns = false;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
+            q4k_route4_owns = std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
+                    PARAM_TYPE == GGML_TYPE_Q8_K && ne11 == 1 && ne12 >= 16 && n_ids == 8 &&
+                    ((ne00 == 2816 && ne01 == 1408) || (ne00 == 2048 && ne01 == 512)) && q4k_route4_enabled();
+#endif
+            GGML_UNUSED(q4k_route4_owns);
+            if constexpr (ggml_repack_mmid_q4k_exact_supported<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>()) {
+                if (q4k_gemm_min_rows > 0 && nr1 >= q4k_gemm_min_rows && !q4k_route4_owns) {
+                    const int64_t n_gemm = nr1 - (nr1 % 4);
+                    const int64_t nb_row = ne10 / QK_K;
+                    const int64_t nc_cur = src0_cur_end - src0_cur_start;
+
+                    static std::atomic<bool> logged{false};
+                    if (ith == 0 && !logged.exchange(true, std::memory_order_relaxed)) {
+                        GGML_LOG_WARN("%s: GGML_CPU_REPACK_MMID_Q4K_EXACT=1 engaged (q4_K 8x8 gemv-order gemm, min_rows=%d, first_expert_rows=%d, gemm_rows=%d)\n",
+                                __func__, (int) q4k_gemm_min_rows, (int) nr1, (int) n_gemm);
+                    }
+
+                    for (int64_t r0 = 0; r0 < n_gemm; r0 += GGML_REPACK_MMID_Q4K_ROWS) {
+                        const int64_t nr_chunk = std::min(GGML_REPACK_MMID_Q4K_ROWS, n_gemm - r0);
+                        block_q8_Kx4 * act_x4  = (block_q8_Kx4 *) q4k_gemm_act;
+
+                        for (int64_t g = 0; g < nr_chunk; g += 4) {
+                            const block_q8_K * rows[4];
+                            for (int r = 0; r < 4; ++r) {
+                                const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + g + r);
+                                const int64_t i11 = rm.i1 % ne11;
+                                rows[r] = (const block_q8_K *) ((const char *) wdata + (i11 * nbw1 + rm.i2 * nbw2));
+                            }
+                            ggml_repack_interleave_q8_K_4x8(rows, act_x4 + (g / 4) * nb_row, nb_row);
+                        }
+
+                        ggml_gemm_q4_K_8x8_q8_K_exact(
+                            (int) ne00,
+                            q4k_gemm_out + src0_cur_start,
+                            (size_t) ne01,
+                            src0_cur + src0_cur_start * nb01,
+                            act_x4,
+                            (int) nr_chunk,
+                            (int) nc_cur);
+
+                        for (int64_t g = 0; g < nr_chunk; ++g) {
+                            const mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, r0 + g);
+                            float * dst_row = (float *) ((char *) dst->data + (rm.i1 * nb1 + rm.i2 * nb2));
+                            memcpy(dst_row + src0_cur_start, q4k_gemm_out + g * ne01 + src0_cur_start, (size_t) nc_cur * sizeof(float));
+                        }
+                    }
+                    ir1 = n_gemm;
+                }
+            }
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
             if (std::is_same<BLOC_TYPE, block_q4_K>::value && INTER_SIZE == 8 && NB_COLS == 8 &&
                     PARAM_TYPE == GGML_TYPE_Q8_K && ne11 == 1 && ne12 >= 16 && n_ids == 8 && nr1 >= 4 &&
