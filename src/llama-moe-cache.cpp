@@ -3968,6 +3968,10 @@ struct llama_moe_cache::impl {
         // while a layer is seeded, its slots are filled after its copies, so the copies read the slots it had before
         const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
         const int32_t * slots = pil == g.sd.il ? g.sd.old_slots.data() : g.lru.slot_map[pil];
+        if (pil == g.sd.il && (g.sd.done & (1u << b.ip)) != 0) {
+            // this tensor is seeded already, so its slots hold the new experts: a later visit of a looped layer reads them
+            slots = g.lru.slot_map[pil];
+        }
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
         }
