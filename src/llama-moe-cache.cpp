@@ -3693,6 +3693,63 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // fill the empty cache once at load, so the first prompt finds as many experts in device memory as a layer split would keep
+    // (without it the first prompt uploads nearly every expert): every cached layer gets an equal share of the slots, its lowest
+    // expert ids (no routing is known yet, a later prompt seeds the experts it uses)
+    // off unless LLAMA_MOE_CACHE_WARM is set to a non-zero value: --fit sets it when it picks the cache over a layer split that
+    // a prompt-only launch would keep (the case where the empty cache costs the first prompt against the split); after a full
+    // fill later 8K prompts on an RTX 4090 ran 2% slower (MTP), so it is not worth it where the split was never the choice
+    // g.layers holds the physical layers only, a looped layer shares the slots of its phys_il
+    // only for a group whose slots hold at least LLAMA_MOE_CACHE_WARM_MIN (default 0.75) of its experts: an unrouted fill hits about
+    // that share, below it the first prompt still uploads most experts (RTX 5060 Ti, 58-65%: no gain, and 1-2% slower later prompts)
+    void warm() {
+        if (no_alloc) {
+            return;
+        }
+        // read at each call: --fit decides after its memory measurements, which create (no_alloc) contexts first
+        const char * env_warm = getenv("LLAMA_MOE_CACHE_WARM");
+        if (env_warm == nullptr || atoi(env_warm) == 0) {
+            return;
+        }
+        const char * env_min = getenv("LLAMA_MOE_CACHE_WARM_MIN");
+        const double min_share = env_min != nullptr ? atof(env_min) : 0.75;
+        const int64_t t0 = ggml_time_us();
+        const size_t bytes0 = stats_seed.bytes;
+        int32_t n_layers = 0;
+        for (group & g : groups) {
+            if (g.n_slots == 0 || g.lru.n_filled > 0 || g.dev_newer || g.layers.empty()) {
+                continue;
+            }
+            const double share = (double) g.n_slots/((double) g.layers.size()*g.ref[0]->ne[2]);
+            if (share < min_share) {
+                LLAMA_LOG_INFO("%s: the MoE cache holds %.0f%% of the experts of %d layers, below %.0f%%: not filled at load\n",
+                    __func__, 100.0*share, (int32_t) g.layers.size(), 100.0*min_share);
+                continue;
+            }
+            ggml_backend_t backend = devices[g.id].backend;
+            for (int32_t il : g.layers) {
+                const layer & l = layers[il];
+                if (l.phys_il != il || l.experts.empty()) {
+                    continue;
+                }
+                const int64_t n_expert = l.experts[0]->ne[2];
+                const std::vector<int32_t> counts(n_expert, 1);
+                const std::vector<bool>    staged(n_expert, true);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    GGML_ASSERT(g.banks[ip]->nb[2] == l.experts[ip]->nb[2]);
+                    seed(backend, l.experts[ip], l.experts[ip], counts, staged);
+                }
+                n_layers++;
+            }
+            seed_end(g);
+            ggml_backend_synchronize(backend);
+        }
+        if (n_layers > 0) {
+            LLAMA_LOG_INFO("%s: filled the MoE cache for %d layers with %.2f MiB of experts in %.2f s (LLAMA_MOE_CACHE_WARM=0 disables)\n",
+                __func__, n_layers, (stats_seed.bytes - bytes0)/1024.0/1024.0, (ggml_time_us() - t0)/1e6);
+        }
+    }
+
     // call only after the seeding ubatch has completed on the devices
     void seed_verify() {
         if (seed_committed.empty()) {
@@ -4122,6 +4179,63 @@ ggml_tensor * llama_moe_cache::get_resident(const ggml_tensor * t) const {
     return pimpl->get_resident(t);
 }
 
+// smallest budget that gives every group of CPU-resident expert layers on dev the slots for the experts of one token
+static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backend_dev_t dev) {
+    const int32_t n_expert_used = model.hparams.n_expert_used_max();
+    const size_t  alignment     = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
+
+    // same grouping as the constructor, the budget is split by the size of the experts
+    // a looped layer whose expert tensors are those of an earlier layer reads the slots of that layer (phys_il), its experts count once
+    std::vector<std::vector<ggml_tensor *>> refs;
+    std::vector<size_t> group_bytes;
+    std::vector<std::vector<ggml_tensor *>> counted; // the expert weights already counted
+    size_t host_bytes = 0;
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        auto experts = llama_moe_cache_layer_experts(model.layers[il]);
+        if (experts.empty() || model.dev_layer(il) != dev ||
+            !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_cpu_weight)) {
+            continue;
+        }
+        auto it = std::find_if(refs.begin(), refs.end(), [&](const std::vector<ggml_tensor *> & ref) { return llama_moe_cache_same_layout(ref, experts); });
+        if (it == refs.end()) {
+            refs.push_back(experts);
+            group_bytes.push_back(0);
+            it = refs.end() - 1;
+        }
+        if (std::find(counted.begin(), counted.end(), experts) != counted.end()) {
+            continue;
+        }
+        counted.push_back(experts);
+        for (const ggml_tensor * t : experts) {
+            group_bytes[it - refs.begin()] += ggml_nbytes(t);
+            host_bytes                     += ggml_nbytes(t);
+        }
+    }
+
+    size_t res = 0;
+    for (size_t ig = 0; ig < refs.size(); ++ig) {
+        size_t need = 0; // n_expert_used slots + the extra slot
+        for (const ggml_tensor * t : refs[ig]) {
+            need += GGML_PAD(t->nb[2]*(n_expert_used + 1), alignment);
+        }
+        res = std::max(res, (size_t) std::ceil((double) need*host_bytes/group_bytes[ig]) + 1);
+    }
+    return res;
+}
+
+size_t llama_model_moe_cache_min_size(const llama_model * model) {
+    if (model->hparams.n_expert == 0 || model->hparams.n_expert_used_max() == 0 || model->devices.size() != 1 ||
+            model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return 0;
+    }
+    // same devices as the cache itself
+    const auto dev_type = ggml_backend_dev_type(model->devices[0].dev);
+    if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        return 0;
+    }
+    return llama_moe_cache_min_size_dev(*model, model->devices[0].dev);
+}
+
 bool llama_moe_cache::required(const llama_model & model) {
     for (const auto & layer : model.layers) {
         const auto experts = llama_moe_cache_layer_experts(layer);
@@ -4436,6 +4550,10 @@ bool llama_moe_cache::seed_check() const {
 
 void llama_moe_cache::seed_verify() {
     pimpl->seed_verify();
+}
+
+void llama_moe_cache::warm() {
+    pimpl->warm();
 }
 
 void llama_moe_cache::seed_end() {
