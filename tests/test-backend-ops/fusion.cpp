@@ -1602,6 +1602,10 @@ struct test_hc_prompt_fuse : public test_case {
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, mixed }; }
     double max_nmse_err() override { return 5e-4; }
+    // Vulkan has no such fusion: its separate kernels sum the 4*n_embd long Q8_0 products in 16-bit floats, a larger distance to the CPU
+    double max_nmse_err(ggml_backend_t backend) override {
+        return strncmp(ggml_backend_name(backend), "Vulkan", 6) == 0 ? 5e-3 : max_nmse_err();
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         constexpr int64_t hc = 4;
