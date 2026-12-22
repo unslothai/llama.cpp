@@ -5076,6 +5076,21 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 const bool    masked = cparams.embeddings_nextn_masked;
                 const int64_t n_rows = masked ? n_outputs      : (int64_t) ubatch.n_tokens;
                 const int64_t offset = masked ? n_outputs_prev : n_tokens_prev;
+                // the rows are n_embd_nextn wide, decode() and get_embeddings_nextn_ith() use the same width (4 times n_embd_out on Qwen4)
+                const int64_t n_embd_row = model.hparams.n_embd_nextn();
+                if (n_embd_row != (int64_t) model.hparams.n_embd_out()) {
+                    if (embd_nextn.data && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+                        ggml_backend_t backend_row = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+                        GGML_ASSERT(backend_row != nullptr);
+                        GGML_ASSERT((offset + n_rows)*n_embd_row <= (int64_t) embd_nextn.size);
+                        ggml_backend_tensor_get_async(backend_row, t_h_nextn, embd_nextn.data + offset*n_embd_row, 0, n_rows*n_embd_row*sizeof(float));
+                        if (!masked) {
+                            GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                            GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                            embd_batch_idxs.insert(embd_batch_idxs.end(), ubatch.data->batch_idxs.begin(), ubatch.data->batch_idxs.end());
+                        }
+                    }
+                } else
                 if (embd_nextn.data && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
                     ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                     GGML_ASSERT(backend_h != nullptr);
