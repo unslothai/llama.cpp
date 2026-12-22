@@ -294,6 +294,16 @@ static std::vector<uint8_t> pruning_helper(const llama_ubatch & ubatch, const ll
     return std::vector<uint8_t>(ubatch.n_tokens, 1);
 }
 
+// llama_supports_batch_cuts(): not exact. The graph (prune_enabled below) keeps, in the layers after the last own-KV layer, only
+// the rows within n_swa + n_rs_seq of llama_kv_cache_dsv4_context::get_output_pos(), the first output position of the whole call
+// (else its last position), and masks the rest. A call that ends at a cut keeps the rows before the cut; one call past the cut
+// drops them, so the window K rows those layers write for the tokens before the cut (the state a checkpoint at the cut saves)
+// and the hidden states of the kept rows differ. Every non-embedding DeepSeek-V4.1 context is treated as pruning: the runtime
+// condition (can_prune: the raw cache writes the whole ubatch) is not known before the decode.
+bool llama_model_deepseek41::batch_cuts_exact(const llama_cparams & cparams) const {
+    return cparams.embeddings;
+}
+
 static int64_t get_n_slice_rows(int64_t n_stream, int64_t n_slice_tokens, const std::vector<uint8_t> & keep) {
     int64_t n_slice_rows = 0;
     for (int64_t s = 0; s < n_stream; ++s) {
