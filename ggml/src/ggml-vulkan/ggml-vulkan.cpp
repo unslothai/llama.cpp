@@ -17129,15 +17129,18 @@ static size_t ggml_vk_upload_ring_size(const vk_device & device) {
         const char * env = getenv("GGML_VK_UPLOAD_RING_MIB");
         return env ? std::max(0L, atol(env)) : -1L;
     }();
-    if (env_mib >= 0) {
-        return (size_t) env_mib << 20;
-    }
-    return ggml_vk_upload_ring_default_on(device->vendor_id, device->uma) ? (size_t) 512 << 20 : 0;
+    const auto wanted = [&]() -> size_t {
+        if (env_mib >= 0) {
+            return (size_t) env_mib << 20;
+        }
+        return ggml_vk_upload_ring_default_on(device->vendor_id, device->uma) ? (size_t) 512 << 20 : 0;
+    };
+    return std::min<size_t>(wanted(), device->max_buffer_size);
 }
 
 // Returns the ring offset of `size` bytes the caller may fill now, or SIZE_MAX when the ring is off or too small.
 static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t size) {
-    const size_t ring_size = std::min<size_t>(ggml_vk_upload_ring_size(ctx->device), ctx->device->max_buffer_size);
+    const size_t ring_size = ggml_vk_upload_ring_size(ctx->device);
     const size_t align = std::max<size_t>(16, ctx->device->properties.limits.optimalBufferCopyOffsetAlignment);
     if (ring_size == 0 || size > ring_size || ctx->upload_ring_failed) {
         return SIZE_MAX;
