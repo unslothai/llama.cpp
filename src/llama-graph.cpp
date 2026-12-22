@@ -201,14 +201,14 @@ static bool can_reuse_attn_mask(
 }
 
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
-static llm_attn_mask build_attn_inp_attn_mask(
+static llm_attn_mask build_attn_inp_attn_mask_rows(
         ggml_context * ctx,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams,
-        bool allow_pos_mask = false,
-        bool pos_mask_force_causal = false,
-        bool allow_pos_mask_rows = false) {
+        bool allow_pos_mask,
+        bool pos_mask_force_causal,
+        bool allow_pos_mask_rows) {
     llm_attn_mask attn_mask;
 
     attn_mask.n_kv = mctx->get_n_kv();
@@ -248,6 +248,16 @@ static llm_attn_mask build_attn_inp_attn_mask(
     }
 
     return attn_mask;
+}
+
+static llm_attn_mask build_attn_inp_attn_mask(
+        ggml_context * ctx,
+        const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch,
+        const llama_cparams & cparams,
+        bool allow_pos_mask = false,
+        bool pos_mask_force_causal = false) {
+    return build_attn_inp_attn_mask_rows(ctx, mctx, ubatch, cparams, allow_pos_mask, pos_mask_force_causal, false);
 }
 
 // impl
@@ -4060,7 +4070,11 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, allow_pos_mask, pos_mask_force_causal, allow_pos_mask_rows);
+        if (allow_pos_mask_rows) {
+            inp->self_attn_mask = build_attn_inp_attn_mask_rows(ctx0, mctx_cur, ubatch, cparams, allow_pos_mask, pos_mask_force_causal, true);
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams, allow_pos_mask, pos_mask_force_causal);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -5158,7 +5172,12 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
     // the hybrid memory splits a ubatch into sequence sets, so each kv_rows slice holds the queries of one sequence
     const bool allow_pos_rows = can_use_fa_pos_mask_rows();
-    auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), allow_pos, force_causal, allow_pos_rows);
+    const auto build_attn_f16 = [&] {
+        auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), allow_pos, force_causal);
+        return inp_attn;
+    };
+    auto inp_attn = allow_pos_rows ?
+        build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), allow_pos, force_causal, true) : build_attn_f16();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 
