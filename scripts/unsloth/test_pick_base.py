@@ -11,6 +11,7 @@ merge_checks.py and pin_contract.py all run for real:
       pin                                    unslothai#1: edits that line and adds the key
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -31,9 +32,10 @@ def check(name, cond, extra=""):
         FAILS.append(name)
 
 
-def git(repo, *args):
+def git(repo, *args, day=None):
+    env = dict(os.environ, GIT_COMMITTER_DATE=f"{T0 + 86400 * day} +0000") if day is not None else None
     r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                       cwd=repo, capture_output=True, text=True)
+                       cwd=repo, capture_output=True, text=True, env=env)
     assert r.returncode == 0, (args, r.stderr)
     return r.stdout.strip()
 
@@ -44,7 +46,7 @@ def commit(repo, files, msg, tag=None):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
     git(repo, "add", "-A")
-    git(repo, "commit", "-qm", msg)
+    git(repo, "commit", "-qm", msg, day=int(tag[1:]) if tag else None)  # b<n> is committed on day n
     if tag:
         git(repo, "tag", tag)
 
@@ -220,6 +222,7 @@ def main():
     check("note names the skipped tag and the refusing pin",
           r["note"] == "built b3 instead of the newest aged tag b4: b4 refused by unslothai/llama.cpp#1 (merge)", r["note"])
     check("fallback is a warning annotation", "::warning::base-tag fallback: built b3" in r["stderr"], r["stderr"])
+    check("the summary says how far the fallback base is behind", "The base b3 is 1.0 days and 1 builds behind b4" in r["summary"], r["summary"])
     check("fallback is in the job summary", "### Base-tag fallback" in r["summary"] and "b4 refused" in r["summary"])
     check("checkout restored after a fallback", restored(repo, head))
 
@@ -245,6 +248,38 @@ def main():
     r = run(repo, prs, "--first", "b5", published=own("b3"))
     check("plain-tag published release sets the floor", r["report"].get("candidates") == ["b5", "b4", "b3"]
           and r["chosen"] == "b3", r["report"])
+
+    # Every candidate refuses and the newest published release already carries this very pin set: keep it, build nothing, stay green.
+    r = run(repo, prs, "--first", "b5", "--depth", "1", "--published-set", "abcdef0", published=own("b1-mix-abcdef0"))
+    check("published pin set is kept when no candidate takes it", r["rc"] == 0 and r["chosen"] == "b1"
+          and r["report"].get("kept") == "b1-mix-abcdef0", r)
+    check("the note says that nothing is built, and why", (r["note"] or "").startswith("nothing new to build: b1-mix-abcdef0 is already published")
+          and "b5 is refused by unslothai/llama.cpp#1 (merge)" in r["note"], r["note"])
+    check("keeping the release is a warning and a summary section", "::warning::base-tag fallback: nothing new" in r["stderr"]
+          and "### No new build" in r["summary"], r)
+    check("the summary says how far the kept base is behind", "The base b1 is 4.0 days and 4 builds behind b5" in r["summary"], r["summary"])
+    check("checkout restored after keeping the release", restored(repo, head))
+    r = run(repo, prs, "--first", "b5", "--depth", "1", "--published-set", "1234567", published=own("b1-mix-abcdef0"))
+    check("another published pin set is not kept: fails as before", r["chosen"] == "b5" and r["note"] == "" and not r["report"].get("kept"), r)
+    r = run(repo, prs, "--first", "b5", "--depth", "1", published=own("b1-mix-abcdef0"))
+    check("without --published-set (a dispatch) it fails as before", r["chosen"] == "b5" and r["note"] == "", r)
+    r = run(repo, prs, "--first", "b5", "--published-set", "abcdef0", published=own("b1-mix-abcdef0"))
+    check("a tag that merges still wins over the published one", r["chosen"] == "b3" and not r["report"].get("kept"), r)
+
+    # The list names every refusing pin, and only those: #2 contains #1, #3 adds a file, #4 edits the same line on its own.
+    git(repo, "checkout", "-q", "-b", "p2", prs[0]["sha"])
+    commit(repo, {"src/two.cpp": "int two;\n"}, "p2")
+    git(repo, "checkout", "-q", "-b", "p3", "b1")
+    commit(repo, {"src/three.cpp": "int three;\n"}, "p3")
+    git(repo, "checkout", "-q", "-b", "p4", "b1")
+    commit(repo, {"src/llama-model.cpp": MODEL.replace("int heads = 8;", "int heads = four();")}, "p4")
+    git(repo, "checkout", "-q", "fork")
+    many = [dict(prs[0], number=n, sha=s) for n, s in
+            ((1, prs[0]["sha"]), (2, git(repo, "rev-parse", "p2")), (3, git(repo, "rev-parse", "p3")), (4, git(repo, "rev-parse", "p4")))]
+    r = run(repo, many, "--first", "b5", "--depth", "1", "--published-set", "abcdef0", published=own("b1-mix-abcdef0"))
+    check("every refusing pin is listed, cascades are not", r["report"].get("blockers") == ["unslothai/llama.cpp#1", "unslothai/llama.cpp#4"],
+          r["report"])
+    check("checkout restored after listing the pins", restored(repo, head))
 
     # Depth bounds the walk: depth 1 tries b5 and b4 only.
     r = run(repo, prs, "--first", "b5", "--depth", "1", published=own("b1-mix-abcdef0"))
@@ -309,6 +344,18 @@ def main():
     out = subprocess.run(["bash", "-c", 'set -euo pipefail; UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH=6; REQ=latest; FB_N="x"\n'
                           + "\n".join(lines)], capture_output=True, text=True)
     check("workflow refuses a non-numeric base_fallback", out.returncode != 0 and "refusing base_fallback" in out.stderr)
+    check("only the schedule passes --published-set",
+          """${{ github.event_name == 'schedule' && '--published-set "$SETHASH"' || '' }}""" in wf and wf.count("--published-set") == 1)
+    # The hash behind --published-set covers every pin and the order, so a changed pr-set.json never looks published.
+    line = re.search(r'SETHASH="\$\((.*)\)"\n', wf)
+    check("workflow computes the set hash", line is not None)
+    def sethash(p):
+        return subprocess.run(["bash", "-c", line.group(1)], capture_output=True, text=True, env=dict(os.environ, PRS=json.dumps(p))).stdout.strip()
+    two = [{"repo": "unslothai/llama.cpp", "number": n, "sha": str(n) * 40} for n in (1, 2)]
+    hashes = [sethash(p) for p in (two, [dict(two[0], sha="3" * 40), two[1]], two[::-1], two[:1])]
+    check("a repinned, reordered or shorter set has another hash", len(set(hashes)) == 4 and all(re.fullmatch("[0-9a-f]{7}", h) for h in hashes), hashes)
+    dm = (WORKFLOW.parent / "unsloth-prebuilt-deadman.yml").read_text()
+    check("the dead-man check fails its run", re.search(r"if: \$\{\{ steps\.c\.outputs\.status == 'failure' \}\}\n\s+run: \|\n.*\n\s+exit 1", dm) is not None)
     check("workflow env default depth is 6", 'UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"' in wf)
 
     # reconcile_op_count.py refusing counts as a refusal too: resolve runs it right after the merge loop.
