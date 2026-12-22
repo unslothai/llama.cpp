@@ -1071,7 +1071,7 @@ static __global__ void flash_attn_tile(
             // A split can contain both live and empty tiles. Vote over all
             // real verify rows before the first load from K, V or bias_idxs.
             if constexpr (!use_logit_softcap && DKQ == 128 && DV == 128 && ncols2 == 1 && ncols1 <= 4) {
-                if (FATTN_TILE_N_HEAD_LOG2 == 0) {
+                if (n_head_log2 == 0) {
                     bool live = false;
                     const int lane = threadIdx.y*warp_size + threadIdx.x;
 #pragma unroll
