@@ -5127,7 +5127,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_before += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     // a merged graph that would grow the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB is split in halves
-    static const size_t lm_grow_max = (size_t) (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB"))) : 1024) << 20;
+    // 0: no more than 512 MiB (what a group of 4 ubatches needs at 32K tokens), and as always only free memory; negative: never grow
+    static const size_t lm_grow_max = [] {
+        static const size_t lm_grow_max = (size_t) (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB"))) : 1024) << 20;
+        const char * env = getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB");
+        return env && atoi(env) == 0 ? (size_t) 512 << 20 : lm_grow_max;
+    }();
     // the alloc limit of the group's graphs: raised to the measured growth of a range a prompt loan covers; the staging slots are
     // counted while prompt loans can cover them (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH)
     size_t lm_grow_lim     = lm_grow_max;
