@@ -21,6 +21,7 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
@@ -1469,6 +1470,9 @@ struct ggml_cuda_stream_context;
 // defined in internal-ops.cuh
 struct ggml_cuda_internal_async;
 
+// set once a backend created a stream on the device: only then can the device have ggml work in flight
+extern std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES];
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1517,6 +1521,7 @@ struct ggml_backend_cuda_context {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            ggml_cuda_device_has_stream[device].store(true);
         }
         return streams[device][stream];
     }
