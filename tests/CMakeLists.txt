@@ -389,6 +389,7 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
+llama_build_and_test(test-moe-cache-loop-share.cpp)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
