@@ -1164,6 +1164,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
+    vk_pipeline pipeline_conv_replay;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];

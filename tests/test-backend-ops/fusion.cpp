@@ -6424,6 +6424,54 @@ struct test_pending_kvg : public test_case {
     }
 };
 
+// Exercise both the in-place history update and the activated result.
+// The first case commits a token, wider cases preserve pending columns.
+struct test_conv_replay : public test_case {
+    int64_t tokens;
+    int64_t stride;
+    int32_t start;
+    ggml_tensor * ids;
+    std::vector<ggml_tensor *> verify;
+
+    test_conv_replay(int64_t tokens, int64_t stride, int32_t start) : tokens(tokens), stride(stride), start(start) {}
+
+    std::string vars() override { return VARS_TO_STR3(tokens, stride, start); }
+    std::string op_desc(ggml_tensor *) override { return "CONV_REPLAY"; }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t width = 8192;
+        const int64_t rows = tokens == 1 || tokens > 4 ? 3 : 3 + tokens;
+        auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 14);
+        auto * hist = ggml_view_2d(ctx, cache, width, 7, width*sizeof(float), 7*width*sizeof(float));
+        auto * dst = ggml_view_2d(ctx, hist, width, rows, width*sizeof(float), 0);
+        auto * qkvz = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, stride, tokens);
+        auto * x = ggml_view_2d(ctx, qkvz, width, tokens, stride*sizeof(float), 0);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, width);
+        ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+        if (gf) {
+            ggml_build_forward_expand(gf, dst);
+            ggml_build_forward_expand(gf, x);
+        }
+        auto * cat = ggml_concat(ctx, ggml_get_rows(ctx, hist, ids), x, 1);
+        auto * tail = ggml_view_2d(ctx, cat, width, rows, width*sizeof(float), (3 + tokens - rows)*width*sizeof(float));
+        auto * store = ggml_cpy(ctx, tail, dst);
+        if (gf) {
+            ggml_build_forward_expand(gf, store);
+        }
+        auto * y = ggml_silu(ctx, ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, cat)), w));
+        verify = { hist, store, y };
+        return y;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        const int32_t cols[] = { start, start + 1, start + 2 };
+        ggml_backend_tensor_set(ids, cols, 0, sizeof(cols));
+    }
+};
+
 // Compare the retained residual and normalized output independently.
 struct test_vk_hc_post_norm : public test_case {
     const int n;
@@ -7515,6 +7563,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_pending_kvg(n, 8192));
     }
     test_cases.emplace_back(new test_pending_kvg(3, 4096));
+
+    for (int n : { 1, 2, 3, 4, 5 }) {
+        test_cases.emplace_back(new test_conv_replay(n, 12288, 5 - n));
+    }
+    test_cases.emplace_back(new test_conv_replay(3, 8192, 0));
+    test_cases.emplace_back(new test_conv_replay(3, 12289, 1));
 
     for (int n : { 1, 2, 3, 4, 5 }) {
         test_cases.emplace_back(new test_vk_hc_post_norm(n, 260));
