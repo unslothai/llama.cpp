@@ -71,3 +71,7 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// before a copy between the device and host memory on the stream: a copy with pageable memory returns only when the stream got there,
+// so the calling thread has to call the functions of the host calls first, or each of them runs after its time is up
+void ggml_cuda_internal_async_serve_copy(ggml_backend_cuda_context & ctx, const void * host);

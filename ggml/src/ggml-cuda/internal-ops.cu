@@ -1276,6 +1276,23 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
 #endif
 }
 
+void ggml_cuda_internal_async_serve_copy(ggml_backend_cuda_context & ctx, const void * host) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->requests.empty()) {
+        return; // no host call needs this thread
+    }
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+    } else if (attr.type == cudaMemoryTypeHost) {
+        return; // pinned: the copy is only queued
+    }
+    ggml_cuda_internal_async_serve(ctx);
+#else
+    GGML_UNUSED_VARS(ctx, host);
+#endif
+}
+
 bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
 #ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
     return cache_reads_fill(*ctx.internal_async, node) || host_reads_call(*ctx.internal_async, node);
