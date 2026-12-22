@@ -360,13 +360,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
-    auto * mask = build_indexer_mask(inp, x, il);
+    auto * top_k = build_indexer_top_k(inp, x, il);
     int64_t n_kv_max = 0;
-    if (mask && cparams.kv_resident > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_kv_resident_dsa_enabled()) {
+    if (top_k && cparams.kv_resident > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_kv_resident_dsa_enabled()) {
         // windowed K/V: gather the selected rows for a few queries, a prompt ubatch keeps the dense path
-        n_kv_max = llama_kv_resident_dsa_n_kv_max(hparams.indexer_top_k, n_tokens, mask->ne[0]);
+        n_kv_max = llama_kv_resident_dsa_n_kv_max(hparams.indexer_top_k, n_tokens, inp->get_attn()->self_attn_mask.raw->ne[0]);
     }
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask, n_kv_max);
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k, n_kv_max);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -433,7 +433,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_prefetch(ggml_tensor * rou
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
@@ -463,7 +463,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
     cb(scores, "indexer_score", il);
     auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     cb(indices, "indexer_top_k", il);
-    return build_top_k_mask(mask, indices, il);
+    return indices;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {
