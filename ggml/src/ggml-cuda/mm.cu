@@ -15,6 +15,7 @@
 #include "mmvq-f32.cuh"
 
 #include <cctype>
+#include <cinttypes>
 #include <cstring>
 
 static __global__ void k_compute_batched_ptrs(
@@ -364,8 +365,56 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
     }
 }
 
+// without a cuBLAS handle (its creation ran out of device memory): the float matmul as MMVF launches over chunks of at most
+// MMVF_MAX_BATCH_SIZE src1 columns, slower than a GEMM but no allocation; false if MMVF can not read these tensors
+static bool ggml_cuda_mul_mat_no_blas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const size_t ts0 = ggml_type_size(src0->type);
+    if (ne00 % 2 != 0 || nb00 != ts0 || !ggml_cuda_is_aligned(src0, 2*ts0) || nb01 % (2*ts0) != 0 ||
+            (ne02 > 1 && nb02 % (2*ts0) != 0) || (ne03 > 1 && nb03 % (2*ts0) != 0)) {
+        return false;
+    }
+    // MMVF reads src1 in pairs
+    const size_t pair1 = 2*sizeof(float);
+    if (nb10 != sizeof(float) || (uintptr_t) src1->data % pair1 != 0 || nb11 % pair1 != 0 ||
+            (ne12 > 1 && nb12 % pair1 != 0) || (ne13 > 1 && nb13 % pair1 != 0) || nb0 != sizeof(float)) {
+        return false;
+    }
+    if (ne12 % ne02 != 0 || ne13 % ne03 != 0) {
+        return false;
+    }
+
+    for (int64_t i11 = 0; i11 < ne11; i11 += MMVF_MAX_BATCH_SIZE) {
+        const int64_t n = std::min<int64_t>(MMVF_MAX_BATCH_SIZE, ne11 - i11);
+        ggml_tensor src1_chunk = *src1;
+        ggml_tensor dst_chunk  = *dst;
+        src1_chunk.ne[1] = n;
+        src1_chunk.data  = (char *) src1->data + i11*nb11;
+        dst_chunk.ne[1]  = n;
+        dst_chunk.data   = (char *) dst->data + i11*nb1;
+        dst_chunk.src[1] = &src1_chunk;
+        ggml_cuda_mul_mat_vec_f(ctx, src0, &src1_chunk, nullptr, &dst_chunk);
+    }
+    return true;
+}
+
 // returns true if the GEMM applied the weight scale of dst
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (ctx.cublas_handle_try() == nullptr) {
+        if (ggml_cuda_mul_mat_no_blas(ctx, src0, src1, dst)) {
+            return false; // MMVF does not apply the weight scale of dst
+        }
+        GGML_ABORT("%s: no cuBLAS handle on device %d (out of device memory) and no non-BLAS kernel for %s (%s x %s, %" PRId64 " columns)",
+            __func__, ctx.device, dst->name, ggml_type_name(src0->type), ggml_type_name(src1->type), src1->ne[1]);
+    }
+
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
     ggml_type compute_type = src0->type;

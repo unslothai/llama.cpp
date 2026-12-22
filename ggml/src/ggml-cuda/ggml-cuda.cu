@@ -6,6 +6,7 @@
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
+#include "ggml-cuda/pool-peers.h"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -654,6 +655,35 @@ const ggml_cuda_device_info & ggml_cuda_info() {
 
 // #define DEBUG_CUDA_MALLOC
 
+// GGML_CUDA_POOL_CROSS_FLUSH=1: an allocation that runs out of device memory also frees the idle cached pool buffers
+// of the other backend contexts (text model, MTP / draft, mtmd encoder) on the device and retries once, see
+// pool-peers.h. Off (unset or 0): no context registers and nothing changes
+static bool ggml_cuda_pool_cross_flush_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_POOL_CROSS_FLUSH");
+    return enabled;
+}
+
+static ggml_cuda_pool_peer_registry<ggml_backend_cuda_context> & ggml_cuda_pool_peers() {
+    static ggml_cuda_pool_peer_registry<ggml_backend_cuda_context> registry;
+    return registry;
+}
+
+// the context whose graph this thread computes: its mutex is held, so it is never try_locked from this thread
+static thread_local ggml_backend_cuda_context * ggml_cuda_cross_flush_self = nullptr;
+
+// returns the bytes freed in the other contexts, logs every engagement
+static size_t ggml_cuda_pool_cross_flush(int device, const ggml_backend_cuda_context * self, const char * what, size_t size) {
+    if (!ggml_cuda_pool_cross_flush_enabled()) {
+        return 0;
+    }
+    const auto res = ggml_cuda_pool_peers().flush_others(device, self, ggml_cuda_cross_flush_self);
+    GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: %s of %.2f MiB failed, freed %.2f MiB of idle "
+        "pool buffers in %d of %d other contexts (%d busy)\n", device, what, size/1024.0/1024.0, res.freed/1024.0/1024.0,
+        res.n_flushed, res.n_peers, res.n_busy);
+    ggml_cuda_set_device(device);
+    return res.freed;
+}
+
 // buffer pool for cuda (legacy)
 struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     static const int MAX_BUFFERS = 256;
@@ -689,6 +719,18 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
                 b.size = 0;
             }
         }
+    }
+
+    size_t flush_cached() override {
+        const size_t cached = pool_size;
+        if (cached == 0) {
+            return 0;
+        }
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        clear_pool();
+        invalidate_cuda_graphs();
+        return cached - pool_size;
     }
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
@@ -759,6 +801,14 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
+            }
+        }
+        if (err == cudaErrorMemoryAllocation && ggml_cuda_pool_cross_flush_enabled()) {
+            (void)cudaGetLastError();
+            if (ggml_cuda_pool_cross_flush(device, &ctx, "pool alloc", look_ahead_size) > 0) {
+                err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
+                GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: pool alloc retry %s\n", device,
+                    err == cudaSuccess ? "succeeded" : "failed");
             }
         }
         CUDA_CHECK(err);
@@ -1016,6 +1066,162 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
     name(GGML_CUDA_NAME + std::to_string(device)),
     concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()),
     internal_async(std::make_unique<ggml_cuda_internal_async>()) {
+    if (ggml_cuda_pool_cross_flush_enabled()) {
+        ggml_cuda_pool_peers().add(this);
+        cross_flush_registered = true;
+    }
+}
+
+// called by another context with cross_flush_mutex held: this context is not computing a graph
+size_t ggml_backend_cuda_context::peer_flush(int dev) {
+    if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) {
+        return 0;
+    }
+    size_t freed = 0;
+    for (int is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+        if (pools[dev][is] != nullptr) {
+            freed += pools[dev][is]->flush_cached();
+        }
+    }
+    return freed;
+}
+
+// GGML_CUDA_BLAS_FALLBACK=0: abort when the cuBLAS handle or workspace can not be allocated, as before
+static bool ggml_cuda_blas_fallback_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_BLAS_FALLBACK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// GGML_CUDA_BLAS_PREINIT: create the cuBLAS handle and workspace at backend init (1) or on the first cuBLAS call (0, as before).
+// Default on for HIP, where the first hipBLAS call takes about 230 MiB (handle, 32 MiB workspace, hipBLASLt state; ROCm 10.2,
+// gfx1201) that a memory fit never saw. Default off for CUDA: a device that never runs a cuBLAS GEMM would pay for it
+static bool ggml_cuda_blas_preinit_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_BLAS_PREINIT");
+        if (env != nullptr) {
+            return atoi(env) != 0;
+        }
+#if defined(GGML_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return enabled;
+}
+
+cublasHandle_t ggml_backend_cuda_context::cublas_handle_try() {
+    cublasHandle_t & handle = cublas_handles[device][curr_stream_no];
+    if (handle != nullptr) {
+        return handle;
+    }
+
+    const bool fallback = ggml_cuda_blas_fallback_enabled();
+    int64_t & fail_us = cublas_fail_us[device][curr_stream_no];
+    // an out-of-memory device is tried again at most once per second, not on every matmul
+    if (fallback && fail_us != 0 && ggml_time_us() - fail_us < 1000000) {
+        return nullptr;
+    }
+
+    ggml_cuda_set_device(device);
+
+    // the cached pool buffers of the device are the only memory this context can give back
+    auto flush_pools = [&]() {
+        size_t freed = 0;
+        for (int is = 0; is < GGML_CUDA_MAX_STREAMS; ++is) {
+            if (pools[device][is] != nullptr) {
+                freed += pools[device][is]->flush_cached();
+            }
+        }
+        return freed;
+    };
+
+    cublasStatus_t st = cublasCreate(&handle);
+    if (st != CUBLAS_STATUS_SUCCESS && fallback) {
+        handle = nullptr;
+        (void) cudaGetLastError();
+        if (flush_pools() > 0) {
+            st = cublasCreate(&handle);
+        }
+    }
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        if (!fallback) {
+            CUBLAS_CHECK(st);
+        }
+        handle = nullptr;
+        (void) cudaGetLastError();
+        if (fail_us == 0) {
+            GGML_LOG_WARN("%s: device %d: creating the cuBLAS handle failed (%s), using the non-BLAS matmul kernels where possible\n",
+                __func__, device, cublas_get_error_str(st));
+        }
+        fail_us = std::max<int64_t>(ggml_time_us(), 1);
+        return nullptr;
+    }
+    CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
+    CUBLAS_CHECK(cublasSetStream(handle, stream()));
+
+#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
+    if (cublas_workspace_sizes[device] == 0) {
+#if defined(GGML_USE_HIP)
+        cublas_workspace_sizes[device] = 32 * 1024 * 1024;
+#else
+        const int cc = ggml_cuda_info().devices[device].cc;
+        cublas_workspace_sizes[device] = (cc >= GGML_CUDA_CC_HOPPER) ? 32 * 1024 * 1024 : 4 * 1024 * 1024;
+#endif
+    }
+    void *& workspace = cublas_workspaces[device][curr_stream_no];
+    cudaError_t err = cudaMalloc(&workspace, cublas_workspace_sizes[device]);
+    if (err != cudaSuccess && fallback) {
+        workspace = nullptr;
+        (void) cudaGetLastError();
+        if (flush_pools() > 0) {
+            err = cudaMalloc(&workspace, cublas_workspace_sizes[device]);
+        }
+    }
+    if (err != cudaSuccess) {
+        if (!fallback) {
+            CUDA_CHECK(err);
+        }
+        workspace = nullptr;
+        (void) cudaGetLastError();
+        // without its workspace the library would allocate on its own and fail inside the GEMM, so give the handle up
+        CUBLAS_CHECK(cublasDestroy(handle));
+        handle = nullptr;
+        if (fail_us == 0) {
+            GGML_LOG_WARN("%s: device %d: allocating the %zu MiB cuBLAS workspace failed (out of memory), "
+                "using the non-BLAS matmul kernels where possible\n", __func__, device, cublas_workspace_sizes[device] / (1024*1024));
+        }
+        fail_us = std::max<int64_t>(ggml_time_us(), 1);
+        return nullptr;
+    }
+    CUBLAS_CHECK(cublasSetWorkspace(handle, workspace, cublas_workspace_sizes[device]));
+#endif
+    if (fail_us != 0) {
+        GGML_LOG_INFO("%s: device %d: cuBLAS handle created after an earlier out-of-memory failure\n", __func__, device);
+        fail_us = 0;
+    }
+    return handle;
+}
+
+bool ggml_backend_cuda_context::cublas_preinit() {
+    const int stream_no_prev = curr_stream_no;
+    curr_stream_no = 0;
+    size_t free_before = 0;
+    size_t free_after  = 0;
+    size_t total       = 0;
+    ggml_cuda_set_device(device);
+    const bool log_mem = cudaMemGetInfo(&free_before, &total) == cudaSuccess;
+    const bool ok = cublas_handle_try() != nullptr;
+    if (log_mem && cudaMemGetInfo(&free_after, &total) == cudaSuccess) {
+        GGML_LOG_DEBUG("%s: device %d: cuBLAS handle and workspace %s at init, %.2f MiB of device memory (GGML_CUDA_BLAS_PREINIT=0 to defer)\n",
+            __func__, device, ok ? "created" : "NOT created", (double) ((int64_t) free_before - (int64_t) free_after) / (1024.0*1024.0));
+    }
+    (void) cudaGetLastError();
+    curr_stream_no = stream_no_prev;
+    return ok;
 }
 
 #ifdef USE_CUDA_GRAPH
@@ -1140,6 +1346,11 @@ static std::atomic<int> ggml_cuda_lock_counter;
 std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES] = {};
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    if (cross_flush_registered) {
+        // before anything is destroyed: a flush in progress holds the registry mutex until it is done with this context
+        ggml_cuda_pool_peers().remove(this);
+        cross_flush_registered = false;
+    }
     if (getenv("GGML_CUDA_Q8_1_REUSE_STATS")) {
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__,
             (long long) src1_cache.n_hit, (long long) src1_cache.n_miss);
@@ -1537,6 +1748,14 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     void * dev_ptr;
     cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+    if (err == cudaErrorMemoryAllocation && ggml_cuda_pool_cross_flush_enabled()) {
+        (void)cudaGetLastError();
+        if (ggml_cuda_pool_cross_flush(buft_ctx->device, nullptr, "buffer alloc", size) > 0) {
+            err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+            GGML_LOG_INFO(GGML_CUDA_NAME "%d: GGML_CUDA_POOL_CROSS_FLUSH: buffer alloc retry %s\n", buft_ctx->device,
+                err == cudaSuccess ? "succeeded" : "failed");
+        }
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -3603,7 +3822,23 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 }
 #endif // USE_CUDA_GRAPH
 
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// GGML_CUDA_POOL_CROSS_FLUSH: a computing context holds its mutex, so other contexts do not flush its pool meanwhile
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!cuda_ctx->cross_flush_registered) {
+        return ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    }
+    std::lock_guard<std::mutex> lock(cuda_ctx->cross_flush_mutex);
+    ggml_backend_cuda_context * prev_self = ggml_cuda_cross_flush_self;
+    ggml_cuda_cross_flush_self = cuda_ctx;
+    const enum ggml_status status = ggml_backend_cuda_graph_compute_impl(backend, cgraph);
+    ggml_cuda_cross_flush_self = prev_self;
+    return status;
+}
+
+static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -5889,6 +6124,13 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
+    }
+
+    // the cuBLAS handle and workspace (32 MiB per stream on ROCm 7, 4-32 MiB on CUDA) are created on the first cuBLAS call,
+    // e.g. the first F32 matmul of a prompt, after --fit measured free memory and packed the device to its margin, where
+    // their allocation could fail and abort the decode. Creating them here puts them in the measured memory (default on HIP)
+    if (ggml_cuda_blas_preinit_enabled()) {
+        ctx->cublas_preinit();
     }
 
     ggml_backend_t cuda_backend = new ggml_backend {
