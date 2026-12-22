@@ -917,7 +917,30 @@ static gguf_context_ptr borrow_model_meta() {
     return meta;
 }
 
-static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
+// the cache is made and filled in other orders with these: the borrowed layers and the results have to stay right
+enum borrow_mode {
+    BORROW_PLAIN,
+    BORROW_WARM, // LLAMA_MOE_CACHE_WARM: the cache is filled at load
+};
+
+static void test_set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if (*value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void set_borrow_env(borrow_mode mode) {
+    test_set_env("LLAMA_MOE_CACHE_WARM",     mode == BORROW_WARM ? "1" : "");
+    test_set_env("LLAMA_MOE_CACHE_WARM_MIN", mode == BORROW_WARM ? "0" : "");
+}
+
+static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow_mode mode) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
@@ -940,11 +963,14 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     cp.n_threads_batch = 4;
     cp.n_ctx           = 256;
     cp.n_ubatch        = 64;
+    set_borrow_env(BORROW_PLAIN);
     llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
 
     // the layer that stays in the regular cache has 20 slots, enough for ubatches of 9 tokens
     cp.moe_cache_size = 6144*1024;
+    set_borrow_env(mode);
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    set_borrow_env(BORROW_PLAIN);
     if (!ctx_cpu || !ctx) {
         err = "failed to create context";
         return TEST_FAIL;
@@ -1092,13 +1118,16 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
     return ggml_backend_dev_offload_op(dev, &probe);
 }
 
-static test_case borrow_case() {
-    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
-        return test_borrow(dev, err);
+static test_case borrow_case(borrow_mode mode) {
+    const char * names[] = { "borrow", "borrow: filled at load" };
+    return { names[mode], [mode](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_borrow(dev, err, mode);
     } };
 }
 
-int main(void) {
+// an argument runs only the tests whose name contains it
+int main(int argc, char ** argv) {
+    const std::string filter = argc > 1 ? argv[1] : "";
     ggml_backend_load_all();
     llama_backend_init();
     if (!getenv("LLAMA_TEST_VERBOSE")) {
@@ -1154,12 +1183,17 @@ int main(void) {
         const auto type = ggml_backend_dev_type(dev);
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
-            tests.push_back(borrow_case());
+            for (borrow_mode mode : { BORROW_PLAIN, BORROW_WARM }) {
+                tests.push_back(borrow_case(mode));
+            }
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
         int n_skip = 0;
         for (const test_case & test : tests) {
+            if (test.name.find(filter) == std::string::npos) {
+                continue;
+            }
             std::string err;
             switch (test.run(backend.get(), dev, err)) {
                 case TEST_OK:

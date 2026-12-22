@@ -3839,6 +3839,10 @@ struct llama_moe_cache::impl {
             if (g.n_slots == 0 || g.lru.n_filled > 0 || g.dev_newer || g.layers.empty()) {
                 continue;
             }
+            // the banks of the borrowed layers exist only in the graphs of the small ubatches
+            if (is_borrowed(layers[g.layers[0]].ig)) {
+                continue;
+            }
             const double share = (double) g.n_slots/((double) g.layers.size()*g.ref[0]->ne[2]);
             if (share < min_share) {
                 LLAMA_LOG_INFO("%s: the MoE cache holds %.0f%% of the experts of %d layers, below %.0f%%: not filled at load\n",

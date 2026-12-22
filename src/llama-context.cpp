@@ -926,10 +926,6 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type);
-            // KV lend: warmed once the compute buffers at the logical size are measured (the cache may be made again)
-            if (!model.no_alloc() && !kv_lend.active) {
-                moe_cache->warm();
-            }
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -949,6 +945,11 @@ llama_context::llama_context(
         }
 
         sched_reserve();
+        // filled after the reserve: it moves layers to the compute buffer (see llama_moe_cache::borrow), which needs the cache still empty
+        // KV lend: warmed once the compute buffers at the logical size are measured (the cache may be made again)
+        if (moe_cache && !model.no_alloc() && !kv_lend.active) {
+            moe_cache->warm();
+        }
         if (kv_lend.active) {
             kv_lend_measure_compute();
         }
