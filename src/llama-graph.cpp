@@ -3882,7 +3882,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
     }
 
-    ggml_build_forward_expand(gf, cur);
+    if (defer_attn_compute) {
+        ggml_build_forward_order(gf, cur);
+    } else {
+        ggml_build_forward_expand(gf, cur);
+    }
 
     return cur;
 }
@@ -4058,7 +4062,11 @@ ggml_tensor * llm_graph_context::build_attn(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (defer_attn_compute) {
+        ggml_build_forward_order(gf, q_cur);
+    } else {
+        ggml_build_forward_expand(gf, q_cur);
+    }
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
