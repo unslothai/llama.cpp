@@ -6114,7 +6114,32 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const char * s = getenv("LLAMA_MOE_PROMPT_DOWN_DMA");
         return s && strcmp(s, "1") == 0;
     }();
+    static const bool hip_enabled = [] {
+        const char * s = getenv("LLAMA_HIP_PROMPT_DOWN_DMA");
+        return s && strcmp(s, "1") == 0;
+    }();
+    const auto dev = ggml_backend_get_device(backend);
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    const bool hip = reg && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
+    if (hip && hip_enabled && lctx->moe_cache && !lctx->moe_cache->direct_io() && !lctx->cparams.cb_eval &&
+            lctx->model.arch == LLM_ARCH_QWEN4EXP &&
+            src->ne[0] == 2048 && src->ne[1] == 512 && src->ne[2] == 256 &&
+            (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K)) {
+        ggml_tensor * host;
+        ggml_tensor * copy;
+        ggml_cgraph * next;
+        ggml_backend_t queue = ggml_backend_sched_next_expert_copy(lctx->sched.get(), backend, graph, &host, &copy, &next);
+        // HIP copy batches can use a registered file mapping held by the device lookup.
+        if (queue && lctx->moe_cache->has_device_mapping(host) &&
+                sched_copy_experts_impl(backend, host, copy, next, user_data, queue)) {
+            st.early = copy;
+            if (++lctx->n_prompt_down == 1) {
+                LLAMA_LOG_INFO("%s: HIP prompt down overlap, %d up/GLU pairs\n", __func__, ggml_graph_n_nodes(graph)/2);
+            }
+        }
+    }
     if (enabled && lctx->moe_cache && !lctx->cparams.cb_eval && lctx->model.arch == LLM_ARCH_QWEN4EXP &&
+            !hip &&
             src->ne[0] == 2048 && src->ne[1] == 512 && src->ne[2] == 256 &&
             (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K)) {
         ggml_tensor * host;

@@ -5013,6 +5013,22 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     return true;
 }
 
+bool llama_moe_cache::has_device_mapping(const ggml_tensor * w) const {
+    const auto it = pimpl->bindings.find(w);
+    if (it == pimpl->bindings.end()) {
+        return false;
+    }
+    // w has one binding per device; any device with a registered mapping of w counts
+    for (const auto & b : it->second) {
+        const auto & layer = pimpl->layers[b.il];
+        if (size_t(b.ip) < layer.host_dev.size() && size_t(b.ip) < layer.experts.size() &&
+                layer.experts[b.ip] == w && layer.host_dev[b.ip] != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_moe_cache::direct_io() const {
     return pimpl->reader != nullptr;
 }

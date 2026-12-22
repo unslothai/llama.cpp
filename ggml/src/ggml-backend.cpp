@@ -3047,6 +3047,62 @@ static bool ggml_sched_disjoint_up(const ggml_cgraph * up, const ggml_cgraph * n
     return true;
 }
 
+// ROCm (LLAMA_HIP_PROMPT_DOWN_DMA): as ggml_sched_disjoint_up, with at least two up/GLU pairs, and the last
+// MUL_MAT_ID may hold 1008..1023 rows
+static bool ggml_sched_disjoint_up_hip(const ggml_cgraph * up, const ggml_cgraph * next, const ggml_tensor * dst) {
+    const bool hip = true;
+    if (hip && up->n_nodes < 4) {
+        return false;
+    }
+    if (!dst->data || dst->view_src || !ggml_is_contiguous(dst) || next->n_nodes == 0 ||
+            up->n_nodes < 2 || up->n_nodes > 8 || up->n_nodes % 2 != 0) {
+        return false;
+    }
+    const uintptr_t start = (uintptr_t) dst->data;
+    const size_t size = ggml_nbytes(dst);
+    auto separate = [=](const ggml_tensor * t) {
+        const uintptr_t p = (uintptr_t) t->data;
+        return p && (p < start ? start - p >= ggml_nbytes(t) : p - start >= size);
+    };
+    // Every down reader must use exactly the routing already available to its
+    // up product. Never pull a readback across the node that produces its IDs.
+    int j = 0;
+    for (int i = 0; i < up->n_nodes; i += 2) {
+        const ggml_tensor * mm = up->nodes[i];
+        const ggml_tensor * glu = up->nodes[i+1];
+        if (mm->op != GGML_OP_MUL_MAT_ID || mm->src[0] != up->nodes[0]->src[0] ||
+                mm->ne[0] != 512 || mm->ne[1] != 8 || mm->ne[3] != 1 ||
+                (mm->ne[2] != 1024 && !(hip && i + 2 == up->n_nodes && mm->ne[2] >= 1008 && mm->ne[2] < 1024)) ||
+                glu->op != GGML_OP_GLU || glu->src[1] != mm) {
+            return false;
+        }
+        for (const ggml_tensor * t : { mm, glu }) {
+            if (!separate(t)) {
+                return false;
+            }
+            for (const auto * src : t->src) {
+                if (src && !separate(src)) {
+                    return false;
+                }
+            }
+        }
+        while (j < next->n_nodes && next->nodes[j]->src[0] != dst) {
+            ++j;
+        }
+        if (j == next->n_nodes || next->nodes[j]->op != GGML_OP_MUL_MAT_ID ||
+                next->nodes[j]->src[1] != glu || next->nodes[j]->src[2] != mm->src[2]) {
+            return false;
+        }
+        ++j;
+    }
+    for (; j < next->n_nodes; ++j) {
+        if (next->nodes[j]->src[0] == dst) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, ggml_backend_t backend,
         ggml_cgraph * graph, ggml_tensor ** src, ggml_tensor ** dst, ggml_cgraph ** next) {
     if (sched->n_copies != 1 || sched->n_backends != 2 || backend != sched->backends[0] ||
@@ -3056,9 +3112,16 @@ ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, g
     }
     auto dev = backend->device;
     auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-    if (!reg || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
-            strcmp(ggml_backend_reg_name(reg), "CUDA") || ggml_backend_reg_dev_count(reg) != 1) {
-        return nullptr;
+    const bool hip = reg && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
+    if (hip) {
+        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_reg_dev_count(reg) != 1) {
+            return nullptr;
+        }
+    } else {
+        if (!reg || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
+                strcmp(ggml_backend_reg_name(reg), "CUDA") || ggml_backend_reg_dev_count(reg) != 1) {
+            return nullptr;
+        }
     }
     const int i = sched->expert_split;
     if (i < 0 || i + 1 >= sched->n_splits || graph != &sched->splits[i].graph ||
@@ -3081,12 +3144,24 @@ ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, g
     *dst = tensor_copy(*src, 0, 0);
 #endif
     *next = &down->graph;
-    if (!*src || !(*src)->buffer || (*src)->view_src || !*dst || (*next)->nodes[0]->src[0] != *dst || !ggml_backend_sched_is_host_weight(*src) ||
-            !(*src)->data || strcmp(ggml_backend_buffer_name((*src)->buffer), "CUDA_Host") ||
-            (*src)->ne[0] != 512 || (*src)->ne[1] != 2048 || (*src)->ne[2] != 256 || (*src)->ne[3] != 1 ||
-            ((*src)->type != GGML_TYPE_Q5_K && (*src)->type != GGML_TYPE_Q6_K) ||
-            !ggml_sched_disjoint_up(graph, *next, *dst)) {
-        return nullptr;
+    if (hip) {
+        // pinned ROCm host buffers or mapped model files (registered by the device lookup, see has_device_mapping)
+        if (!*src || !(*src)->buffer || (*src)->view_src || !*dst || (*next)->nodes[0]->src[0] != *dst || !ggml_backend_sched_is_host_weight(*src) ||
+                !(*src)->data || (strcmp(ggml_backend_buffer_name((*src)->buffer), "ROCm_Host") &&
+                                  strcmp(ggml_backend_buffer_name((*src)->buffer), "CPU_Mapped")) ||
+                (*src)->ne[0] != 512 || (*src)->ne[1] != 2048 || (*src)->ne[2] != 256 || (*src)->ne[3] != 1 ||
+                ((*src)->type != GGML_TYPE_Q5_K && (*src)->type != GGML_TYPE_Q6_K) ||
+                !ggml_sched_disjoint_up_hip(graph, *next, *dst)) {
+            return nullptr;
+        }
+    } else {
+        if (!*src || !(*src)->buffer || (*src)->view_src || !*dst || (*next)->nodes[0]->src[0] != *dst || !ggml_backend_sched_is_host_weight(*src) ||
+                !(*src)->data || strcmp(ggml_backend_buffer_name((*src)->buffer), "CUDA_Host") ||
+                (*src)->ne[0] != 512 || (*src)->ne[1] != 2048 || (*src)->ne[2] != 256 || (*src)->ne[3] != 1 ||
+                ((*src)->type != GGML_TYPE_Q5_K && (*src)->type != GGML_TYPE_Q6_K) ||
+                !ggml_sched_disjoint_up(graph, *next, *dst)) {
+            return nullptr;
+        }
     }
     if (!sched->expert_tried) {
         sched->expert_tried = true;
