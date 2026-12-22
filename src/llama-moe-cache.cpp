@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
+#include "llama-moe-cache-share.h"
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
@@ -1580,6 +1581,18 @@ struct llama_moe_cache::impl {
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
 
+    // LLAMA_MOE_CPU_MISS=1 (default off): the Strata-style CPU miss path, one switch for: a CPU share of 1 (unless --moe-cache-cpu-share
+    // sets one) served by the host part of the lookup within the graph, promotion of the CPU-served misses that recur
+    // (LLAMA_MOE_CPU_POOL_PROMOTE, by default from the share of the experts the cache holds) and the shared expert forked after the
+    // host call (GGML_CUDA_SHEXP_LATE_FORK=1). An explicit value of any of those variables wins.
+    bool cpu_miss        = false;
+    bool cpu_miss_share  = false; // LLAMA_MOE_CPU_MISS set the CPU share (no explicit --moe-cache-cpu-share)
+    bool promote_default = false; // LLAMA_MOE_CPU_MISS without an explicit LLAMA_MOE_CPU_POOL_PROMOTE: the threshold follows the cache size
+    // LLAMA_MOE_CPU_POOL_PROMOTE=X (X > 0, default off): with the host part of a CPU share, once the cache is full a miss of a small ubatch is
+    // copied to the device only if its CRF (decayed use count, half-life 128 tokens, this use included) is at least X; the CPU computes
+    // the others, so an expert is promoted on its second use within about a half-life for X = 1.5 (Strata: promote after 2 CPU misses)
+    float promote = 0.0f;
+
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
     // while the device computes the other experts. The device adds the result after both (see ggml_internal_host_add)
@@ -1600,6 +1613,8 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr buf;     // host memory of the device: the count, the arguments of the call, the result
         ggml_backend_buffer_ptr buf_cpu; // the same memory, for the tensors of the parts
         uint8_t * base       = nullptr;  // nullptr if the graphs are only measured
+        void (*coherent_free)(void *) = nullptr; // HIP: base is coherent host memory of the backend, which calls serve() on its own thread
+        bool one_stream      = false;    // HIP: the backend runs the copies, the calls and the experts one after the other
         size_t    size       = 0;
         size_t    off_result = 0;
 
@@ -1689,6 +1704,25 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        if (const char * env = getenv("LLAMA_MOE_CPU_MISS"); env != nullptr && atoi(env) > 0) {
+            cpu_miss = true;
+            if (this->cpu_share <= 0.0f) {
+                this->cpu_share = 1.0f;
+                cpu_miss_share  = true;
+            }
+            cpu_share = this->cpu_share; // the body below reads the parameter
+            // defaults of the parts, read later (the CUDA backend reads them on first use); explicit values win
+            if (getenv("GGML_CUDA_SHEXP_LATE_FORK") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("GGML_CUDA_SHEXP_LATE_FORK", "1");
+#else
+                setenv("GGML_CUDA_SHEXP_LATE_FORK", "1", 0);
+#endif
+            }
+            promote_default = getenv("LLAMA_MOE_CPU_POOL_PROMOTE") == nullptr;
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS=1: CPU share %.2f, LLAMA_MOE_CPU_POOL_PROMOTE=%s, GGML_CUDA_SHEXP_LATE_FORK=%s\n",
+                __func__, (double) this->cpu_share, promote_default ? "auto" : getenv("LLAMA_MOE_CPU_POOL_PROMOTE"), getenv("GGML_CUDA_SHEXP_LATE_FORK"));
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1900,7 +1934,7 @@ struct llama_moe_cache::impl {
 
         if (device_lookup) {
             const char * reason = nullptr;
-            if (n_zero > 0) {
+            if (n_zero > 0 && !hip_host_part()) {
                 reason = "misses computed on the CPU (cpu_share > 0)";
             } else if (trace != nullptr) {
                 reason = "LLAMA_MOE_CACHE_TRACE records the host lookups";
@@ -1924,6 +1958,10 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        // HIP: the lookup within the graph is there for the CPU share, the device lookup stays without one
+        if (hip_host_part() && n_zero == 0 && env_in_graph == nullptr) {
+            in_graph = false;
+        }
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -2190,6 +2228,7 @@ struct llama_moe_cache::impl {
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
         }
+        init_cpu_miss(in_graph);
 
         // Alias virtual loop layers to their canonical physical layer's slot maps
         // (also with no_alloc, so --fit measures looped layers as cached)
@@ -2400,6 +2439,10 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             download(g);
         }
+        if (hp.coherent_free != nullptr) {
+            ggml_backend_synchronize(devices[hp.id].backend);
+        }
+        free_coherent();
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
@@ -2659,8 +2702,71 @@ struct llama_moe_cache::impl {
         if (share) {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            if (promote > 0.0f) {
+                // param 5: the CRF a miss needs to be copied once the cache is full (LLAMA_MOE_CPU_POOL_PROMOTE), 0 = the share rule
+                memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS + 5], &promote, sizeof(float));
+            }
         }
         return res;
+    }
+
+    // the CPU share of a lookup outside the graph (the copy callback, see copy): the promotion (LLAMA_MOE_CPU_POOL_PROMOTE) exists only in
+    // the lookup within the graph (build_assign), so with LLAMA_MOE_CPU_MISS's share of 1 a group that the lookup within the graph rejects
+    // (e.g. memory-mapped experts) would never copy a miss once the cache is full and the cache would freeze. With the switch's share and a
+    // promotion the share there is LLAMA_MOE_CPU_MISS_DEV_SHARE (default 0.75, see llama_moe_cache_dev_share_q), else the CPU share
+    uint32_t pool_dev_share_q() const {
+        if (!(cpu_miss_share && promote > 0.0f)) {
+            return llama_moe_cache_dev_share_q(cpu_share_q, false, 0.0f, nullptr);
+        }
+        static const uint32_t q = [] {
+            const uint32_t res = llama_moe_cache_dev_share_q(65536, true, 1.0f, getenv("LLAMA_MOE_CPU_MISS_DEV_SHARE"));
+            LLAMA_LOG_INFO("llama_moe_cache: LLAMA_MOE_CPU_MISS outside the lookup within the graph: CPU share %.2f once the cache is full (LLAMA_MOE_CPU_MISS_DEV_SHARE)\n", res/65536.0);
+            return res;
+        }();
+        return q;
+    }
+
+    // LLAMA_MOE_CPU_MISS and LLAMA_MOE_CPU_POOL_PROMOTE, once the host part is known
+    void init_cpu_miss(bool host_part) {
+        if (n_zero == 0 || cpu_share_q == 0) {
+            return;
+        }
+        if (!host_part || !hp.ok) {
+            if (cpu_miss_share) {
+                // LLAMA_MOE_CPU_MISS only wants the host part: without it the misses are copied as with the switch off (the split path of a
+                // CPU share loses to copying, e.g. 0.58-0.66x on Gemma-4-26B, whose experts have scales)
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_MISS: no host part of the lookup within the graph, the misses are copied as without the switch\n", __func__);
+                cpu_share   = 0.0f;
+                cpu_share_q = 0;
+            } else if (getenv("LLAMA_MOE_CPU_POOL_PROMOTE") != nullptr) {
+                LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL_PROMOTE is ignored without the host part of a CPU share (--moe-cache-cpu-share > 0)\n", __func__);
+            }
+            return;
+        }
+        if (const char * env = getenv("LLAMA_MOE_CPU_POOL_PROMOTE"); env != nullptr && atof(env) > 0.0) {
+            promote = (float) atof(env);
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_POOL_PROMOTE=%.2f: once the cache is full, a miss is copied only at a CRF >= %.2f, the CPU computes the others\n",
+                __func__, (double) promote, (double) promote);
+        } else if (cpu_miss && promote_default) {
+            // LLAMA_MOE_CPU_MISS: the promotion threshold follows the share of the experts the cache holds. A small cache (a 12 GB card) keeps
+            // its slots for experts that recur often (each copy evicts one), a large cache promotes on the second use (Strata: 2-3 CPU misses).
+            // LLAMA_MOE_CPU_MISS_PROMOTE_SMALL (default 4, measured on a 12 GB RTX 5070 with Qwen4-35B-A3B at 31.5%): the threshold at a
+            // share of 30% or less; 1.5 at 60% or more; linear in between.
+            size_t n_slots = 0, n_experts = 0;
+            for (const group & g : groups) {
+                if (g.n_slots > 0) {
+                    n_slots   += (size_t) g.n_slots;
+                    n_experts += g.layers.size()*(size_t) g.ref[0]->ne[2];
+                }
+            }
+            const char * env_small = getenv("LLAMA_MOE_CPU_MISS_PROMOTE_SMALL");
+            const double p_small = env_small != nullptr && atof(env_small) > 0.0 ? atof(env_small) : 4.0;
+            const double share   = n_experts > 0 ? (double) n_slots/n_experts : 1.0;
+            const double t       = std::clamp((share - 0.30)/(0.60 - 0.30), 0.0, 1.0);
+            promote = (float) (p_small + t*(1.5 - p_small));
+            LLAMA_LOG_INFO("%s: LLAMA_MOE_CPU_MISS: the cache holds %.1f%% of the experts, a miss is copied at a CRF >= %.2f (LLAMA_MOE_CPU_POOL_PROMOTE)\n",
+                __func__, 100.0*share, (double) promote);
+        }
     }
 
     // the device copies the misses left to the host, the selected experts and the input of the experts to the host memory, then calls serve() for p
@@ -2680,6 +2786,45 @@ struct llama_moe_cache::impl {
         ggml_tensor * res = ggml_custom_inplace(ctx, experts, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_host_add"));
         const int64_t addr = hp.base != nullptr ? (intptr_t) (hp.base + hp.off_result) : 0;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        return res;
+    }
+
+    // HIP with GGML_HIP_CPU_EXPERTS=1: the backend hands out coherent host memory for the calls and serves them on its own thread
+    using host_alloc_coherent_t = void * (*)(ggml_backend_dev_t, size_t, void **);
+    using host_free_coherent_t  = void (*)(void *);
+
+    static bool get_coherent(ggml_backend_t backend, host_alloc_coherent_t & alloc_fn, host_free_coherent_t & free_fn) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            return false;
+        }
+        alloc_fn = (host_alloc_coherent_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_alloc_coherent");
+        free_fn  = (host_free_coherent_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_free_coherent");
+        return alloc_fn != nullptr && free_fn != nullptr;
+    }
+
+    bool hip_host_part() const {
+        host_alloc_coherent_t alloc_fn;
+        host_free_coherent_t  free_fn;
+        return std::any_of(devices.begin(), devices.end(), [&](const device & d) { return d.host_bytes > 0 && get_coherent(d.backend, alloc_fn, free_fn); });
+    }
+
+    void free_coherent() {
+        if (hp.coherent_free != nullptr) {
+            hp.buf_cpu.reset();
+            hp.coherent_free(hp.base);
+            hp.coherent_free = nullptr;
+            hp.base          = nullptr;
+        }
+    }
+
+    // LLAMA_MOE_CPU_POOL_MAX_TOKENS: the largest ubatch whose misses the CPU computes, for larger ones the device copies them all
+    static int64_t pool_max_tokens() {
+        static const int64_t res = [] {
+            const char * env = getenv("LLAMA_MOE_CPU_POOL_MAX_TOKENS");
+            return env != nullptr && *env != '\0' ? std::clamp<int64_t>(atoll(env), 1, max_in_graph) : max_in_graph;
+        }();
         return res;
     }
 
@@ -2727,15 +2872,32 @@ struct llama_moe_cache::impl {
         hp.off_result = 64 + 2*size_ids + GGML_PAD(n_in*max_in_graph*sizeof(float), 64);
         hp.size       = hp.off_result + GGML_PAD(n_out*n_expert_used*max_in_graph*sizeof(float), 64);
 
+        host_alloc_coherent_t alloc_fn = nullptr;
+        host_free_coherent_t  free_fn  = nullptr;
+        const bool coherent = get_coherent(backend, alloc_fn, free_fn);
+        hp.one_stream = coherent;
+
         if (!no_alloc) {
-            hp.buf.reset(ggml_backend_buft_alloc_buffer(buft_host, hp.size));
+            if (!coherent) {
+                hp.buf.reset(ggml_backend_buft_alloc_buffer(buft_host, hp.size));
+            }
             hp.backend.reset(ggml_backend_dev_init(cpu_dev, nullptr));
-            if (!hp.buf || !hp.backend) {
+            if ((!coherent && !hp.buf) || !hp.backend) {
                 hp.buf.reset();
                 hp.backend.reset();
                 return false;
             }
-            hp.base = (uint8_t *) ggml_backend_buffer_get_base(hp.buf.get());
+            if (coherent) {
+                hp.base = (uint8_t *) alloc_fn(ggml_backend_get_device(backend), hp.size, nullptr);
+                if (hp.base == nullptr) {
+                    hp.backend.reset();
+                    return false;
+                }
+                hp.coherent_free = free_fn;
+                LLAMA_LOG_INFO("%s: coherent mailbox of %zu bytes for the CPU share\n", __func__, hp.size);
+            } else {
+                hp.base = (uint8_t *) ggml_backend_buffer_get_base(hp.buf.get());
+            }
             memset(hp.base, 0, hp.size);
             hp.buf_cpu.reset(ggml_backend_cpu_buffer_from_ptr(hp.base, hp.size));
         }
@@ -2752,6 +2914,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * experts = ctx ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_out, n_expert_used, 1) : nullptr;
         ggml_tensor * call    = ctx ? build_host_call(ctx.get(), ids, ids, input, nullptr) : nullptr;
         if (!ctx || !ggml_backend_supports_op(backend, call) || !ggml_backend_supports_op(backend, build_host_add(ctx.get(), experts, call, ids, ids, input))) {
+            free_coherent();
             hp.buf_cpu.reset();
             hp.buf.reset();
             hp.backend.reset();
@@ -3045,8 +3208,8 @@ struct llama_moe_cache::impl {
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
-                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
+                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load, or are mapped by init_device_lookup
+                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w) && !(hip_host_part() && !layers[il].host_dev.empty())) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
@@ -3462,7 +3625,7 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? pool_dev_share_q() : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
@@ -4719,7 +4882,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     if (in_graph) {
         // the layers that can have a CPU part leave the CPU share of their misses to the host, as with a slot map
-        const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr;
+        const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr && selected_experts->ne[1] <= impl::pool_max_tokens();
         if (share) {
             pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
         }
@@ -4745,11 +4908,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
 
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
-        ggml_build_forward_expand(g.gf, filled);
+        // without side streams they come after the host call instead, see llama_moe_cache_lookup::late
+        const bool one_stream = pimpl->hp.one_stream;
+        if (!(one_stream && share)) {
+            ggml_build_forward_expand(g.gf, filled);
+        } else {
+            ggml_build_forward_expand(g.gf, assign);
+        }
 
         ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
         ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
-        ggml_build_forward_expand(g.gf, book);
+        if (!(one_stream && share)) {
+            ggml_build_forward_expand(g.gf, book);
+        }
 
         auto plane = [&](ggml_tensor * lookup, int k) {
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
@@ -4758,7 +4929,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // one pass without side streams: nothing runs next to the copies
+        const bool two_pass = !layer.biases && g.loras->empty() && !one_stream;
 
         llama_moe_cache_lookup res;
         res.il    = il;
@@ -4768,6 +4940,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
         if (share) {
             res.host_ids = plane(assign, 4);
+            if (one_stream) {
+                res.late[0] = filled;
+                res.late[1] = book;
+            }
         }
 
         return res;
@@ -4823,6 +4999,12 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
             ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(lookup.il));
             g.cb(ticket, "ffn_moe_host_call", lookup.il);
             ggml_build_forward_expand(g.gf, ticket);
+        }
+    }
+
+    for (ggml_tensor * t : lookup.late) {
+        if (t != nullptr) {
+            ggml_build_forward_expand(g.gf, t);
         }
     }
 
