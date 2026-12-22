@@ -4107,7 +4107,7 @@ double llama_context::lm_cached_frac() const {
 std::mutex                   llama_context::lm_ctx_mtx;
 std::vector<llama_context *> llama_context::lm_ctxs;
 
-size_t llama_context::lm_lend_idle() {
+size_t llama_context::lm_lend_idle(size_t min_size) {
     std::vector<ggml_backend_dev_t> devs;
     for (auto & bk : backend_ptrs) {
         ggml_backend_dev_t dev = ggml_backend_get_device(bk);
@@ -4133,12 +4133,16 @@ size_t llama_context::lm_lend_idle() {
                 size += ggml_backend_sched_get_buffer_size(o->sched.get(), bk);
             }
         }
-        if (size < (16u << 20)) {
+        if (size < min_size) {
             continue;
         }
         // its next graph is built and allocated again (the kept graphs see the new allocator generation)
         ggml_backend_sched_release_buffers(o->sched.get());
         o->gf_res_prev_active = nullptr;
+        // a new compute buffer at the same address does not hold the MoE cache banks
+        if (o->moe_cache) {
+            o->moe_cache->borrow_invalidate();
+        }
         freed += size;
     }
     return freed;
@@ -5211,6 +5215,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // only while it runs and decode keeps the headroom it had before the prompt
         if (lm_release && buf_after > buf_before + (16u << 20)) {
             ggml_backend_sched_release_buffers(sched.get());
+            moe_cache->borrow_invalidate();
             if (lm_release_to_reserve) {
                 // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
                 // buffer at the size its KV length needs and grows it again (a free and a larger allocation per ubatch, whose
@@ -9264,6 +9269,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_info(dev);
+}
+
+size_t llama_test_lend_idle(struct llama_context * ctx) {
+    return ctx->test_lend_idle();
 }
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {

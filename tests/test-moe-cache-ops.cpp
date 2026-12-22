@@ -1080,6 +1080,108 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow
     return TEST_OK;
 }
 
+// a layer-major prompt group of another context frees the compute buffer of an idle one (lm_lend_idle). The next small ubatch of that one
+// allocates it again, often at the same address and size: its banks have to be filled again, the results are those of a run that never lent
+static test_result test_borrow_idle(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 64;
+    set_borrow_env(BORROW_PLAIN);
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 1, 1, 33, 1, 1 };
+
+    std::vector<float> ref;
+    int n_same_addr = 0;
+    for (const bool lend : { false, true }) {
+        llama_context_params cp_ctx = cp;
+        cp_ctx.moe_cache_size = 6144*1024;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp_ctx));
+        llama_context_ptr other(llama_init_from_model(model.get(), cp));
+        if (!ctx || !other) {
+            err = "failed to create context";
+            return TEST_FAIL;
+        }
+        if (llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens == 0) {
+            return TEST_NOT_SUPPORTED;
+        }
+
+        std::vector<float> out;
+        int pos = 0;
+        for (size_t c = 0; c < std::size(chunks); ++c) {
+            // not before the first small ubatch: the buffer has no banks yet
+            const bool lent = lend && c > 1;
+            if (lent) {
+                const size_t freed = llama_test_lend_idle(other.get());
+                if (freed == 0) {
+                    err = "the idle context lent nothing";
+                    return TEST_FAIL;
+                }
+                // what the other context would leave in that memory
+                ggml_backend_buffer_ptr junk(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), freed));
+                if (!junk) {
+                    err = "failed to allocate the freed memory";
+                    return TEST_FAIL;
+                }
+                ggml_backend_buffer_clear(junk.get(), 0x3f);
+            }
+            const auto before = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+            common_batch batch(ctx.get());
+            for (uint32_t i = 0; i < chunks[c]; ++i) {
+                batch.add((pos + i) % n_vocab, pos + i, 0, true);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode at position " + std::to_string(pos);
+                return TEST_FAIL;
+            }
+            const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+            if (info.n_layers == 0) {
+                err = "no borrowed layers";
+                return TEST_FAIL;
+            }
+            const size_t n_out = out.size();
+            for (uint32_t i = 0; i < chunks[c]; ++i) {
+                const float * logits = llama_get_logits_ith(ctx.get(), i);
+                if (!logits) {
+                    err = "missing logits at position " + std::to_string(pos + i);
+                    return TEST_FAIL;
+                }
+                out.insert(out.end(), logits, logits + n_vocab);
+            }
+            if (lent && chunks[c] <= info.n_tokens && info.n_fill == before.n_fill) {
+                n_same_addr++; // the banks were taken as still valid
+            }
+            if (lend && memcmp(out.data() + n_out, ref.data() + n_out, (out.size() - n_out)*sizeof(float)) != 0) {
+                err = "at position " + std::to_string(pos) + ": the logits differ from the run without lending (" + std::to_string(n_same_addr) + " stale fills)";
+                return TEST_FAIL;
+            }
+            pos += chunks[c];
+        }
+        if (!lend) {
+            ref = std::move(out);
+        }
+    }
+    if (n_same_addr > 0) {
+        err = "the banks were not filled again " + std::to_string(n_same_addr) + " times";
+        return TEST_FAIL;
+    }
+    return TEST_OK;
+}
+
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1192,6 +1294,9 @@ int main(int argc, char ** argv) {
             for (borrow_mode mode : { BORROW_PLAIN, BORROW_WARM, BORROW_KV_LEND }) {
                 tests.push_back(borrow_case(mode));
             }
+            tests.push_back({ "borrow: idle buffer lent", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                return test_borrow_idle(dev, err);
+            } });
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
