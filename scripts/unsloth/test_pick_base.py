@@ -77,6 +77,94 @@ def make_repo():
     return d, prs
 
 
+GGML_H = """\
+#pragma once
+enum ggml_op {
+    GGML_OP_NONE = 0,
+    GGML_OP_DUP,
+%s
+    GGML_OP_COUNT,
+};
+
+enum ggml_unary_op {
+    GGML_UNARY_OP_ABS,
+
+    GGML_UNARY_OP_COUNT,
+};
+
+enum ggml_glu_op {
+    GGML_GLU_OP_REGLU,
+
+    GGML_GLU_OP_COUNT,
+};
+"""
+
+GGML_C = """\
+#include "ggml.h"
+
+static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+    "NONE",
+    "DUP",
+%s
+};
+
+static_assert(GGML_OP_COUNT == %d, "GGML_OP_COUNT != %d");
+
+static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+    "none",
+    "x",
+%s
+};
+
+static_assert(GGML_OP_COUNT == %d, "GGML_OP_COUNT != %d");
+
+static const char * GGML_UNARY_OP_NAME[GGML_UNARY_OP_COUNT] = {
+    "ABS",
+};
+
+static_assert(GGML_UNARY_OP_COUNT == 1, "GGML_UNARY_OP_COUNT != 1");
+
+%s GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
+    "REGLU",
+};
+
+static_assert(GGML_GLU_OP_COUNT == 1, "GGML_GLU_OP_COUNT != 1");
+"""
+
+RPC_H = """\
+#define RPC_PROTO_MAJOR_VERSION    3
+#define RPC_PROTO_MINOR_VERSION    0
+#define RPC_PROTO_PATCH_VERSION    %d
+static_assert(GGML_OP_COUNT == %d, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+"""
+
+
+def ggml_files(foo, glu_decl="static const char *"):
+    n = 3 if foo else 2
+    return {"ggml/include/ggml.h": GGML_H % ("    GGML_OP_FOO," if foo else ""),
+            "ggml/src/ggml.c": GGML_C % ('    "FOO",' if foo else "", n, n, '    "foo(x)",' if foo else "", n, n, glu_decl),
+            "ggml/include/ggml-rpc.h": RPC_H % (1 if foo else 0, n)}
+
+
+def make_op_repo():
+    """b1 -- b2: b2 declares a name table in a layout reconcile_op_count.py cannot read; the pin adds an op on b1."""
+    d = Path(tempfile.mkdtemp(prefix="pbop_"))
+    git(d, "init", "-q", "-b", "master")
+    commit(d, ggml_files(False), "b1", "b1")
+    git(d, "checkout", "-qb", "pin")
+    commit(d, ggml_files(True), "pin")
+    pin = git(d, "rev-parse", "HEAD")
+    git(d, "checkout", "-q", "master")
+    commit(d, {"ggml/src/ggml.c": GGML_C % ("", 2, 2, "", 2, 2, "static const char * const")}, "b2", "b2")
+    for n in range(3, 7):
+        commit(d, {"README.md": f"{n}\\n"}, f"b{n}", f"b{n}")
+    git(d, "checkout", "-q", "-b", "fork", "b1")
+    commit(d, {"scripts/unsloth/pr-set.json": "{}\\n"}, "fork")
+    prs = [{"repo": "unslothai/llama.cpp", "number": 1, "sha": pin,
+            "url": f"https://github.com/unslothai/llama.cpp/pull/1/commits/{pin}", "title": "pin"}]
+    return d, prs
+
+
 def releases(*nums, draft=()):
     return [{"tag_name": f"b{n}", "draft": n in draft, "prerelease": True,
              "published_at": datetime.fromtimestamp(T0 + 3600 * n, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
@@ -222,6 +310,14 @@ def main():
                           + "\n".join(lines)], capture_output=True, text=True)
     check("workflow refuses a non-numeric base_fallback", out.returncode != 0 and "refusing base_fallback" in out.stderr)
     check("workflow env default depth is 6", 'UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"' in wf)
+
+    # reconcile_op_count.py refusing counts as a refusal too: resolve runs it right after the merge loop.
+    orepo, oprs = make_op_repo()
+    ohead = git(orepo, "rev-parse", "HEAD")
+    r = run(orepo, oprs, "--first", "b3", published=own("b1-mix-abcdef0"))
+    check("reconcile_op_count failure falls back", r["chosen"] == "b1"
+          and "b3 refused by the merged tree (reconcile_op_count)" in (r["note"] or ""), r)
+    check("checkout restored after a reconcile trial", restored(orepo, ohead))
 
     print()
     if FAILS:

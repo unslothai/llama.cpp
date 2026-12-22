@@ -24,20 +24,21 @@ done
 case "$EXPECT$DEADLINE_MIN$POLL" in *[!0-9]*) echo "--expect/--deadline-min/--poll take integers" >&2; exit 2 ;; esac
 
 repo="${GITHUB_REPOSITORY:?}"; run="${GITHUB_RUN_ID:?}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 deadline=$(( $(date +%s) + DEADLINE_MIN * 60 ))
 fails=0
 excl="$(printf '%s\n' "${EXCLUDES[@]+"${EXCLUDES[@]}"}")"
 
 while :; do
-  # filter=latest: a re-run attempt sees the jobs it would actually wait on.
-  if ! jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/jobs?per_page=100&filter=latest" \
-        --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' 2>/dev/null)"; then
+  # The latest attempt's jobs; run_jobs.sh falls back to the head commit's check runs when the
+  # jobs endpoint fails (HTTP 502 for over an hour on a 61-job run, 12-04).
+  if ! jobs="$(bash "$HERE/run_jobs.sh" "$run" "${GITHUB_SHA:-}" 2>/dev/null | cut -f1-3)" || [ -z "$jobs" ]; then
     fails=$(( fails + 1 ))
-    if [ "$fails" -ge 10 ]; then
-      echo "::warning::jobs API failed 10 times running; giving up the wait"
+    if [ "$fails" -ge 30 ]; then
+      echo "::warning::jobs and check-runs APIs failed 30 times running; giving up the wait"
       exit 4
     fi
-    echo "jobs API call failed ($fails/10); retrying in ${POLL}s"
+    echo "jobs API call failed ($fails/30); retrying in ${POLL}s"
     sleep "$POLL"; continue
   fi
   fails=0

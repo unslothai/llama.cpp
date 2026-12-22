@@ -61,12 +61,14 @@ jobs:
            && github.event.workflow_run.event == 'workflow_dispatch')
     runs-on: ubuntu-24.04
     steps:
-      # Only for gh_retry: a jobs-API 5xx here used to strand a run this workflow exists to rescue.
-      - name: Checkout (net_retry.sh only)
+      # gh_retry and run_jobs.sh: a jobs-API 5xx here used to strand a run this workflow exists to rescue.
+      - name: Checkout (net_retry.sh and run_jobs.sh only)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           persist-credentials: false
-          sparse-checkout: scripts/unsloth/net_retry.sh
+          sparse-checkout: |
+            scripts/unsloth/net_retry.sh
+            scripts/unsloth/run_jobs.sh
           sparse-checkout-cone-mode: false
 
       - name: Rerun the run when nothing about the build actually failed
@@ -74,13 +76,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
         run: |
           set -uo pipefail
           . scripts/unsloth/net_retry.sh   # gh_retry: 3 retries, 15/30/60 s apart
 
-          JOBS="$(gh_retry api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs" \
-                    --jq '.jobs[] | [.id, .conclusion, .name] | @tsv')"
+          # run_jobs.sh falls back to the head commit's check runs when the jobs endpoint fails; an
+          # empty list here used to read as "nothing succeeded" and skip the retry (12-04, HTTP 502).
+          JOBS="$(for i in 1 2 3 4; do bash scripts/unsloth/run_jobs.sh "$RUN_ID" "$HEAD_SHA" && break; sleep $(( 15 * i )); done \
+                    | awk -F'\t' 'NF { c = ($3 == "none") ? "" : $3; print $4 "\t" c "\t" $1 }')"
+          if [ -z "$JOBS" ]; then
+            echo "::error::could not read the jobs of ${RUN_ID} from the jobs or check-runs API" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
           # A rerun of a run where nothing succeeded buys nothing: there is no
           # salvageable work, and whatever stopped it will stop it again.
