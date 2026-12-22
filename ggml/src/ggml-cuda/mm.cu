@@ -9,6 +9,7 @@
 #include "mmid.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
+#include "mmid-gemm.cuh"
 #include "mmvq.cuh"
 #include "mmvq-f32.cuh"
 
@@ -627,6 +628,10 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
         return false;
     }
 
+    if (ggml_cuda_should_use_mmid_gemm(dst, cc)) {
+        return false;
+    }
+
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
         return false;
     }
@@ -686,6 +691,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if (ggml_cuda_should_use_mmid_gemm(dst, cc)) {
+            ggml_cuda_mul_mat_id_gemm(ctx, dst);
             return false;
         }
 
