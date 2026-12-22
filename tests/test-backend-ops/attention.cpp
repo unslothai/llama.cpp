@@ -2546,6 +2546,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // Single-row Q8 shared cache, just below the split-D cutoff and above the compact reserve.
+    for (int kv : { 16128, 32768 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, kv, 1, true, false, 0, 0,
+                GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
+    }
+
     // Small head sizes can need fewer threads than the default scalar Vulkan workgroup.
     for (int h : {8, 16}) {
         for (int nb : {1, 5}) {
