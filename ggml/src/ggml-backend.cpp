@@ -3873,6 +3873,10 @@ struct ggml_backend_sched_plan {
 
 ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    // a scheduler that shares the buffers replaced them since this graph was allocated: its tensors point to freed buffers
+    if (sched->is_alloc && !ggml_gallocr_can_reuse(sched->galloc)) {
+        return NULL;
+    }
     // weights copied between backends may have state of their own beside the split (a host weight prefetch): such graphs are split and
     // allocated each time, and a plan is not restored over them
     if (!sched->is_alloc || sched->n_copies != 1 || sched->ctx == NULL || sched->copies_weights) {
