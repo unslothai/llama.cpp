@@ -5019,14 +5019,14 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
-        lm_merged_active = true;
         // KV lend: the usual graphs of a lent context hold smaller compute buffers than those of an unlent one, so the same group
         // grows them by more. The limit counts from the size at the logical context, as without lending; the headroom below still
         // keeps the group inside the free memory (LLAMA_KV_LEND_GROUP_GROW=0: count from the current size)
         static const bool lend_group_grow = getenv("LLAMA_KV_LEND_GROUP_GROW") == nullptr || atoi(getenv("LLAMA_KV_LEND_GROUP_GROW")) != 0;
         const size_t lend_c_now = kv_lend.active && lend_group_grow ? kv_lend_dev_compute() : 0;
         const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
-        ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max + lend_grow);
+        lm_merged_active = true;
+        ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_guarded) {
             ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
             if (lm_grow_floor > lm_pool_reserve) {
@@ -5036,6 +5036,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
                 ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_headroom);
             }
+        }
+        if (lend_grow > 0) {
+            ggml_backend_sched_raise_alloc_limit(sched.get(), lm_grow_max + lend_grow);
         }
         ggml_status st = run(g);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
@@ -5057,6 +5060,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
             return st;
         }
+        // from here on lm_grow_max is the limit this graph had, with the lent share
+        const size_t lm_grow_unlent = lm_grow_max;
+        const size_t lm_grow_max    = lm_grow_unlent + lend_grow;
+        GGML_UNUSED(lm_grow_max);
         const size_t over = ggml_backend_sched_get_alloc_over(sched.get());
         for (auto & [node, arr] : srcs) {
             std::copy(arr.begin(), arr.end(), node->src);
