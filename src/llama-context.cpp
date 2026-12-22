@@ -223,7 +223,8 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev  = false;
-    cparams.embeddings_layer_inp_attn = false;
+    // the DFlash2 drafts of Qwen4-35B-A3B were trained on the attention input, and the ones published first do not say so
+    cparams.embeddings_layer_inp_attn = model.arch == LLM_ARCH_QWEN4EXP && model.type == LLM_TYPE_35B_A3B;
     cparams.embeddings_nextn_dev      = false;
     cparams.ctx_state_src             = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
