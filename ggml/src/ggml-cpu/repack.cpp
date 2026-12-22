@@ -9,6 +9,8 @@
 #include "simd-mappings.h"
 #include "traits.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include "arch-fallback.h"
 
 #include <cmath>
@@ -4340,6 +4342,238 @@ template <> int repack<block_q2_K, 1, 16>(struct ggml_tensor * t, const void * d
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
 void gemv(int, float *, size_t, const void *, const void *, int, int);
 
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__)
+// Gemma 4 A4B down experts. Each VNNI lane owns one output, with the same
+// eight partial sums and affine correction as ggml_vec_dot_q5_1_q8_1.
+struct q51_rows16 {
+    ggml_half d[16], m[16];
+    uint64_t high[8]; // one mask bit per byte of a 64-byte dot operand
+    uint32_t low[4][16];
+};
+static_assert(sizeof(q51_rows16) == 16*sizeof(block_q5_1), "Q5_1 repack size");
+
+template <> int repack<block_q5_1, 4, 16>(ggml_tensor * t, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[1] % 16 == 0 && ggml_is_contiguous(t));
+    const auto * src = static_cast<const block_q5_1 *>(data);
+    auto * dst = static_cast<q51_rows16 *>(t->data);
+    const int nb = t->ne[0]/QK5_1;
+    for (int64_t r = 0; r < ggml_nrows(t); r += 16) {
+        for (int b = 0; b < nb; ++b, ++dst) {
+            alignas(64) uint32_t high[16];
+            for (int i = 0; i < 16; ++i) {
+                const auto & x = src[(r + i)*nb + b];
+                dst->d[i] = x.data.data.d;
+                dst->m[i] = x.data.data.m;
+                memcpy(&high[i], x.qh, 4);
+                for (int j = 0; j < 4; ++j) {
+                    memcpy(&dst->low[j][i], x.qs + 4*j, 4);
+                }
+            }
+            // Replicate each byte of qh across its dword, then extract
+            // consecutive nibbles into the masks for two groups of four.
+            const __m512i h = _mm512_loadu_si512(high);
+            for (int j = 0; j < 4; ++j) {
+                const __m512i v = _mm512_shuffle_epi8(h, _mm512_add_epi8(
+                    _mm512_broadcast_i32x4(_mm_set_epi32(0x0c0c0c0c, 0x08080808, 0x04040404, 0)),
+                    _mm512_set1_epi8(j)));
+                dst->high[2*j]     = _mm512_test_epi8_mask(v, _mm512_set1_epi32(0x08040201));
+                dst->high[2*j + 1] = _mm512_test_epi8_mask(v, _mm512_set1_epi32(0x80402010));
+            }
+        }
+    }
+    return 0;
+}
+
+template <> void gemv<block_q5_1, 4, 16, GGML_TYPE_Q8_1>(
+        int n, float * s, size_t, const void * vx, const void * vy, int nr, int nc) {
+    GGML_ASSERT(nr == 1 && nc % 16 == 0);
+    const auto * x = static_cast<const q51_rows16 *>(vx);
+    const auto * y = static_cast<const block_q8_1 *>(vy);
+    const __m512i mask = _mm512_set1_epi8(15);
+    const __m512i bit = _mm512_set1_epi8(16);
+    for (int r = 0; r < nc; r += 16) {
+        __m512 a[8] = {};
+        __m512 m = _mm512_setzero_ps();
+        for (int b = 0; b < n/QK5_1; ++b, ++x) {
+            const __m512 d = _mm512_mul_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->d)),
+                                            _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[b].data.data.d)));
+            m = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->m)),
+                                _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[b].data.data.s)), m);
+            for (int j = 0; j < 4; ++j) {
+                const __m512i p = _mm512_loadu_si512(x->low[j]);
+                for (int k = 0; k < 2; ++k) {
+                    const int i = j + k*4;
+                    const __m512i q = _mm512_and_si512(k ? _mm512_srli_epi16(p, 4) : p, mask);
+                    const __m512i w = _mm512_mask_add_epi8(q, x->high[i], q, bit);
+                    int32_t v;
+                    memcpy(&v, y[b].qs + 4*i, 4);
+                    const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_set1_epi32(v));
+                    a[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), d, a[i]);
+                }
+            }
+        }
+        // Reproduce hsum_float_8 before adding the sum of minima.
+        for (int j = 0; j < 4; ++j) {
+            a[j] = _mm512_add_ps(a[j+4], a[j]);
+        }
+        const __m512 even = _mm512_add_ps(a[0], a[2]);
+        const __m512 odd  = _mm512_add_ps(a[1], a[3]);
+        _mm512_storeu_ps(s + r, _mm512_add_ps(_mm512_add_ps(even, odd), m));
+    }
+}
+
+#define GGML_Q51_ROWS 16
+
+// gemv for NC inputs that use the same expert: the weights are unpacked once for all of them
+template <int NC> static void q51_rows_dot(int nb, int nr, const char * vx, const block_q8_1 * const * y, float * const * out) {
+    const auto * x = reinterpret_cast<const q51_rows16 *>(vx);
+    const __m512i mask = _mm512_set1_epi8(15);
+    const __m512i bit  = _mm512_set1_epi8(16);
+    for (int r = 0; r < nr; r += 16) {
+        __m512 a[NC][8];
+        __m512 m[NC];
+        for (int c = 0; c < NC; ++c) {
+            m[c] = _mm512_setzero_ps();
+            for (int i = 0; i < 8; ++i) {
+                a[c][i] = _mm512_setzero_ps();
+            }
+        }
+        for (int b = 0; b < nb; ++b, ++x) {
+            const __m512 dx = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->d));
+            const __m512 mx = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x->m));
+            __m512 d[NC];
+            for (int c = 0; c < NC; ++c) {
+                d[c] = _mm512_mul_ps(dx, _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.d)));
+                m[c] = _mm512_fmadd_ps(mx, _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.s)), m[c]);
+            }
+            for (int j = 0; j < 4; ++j) {
+                const __m512i p = _mm512_loadu_si512(x->low[j]);
+                for (int k = 0; k < 2; ++k) {
+                    const int i = j + k*4;
+                    const __m512i q = _mm512_and_si512(k ? _mm512_srli_epi16(p, 4) : p, mask);
+                    const __m512i w = _mm512_mask_add_epi8(q, x->high[i], q, bit);
+                    for (int c = 0; c < NC; ++c) {
+                        int32_t v;
+                        memcpy(&v, y[c][b].qs + 4*i, 4);
+                        const __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w, _mm512_set1_epi32(v));
+                        a[c][i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), d[c], a[c][i]);
+                    }
+                }
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            for (int j = 0; j < 4; ++j) {
+                a[c][j] = _mm512_add_ps(a[c][j + 4], a[c][j]);
+            }
+            _mm512_storeu_ps(out[c] + r, _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(a[c][0], a[c][2]), _mm512_add_ps(a[c][1], a[c][3])), m[c]));
+        }
+    }
+}
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+#define GGML_Q51_ROWS 8
+
+// the layout of q51_rows16 for eight outputs; bit i of the byte n of high belongs to the byte n of the codes of group i
+struct q51_rows8 {
+    ggml_half d[8], m[8];
+    uint8_t  high[32];
+    uint32_t low[4][8];
+};
+static_assert(sizeof(q51_rows8) == 8*sizeof(block_q5_1), "Q5_1 repack size");
+
+template <> int repack<block_q5_1, 4, 8>(ggml_tensor * t, const void * data, size_t size) {
+    GGML_ASSERT(size == ggml_nbytes(t) && t->ne[1] % 8 == 0 && ggml_is_contiguous(t));
+    const auto * src = static_cast<const block_q5_1 *>(data);
+    auto * dst = static_cast<q51_rows8 *>(t->data);
+    const int nb = t->ne[0]/QK5_1;
+    for (int64_t r = 0; r < ggml_nrows(t); r += 8) {
+        for (int b = 0; b < nb; ++b, ++dst) {
+            memset(dst->high, 0, sizeof(dst->high));
+            for (int i = 0; i < 8; ++i) {
+                const auto & x = src[(r + i)*nb + b];
+                dst->d[i] = x.data.data.d;
+                dst->m[i] = x.data.data.m;
+                for (int j = 0; j < 4; ++j) {
+                    memcpy(&dst->low[j][i], x.qs + 4*j, 4);
+                }
+                for (int n = 0; n < 32; ++n) {
+                    dst->high[4*i + n % 4] |= ((x.qh[n/8] >> (n % 8)) & 1) << (n/4);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+template <int NC> static void q51_rows_dot(int nb, int nr, const char * vx, const block_q8_1 * const * y, float * const * out) {
+    const auto * x = reinterpret_cast<const q51_rows8 *>(vx);
+    const __m256i mask = _mm256_set1_epi8(15);
+    const __m256i bit  = _mm256_set1_epi8(16);
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int r = 0; r < nr; r += 8) {
+        __m256 a[NC][8];
+        __m256 m[NC];
+        for (int c = 0; c < NC; ++c) {
+            m[c] = _mm256_setzero_ps();
+            for (int i = 0; i < 8; ++i) {
+                a[c][i] = _mm256_setzero_ps();
+            }
+        }
+        for (int b = 0; b < nb; ++b, ++x) {
+            const __m256 dx = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x->d));
+            const __m256 mx = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x->m));
+            __m256 d[NC];
+            for (int c = 0; c < NC; ++c) {
+                d[c] = _mm256_mul_ps(dx, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.d)));
+                m[c] = _mm256_fmadd_ps(mx, _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[c][b].data.data.s)), m[c]);
+            }
+            const __m256i h = _mm256_loadu_si256((const __m256i *) x->high);
+            for (int j = 0; j < 4; ++j) {
+                const __m256i p = _mm256_loadu_si256((const __m256i *) x->low[j]);
+                for (int k = 0; k < 2; ++k) {
+                    const int i = j + k*4;
+                    const __m256i q = _mm256_and_si256(k ? _mm256_srli_epi16(p, 4) : p, mask);
+                    const __m256i w = _mm256_or_si256(q, _mm256_and_si256(k ? _mm256_srli_epi16(h, j) : _mm256_slli_epi16(h, 4 - j), bit));
+                    for (int c = 0; c < NC; ++c) {
+                        int32_t v;
+                        memcpy(&v, y[c][b].qs + 4*i, 4);
+                        // two products are at most 2*31*128 = 7936 in magnitude, no saturation
+                        const __m256i dot = _mm256_madd_epi16(_mm256_maddubs_epi16(w, _mm256_set1_epi32(v)), ones);
+                        a[c][i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), d[c], a[c][i]);
+                    }
+                }
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            for (int j = 0; j < 4; ++j) {
+                a[c][j] = _mm256_add_ps(a[c][j + 4], a[c][j]);
+            }
+            _mm256_storeu_ps(out[c] + r, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a[c][0], a[c][2]), _mm256_add_ps(a[c][1], a[c][3])), m[c]));
+        }
+    }
+}
+
+template <> void gemv<block_q5_1, 4, 8, GGML_TYPE_Q8_1>(
+        int n, float * s, size_t, const void * vx, const void * vy, int, int nc) {
+    const auto * y = static_cast<const block_q8_1 *>(vy);
+    q51_rows_dot<1>(n/QK5_1, nc, (const char *) vx, &y, &s);
+}
+#endif
+
+#ifdef GGML_Q51_ROWS
+// inputs per pass over the packed weights, and groups of GGML_Q51_ROWS outputs per pass
+#define GGML_Q51_COLS 4
+#define GGML_Q51_TILE 4
+
+static void q51_rows_dot_n(int nb, int nr, const char * x, const block_q8_1 * const * y, float * const * out, int nc) {
+    switch (nc) {
+        case 1:  q51_rows_dot<1>(nb, nr, x, y, out); break;
+        case 2:  q51_rows_dot<2>(nb, nr, x, y, out); break;
+        case 3:  q51_rows_dot<3>(nb, nr, x, y, out); break;
+        default: q51_rows_dot<4>(nb, nr, x, y, out); break;
+    }
+}
+#endif
+
 template <> void gemv<block_q1_0, 4, 4, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q1_0_4x4_q8_0(n, s, bs, vx, vy, nr, nc);
 }
@@ -4882,6 +5116,28 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
             //const int64_t nr0 = ne01; // src0 rows
             const int64_t nr1 = cne1; // src1 rows
 
+#ifdef GGML_Q51_ROWS
+            if constexpr (std::is_same<BLOC_TYPE, block_q5_1>::value) {
+                // several inputs per pass over the packed weights, a few groups of outputs at a time
+                const int64_t tile = GGML_Q51_TILE*NB_COLS;
+                const int64_t end  = GGML_PAD(((ith + 1)*ne01)/nth, NB_COLS);
+                for (int64_t r0 = GGML_PAD((ith*ne01)/nth, NB_COLS); r0 < end; r0 += tile) {
+                    for (int64_t i = 0; i < nr1; i += GGML_Q51_COLS) {
+                        const int nc = std::min<int64_t>(GGML_Q51_COLS, nr1 - i);
+                        const block_q8_1 * y[GGML_Q51_COLS];
+                        float * out[GGML_Q51_COLS];
+                        for (int c = 0; c < nc; ++c) {
+                            const auto row = MMID_MATRIX_ROW(cur_a, i + c);
+                            y[c]   = (const block_q8_1 *) (wdata + (row.i1 % ne11)*nbw1 + row.i2*nbw2);
+                            out[c] = (float *) ((char *) dst->data + row.i1*nb1 + row.i2*nb2) + r0;
+                        }
+                        q51_rows_dot_n(ne00/QK5_1, std::min(tile, end - r0), src0_cur + r0*nb01, y, out, nc);
+                    }
+                }
+                continue;
+            }
+#endif
+
             int64_t src0_cur_start = (ith * ne01) / nth;
             int64_t src0_cur_end   = ((ith + 1) * ne01) / nth;
 
@@ -4924,9 +5180,31 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+#ifdef GGML_Q51_ROWS
+// Only the 3D expert layout is registered. Never instantiate dense GEMM.
+template <> bool tensor_traits<block_q5_1, 4, GGML_Q51_ROWS, GGML_TYPE_Q8_1>::compute_forward(
+        ggml_compute_params * params, ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ID);
+    forward_mul_mat_id(params, op);
+    return true;
+}
+#endif
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
+#ifdef GGML_Q51_ROWS
+    if (cur->type == GGML_TYPE_Q5_1 && ggml_n_dims(cur) == 3 && cur->ne[1] % GGML_Q51_ROWS == 0 && ggml_is_contiguous(cur)) {
+        static const bool enabled = [] {
+            const char * v = std::getenv("GGML_CPU_REPACK_Q51");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        if (enabled) {
+            static const ggml::cpu::repack::tensor_traits<block_q5_1, 4, GGML_Q51_ROWS, GGML_TYPE_Q8_1> q51;
+            return &q51;
+        }
+    }
+#endif
     // instance for Q1_0
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
