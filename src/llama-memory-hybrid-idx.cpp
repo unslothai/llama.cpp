@@ -8,9 +8,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 //
 // llama_memory_hybrid_idx
@@ -63,10 +66,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        // glm5-next caches compressor gates beside the keys and they feed a softmax, so quantized -ctk stays F16 here
+        const ggml_type type_idx = model.arch == LLM_ARCH_GLM5_NEXT && ggml_is_quantized(type_k) ? GGML_TYPE_F16 : type_k;
+
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells, type = %s\n", __func__, kv_size, ggml_type_name(type_idx));
 
         return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+            model, no_alloc, hparams_idx, type_idx, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {}
@@ -319,6 +325,13 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+void llama_memory_hybrid_idx::lend_swap_state(llama_memory_hybrid_idx & other) {
+    lend_swap_recr(other);
+    std::swap(kpool_lay,     other.kpool_lay);
+    std::swap(kpool_scr,     other.kpool_scr);
+    std::swap(mem_idx_stale, other.mem_idx_stale);
+}
+
 //
 // llama_memory_hybrid_idx_context
 //
@@ -381,9 +394,24 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
     return it != cells.end() && it->second == cell && it->first == pos ? it - cells.begin() : -1;
 }
 
+// Batch contexts reuse the k-pool tags instead of zero-filling kv_size of them per decode (default on).
+// LLAMA_QSA_KPOOL_REUSE=0 turns it off and keeps the per-context allocation. Read once per process.
+bool kpool_reuse_enabled() {
+    static const bool enabled = [] {
+        const char * e = std::getenv("LLAMA_QSA_KPOOL_REUSE");
+        return e == nullptr || std::strcmp(e, "0") != 0;
+    }();
+    return enabled;
 }
 
-llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+}
+
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (kpool_scr.n_take > 0) {
+        LLAMA_LOG_INFO("%s: k-pool scratch reused by %llu of %llu batch contexts (LLAMA_QSA_KPOOL_REUSE=0 turns it off)\n", __func__,
+                (unsigned long long) kpool_scr.n_reuse, (unsigned long long) kpool_scr.n_take);
+    }
+}
 
 const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_layout_get() const {
     GGML_ASSERT(kpool_lay != nullptr);
@@ -594,7 +622,15 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
-llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
+    // give the tags back: every one of them is older than the next build's generation
+    if (kpool_lent && kpool_st && mem != nullptr) {
+        auto & scr = mem->kpool_scratch_get();
+        scr.is_new     = std::move(kpool_st->is_new);
+        scr.rep_gen    = std::move(kpool_st->rep_gen);
+        scr.generation = kpool_st->generation;
+    }
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -627,6 +663,22 @@ bool llama_memory_hybrid_idx_context::apply() {
         mem->kpool_layout_update();
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
+            if (kpool_reuse_enabled()) {
+                // the same tags a multi-ubatch batch keeps between its own ubatches, carried over from the last batch
+                auto & scr = mem->kpool_scratch_get();
+                scr.n_take  += 1;
+                scr.n_reuse += scr.rep_gen.empty() ? 0 : 1;
+                if (scr.n_reuse == 1 && !scr.rep_gen.empty()) {
+                    LLAMA_LOG_INFO("%s: k-pool scratch reuse engaged, %zu tags kept across batches (LLAMA_QSA_KPOOL_REUSE=0 turns it off)\n",
+                            __func__, scr.rep_gen.size());
+                }
+                kpool_st->is_new     = std::move(scr.is_new);
+                kpool_st->rep_gen    = std::move(scr.rep_gen);
+                kpool_st->generation = scr.generation;
+                scr.is_new.clear();
+                scr.rep_gen.clear();
+                kpool_lent = true;
+            }
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;

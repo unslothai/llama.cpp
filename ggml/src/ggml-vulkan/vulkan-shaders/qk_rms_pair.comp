@@ -1,0 +1,55 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { float k[]; };
+layout(binding = 2) writeonly buffer OQ { float oq[]; };
+layout(binding = 3) writeonly buffer OK { float ok[]; };
+layout(push_constant) uniform Params {
+    uint stride;
+    uint heads;
+    float eps;
+    float factor;
+    float bias;
+} p;
+
+shared float partial[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint token = gl_WorkGroupID.y;
+    bool key = gl_WorkGroupID.z != 0;
+    uint src = token*p.stride + head*128 + tid;
+    float x = key ? k[src] : q[src];
+
+    // Same 128-lane reduction and operation order as rms_norm.comp on RDNA.
+    float sum = subgroupAdd(x*x);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = 0.0;
+    if (gl_NumSubgroups <= 4) {
+        [[unroll]] for (uint i = 0; i < gl_NumSubgroups; ++i) {
+            sum += partial[i];
+        }
+    } else {
+        for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+            sum += partial[i];
+        }
+        sum = subgroupAdd(sum);
+    }
+    float rms = inversesqrt(sum / 128.0 + p.eps) * x;
+    float y = rms * p.factor + p.bias;
+    uint dst = (token*p.heads + head)*128 + tid;
+    if (key) {
+        ok[dst] = y;
+    } else {
+        oq[dst] = y;
+    }
+}

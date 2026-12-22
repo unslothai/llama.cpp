@@ -59,9 +59,39 @@ struct ggml_cuda_graph {
         void *   node_src_data_ptrs[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
+        // GGML_CUDA_GRAPH_STABLE: the src types, since F16 and BF16 (or Q3_K and IQ3_S) sources have the same ne and nb, so a
+        // capture for one type would match the other; zero with GGML_CUDA_GRAPH_STABLE=0, as before
+        int32_t  node_src_type[GGML_MAX_SRC];
         void *   extra_data;
     };
     std::vector<node_properties> node_props;
+
+    // GGML_CUDA_GRAPH_STABLE (on by default, =0 for the previous behaviour): earlier captures of this graph, each with the node
+    // properties it was captured for, so a graph whose properties return to an earlier state (the next request at the same KV
+    // size, a verify width used again) is replayed instead of run eagerly and captured again
+    struct stable_variant {
+        std::vector<ggml_cuda_graph_instance> instances;
+        std::vector<node_properties>          node_props;
+    };
+    struct stable_state {
+        std::vector<stable_variant>  variants;        // least recently used first
+        std::vector<node_properties> stash;           // node_props before the current change, while instances still hold their capture
+        bool                         stashed  = false;
+        bool                         match    = false; // instances hold the capture of node_props
+        int64_t                      n_stable = 0;     // evaluations since the last change of the properties
+        std::vector<uint64_t>        recent;          // hashes of properties recently run eagerly, to catch graphs that alternate
+        std::vector<std::pair<uint64_t, int>> seen;   // fingerprint -> times it became current, least recent first
+        int                          cur_seen = 0;    // that count for the current properties
+
+        ~stable_state() {
+            for (stable_variant & v : variants) {
+                for (ggml_cuda_graph_instance & inst : v.instances) {
+                    CUDA_CHECK(cudaGraphExecDestroy(inst.handle));
+                }
+            }
+        }
+    };
+    stable_state stable;
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
@@ -113,7 +143,7 @@ struct ggml_cuda_concurrent_event {
     // we assume all nodes have the same buffer
     bool is_valid() const {
         std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
-        write_ranges.resize(n_streams);
+        write_ranges.resize(n_streams + 1);
 
         // get join_node's memory range to exclude from overlap checking.
         // multiple nodes can use join_node's buffer; we synchronize on the join node.
@@ -131,11 +161,11 @@ struct ggml_cuda_concurrent_event {
                 continue;
             }
 
-            // concurrent streams begin from 1
-            write_ranges[stream - 1].emplace_back(t_start, t_end);
+            // stream 0 is the main stream, forked streams begin from 1
+            write_ranges[stream].emplace_back(t_start, t_end);
         }
 
-        for (int i = 0; i < n_streams; ++i) {
+        for (int i = 0; i <= n_streams; ++i) {
             // sorts first by start then by end of write range
             std::sort(write_ranges[i].begin(), write_ranges[i].end());
         }
@@ -154,8 +184,8 @@ struct ggml_cuda_concurrent_event {
 
             // check if this buffer's write data overlaps with another stream's
             std::pair<int64_t, int64_t> data_range = std::make_pair(t_start, t_end);
-            for (int i = 0; i < n_streams; ++i) {
-                if (i == stream - 1) {
+            for (int i = 0; i <= n_streams; ++i) {
+                if (i == stream) {
                     continue;
                 }
                 auto it = std::lower_bound(write_ranges[i].begin(), write_ranges[i].end(), data_range);
@@ -215,8 +245,46 @@ struct ggml_cuda_concurrent_event {
 
 struct ggml_cuda_stream_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+    // shared expert branches, kept apart so that fusions that stand down for concurrent_events stay on
+    std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> shexp_events;
+    // their CUDA events, reused because every new graph is planned again
+    std::vector<cudaEvent_t> spare_events;
 
     void reset() {
         concurrent_events.clear();
+        for (auto & [node, event] : shexp_events) {
+            spare_events.push_back(event.fork_event);
+            spare_events.insert(spare_events.end(), event.join_events.begin(), event.join_events.end());
+            event.fork_event = nullptr;
+            event.join_events.clear();
+        }
+        shexp_events.clear();
+    }
+
+    cudaEvent_t take_event() {
+        cudaEvent_t event;
+        if (spare_events.empty()) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        } else {
+            event = spare_events.back();
+            spare_events.pop_back();
+        }
+        return event;
+    }
+
+    ~ggml_cuda_stream_context() {
+        reset();
+        for (cudaEvent_t event : spare_events) {
+            CUDA_CHECK(cudaEventDestroy(event));
+        }
+    }
+
+    ggml_cuda_concurrent_event * fork_at(const ggml_tensor * node) {
+        auto it = concurrent_events.find(node);
+        if (it != concurrent_events.end()) {
+            return &it->second;
+        }
+        it = shexp_events.find(node);
+        return it != shexp_events.end() && it->second.is_valid() ? &it->second : nullptr;
     }
 };

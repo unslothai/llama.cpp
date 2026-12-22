@@ -11,6 +11,13 @@
 #include <unordered_set>
 #include <cstdint>
 #include <cmath>
+#include <stdexcept>
+#include <string>
+
+// a weight buffer of the projector could not be allocated (out of device memory): mtmd_init_from_file retries on the CPU
+struct mtmd_buffer_alloc_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 enum mtmd_modality {
     MTMD_MODALITY_VISION,
@@ -574,6 +581,11 @@ struct qf_block {
     ggml_tensor * qf_proj_post_norm_b = nullptr;
     ggml_tensor * qf_proj_img_pos     = nullptr; // Vision only
     std::vector<mtmd_layer> qf_proj_layers;
+};
+
+struct inkling_hmlp_layer {
+    ggml_tensor * linear_w = nullptr;
+    ggml_tensor * norm_w   = nullptr;
 };
 
 // pocket-tts SEANet stack, used in both directions:
@@ -1297,6 +1309,12 @@ struct mtmd_model {
     ggml_tensor * rope_freqs = nullptr;
     ggml_tensor * norm_embd_w = nullptr;
     ggml_tensor * norm_embd_b = nullptr;
+
+    // Inkling towers (neither uses standard transformer blocks).
+    std::vector<inkling_hmlp_layer> inkling_hmlp_layers;
+    ggml_tensor * inkling_hmlp_final_norm_w = nullptr;
+    ggml_tensor * inkling_dmel_embd_w        = nullptr;
+    ggml_tensor * inkling_dmel_final_norm_w  = nullptr;
 
     // "indexed" patch embedding norms
     ggml_tensor * patch_norm_1_w = nullptr;
