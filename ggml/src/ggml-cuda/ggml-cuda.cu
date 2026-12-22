@@ -1137,6 +1137,8 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES] = {};
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (getenv("GGML_CUDA_Q8_1_REUSE_STATS")) {
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__,
@@ -4552,9 +4554,26 @@ static void ggml_backend_cuda_host_unmap(void * buffer) {
     if (it == mappings.end() || --it->second.refs > 0) {
         return;
     }
+    const ggml_cuda_host_mapping m = it->second;
     mappings.erase(it);
+    // another context may have queued copies from this memory (ggml_backend_cuda_copy_regions_async) or kernels that read it: they finish
+    // first, and new copies cannot be queued from it while the lock is held
+    // the other devices are left alone: cudaSetDevice creates a context on them, and fails if another process has one in exclusive mode
+    const int cur = ggml_cuda_get_device(); // physical
+    bool restore = false;
+    for (int id = 0; id < ggml_cuda_info().device_count; id++) {
+        if (m.dev_ptr[id] == nullptr && !ggml_cuda_device_has_stream[id].load()) {
+            continue;
+        }
+        restore = restore || ggml_cuda_get_physical_device(id) == cur;
+        ggml_cuda_set_device(id);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
     if (cudaHostUnregister(buffer) != cudaSuccess) {
         (void)cudaGetLastError();
+    }
+    if (restore) {
+        CUDA_CHECK(cudaSetDevice(cur));
     }
 }
 
@@ -5524,10 +5543,10 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 // ggml_cuda_host_map maps without registering it), for that device or for all of them (portable)
 // *same_addr: the device reads the memory at its host address; else (e.g. registered memory on WSL2, where
 // cudaDevAttrCanUseHostPointerForRegisteredMem is 0) only cudaMemcpyAsync translates the host address, cudaMemcpyBatchAsync faults
+// the caller holds ggml_cuda_host_mappings_mutex() until the copies from ptr are queued (see ggml_backend_cuda_host_unmap)
 static bool ggml_cuda_host_is_mapped(int device, const void * ptr, size_t size, bool * same_addr) {
     *same_addr = false;
     {
-        std::lock_guard<std::mutex> lock(ggml_cuda_host_mappings_mutex());
         for (const auto & [base, m] : ggml_cuda_host_mappings()) {
             if ((const char *) ptr >= (const char *) base && (const char *) ptr + size <= (const char *) base + m.size) {
                 *same_addr = m.dev_ptr[device] == base;
@@ -5635,6 +5654,9 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
     }
 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    // a host mapping found below stays registered until the copies from it are queued (see ggml_backend_cuda_host_unmap)
+    std::lock_guard<std::mutex> mappings_lock(ggml_cuda_host_mappings_mutex());
 
     static const bool d2d_kernel = [] {
         const char * env = getenv("GGML_CUDA_COPY_REGIONS_KERNEL");
