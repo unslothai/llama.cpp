@@ -94,6 +94,15 @@ struct ggml_cuda_graph {
     };
     stable_state stable;
 
+    // nodes of all executables this graph holds
+    size_t n_captured_nodes() const {
+        size_t n = instances.empty() ? 0 : node_props.size();
+        for (const stable_variant & v : stable.variants) {
+            n += v.node_props.size();
+        }
+        return n;
+    }
+
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
         return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || ggml_cuda_pool_debug_enabled());

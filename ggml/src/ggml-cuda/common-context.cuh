@@ -272,6 +272,10 @@ struct ggml_backend_cuda_context {
     // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
+    // nodes of the destroyed executables whose memory no later capture took yet: CUDA keeps that memory for new executables and does not
+    // report it as free (see ggml_cuda_graph_capture_fits)
+    size_t graph_nodes_freed = 0;
+
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 

@@ -141,6 +141,9 @@ static int ggml_cuda_get_physical_device(int device) {
     return info.devices[device].physical_device;
 }
 
+// device memory that the pools of temporary buffers hold, all backends of a device together (see ggml_cuda_graph_capture_fits)
+static std::atomic<int64_t> ggml_cuda_pool_held[GGML_CUDA_MAX_DEVICES];
+
 // this is faster on Windows
 // probably because the Windows CUDA libraries forget to make this check before invoking the drivers
 void ggml_cuda_set_device(int device) {
@@ -685,6 +688,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             if (b.ptr != nullptr) {
                 CUDA_CHECK(cudaFree(b.ptr));
                 pool_size -= b.size;
+                ggml_cuda_pool_held[ggml_cuda_get_physical_device(device)] -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
             }
@@ -776,6 +780,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         CUDA_CHECK(err);
         *actual_size = look_ahead_size;
         pool_size += look_ahead_size;
+        ggml_cuda_pool_held[ggml_cuda_get_physical_device(device)] += look_ahead_size;
 #ifdef DEBUG_CUDA_MALLOC
         GGML_LOG_INFO("%s[%d]: %d buffers, max_size = %u MB, pool_size = %u MB, requested %u MB\n", __func__, device, nnz,
                            (uint32_t)(max_size / 1024 / 1024), (uint32_t)(pool_size / 1024 / 1024), (uint32_t)(size / 1024 / 1024));
@@ -796,6 +801,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaFree(ptr));
         pool_size -= size;
+        ggml_cuda_pool_held[ggml_cuda_get_physical_device(device)] -= size;
         invalidate_cuda_graphs();
     }
 };
@@ -850,6 +856,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CU_CHECK(cuMemUnmap(pool_addr, pool_size));
 #endif
             CU_CHECK(cuMemAddressFree(pool_addr, max_size));
+            ggml_cuda_pool_held[physical_device] -= pool_size;
         }
     }
 
@@ -946,6 +953,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
             // add to the pool
             pool_size += reserve_size;
+            ggml_cuda_pool_held[physical_device] += reserve_size;
 
             //printf("cuda pool[%d]: size increased to %llu MB (reserved %llu MB)\n",
             //       device, (unsigned long long) (pool_size/1024/1024),
@@ -1181,6 +1189,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int6
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != graph_key && time_now - it->second->last_used_time >= 10'000'000) {
+                graph_nodes_freed += it->second->n_captured_nodes();
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -3345,9 +3354,38 @@ static bool ggml_cuda_graph_oom_fallback() {
 // how long an executable must be unused to be destroyed for another one, and how long a graph that did not fit runs without a new capture
 static constexpr int64_t GGML_CUDA_GRAPH_OOM_WAIT_US = 1000*1000;
 
-// destroys unused executables of the backend other than those of `keep`, the least recently used first, until `need` bytes are free;
-// returns the number of graphs, free_b: the free device memory afterwards
-static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep, size_t need, size_t & free_b) {
+// a new capture leaves GGML_CUDA_GRAPH_RESERVE_MIB (default 128) free for other programs as long as there are unused executables to
+// recycle. The graphs in use can go further down, since a decode without captures is much slower: to GGML_CUDA_GRAPH_RESERVE_MIN and
+// what the pools of temporary buffers do not hold yet of that reserve. A pool grows with the first large batch, it has no fallback, and
+// it cannot get the memory of destroyed executables.
+static constexpr size_t GGML_CUDA_GRAPH_RESERVE_MIN = (size_t) 16 << 20;
+
+static size_t ggml_cuda_graph_reserve() {
+    static const size_t reserve = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_RESERVE_MIB");
+        return std::max((size_t) std::max(env != nullptr ? atoi(env) : 128, 0) << 20, GGML_CUDA_GRAPH_RESERVE_MIN);
+    }();
+    return reserve;
+}
+
+// tests: GGML_CUDA_GRAPH_OOM_TEST_FREE=N, the device always reports N MiB free, as CUDA does when only destroyed executables free memory
+static bool ggml_cuda_graph_oom_test_free(size_t & free_b) {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_TEST_FREE");
+    if (env == nullptr || *env == '\0') {
+        return false;
+    }
+    free_b = (size_t) std::max(atoi(env), 0) << 20;
+    return true;
+}
+
+// the memory of destroyed executables takes a graph of n_nodes nodes: up to 1/8 more nodes than they had, a try that fails costs one capture
+static bool ggml_cuda_graph_reuse_fits(const ggml_backend_cuda_context * cuda_ctx, size_t n_nodes) {
+    return cuda_ctx->graph_nodes_freed + cuda_ctx->graph_nodes_freed/8 >= n_nodes;
+}
+
+// destroys unused executables of the backend other than those of `keep`, the least recently used first, until `need` bytes are free or
+// executables of `n_nodes` nodes are destroyed; returns the number of graphs, free_b: the free device memory afterwards
+static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep, size_t need, size_t n_nodes, size_t & free_b) {
     const int64_t now = ggml_time_us();
     size_t total = 0;
     for (int n = 0; ; ++n) {
@@ -3355,7 +3393,8 @@ static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, con
             (void) cudaGetLastError();
             free_b = SIZE_MAX; // unknown
         }
-        if (free_b >= need) {
+        ggml_cuda_graph_oom_test_free(free_b);
+        if (free_b >= need || ggml_cuda_graph_reuse_fits(cuda_ctx, n_nodes)) {
             return n;
         }
         auto best = cuda_ctx->cuda_graphs.end();
@@ -3369,13 +3408,15 @@ static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, con
         if (best == cuda_ctx->cuda_graphs.end()) {
             return n;
         }
+        cuda_ctx->graph_nodes_freed += best->second->n_captured_nodes();
         cuda_ctx->cuda_graphs.erase(best);
     }
 }
 
 static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, size_t free_b, int n_dropped, bool captured) {
     static std::atomic<bool> logged[2] = { { false }, { false } };
-    if (!logged[captured].exchange(true)) {
+    size_t test_free = 0;
+    if (!logged[captured].exchange(true) || ggml_cuda_graph_oom_test_free(test_free)) {
         GGML_LOG_WARN("%s: device %d has %zu MiB free, too little for another CUDA graph: %d unused graphs destroyed, %s (GGML_CUDA_GRAPH_OOM_FALLBACK=0 off)\n",
             __func__, cuda_ctx->device, free_b >> 20, n_dropped, captured ? "captured after that" : "this one runs without a capture");
     }
@@ -3389,11 +3430,18 @@ static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, g
     if (graph->oom_time != 0 && ggml_time_us() - graph->oom_time < GGML_CUDA_GRAPH_OOM_WAIT_US) {
         return false;
     }
-    // measured on an RTX 4090: 2 KiB per node on average, in steps of 2 or 4 MiB
-    const size_t need   = (size_t) n_nodes*4096 + ((size_t) 16 << 20);
+    // measured on an RTX 4090: 2 to 8 KiB per node, in steps of 2 or 4 MiB
+    const size_t size   = (size_t) n_nodes*4096;
+    const size_t held   = std::max<int64_t>(0, ggml_cuda_pool_held[ggml_cuda_get_physical_device(cuda_ctx->device)].load());
+    const size_t low    = GGML_CUDA_GRAPH_RESERVE_MIN + ggml_cuda_graph_reserve() - std::min(ggml_cuda_graph_reserve(), held);
     size_t       free_b = 0;
-    const int    n      = ggml_cuda_graph_drop_unused(cuda_ctx, graph, need, free_b);
-    const bool   fits   = free_b >= need;
+    const int    n      = ggml_cuda_graph_drop_unused(cuda_ctx, graph, size + std::max(low, ggml_cuda_graph_reserve()), n_nodes, free_b);
+    // the memory of destroyed executables is not reported as free, but the next ones get it; if another backend took it,
+    // the capture fails and the graph runs without it
+    const bool   fits   = free_b >= size + low || ggml_cuda_graph_reuse_fits(cuda_ctx, n_nodes);
+    if (fits) {
+        cuda_ctx->graph_nodes_freed -= std::min(cuda_ctx->graph_nodes_freed, (size_t) n_nodes);
+    }
     if (n > 0 || !fits) {
         ggml_cuda_graph_oom_log(cuda_ctx, free_b, n, fits);
     }
@@ -3430,7 +3478,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
 
     // no estimate here: everything unused goes
     size_t    free_b    = 0;
-    const int n_dropped = ggml_cuda_graph_drop_unused(cuda_ctx, graph, SIZE_MAX, free_b);
+    const int n_dropped = ggml_cuda_graph_drop_unused(cuda_ctx, graph, SIZE_MAX, SIZE_MAX, free_b);
     if (n_dropped > 0 && !fail) {
         err = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
         if (err != cudaErrorMemoryAllocation) {
@@ -3442,6 +3490,7 @@ static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, co
     const bool ok = err == cudaSuccess;
     ggml_cuda_graph_oom_log(cuda_ctx, free_b, n_dropped, ok);
     if (!ok) {
+        cuda_ctx->graph_nodes_freed = 0; // nothing left to reuse
         *handle = nullptr;
     }
     return ok;
@@ -3711,6 +3760,7 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
             };
             const auto chunk_restart = [&]() {
                 ggml_cuda_graph_drop(graph);
+                cuda_ctx->graph_nodes_freed += chunk.i; // the chunks before it had executables
                 graph->oom_time = ggml_time_us();
                 src1_cache.release();
                 i_first                   = chunk.i;
@@ -3980,7 +4030,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
+            const size_t n_captured       = graph->n_captured_nodes();
             const int  stable             = ggml_cuda_graph_stable_select(graph, properties_changed);
+            cuda_ctx->graph_nodes_freed  += n_captured - std::min(n_captured, graph->n_captured_nodes());
 
             if (stable != 0) {
                 use_cuda_graph = true;
