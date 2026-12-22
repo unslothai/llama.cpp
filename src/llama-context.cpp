@@ -4052,6 +4052,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return 0;
     }
 
+    // as in process_ubatch(): the group can free or overwrite the compute buffers that hold the logits rows of a draft context
+    logits_dev_preserve_family();
+
     // the members whose extra device memory (staging slots, graph results) fits next to what is free now; a group that would run
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
