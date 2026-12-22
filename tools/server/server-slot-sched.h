@@ -3,12 +3,8 @@
 #include "server-common.h"
 #include "server-task.h"
 
-<<<<<<< 8e29e71e06ea
 #include <cstdlib>
-||||||| 88405c1afe45
-=======
 #include <filesystem>
->>>>>>> b13559
 #include <list>
 #include <memory>
 #include <optional>
@@ -96,7 +92,6 @@ struct server_prompt_cache_state {
     }
 };
 
-<<<<<<< 8e29e71e06ea
 // value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
 static inline bool server_prompt_cache_env(const char * name) {
     for (const char * var : { name, "LLAMA_SERVER_CACHE_HYBRID_KEEP" }) {
@@ -108,8 +103,6 @@ static inline bool server_prompt_cache_env(const char * name) {
     return false;
 }
 
-||||||| 88405c1afe45
-=======
 // prompt cache on disk, one file per prompt in a flat directory: {compat}-{prompt hash}.cache
 // file: header | tokens | state | draft state | checkpoints
 // the directory can be shared by many servers, every operation holds a lock on it
@@ -187,7 +180,6 @@ private:
 // id of everything that makes a saved state unusable when it changes
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
->>>>>>> b13559
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
