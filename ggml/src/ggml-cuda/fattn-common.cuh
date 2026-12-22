@@ -8,6 +8,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "qsa-topk-sparse.cuh"
 
 #include <cstdint>
 
@@ -782,6 +783,8 @@ void launch_fattn(
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
 ) {
     constexpr int ncols = ncols1 * ncols2;
+
+    ggml_cuda_qsa_topk_sparse_prepare(ctx, dst, use_sparse && ncols1 == 1);
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
