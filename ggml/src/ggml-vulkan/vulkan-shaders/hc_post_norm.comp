@@ -1,0 +1,56 @@
+#version 450
+// SPDX-License-Identifier: AGPL-3.0-only
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+// One workgroup per 2048-element stream. Keep the residual in registers
+// through the reduction and publish both the residual and the next HC input.
+layout(local_size_x = 512) in;
+layout(push_constant) uniform params {
+    uint stride;
+    uint unused;
+    float eps;
+} pc;
+layout(binding = 0) readonly  buffer X { float x[]; };
+layout(binding = 1) readonly  buffer R { float r[]; };
+layout(binding = 2) readonly  buffer G { float gate[]; };
+layout(binding = 3) readonly  buffer W { float gamma[]; };
+layout(binding = 4) writeonly buffer H { float h[]; };
+layout(binding = 5) writeonly buffer Y { float y[]; };
+
+shared float partial[512];
+
+void main() {
+    const uint stream = gl_WorkGroupID.x;
+    const uint token  = gl_WorkGroupID.y;
+    const uint tid    = gl_LocalInvocationID.x;
+    const uint base   = (token * 4 + stream) * 2048 + tid;
+    const float post  = (1.0 / (1.0 + exp(-gate[token * pc.stride + stream]))) * 2.0;
+
+    float v[4];
+    float sum = 0.0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint col = j * 512;
+        float a = x[token * 2048 + tid + col] * post;
+        a += r[base + col];
+        h[base + col] = a;
+        v[j] = a;
+        sum += a * a;
+    }
+
+    // Match the two-stage subgroup reduction of the 512-thread RMS_NORM_MUL.
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = sum;
+    }
+    barrier();
+    sum = 0.0;
+    for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+        sum += partial[i];
+    }
+    const float scale = inversesqrt(subgroupAdd(sum) / 2048.0 + pc.eps);
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint col = j * 512;
+        y[base + col] = scale * v[j] * gamma[stream * 2048 + tid + col];
+    }
+}
