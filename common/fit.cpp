@@ -6,13 +6,17 @@
 #include "log.h"
 
 #include "../src/llama-ext.h"
+#include "fit-fine.h"
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
 #include <cinttypes>
+#include <memory>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -123,6 +127,26 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     if (ctx == nullptr) {
         llama_model_free(model);
         throw std::runtime_error("failed to create llama_context from model");
+    }
+
+    // a draft measured next to its target (ctx_other set by common_fit_draft_target): the speculative decoder turns on
+    // nextn embeddings for DFlash/DSpark/Eagle3 drafts after creating them and installs the backend samplers only on
+    // those (not on DFlash2 / LiliCorr), so do the same and reserve again: the breakdown below then covers the compute
+    // graph the draft actually runs with
+    if (cparams->ctx_other != nullptr) {
+        const bool spec_draft = llama_model_target_layer_ids_n(model) > 0;
+        char buf[32] = {};
+        const bool is_lilicorr = llama_model_meta_val_str(model, "lilicorr.candidate_topk", buf, sizeof(buf)) >= 0 && std::atoi(buf) > 0;
+        const bool is_dflash2  = llama_model_dflash_selector_top_k(model) > 0;
+        if (!spec_draft || is_dflash2 || is_lilicorr) {
+            for (size_t i = 0; i < cparams->n_samplers; i++) {
+                llama_set_sampler(ctx, cparams->samplers[i].seq_id, nullptr);
+            }
+        }
+        if (spec_draft) {
+            llama_set_embeddings_nextn(ctx, true, /*masked*/ !is_dflash2 && !is_lilicorr);
+        }
+        llama_sched_reserve(ctx);
     }
 
     const size_t nd = llama_model_n_devices(model);
@@ -320,6 +344,163 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+// drafts that borrow token_embd/output from their target (DFlash, DSpark, Eagle3) cannot create a context on their
+// own: while measuring such a draft, give it an allocation-free target context as ctx_other (its memory is counted with
+// the main model, not here) and the backend top-k samplers the speculative decoder installs on the draft
+struct common_fit_draft_target {
+    llama_context_params * cparams_dft;
+    llama_context_params   cparams_dft_orig;
+    llama_model   * model = nullptr;
+    llama_context * ctx   = nullptr;
+    std::vector<llama_sampler *>         chains;
+    std::vector<llama_sampler_seq_config> configs;
+
+    common_fit_draft_target(const std::vector<std::string> & paths_model, const llama_model_params * mparams, const llama_context_params * cparams,
+            llama_context_params * cparams_dft, bool backend_sampling, ggml_log_level log_level)
+        : cparams_dft(cparams_dft), cparams_dft_orig(*cparams_dft) {
+        struct user_data_t {
+            ggml_log_callback callback;
+            void * user_data;
+            ggml_log_level min_level;
+        } ud;
+        llama_log_get(&ud.callback, &ud.user_data);
+        ud.min_level = log_level;
+        llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+            const user_data_t * ud = (const user_data_t *) user_data;
+            ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+        }, &ud);
+
+        llama_model_params mparams_copy = *mparams;
+        mparams_copy.no_alloc  = true;
+        mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
+        model = common_model_load(paths_model, mparams_copy);
+        if (model != nullptr) {
+            ctx = llama_init_from_model(model, *cparams);
+        }
+        llama_log_set(ud.callback, ud.user_data);
+        if (ctx == nullptr) {
+            return; // the draft is measured on its own, as before
+        }
+
+        cparams_dft->ctx_other = ctx;
+        if (backend_sampling && cparams_dft->n_samplers == 0) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) std::max<uint32_t>(1, cparams_dft->n_seq_max); ++seq_id) {
+                llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                llama_sampler_chain_add(chain, llama_sampler_init_top_k(10));
+                chains.push_back(chain);
+                configs.push_back({ seq_id, chain });
+            }
+            cparams_dft->samplers   = configs.data();
+            cparams_dft->n_samplers = configs.size();
+        }
+    }
+
+    // what add_hookup measured with the extra model of the current fit
+    static inline thread_local std::vector<llama_device_memory_data> hookup;
+
+    // what the speculative decoder adds to the target once the draft is attached (common_speculative_impl_draft_dflash and
+    // eagle3): extraction of the target layers the draft reads grows the target's compute buffers, and DFlash/DSpark decoders
+    // read them from a device buffer of n_layers x n_embd x n_batch floats on the target's output device
+    // (llama_context::layer_inp_dev_alloc); added to dmds_extra (laid out on devs, host last). LLAMA_FIT_DRAFT_HOOKUP=0: off
+    void add_hookup(const common_fit_extra_model * extra, const std::vector<ggml_backend_dev_t> & devs,
+            std::vector<llama_device_memory_data> & dmds_extra, ggml_log_level log_level) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_FIT_DRAFT_HOOKUP");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || ctx == nullptr || dmds_extra.size() != devs.size() + 1) {
+            return;
+        }
+
+        std::vector<int32_t> ids;
+        char arch[64] = {0};
+        {
+            struct user_data_t {
+                ggml_log_callback callback;
+                void * user_data;
+                ggml_log_level min_level;
+            } ud;
+            llama_log_get(&ud.callback, &ud.user_data);
+            ud.min_level = log_level;
+            llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+                const user_data_t * ud = (const user_data_t *) user_data;
+                ud->callback(level >= ud->min_level ? level : GGML_LOG_LEVEL_DEBUG, text, ud->user_data);
+            }, &ud);
+            llama_model_params mp = *extra->mparams;
+            mp.no_alloc  = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model * dft = common_model_load(extra->paths_model, mp);
+            llama_log_set(ud.callback, ud.user_data);
+            if (dft == nullptr) {
+                return;
+            }
+            const int32_t * p = llama_model_target_layer_ids(dft);
+            ids.assign(p, p + llama_model_target_layer_ids_n(dft));
+            llama_model_meta_val_str(dft, "general.architecture", arch, sizeof(arch));
+            llama_model_free(dft);
+        }
+        if (ids.empty()) {
+            return;
+        }
+
+        auto dev_index = [&](ggml_backend_dev_t dev) {
+            for (size_t id = 0; id < devs.size(); id++) {
+                if (devs[id] == dev) {
+                    return id;
+                }
+            }
+            return devs.size(); // host
+        };
+
+        const llama_memory_breakdown before = llama_get_memory_breakdown(ctx);
+        const int32_t n_layer = llama_model_n_layer(model);
+        uint32_t n_inp     = 0;
+        bool     ascending = true;
+        for (size_t k = 0; k < ids.size(); k++) {
+            ascending = ascending && (k == 0 || ids[k] > ids[k - 1]);
+            if (ids[k] >= 0 && ids[k] < n_layer) {
+                llama_set_embeddings_layer_inp(ctx, (uint32_t) ids[k], true);
+                n_inp++;
+            }
+        }
+        llama_sched_reserve(ctx);
+        const llama_memory_breakdown after = llama_get_memory_breakdown(ctx);
+
+        std::vector<int64_t> added(devs.size() + 1, 0);
+        for (const auto & [buft, mb] : after) {
+            const auto it = before.find(buft);
+            const int64_t grown = int64_t(mb.compute) - (it == before.end() ? 0 : int64_t(it->second.compute));
+            if (grown > 0) {
+                added[dev_index(ggml_backend_buft_get_device(buft))] += grown;
+            }
+        }
+
+        const char * dev_env = getenv("LLAMA_DFLASH_DEV");
+        if (strcmp(arch, "dflash") == 0 && ascending && n_inp > 0 && (dev_env == nullptr || atoi(dev_env) != 0)) {
+            const int64_t bytes = int64_t(n_inp) * llama_model_n_embd(model) * llama_n_batch(ctx) * int64_t(sizeof(float));
+            ggml_backend_dev_t dev = llama_model_get_dev_output(model);
+            added[dev == nullptr ? devs.size() : dev_index(dev)] += bytes;
+        }
+
+        for (size_t id = 0; id < added.size(); id++) {
+            if (added[id] > 0) {
+                dmds_extra[id].mb.context += added[id];
+                LOG_TRC("%s: the draft's hookup on the target adds %" PRId64 " MiB on %s\n", __func__, added[id]/(1024*1024),
+                    id < devs.size() ? ggml_backend_dev_name(devs[id]) : "the host");
+            }
+        }
+    }
+
+    ~common_fit_draft_target() {
+        *cparams_dft = cparams_dft_orig;
+        for (llama_sampler * chain : chains) {
+            llama_sampler_free(chain);
+        }
+        llama_free(ctx);
+        llama_model_free(model);
+    }
+};
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
@@ -382,6 +563,18 @@ static void common_params_fit_impl(
             LOG_TRC("%s: getting device memory data for the extra model at a context size of %" PRIu32 ":\n",
                 __func__, cparams->n_ctx);
 
+            std::unique_ptr<common_fit_draft_target> draft_target;
+            if (!extra->shares_model) {
+                draft_target.reset(new common_fit_draft_target(
+                    paths_model, mparams, cparams, extra->cparams, extra->backend_sampling, log_level));
+            }
+            // at the placement the extra model is measured with, once per context size: a later placement with fewer target
+            // layers on a device usually costs less there, so this errs toward over-pricing
+            common_fit_draft_target::hookup = dmds_t(devs.size() + 1);
+            if (draft_target) {
+                draft_target->add_hookup(extra, devs, common_fit_draft_target::hookup, log_level);
+            }
+
             dmds_t measured;
             try {
                 measured = common_get_device_memory_data_impl(
@@ -421,6 +614,9 @@ static void common_params_fit_impl(
             placement_extra = placement;
         }
 
+        for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
+            dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
+        }
         for (size_t id = 0; id < dmds.size(); id++) {
             // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
             const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
@@ -916,6 +1112,9 @@ static void common_params_fit_impl(
         // for the first partial layer varying parts can overflow, all further layers use LAYER_FRACTION_MOE:
         common_layer_fraction_t overflow_type = LAYER_FRACTION_MOE;
 
+        // fine overflow: number of partial layers after the first one that use LAYER_FRACTION_ATTN instead of MOE
+        uint32_t n_attn = 0;
+
         uint32_t n_full() const {
             assert(n_layer >= n_part);
             return n_layer - n_part;
@@ -972,6 +1171,11 @@ static void common_params_fit_impl(
                 }
                 tensor_buft_overrides[itbo].pattern = get_overflow_pattern(il, il == il0 ? ngl_per_device[id].overflow_type : LAYER_FRACTION_MOE);
                 tensor_buft_overrides[itbo].buft = il == il0 ? overflow_bufts[id] : ggml_backend_cpu_buffer_type();
+                if (il > il0 && il - il0 <= ngl_per_device[id].n_attn) {
+                    // same block as the MOE pattern just set (blk\.<block>\....), its shared experts and router overflow too
+                    const size_t block = strtoul(tensor_buft_overrides[itbo].pattern + strlen("blk\\."), nullptr, 10);
+                    tensor_buft_overrides[itbo].pattern = get_overflow_pattern(block, LAYER_FRACTION_ATTN);
+                }
                 itbo++;
             }
             il0 += ngl_per_device[id].n_part;
@@ -1400,6 +1604,7 @@ static void common_params_fit_impl(
             } else {
                 ngl_per_device_test[id].overflow_type = LAYER_FRACTION_ATTN;
                 LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_ATTN\n", __func__);
+                const int64_t mem_up = mem_test[id];
                 mem_test = get_memory_for_layers(__func__, ngl_per_device_test, overflow_bufts_test);
                 if (mem_test[id] < targets[id] && (id + 1 == nd || mem_test[id + 1] < targets[id + 1])) {
                     ngl_per_device = ngl_per_device_test;
@@ -1408,6 +1613,32 @@ static void common_params_fit_impl(
                     id_dense_start = id_dense_start_test;
                     LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type)=(%" PRIu32 ", %" PRIu32 ", ATTN), id_dense_start=%zu\n",
                         __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, id_dense_start);
+                }
+
+                // UP missed by a little: keep UP and move the dense FFN tensors of the next layers off instead
+                if (common_fit_fine_overflow_enabled()) {
+                    std::vector<ngl_t> ngl_per_device_fine = ngl_per_device_test;
+                    ngl_per_device_fine[id].overflow_type = LAYER_FRACTION_UP;
+                    std::vector<int64_t> mem_fine;
+                    auto measure = [&](uint32_t n_attn) -> int64_t {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        LOG_TRC("%s: trying to fit one extra layer with overflow_type=LAYER_FRACTION_UP and %" PRIu32 " more layers ATTN\n",
+                            __func__, n_attn);
+                        mem_fine = get_memory_for_layers(__func__, ngl_per_device_fine, overflow_bufts_test);
+                        return id + 1 == nd || mem_fine[id + 1] < targets[id + 1] ? mem_fine[id] : INT64_MAX;
+                    };
+                    int64_t mem_fine_id = 0;
+                    const uint32_t n_attn = common_fit_fine_overflow(targets[id], mem_up, mem[id],
+                        ngl_per_device_fine[id].n_part - 1, measure, mem_fine_id);
+                    if (n_attn > 0) {
+                        ngl_per_device_fine[id].n_attn = n_attn;
+                        ngl_per_device = ngl_per_device_fine;
+                        overflow_bufts = overflow_bufts_test;
+                        mem            = mem_fine;
+                        id_dense_start = id_dense_start_test;
+                        LOG_TRC("%s: set ngl_per_device[%zu].(n_layer, n_part, overflow_type, n_attn)=(%" PRIu32 ", %" PRIu32 ", UP, %" PRIu32 "), id_dense_start=%zu\n",
+                            __func__, id, ngl_per_device[id].n_layer, ngl_per_device[id].n_part, n_attn, id_dense_start);
+                    }
                 }
             }
         }
