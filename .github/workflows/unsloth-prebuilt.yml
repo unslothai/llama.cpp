@@ -101,8 +101,6 @@ env:
   # Base-tag fallback (scripts/unsloth/pick_base.py): when the newest aged tag refuses a pin (merge, reconcile_op_count, merge_checks or
   # pin_contract), try up to this many older aged tags, newest first, never below the last published release's base.
   # "latest" only; an explicit tag stays strict unless the base_fallback input asks for it.
-  # On the schedule, when none of them takes the pin set and the newest published release already carries it, that release is kept: a green run
-  # that builds nothing, with a warning and the full list of refusing pins. unsloth-prebuilt-deadman.yml turns red once that lasts too long.
   UNSLOTH_LLAMA_BASE_FALLBACK_DEPTH: "6"
 
 # Keyed on the input, not the resolved tag: workflow-level concurrency is evaluated before any job runs, so it cannot see

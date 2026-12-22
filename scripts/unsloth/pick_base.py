@@ -9,12 +9,8 @@ the pin merge (a conflict additive_merge.py refuses), reconcile_op_count.py, mer
 at most --depth tags back and never below the base of the last published release, so a fallback can never ship something older than what
 users already have. The compile gate is not tried per candidate: it costs a CPU build each, and it still runs on whatever is picked.
 
-If nothing merges and --published-set names the pin set of our newest published release, that release is kept: its base is printed, resolve finds
-the tag already published and builds nothing. Upstream moves past a pin set within a day or two of a release, and until the next repin a nightly
-has nothing new to ship, which is not a broken pipeline. The note says so and lists every pin the newest tag refuses, not only the first.
-The schedule passes it, a dispatch does not: somebody who asks for a build gets the failure.
-
-Otherwise the newest tag is printed unchanged, so the resolve step's own merge loop fails exactly as it did before this existed.
+If nothing merges and --published-set names the pin set of our newest published release, that release is kept: its base is printed and nothing is built.
+Only the schedule passes --published-set, so a dispatch still fails.
 
 Prints the chosen tag on stdout. Everything else goes to stderr, the job summary ($GITHUB_STEP_SUMMARY) and --note / --report.
 
@@ -79,7 +75,6 @@ def published_floor(own: list) -> int | None:
 
 
 def newest_published(own: list) -> str | None:
-    """Tag of the most recently published release of ours."""
     rel = [r for r in own if not r.get("draft") and OWN_TAG_RE.match(r.get("tag_name", "")) and r.get("published_at")]
     return max(rel, key=lambda r: epoch(r["published_at"]))["tag_name"] if rel else None
 
@@ -135,7 +130,7 @@ def start_merge(repo: Path, p: dict, *extra: str) -> bool:
 
 
 def merge_pin(repo: Path, p: dict) -> bool:
-    """Merge one pin the way resolve does. False = refused; the conflicted merge is left in place."""
+    """Merge a pin as resolve does; on False the conflicted merge is left for the caller to abort."""
     if start_merge(repo, p):
         return True
     ok, _ = run_check("additive_merge.py", cwd=repo)
@@ -146,8 +141,7 @@ def merge_pin(repo: Path, p: dict) -> bool:
 
 
 def refusing_pins(repo: Path, ref: str, pins: list[dict]) -> list[str]:
-    """Every pin that does not merge onto `ref`, not only the first one. A refused pin is forced in, so a later pin that contains it is judged
-    on its own lines: its side wins each conflict, and a file deleted on either side stays deleted, so each pin that edits it is listed."""
+    """Every pin that does not merge onto `ref`. Refused pins are forced in, so a pin is judged on its own edits, not on a refused one it contains."""
     git(repo, "checkout", "-q", "--detach", "--force", ref)
     out = []
     for p in pins:
@@ -305,8 +299,7 @@ def main() -> int:
             if refused[0]["check"] == "merge":
                 try:
                     blockers = refusing_pins(repo, f"refs/tags/{name}" if ref == name else ref, pins)
-                except RuntimeError as e:  # the list is only a report, the release is kept without it
-                    log(f"::warning::could not list every refusing pin: {e}")
+                except RuntimeError as e:                    log(f"::warning::could not list every refusing pin: {e}")
         base = kept.split("-mix-")[0] if kept else chosen
         if base and base != first and all(ref == name for name, ref in cands):
             behind = lag(repo, first, base, a.upstream)
