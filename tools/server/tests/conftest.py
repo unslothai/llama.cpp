@@ -28,6 +28,8 @@ def set_server_reuse(request):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
+    # [TAG_PREEMPT] the report of each phase on the item (item.rep_setup / rep_call / rep_teardown), so a fixture can tell that its test failed
+    setattr(item, "rep_" + outcome.get_result().when, outcome.get_result())
     # the shared server may be in a bad state after a failure
     if outcome.get_result().failed:
         stop_shared_server()

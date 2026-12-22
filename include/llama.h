@@ -929,6 +929,28 @@ extern "C" {
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
+    // [TAG_PREEMPT] true when the sequences draw on one pool of cells, so one sequence's growth takes room from the others
+    // false for a recurrent state, a cache with a stream per sequence, or one that keeps its own streams per sequence whatever the unified flag says
+    LLAMA_API bool llama_memory_shares_cells(llama_memory_t mem);
+
+    // [TAG_PREEMPT] cells held by at least one sequence, read from the cells themselves: a cell several sequences share counts once
+    // n_reclaimable, if not NULL, receives how many of them are held only by sequences in seq_free (freed if those sequences were removed)
+    // returns -1 when the memory cannot tell (a recurrent state, or a cache that keeps per-sequence streams of its own)
+    LLAMA_API int32_t llama_memory_n_cells_used(
+            llama_memory_t   mem,
+      const llama_seq_id   * seq_free,
+                    size_t   n_seq_free,
+                   int32_t * n_reclaimable);
+
+    // [TAG_PREEMPT] bytes of every buffer the memory holds for all its sequences (KV, recurrent state, indexer), on any device;
+    // an upper bound on the state of one sequence that fills the whole cache. Weights and caches of weights are not included.
+    LLAMA_API size_t llama_memory_size_bytes(llama_memory_t mem);
+
+    // [TAG_PREEMPT] run the in-place update a seq_add() recorded, which llama_decode() would otherwise run at the start of the next batch
+    // takes the context because the update is a graph; returns 1 when one was run, 0 when none was due, and -1 when one is still due
+    // after the call (the update failed): the shifted positions do not match their K yet, so the cells must not be saved or dropped
+    LLAMA_API int32_t llama_memory_update(struct llama_context * ctx);
+
     //
     // State / sessions
     //
