@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+// Host token-only draw for a chain of empty stages followed by dist.
+// LLAMA_TOKEN_NULL declines before consuming RNG. Does not accept the token.
+LLAMA_API llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n);
+
 //
 // llama architecture queries
 //
