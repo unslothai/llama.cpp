@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 struct ggml_cuda_host_mailbox {
@@ -60,7 +61,20 @@ struct ggml_cuda_host_mailbox {
             return false;
         }
         memset((void *) hdr, 0, sizeof(header));
-        thread = std::thread([this] { run(); });
+        try {
+            thread = std::thread([this] { run(); });
+        } catch (const std::system_error & e) {
+            static const bool fallback = [] {
+                const char * v = getenv("GGML_CUDA_HOST_MAILBOX_FALLBACK");
+                return !v || strcmp(v, "0") != 0;
+            }();
+            if (!fallback) {
+                throw;
+            }
+            // No request was queued. The caller releases the mailbox and uses its host function.
+            GGML_LOG_WARN("%s: cannot start the mailbox thread (%s), the host calls use a host function\n", __func__, e.what());
+            return false;
+        }
         GGML_LOG_INFO("%s: a thread of the backend serves the host calls (GGML_CUDA_HOST_MAILBOX=0 turns it off)\n", __func__);
         return true;
     }
