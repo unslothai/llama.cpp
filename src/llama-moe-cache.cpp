@@ -4415,6 +4415,14 @@ ggml_tensor * llama_moe_cache::build_seed_ids(const llm_graph_context & g, const
     return res;
 }
 
+bool llama_moe_cache::can_prefetch(const llm_graph_context & g, int32_t il) const {
+    if (g.cparams.moe_random_routing || il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return false;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    return ig >= 0 && pimpl->lookup_in_graph(g, ig);
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
