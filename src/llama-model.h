@@ -1025,7 +1025,7 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
-    // LLAMA_LAZY_LOOKAHEAD: background prefetch of the table in can_prefetch, null if off
+    // LLAMA_LAZY_LOOKAHEAD, LLAMA_LAZY_READ_ONCE: background reads of the table in can_prefetch, null if off
     std::unique_ptr<llama_row_lookahead> lookahead;
 
     // the rows of the lazily read table that tokens[n_prev, n_tokens) select, empty if the model does not support the lookahead

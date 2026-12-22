@@ -1828,6 +1828,9 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
+        // all buffers are allocated: a table that stayed on disk may use what is left of the RAM (LLAMA_LAZY_READ_ONCE)
+        llama_model_lookahead_read_once(model_tgt);
+
         if (!is_resume) {
             return init();
         }

@@ -2044,7 +2044,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         can_prefetch.insert(per_layer_tok_embd);
 
-        if (llama_row_lookahead::n_max() > 0) {
+        if (llama_row_lookahead::n_max() > 0 || llama_row_lookahead::read_once_reserve() > 0) {
             lookahead = std::make_unique<llama_row_lookahead>(per_layer_tok_embd);
         }
     }
@@ -3817,7 +3817,7 @@ size_t llama_model_lookahead_n_tokens(const struct llama_model * model) {
 }
 
 void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev) {
-    if (!model->lookahead) {
+    if (!model->lookahead || llama_row_lookahead::n_max() == 0) {
         return;
     }
     // in small parts, so that the rows of the next tokens come first
@@ -3826,6 +3826,18 @@ void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id
         const size_t n_ctx = std::min<size_t>(i, 2);
         const size_t n     = std::min(n_part, n_tokens - i);
         model->lookahead->push(seq_id, pos + (llama_pos) (i - n_prev), n, model->lookahead_rows(tokens + i - n_ctx, n + n_ctx, n_ctx));
+    }
+}
+
+void llama_model_lookahead_read_once(const struct llama_model * model) {
+    if (model->lookahead) {
+        size_t n_mapped = 0;
+        for (const auto & [name, t] : model->tensors_by_name) {
+            if (t != model->per_layer_tok_embd && t->buffer && !t->view_src && strstr(ggml_backend_buffer_name(t->buffer), "_Mapped")) {
+                n_mapped += ggml_nbytes(t);
+            }
+        }
+        model->lookahead->read_once(n_mapped);
     }
 }
 
