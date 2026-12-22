@@ -17142,7 +17142,10 @@ static size_t ggml_vk_upload_ring_size(const vk_device & device) {
 static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t size) {
     const size_t ring_size = ggml_vk_upload_ring_size(ctx->device);
     const size_t align = std::max<size_t>(16, ctx->device->properties.limits.optimalBufferCopyOffsetAlignment);
-    if (ring_size == 0 || size > ring_size || ctx->upload_ring_failed) {
+    if (ctx->upload_ring_failed) {
+        return SIZE_MAX;
+    }
+    if (ring_size == 0 || size > ring_size) {
         return SIZE_MAX;
     }
     if (ctx->upload_ring == nullptr) {
