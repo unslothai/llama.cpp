@@ -2872,8 +2872,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 else        { shader_data = flash_attn_f32_f16_flip_f16acc_cm1_data; shader_size = flash_attn_f32_f16_flip_f16acc_cm1_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_flip_cm1" : "flash_attn_f32_f16_flip_cm1";
             } else if (fa.first.flags & FA_FLAG_DIRECT_512) {
-                spv_data = flash_attn_f32_f16_direct512_cm1_data;
-                spv_size = flash_attn_f32_f16_direct512_cm1_len;
+                shader_data = flash_attn_f32_f16_direct512_cm1_data;
+                shader_size = flash_attn_f32_f16_direct512_cm1_len;
                 name = "flash_attn_f32_f16_direct512_cm1";
             } else {
                 if (f32acc) { shader_data = flash_attn_f32_f16_cm1_data;        shader_size = flash_attn_f32_f16_cm1_len; }
