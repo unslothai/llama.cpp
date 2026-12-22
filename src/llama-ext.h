@@ -233,6 +233,10 @@ LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
 // device holding the output layer of the model (where the speculative decoder keeps its layer-input buffer), nullptr for the CPU
 LLAMA_API ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model);
 
+// bytes of the weights read on demand from a mapping (TENSOR_READ_LAZY, e.g. a per-layer embedding table with --lazy-mode on,
+// or auto and larger than 4 GiB), also of a no_alloc load: they sit in a host buffer type but are never resident
+LLAMA_API size_t llama_model_lazy_bytes(const struct llama_model * model);
+
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
