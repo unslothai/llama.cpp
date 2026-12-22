@@ -10,6 +10,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -270,8 +271,10 @@ static result script_midedit(llama_model * model, const cfg & c, bool lend, int 
     return r;
 }
 
-// script C: a sequence state saved from a plain context and restored into this one (longer than the lent cells), then decode
-static result script_restore(llama_model * model, const cfg & c, bool lend, const std::vector<uint8_t> & state, const std::vector<llama_token> & toks, int n_saved) {
+// script C: a sequence state saved from a plain context and restored into this one (longer than the lent cells), then decode;
+// from host memory, or from a sequence state file (a server slot) or a context state file
+static result script_restore(llama_model * model, const cfg & c, bool lend, const std::vector<uint8_t> & state, const std::vector<llama_token> & toks, int n_saved,
+        const char * seq_file = nullptr, const char * ctx_file = nullptr) {
     result r;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const int on0 = g_n_on, gr0 = g_n_grow;
@@ -280,9 +283,21 @@ static result script_restore(llama_model * model, const cfg & c, bool lend, cons
         r.ok = false;
         return r;
     }
-    const size_t n = llama_state_seq_set_data(ctx, state.data(), state.size(), 0);
-    if (n != state.size()) {
-        fprintf(stderr, "state restore read %zu of %zu bytes\n", n, state.size());
+    bool   ok = false;
+    size_t n  = 0;
+    if (seq_file || ctx_file) {
+        // the files hold the state and the tokens it was saved with
+        std::vector<llama_token> got(n_saved);
+        size_t n_got = 0;
+        ok = seq_file ? llama_state_seq_load_file(ctx, seq_file, 0, got.data(), got.size(), &n_got) > 0 :
+                        llama_state_load_file(ctx, ctx_file, got.data(), got.size(), &n_got);
+        ok = ok && n_got == got.size() && std::equal(got.begin(), got.end(), toks.begin());
+    } else {
+        n  = llama_state_seq_set_data(ctx, state.data(), state.size(), 0);
+        ok = n == state.size();
+    }
+    if (!ok) {
+        fprintf(stderr, "state restore failed (%zu of %zu bytes)\n", n, state.size());
         r.ok = false;
         llama_free(ctx);
         return r;
@@ -446,6 +461,10 @@ int main(int argc, char ** argv) {
             state.resize(llama_state_seq_get_size(ctx, 0));
             ok = llama_state_seq_get_data(ctx, state.data(), state.size(), 0) == state.size();
         }
+        const std::string seq_file = "test-kv-lend-seq.bin";
+        const std::string ctx_file = "test-kv-lend-ctx.bin";
+        ok = ok && llama_state_seq_save_file(ctx, seq_file.c_str(), 0, toks.data(), n_saved) > 0 &&
+             llama_state_save_file(ctx, ctx_file.c_str(), toks.data(), n_saved);
         if (ctx) {
             llama_free(ctx);
         }
@@ -456,7 +475,15 @@ int main(int argc, char ** argv) {
             const result a = script_restore(model, cc, false, state, toks, n_saved);
             const result b = script_restore(model, cc, true,  state, toks, n_saved);
             all &= compare("seq state restore past the cells", a, b, 1);
+            const result fa = script_restore(model, cc, false, state, toks, n_saved, seq_file.c_str());
+            const result fb = script_restore(model, cc, true,  state, toks, n_saved, seq_file.c_str());
+            all &= compare("seq state file past the cells", fa, fb, 1);
+            const result ga = script_restore(model, cc, false, state, toks, n_saved, nullptr, ctx_file.c_str());
+            const result gb = script_restore(model, cc, true,  state, toks, n_saved, nullptr, ctx_file.c_str());
+            all &= compare("context state file past the cells", ga, gb, 1);
         }
+        std::remove(seq_file.c_str());
+        std::remove(ctx_file.c_str());
     }
 
     llama_model_free(model);
