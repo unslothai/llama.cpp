@@ -473,6 +473,7 @@ llama_build_and_test(test-moe-cache-dev-share.cpp)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-cuda-keepalive-policy.cpp LABEL behavior LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
+llama_build_and_test(test-fattn-sum.cpp LINK ggml)
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
 llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)
