@@ -1152,6 +1152,37 @@ struct test_flash_attn_ext_banded_pos : public test_case {
     }
 };
 
+// Verify a single three-query batch against a cache with unrelated cells.
+struct test_flash_attn_verify6_list : public test_flash_attn_ext {
+    const int layout;
+
+    test_flash_attn_verify6_list(int64_t cells, int layout)
+        : test_flash_attn_ext(256, 256, 4, {6, 1}, cells, 3, true, false, 0, 0, GGML_PREC_F32,
+                              GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false), layout(layout) {}
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",verify6_list=" + std::to_string(layout);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        GGML_ASSERT(m && m->ne[0] == kv && m->ne[1] == 3 && ggml_is_contiguous(m));
+        std::vector<ggml_fp16_t> data(3*kv, ggml_fp32_to_fp16(-INFINITY));
+        for (int j = 0; j < 3; ++j) {
+            for (int64_t p = 0; p < kv; ++p) {
+                const bool keep = layout == 0 ? p < 597 + j :
+                                  layout == 1 ? p < 29 || (p >= kv - 597 && p < kv - 2 + j) :
+                                  layout == 2 ? p == 33*j + 15 : p < kv - 2 + j;
+                if (keep) {
+                    data[j*kv + p] = ggml_fp32_to_fp16(0.0f);
+                }
+            }
+        }
+        ggml_backend_tensor_set(m, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // large Q values, so the online softmax has to rescale the partial results
 struct test_flash_attn_ext_large_logits : public test_flash_attn_ext {
     static constexpr int q_range = 20;
@@ -2621,6 +2652,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 32));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 4, {6, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0, 0, 24));
+
+    test_cases.emplace_back(new test_flash_attn_verify6_list(16384, 0));
+    test_cases.emplace_back(new test_flash_attn_verify6_list(16640, 1));
+    test_cases.emplace_back(new test_flash_attn_verify6_list(16384, 2));
+    test_cases.emplace_back(new test_flash_attn_verify6_list(16384, 3));
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
