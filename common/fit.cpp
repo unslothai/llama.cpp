@@ -776,6 +776,7 @@ static void common_params_fit_impl(
     // the extra model competes for the same memory as the main model, add it to every measurement
     // its memory is measured again whenever the context it follows changes
     // mp is the main model placement the memory in dmds was measured at
+    bool logged_share_compute = false;
     auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * mp) {
         if (extra == nullptr) {
             return;
@@ -848,12 +849,22 @@ static void common_params_fit_impl(
         for (size_t id = 0; id < dmds.size() && id < common_fit_draft_target::hookup.size(); id++) {
             dmds[id].mb.context += common_fit_draft_target::hookup[id].mb.context;
         }
+        size_t saved_compute = 0;
         for (size_t id = 0; id < dmds.size(); id++) {
             // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
             const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
+            if (shared && id < devs.size()) {
+                saved_compute += std::min(dmds[id].mb.compute, dmds_extra[id].mb.compute);
+            }
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
             dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
+        }
+        // launchers look for the first words of this line in the binary to know that the fit prices the sharing: keep them
+        if (saved_compute > 0 && !logged_share_compute) {
+            logged_share_compute = true;
+            LOG_INF("%s: draft shares compute buffers with target (LLAMA_SHARE_COMPUTE_BUFFERS): charging max(target, draft) compute, saving %.1f MiB VRAM\n",
+                __func__, saved_compute/double(MiB));
         }
     };
 
@@ -2103,8 +2114,17 @@ void common_fit_one_gpu(
             std::vector<ggml_backend_dev_t> devs_dft;
             const std::vector<llama_device_memory_data> dd = common_get_device_memory_data_impl(
                 extra->paths_model, &mp_dft, &cp_dft, devs_dft, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            int64_t compute = 0, compute_dft = 0;
             for (size_t i = 0; i + 1 < dd.size(); i++) {
                 need_dft += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context + dd[i].mb.compute;
+                compute_dft += dd[i].mb.compute;
+            }
+            for (size_t i = 0; i + 1 < dm.size(); i++) {
+                compute += dm[i].mb.compute;
+            }
+            if (extra->shares_compute && devs_dft == devs_1 && dm.back().compute_shareable && dd.back().compute_shareable) {
+                // only the part of the draft beyond the compute buffers of the target is extra, see common_params_fit_impl
+                need_dft -= std::min(compute, compute_dft);
             }
         }
     } catch (const std::exception & e) {
@@ -2168,6 +2188,9 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
 
     outside = false;
     std::vector<llama_device_memory_data> ret(devs.size() + 1);
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+    }
     ret.back().mb = measured.back().mb;
     // host RAM always taken, whatever the main model's mmap: CPU extra buffers, and weights the draft copies.
     // An MTP head shares the target's repacked weights, which the main measurement already charges.
@@ -2277,6 +2300,10 @@ uint32_t common_fit_n_ubatch(
                 for (size_t id = 0; id < dmds.size(); id++) {
                     dmds[id].mb.model   += dmds_extra[id].mb.model;
                     dmds[id].mb.context += dmds_extra[id].mb.context;
+                    if (dmds[id].compute_shareable && dmds_extra[id].compute_shareable) {
+                        // max(target, draft) instead of the sum, see common_params_fit_impl
+                        dmds[id].mb.compute -= std::min(dmds[id].mb.compute, dmds_extra[id].mb.compute);
+                    }
                     dmds[id].mb.compute += dmds_extra[id].mb.compute;
                 }
                 // a draft device outside the main model's (possibly the same GPU through another backend) has no margin checked here
