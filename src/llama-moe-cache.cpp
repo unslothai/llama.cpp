@@ -1597,6 +1597,8 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_ptr buf;     // host memory of the device: the count, the arguments of the call, the result
         ggml_backend_buffer_ptr buf_cpu; // the same memory, for the tensors of the parts
         uint8_t * base       = nullptr;  // nullptr if the graphs are only measured
+        void (*coherent_free)(void *) = nullptr; // HIP: base is coherent host memory of the backend, which calls serve() on its own thread
+        bool one_stream      = false;    // HIP: the backend runs the copies, the calls and the experts one after the other
         size_t    size       = 0;
         size_t    off_result = 0;
 
@@ -1916,7 +1918,7 @@ struct llama_moe_cache::impl {
 
         if (device_lookup) {
             const char * reason = nullptr;
-            if (n_zero > 0) {
+            if (n_zero > 0 && !hip_host_part()) {
                 reason = "misses computed on the CPU (cpu_share > 0)";
             } else if (trace != nullptr) {
                 reason = "LLAMA_MOE_CACHE_TRACE records the host lookups";
@@ -1940,6 +1942,10 @@ struct llama_moe_cache::impl {
         // LLAMA_MOE_CACHE_IN_GRAPH=0 keeps the lookup of the host for all ubatches
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
+        // HIP: the lookup within the graph is there for the CPU share, the device lookup stays without one
+        if (hip_host_part() && n_zero == 0 && env_in_graph == nullptr) {
+            in_graph = false;
+        }
 
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
@@ -2417,6 +2423,10 @@ struct llama_moe_cache::impl {
         for (group & g : groups) {
             download(g);
         }
+        if (hp.coherent_free != nullptr) {
+            ggml_backend_synchronize(devices[hp.id].backend);
+        }
+        free_coherent();
         hp.backend.reset();
         if (hp.threadpool != nullptr) {
             hp.threadpool_free(hp.threadpool);
@@ -2763,6 +2773,45 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // HIP with GGML_HIP_CPU_EXPERTS=1: the backend hands out coherent host memory for the calls and serves them on its own thread
+    using host_alloc_coherent_t = void * (*)(ggml_backend_dev_t, size_t, void **);
+    using host_free_coherent_t  = void (*)(void *);
+
+    static bool get_coherent(ggml_backend_t backend, host_alloc_coherent_t & alloc_fn, host_free_coherent_t & free_fn) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr) {
+            return false;
+        }
+        alloc_fn = (host_alloc_coherent_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_alloc_coherent");
+        free_fn  = (host_free_coherent_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_free_coherent");
+        return alloc_fn != nullptr && free_fn != nullptr;
+    }
+
+    bool hip_host_part() const {
+        host_alloc_coherent_t alloc_fn;
+        host_free_coherent_t  free_fn;
+        return std::any_of(devices.begin(), devices.end(), [&](const device & d) { return d.host_bytes > 0 && get_coherent(d.backend, alloc_fn, free_fn); });
+    }
+
+    void free_coherent() {
+        if (hp.coherent_free != nullptr) {
+            hp.buf_cpu.reset();
+            hp.coherent_free(hp.base);
+            hp.coherent_free = nullptr;
+            hp.base          = nullptr;
+        }
+    }
+
+    // LLAMA_MOE_CPU_POOL_MAX_TOKENS: the largest ubatch whose misses the CPU computes, for larger ones the device copies them all
+    static int64_t pool_max_tokens() {
+        static const int64_t res = [] {
+            const char * env = getenv("LLAMA_MOE_CPU_POOL_MAX_TOKENS");
+            return env != nullptr && *env != '\0' ? std::clamp<int64_t>(atoll(env), 1, max_in_graph) : max_in_graph;
+        }();
+        return res;
+    }
+
     // the host memory and the CPU backend of the host part, if the cached layers are on one device that calls serve(): one call at a time
     bool init_host_part(bool no_alloc) {
         int32_t id = -1;
@@ -2807,15 +2856,32 @@ struct llama_moe_cache::impl {
         hp.off_result = 64 + 2*size_ids + GGML_PAD(n_in*max_in_graph*sizeof(float), 64);
         hp.size       = hp.off_result + GGML_PAD(n_out*n_expert_used*max_in_graph*sizeof(float), 64);
 
+        host_alloc_coherent_t alloc_fn = nullptr;
+        host_free_coherent_t  free_fn  = nullptr;
+        const bool coherent = get_coherent(backend, alloc_fn, free_fn);
+        hp.one_stream = coherent;
+
         if (!no_alloc) {
-            hp.buf.reset(ggml_backend_buft_alloc_buffer(buft_host, hp.size));
+            if (!coherent) {
+                hp.buf.reset(ggml_backend_buft_alloc_buffer(buft_host, hp.size));
+            }
             hp.backend.reset(ggml_backend_dev_init(cpu_dev, nullptr));
-            if (!hp.buf || !hp.backend) {
+            if ((!coherent && !hp.buf) || !hp.backend) {
                 hp.buf.reset();
                 hp.backend.reset();
                 return false;
             }
-            hp.base = (uint8_t *) ggml_backend_buffer_get_base(hp.buf.get());
+            if (coherent) {
+                hp.base = (uint8_t *) alloc_fn(ggml_backend_get_device(backend), hp.size, nullptr);
+                if (hp.base == nullptr) {
+                    hp.backend.reset();
+                    return false;
+                }
+                hp.coherent_free = free_fn;
+                LLAMA_LOG_INFO("%s: coherent mailbox of %zu bytes for the CPU share\n", __func__, hp.size);
+            } else {
+                hp.base = (uint8_t *) ggml_backend_buffer_get_base(hp.buf.get());
+            }
             memset(hp.base, 0, hp.size);
             hp.buf_cpu.reset(ggml_backend_cpu_buffer_from_ptr(hp.base, hp.size));
         }
@@ -2832,6 +2898,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * experts = ctx ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_out, n_expert_used, 1) : nullptr;
         ggml_tensor * call    = ctx ? build_host_call(ctx.get(), ids, ids, input, nullptr) : nullptr;
         if (!ctx || !ggml_backend_supports_op(backend, call) || !ggml_backend_supports_op(backend, build_host_add(ctx.get(), experts, call, ids, ids, input))) {
+            free_coherent();
             hp.buf_cpu.reset();
             hp.buf.reset();
             hp.backend.reset();
@@ -3125,8 +3192,8 @@ struct llama_moe_cache::impl {
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
-                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
-                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
+                // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load, or are mapped by init_device_lookup
+                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w) && !(hip_host_part() && !layers[il].host_dev.empty())) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
                 }
@@ -4799,7 +4866,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     if (in_graph) {
         // the layers that can have a CPU part leave the CPU share of their misses to the host, as with a slot map
-        const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr;
+        const bool share = cpu_map != nullptr && pimpl->groups[ig].dev.carry != nullptr && selected_experts->ne[1] <= impl::pool_max_tokens();
         if (share) {
             pimpl->hp.n_threads_next.store(impl::host_threads(g.cparams, g.ubatch.n_tokens));
         }
@@ -4825,11 +4892,19 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
 
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
-        ggml_build_forward_expand(g.gf, filled);
+        // without side streams they come after the host call instead, see llama_moe_cache_lookup::late
+        const bool one_stream = pimpl->hp.one_stream;
+        if (!(one_stream && share)) {
+            ggml_build_forward_expand(g.gf, filled);
+        } else {
+            ggml_build_forward_expand(g.gf, assign);
+        }
 
         ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
         ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
-        ggml_build_forward_expand(g.gf, book);
+        if (!(one_stream && share)) {
+            ggml_build_forward_expand(g.gf, book);
+        }
 
         auto plane = [&](ggml_tensor * lookup, int k) {
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
@@ -4838,7 +4913,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // one pass without side streams: nothing runs next to the copies
+        const bool two_pass = !layer.biases && g.loras->empty() && !one_stream;
 
         llama_moe_cache_lookup res;
         res.il    = il;
@@ -4848,6 +4924,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
         if (share) {
             res.host_ids = plane(assign, 4);
+            if (one_stream) {
+                res.late[0] = filled;
+                res.late[1] = book;
+            }
         }
 
         return res;
@@ -4903,6 +4983,12 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
             ggml_backend_sched_set_tensor_backend(g.sched, ticket, pimpl->backend(lookup.il));
             g.cb(ticket, "ffn_moe_host_call", lookup.il);
             ggml_build_forward_expand(g.gf, ticket);
+        }
+    }
+
+    for (ggml_tensor * t : lookup.late) {
+        if (t != nullptr) {
+            ggml_build_forward_expand(g.gf, t);
         }
     }
 
