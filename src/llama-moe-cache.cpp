@@ -2757,6 +2757,7 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_preferred = 0;
+        size_t n_ingraph_mapped = 0; // layers whose mmap'd experts init_device_lookup mapped (LLAMA_MOE_CACHE_INGRAPH_MAPPED)
 
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -2774,12 +2775,20 @@ struct llama_moe_cache::impl {
                 continue;
             }
             init_dev((int32_t) ig, no_alloc);
+            if (g.dev.ok && !no_alloc && !hip_host_part() && llama_moe_cache_ingraph_mapped_enabled() && !layers[g.layers[0]].host_dev.empty() &&
+                    llama_moe_cache_is_mapped_file(layers[g.layers[0]].experts[0]->buffer)) {
+                n_ingraph_mapped += g.layers.size();
+            }
             if (g.dev.ok && g.dev_lookup) {
                 g.dev_lookup = false;
                 n_preferred += g.layers.size();
             }
         }
 
+        if (n_ingraph_mapped > 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 engaged for %zu layers (mmap'd experts mapped by the device lookup are looked up and filled within the graph)\n",
+                __func__, n_ingraph_mapped);
+        }
         if (n_preferred > 0 && !no_alloc) {
             LLAMA_LOG_INFO("%s: %zu layers use the lookup within the graph instead of the device lookup (LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 to disable)\n",
                 __func__, n_preferred);
@@ -3644,6 +3653,13 @@ struct llama_moe_cache::impl {
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
                 // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load, or are mapped by init_device_lookup
+                // (that page-locks the whole mapping, so pin() cannot register its weights again and pins.has() stays false for them)
+                if (llama_moe_cache_ingraph_mapped_enabled() && !layers[il].host_dev.empty()) {
+                    if (!ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
+                        return false;
+                    }
+                    continue;
+                }
                 if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w) && !(hip_host_part() && !layers[il].host_dev.empty())) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;
