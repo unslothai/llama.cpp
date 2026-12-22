@@ -15,6 +15,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// without these windows.h brings in rpcndr.h and its "small" macro, which breaks llama-moe-cache.cpp
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #elif defined(__linux__)
 #include <sched.h>
