@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // GGML_CPU_MOE_ONE_PASS against the separate ops, bit for bit. The switch is set by CMake.
 // One pass: the same expert job twice, the second time with its gate result marked as an output, which keeps the ops separate.
+// More than one token: the separate ops run in both.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -110,7 +111,7 @@ static bool test_job(ggml_backend_t be, const job & j) {
     ggml_backend_graph_compute(be, gf[1]);
     const int engaged_ref = n_engaged - before - engaged;
     const bool same = memcmp(out[0]->data, out[1]->data, ggml_nbytes(out[0])) == 0;
-    const bool ok = same && engaged == 1 && engaged_ref == 0;
+    const bool ok = same && engaged == (j.n_tok == 1 ? 1 : 0) && engaged_ref == 0;
     if (!ok) {
         printf("FAIL one pass %s %s k=%d ff=%d tok=%d live=%d merged=%d scale=%d glu=%d threads=%d: same=%d engaged=%d/%d\n", ggml_type_name(j.gu), ggml_type_name(j.down),
                 (int) j.k, (int) j.ff, (int) j.n_tok, j.live, j.merged, j.scale, j.glu, j.threads, same, engaged, engaged_ref);
