@@ -5020,7 +5020,13 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         lm_merged_active = true;
-        ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
+        // KV lend: the usual graphs of a lent context hold smaller compute buffers than those of an unlent one, so the same group
+        // grows them by more. The limit counts from the size at the logical context, as without lending; the headroom below still
+        // keeps the group inside the free memory (LLAMA_KV_LEND_GROUP_GROW=0: count from the current size)
+        static const bool lend_group_grow = getenv("LLAMA_KV_LEND_GROUP_GROW") == nullptr || atoi(getenv("LLAMA_KV_LEND_GROUP_GROW")) != 0;
+        const size_t lend_c_now = kv_lend.active && lend_group_grow ? kv_lend_dev_compute() : 0;
+        const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
+        ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max + lend_grow);
         if (lm_guarded) {
             ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
             if (lm_grow_floor > lm_pool_reserve) {
@@ -5035,6 +5041,14 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
         lm_merged_active = false;
+        if (lend_grow > 0 && st == GGML_STATUS_SUCCESS) {
+            const size_t c_group = kv_lend_dev_compute();
+            static std::atomic<bool> logged { false };
+            if (c_group > lend_c_now + lm_grow_max && !logged.exchange(true)) {
+                LLAMA_LOG_INFO("decode_layer_major: KV lend: a group of %zu ubatches grew the compute buffers %.2f -> %.2f MiB, above the %.0f MiB limit "
+                    "without the lent share (LLAMA_KV_LEND_GROUP_GROW=0 disables)\n", b - a, lend_c_now/1048576.0, c_group/1048576.0, lm_grow_max/1048576.0);
+            }
+        }
         if (st != GGML_STATUS_ALLOC_FAILED) {
             n_sub++;
             if (st == GGML_STATUS_SUCCESS) {
@@ -7905,6 +7919,7 @@ void llama_context::kv_lend_set_budget() {
 
     kv_lend.budget      = cache + kv_dev + c_dev;
     kv_lend.compute_max = c_dev + kv_lend.lent_compute;
+    kv_lend.compute_log = kv_lend.compute_max;
 
     LLAMA_LOG_INFO("%s: KV lend: device budget %.2f MiB = MoE cache %.2f + KV %.2f + compute %.2f MiB; "
         "the cache gives back %.2f MiB (KV) + %.2f MiB (compute) as the KV grows to %u cells\n", __func__,

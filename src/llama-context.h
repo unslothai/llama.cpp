@@ -341,6 +341,7 @@ private:
         size_t   compute_max = 0; // device compute bytes the budget keeps for the logical size
         size_t   lent_kv     = 0;
         size_t   lent_compute = 0;
+        size_t   compute_log  = 0; // this context's own device compute buffers at the logical size
         size_t   lent_deps   = 0; // compute buffers of the dependent contexts at their lent size
         int      n_grow      = 0;
         double   t_grow_ms   = 0.0;
