@@ -2252,7 +2252,17 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         LOG_WRN("%s: --moe-cache-mib auto needs --fit on, not using a MoE cache\n", __func__);
     }
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    // the draft loads after the target model: without a split of its own it would follow the target's fitted split (or the
+    // free memory left by the target), not the placement the fit priced
+    if (params.fit_params && params.speculative.has_dft() && common_fit_extra_split(params.speculative.draft.tensor_split, 128)) {
+        std::string ts;
+        for (size_t i = 0; i < 128 && params.speculative.draft.tensor_split[i] > 0.0f; i++) {
+            ts += (ts.empty() ? "" : ",") + std::to_string(int64_t(params.speculative.draft.tensor_split[i]));
+        }
+        COM_INF("fit: loading the draft model with the split it was measured with: %s (LLAMA_FIT_DRAFT_SPLIT=0 to inherit the target's)\n", ts.c_str());
+    }
+
+    llama_model * model = common_fit_refuses_load() ? nullptr : common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;
     }
