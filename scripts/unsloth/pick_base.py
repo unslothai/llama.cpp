@@ -5,7 +5,7 @@
 
 Upstream breaks a pin every so often (b12696..b12719 broke #386/#431 against the inkling2 clip and mix changes), and until the pin is repinned every
 nightly then failed at resolve and published nothing. The newest aged tag is still tried first and still wins whenever it merges. Only when it fails
-the pin merge (a conflict additive_merge.py refuses), merge_checks.py or pin_contract.py does this walk to the next older aged tag, newest first,
+the pin merge (a conflict additive_merge.py refuses), reconcile_op_count.py, merge_checks.py or pin_contract.py does this walk to the next older aged tag, newest first,
 at most --depth tags back and never below the base of the last published release, so a fallback can never ship something older than what
 users already have. The compile gate is not tried per candidate: it costs a CPU build each, and it still runs on whatever is picked.
 
@@ -123,7 +123,7 @@ def run_check(script: str, *args: str, cwd: Path) -> tuple[bool, str]:
 
 
 def trial(repo: Path, ref: str, pins: list[dict], prs_json: str, tmp: Path) -> dict | None:
-    """Merge every pin onto `ref` the way resolve does, then run the two tree checks. None = clean, else what refused."""
+    """Merge every pin onto `ref` the way resolve does, then run its tree checks. None = clean, else what refused."""
     git(repo, "checkout", "-q", "--detach", "--force", ref)  # ref is refs/tags/<name> or a commit
     for p in pins:
         name = f"{p['repo']}#{p['number']}"
@@ -137,6 +137,11 @@ def trial(repo: Path, ref: str, pins: list[dict], prs_json: str, tmp: Path) -> d
             continue
         git(repo, "merge", "--abort", check=False)
         return {"pin": name, "check": "merge", "detail": "does not merge cleanly onto the base + the pins before it"}
+    # resolve reconciles the op counts first and fails the run on a refusal, so it is a refusal here too
+    if pins and (repo / "ggml/include/ggml.h").is_file():
+        ok, out = run_check("reconcile_op_count.py", "--root", ".", "--base-ref", ref, cwd=repo)
+        if not ok:
+            return {"pin": "", "check": "reconcile_op_count", "detail": out.splitlines()[-1] if out else ""}
     ok, out = run_check("merge_checks.py", "--root", ".", cwd=repo)
     if not ok:
         return {"pin": "", "check": "merge_checks", "detail": out.splitlines()[-1] if out else ""}

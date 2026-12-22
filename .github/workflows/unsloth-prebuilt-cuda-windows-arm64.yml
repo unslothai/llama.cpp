@@ -295,7 +295,12 @@ jobs:
           if ($machine -ne 0xAA64) { throw "ggml-cuda.dll is not an ARM64 image (machine 0x$('{0:X4}' -f $machine))" }
 
       - name: ccache stats
-        if: ${{ always() }}
+        # Stats are informational: skip them when Configure ccache found no usable
+        # ccache (empty launcher), and never fail the leg over them. On 12-13 the
+        # arm64/cuda13-portable leg built fine and then died here on
+        # "ccache: command not found", which blocked the release publish.
+        if: ${{ always() && env.CCACHE_LAUNCHER != '' }}
+        continue-on-error: true
         shell: bash
         run: |
           ccache -s -v
