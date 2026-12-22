@@ -192,6 +192,17 @@ void llama_model_dflash::load_tensors_layers_mistral_large4() {
 }
 
 // DSpark block [anchor, mask_1, ..., mask_k] per sequence: slot k > 0 uses mask row k - 1, the anchor uses its (normed) token embedding
+// LLAMA_DSPARK_ANCHOR_CONT=1: the markov head copies the strided anchor tokens to a contiguous tensor before the row lookup (the old path).
+// By default it looks up the rows of every token of the block and takes the anchor rows from them, which avoids
+// a CPU copy of the token input in every draft graph (build_dspark_inp_block does the same for the token embeddings)
+static bool dspark_anchor_cont() {
+    static const bool v = [] {
+        const char * env = getenv("LLAMA_DSPARK_ANCHOR_CONT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return v;
+}
+
 ggml_tensor * llama_model_dflash::build_dspark_inp_block(const llm_graph_context & g, const llama_model & model, ggml_tensor * inp_tokens) {
     ggml_context * ctx0 = g.ctx0;
 
@@ -403,8 +414,16 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
     const size_t base_stride = (size_t) block_drafts * base->nb[1];
 
-    ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
-    prev = ggml_cont_1d(ctx0, prev, n_blocks);
+    // the markov rows of the anchor tokens: with LLAMA_DSPARK_ANCHOR_CONT=1 from a contiguous copy of the strided tokens, else
+    // the rows of every token of the block, then the anchor rows (a copy of a strided view on the device holding w1)
+    ggml_tensor * prev      = nullptr;
+    ggml_tensor * w1_anchor = nullptr;
+    if (dspark_anchor_cont()) {
+        prev = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0), n_blocks);
+    } else {
+        ggml_tensor * w1_all = ggml_get_rows(ctx0, w1, tokens);
+        w1_anchor = ggml_cont(ctx0, ggml_view_2d(ctx0, w1_all, w1_all->ne[0], n_blocks, (size_t) block_drafts * w1_all->nb[1], 0));
+    }
 
     const int64_t n_embd = g.hparams.n_embd;
 
@@ -486,7 +505,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     // TODO: without rnn_state the in-graph chain is greedy (argmax); sampling params affect only the final
     //       token pick, not the Markov conditioning path
     for (int64_t i = i_draft_beg; i < block_drafts; ++i) {
-        ggml_tensor * w1_prev = ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
+        ggml_tensor * w1_prev = i == i_draft_beg && w1_anchor ? w1_anchor : ggml_get_rows(ctx0, w1, prev); // [R, n_blocks]
         ggml_tensor * markov  = w1_prev;
 
         if (is_rnn) {
