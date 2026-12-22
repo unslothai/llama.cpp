@@ -2409,7 +2409,7 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    bool process_token(completion_token_output & result, server_slot & slot, int32_t n_ahead = 0) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2460,7 +2460,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_ahead + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -5485,7 +5485,14 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                // The prompt already contains the entire accepted prefix. Count only the
+                // positions through this output, just as a single-token decode would.
+                static const bool spec_limit = [] {
+                    const char * env = getenv("LLAMA_SERVER_SPEC_LIMIT");
+                    return env == nullptr || std::strcmp(env, "0") != 0;
+                }();
+                const int32_t n_ahead = spec_limit ? (int32_t) (ids.size() - 1 - i) : 0;
+                if (!process_token(result, slot, n_ahead)) {
                     if (stop_trim) {
                         spec_stop_trim(slot, n_draft, ids.size() - 1, ids.size() - 1 - i, llama_vocab_is_eog(vocab, ids[i]));
                     }
