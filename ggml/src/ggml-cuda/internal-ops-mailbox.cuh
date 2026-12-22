@@ -1,9 +1,10 @@
 #pragma once
 
-// GGML_CUDA_HOST_MAILBOX=1 (default off, read once): the host calls of the MoE cache (see internal-ops.cu) without a host function of the
-// CUDA runtime. A kernel on the stream of the graph leaves the arguments in host memory and raises a request, a thread of the backend calls
-// the function and raises the answer, and ggml_internal_host_add waits for the answer on the device.
+// The host calls of the MoE cache (see internal-ops.cu) without a host function of the CUDA runtime. A kernel on the stream of the graph
+// leaves the arguments in host memory and raises a request, a thread of the backend calls the function and raises the answer, and
+// ggml_internal_host_add waits for the answer on the device.
 // A call without an element >= 0 of cond does not involve the host at all, and the captured graphs have no host nodes and no fork for the call.
+// GGML_CUDA_HOST_MAILBOX (read once): 0 = off, 1 = on, not set = on from compute capability 7.0 on.
 
 #include <atomic>
 #include <chrono>
@@ -36,12 +37,12 @@ struct ggml_cuda_host_mailbox {
     std::atomic<bool>       stop{false};
     std::thread             thread;
 
-    static bool enabled() {
-        static const bool on = [] {
+    static bool enabled(const int cc) {
+        static const int mode = [] {
             const char * e = getenv("GGML_CUDA_HOST_MAILBOX");
-            return e != nullptr && atoi(e) > 0;
+            return e == nullptr ? -1 : atoi(e);
         }();
-        return on;
+        return mode < 0 ? cc >= 700 : mode > 0;
     }
 
     bool init() {
@@ -60,7 +61,7 @@ struct ggml_cuda_host_mailbox {
         }
         memset((void *) hdr, 0, sizeof(header));
         thread = std::thread([this] { run(); });
-        GGML_LOG_INFO("%s: GGML_CUDA_HOST_MAILBOX=1: a thread of the backend serves the host calls\n", __func__);
+        GGML_LOG_INFO("%s: a thread of the backend serves the host calls (GGML_CUDA_HOST_MAILBOX=0 turns it off)\n", __func__);
         return true;
     }
 

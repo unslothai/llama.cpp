@@ -866,7 +866,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
 
             const int32_t count = (int32_t) std::count_if(cond[r].begin(), cond[r].end(), [](int32_t v) { return v >= 0; });
             const char * mailbox = getenv("GGML_CUDA_HOST_MAILBOX");
-            if (mailbox != nullptr && atoi(mailbox) > 0 && host.coherent == nullptr && count == 0 && hc.n_calls == 0) {
+            if ((mailbox == nullptr || atoi(mailbox) > 0) && host.coherent == nullptr && count == 0 && hc.n_calls == 0) {
                 calls[r].n_calls = 1; // the mailbox does not call the function for nothing
                 calls[r].count   = 0;
             }

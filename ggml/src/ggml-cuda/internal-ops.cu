@@ -942,7 +942,7 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         args, (char *) hip_host_dev_ptr(host), (int32_t *) dst->data, (uint64_t) (uintptr_t) fn, (uint64_t) (uintptr_t) user);
     CUDA_CHECK(cudaGetLastError());
 #else
-    if (ggml_cuda_host_mailbox::enabled() && !as.mailbox && !as.mailbox_failed) {
+    if (ggml_cuda_host_mailbox::enabled(ggml_cuda_info().devices[ctx.device].cc) && !as.mailbox && !as.mailbox_failed) {
         as.mailbox = std::make_shared<ggml_cuda_host_mailbox>();
         if (!as.mailbox->init()) {
             as.mailbox.reset();
