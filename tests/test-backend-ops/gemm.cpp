@@ -1346,6 +1346,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t n : {8, 13, 21}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 1000, n, 2304, {1, 1}, {1, 1}));
     }
+    // more src1 rows than the few-row kernels take and fewer than a full tensor tile, on both sides of the limits
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS, GGML_TYPE_BF16}) {
+        for (int64_t n : {16, 17, 24, 32, 33, 48, 64, 65}) {
+            for (int64_t m : {32, 1023, 4096}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 1024, {1, 1}, {1, 1}));
+            }
+        }
+    }
     // src1 scales that differ per src1 row and 256 values, also with broadcast
     for (int64_t n : {4, 13, 24}) {
         test_cases.emplace_back(new test_mul_mat_src1_pow2(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 1000, n, 4608, {1, 1}, {1, 1}));
