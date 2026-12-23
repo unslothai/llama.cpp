@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused Qwen4 HC up-projection (Q8_0 weights, F32 activations) + gated HC pre-mix:
+//
+//   gate[i0, ih, col] = dot(W[ih * n_embd + i0, 0..K-1], B[0..K-1, col])
+//   dst[i0, col]      = scale * sum_{ih=0..3} X[i0, ih, col] * sigmoid(gate[i0, ih, col])
+//
+// One 32-lane workgroup computes one output element i0 across all 4 streams (ih = 0..3)
+// and NUM_COLS = 1..4 token columns. At Qwen4's K = 256, each lane owns 8 contiguous
+// Q8_0 weights (1/4 of one block_q8_0), giving 100% wave32 utilization, coalesced 8-byte
+// weight loads, register-cached B across all 4 streams, and barrier-free subgroupAdd
+// reduction when USE_SHMEM == 0 (wave32 on RDNA3/RDNA4).
+
+layout(constant_id = 0) const uint NUM_COLS  = 1;
+layout(constant_id = 1) const uint USE_SHMEM = 0;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint  n_embd;
+    uint  K;
+    uint  stride_b4; // K / 4
+    float scale;
+} p;
+
+struct block_q8_0_packed16
+{
+    float16_t d;
+    int16_t   qs[16];
+};
+
+layout(binding = 0, std430) readonly  buffer A { block_q8_0_packed16 data_a[]; };
+layout(binding = 1, std430) readonly  buffer B { vec4  data_b_v4[]; };
+layout(binding = 2, std430) readonly  buffer X { float data_x[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+const uint HC = 4;
+
+// Used only when USE_SHMEM != 0 (devices with gl_SubgroupSize < 32).
+shared float smem[NUM_COLS][32];
+
+void load_q8_0_8(const uint blk_idx, const uint q2_off, out float d, out vec4 w0, out vec4 w1) {
+    d = float(data_a[blk_idx].d);
+    const int p0 = int(data_a[blk_idx].qs[q2_off + 0]);
+    const int p1 = int(data_a[blk_idx].qs[q2_off + 1]);
+    const int p2 = int(data_a[blk_idx].qs[q2_off + 2]);
+    const int p3 = int(data_a[blk_idx].qs[q2_off + 3]);
+
+    w0 = vec4(
+        float(bitfieldExtract(p0, 0, 8)),
+        float(bitfieldExtract(p0, 8, 8)),
+        float(bitfieldExtract(p1, 0, 8)),
+        float(bitfieldExtract(p1, 8, 8))
+    );
+    w1 = vec4(
+        float(bitfieldExtract(p2, 0, 8)),
+        float(bitfieldExtract(p2, 8, 8)),
+        float(bitfieldExtract(p3, 0, 8)),
+        float(bitfieldExtract(p3, 8, 8))
+    );
+}
+
+void reduce_and_accum(inout float out_acc[NUM_COLS], float acc[NUM_COLS], const uint tid, const uint i0, const uint ih) {
+    [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+        acc[col] = subgroupAdd(acc[col]);
+    }
+
+    if (USE_SHMEM != 0) {
+        if (subgroupElect()) {
+            [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                smem[col][gl_SubgroupID] = acc[col];
+            }
+        }
+        barrier();
+        if (tid == 0) {
+            [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                float sum = 0.0f;
+                for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                    sum += smem[col][s];
+                }
+                const float g = 1.0f / (1.0f + exp(-sum));
+                out_acc[col] = fma(data_x[(col * HC + ih) * p.n_embd + i0], g, out_acc[col]);
+            }
+        }
+        if (ih + 1 < HC) {
+            barrier();
+        }
+    } else {
+        if (tid == 0) {
+            [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                const float g = 1.0f / (1.0f + exp(-acc[col]));
+                out_acc[col] = fma(data_x[(col * HC + ih) * p.n_embd + i0], g, out_acc[col]);
+            }
+        }
+    }
+}
+
+void main() {
+    const uint i0 = gl_WorkGroupID.x;
+    if (i0 >= p.n_embd) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+
+    float out_acc[NUM_COLS];
+    [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+        out_acc[col] = 0.0f;
+    }
+
+    if (p.K == 256) {
+        // Fast path for Qwen4 HC low-rank K = 256: keep B[0..255, col] in registers across all 4 streams.
+        vec4 bv0[NUM_COLS];
+        vec4 bv1[NUM_COLS];
+        const uint b4_off = tid * 2;
+        [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+            const uint base_b4 = col * p.stride_b4 + b4_off;
+            bv0[col] = data_b_v4[base_b4 + 0];
+            bv1[col] = data_b_v4[base_b4 + 1];
+        }
+
+        const uint blk_in_row = tid >> 2;
+        const uint q2_off     = (tid & 3) << 2;
+
+        [[unroll]] for (uint ih = 0; ih < HC; ++ih) {
+            const uint row = ih * p.n_embd + i0;
+            float d;
+            vec4 w0, w1;
+            load_q8_0_8(row * 8 + blk_in_row, q2_off, d, w0, w1);
+
+            float acc[NUM_COLS];
+            [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                acc[col] = d * (dot(bv0[col], w0) + dot(bv1[col], w1));
+            }
+            reduce_and_accum(out_acc, acc, tid, i0, ih);
+        }
+    } else {
+        // General path for any K > 0 with K % 32 == 0.
+        const uint n_blocks = p.K >> 5;
+        const uint q2_off   = (tid & 3) << 2;
+
+        [[unroll]] for (uint ih = 0; ih < HC; ++ih) {
+            const uint row_blk = (ih * p.n_embd + i0) * n_blocks;
+            float acc[NUM_COLS];
+            [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                acc[col] = 0.0f;
+            }
+
+            for (uint k_base = 0; k_base < p.K; k_base += 256) {
+                const uint k = k_base + (tid << 3);
+                if (k < p.K) {
+                    const uint blk_idx = row_blk + (k >> 5);
+                    float d;
+                    vec4 w0, w1;
+                    load_q8_0_8(blk_idx, q2_off, d, w0, w1);
+
+                    const uint b4_off = k >> 2;
+                    [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+                        const uint base_b4 = col * p.stride_b4 + b4_off;
+                        const vec4 bv0 = data_b_v4[base_b4 + 0];
+                        const vec4 bv1 = data_b_v4[base_b4 + 1];
+                        acc[col] = fma(d, dot(bv0, w0) + dot(bv1, w1), acc[col]);
+                    }
+                }
+            }
+            reduce_and_accum(out_acc, acc, tid, i0, ih);
+        }
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint col = 0; col < NUM_COLS; ++col) {
+            data_d[col * p.n_embd + i0] = p.scale * out_acc[col];
+        }
+    }
+}
