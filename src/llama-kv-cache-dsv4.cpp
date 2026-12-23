@@ -1938,6 +1938,45 @@ bool llama_kv_cache_dsv4::get_can_shift() const {
     return false;
 }
 
+#ifndef LLAMA_DSV4_NO_PREEMPT_POOL
+// [TAG_PREEMPT_DSV4_POOL] LLAMA_DSV4_PREEMPT_POOL=0 keeps DeepSeek V4 out of KV preemption (read once per process)
+static bool dsv4_preempt_pool_enabled() {
+    static const bool res = []() {
+        const char * env = getenv("LLAMA_DSV4_PREEMPT_POOL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return res;
+}
+
+// [TAG_PREEMPT_DSV4_POOL] whether this cache runs on the unified row pools (all three exist only in that layout); a tree
+// that does not have llama_dsv4_row_pool picks the second overload and answers false
+template <typename kv_t>
+static auto dsv4_has_row_pools(const kv_t & kv, int) -> decltype(kv.get_csa_pool(), kv.get_hca_pool(), kv.get_lid_pool(), bool()) {
+    return kv.get_csa_pool() != nullptr && kv.get_hca_pool() != nullptr && kv.get_lid_pool() != nullptr;
+}
+
+template <typename kv_t>
+static bool dsv4_has_row_pools(const kv_t &, long) {
+    return false;
+}
+
+bool llama_kv_cache_dsv4::shares_cells() const {
+    // a sequence holding p tokens maps at most ceil(ceil(p/ratio)/page) pages of a compressed pool, and every pool has
+    // ceil(ceil(n_ctx/ratio)/page) + n_seq_max pages, so whenever the raw cells fit, the pages fit: freeing a sequence's
+    // raw cells (seq_rm also releases its pages) is what makes room
+    return dsv4_preempt_pool_enabled() && dsv4_has_row_pools(*this, 0) && kv_raw->shares_cells();
+}
+
+int32_t llama_kv_cache_dsv4::n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const {
+    if (!shares_cells()) {
+        return llama_memory_i::n_cells_used(seq_free, n_seq_free, n_reclaimable);
+    }
+
+    // the ISWA raw cache answers from its base half: one cell per token of every sequence (the SWA half is a window each)
+    return kv_raw->n_cells_used(seq_free, n_seq_free, n_reclaimable);
+}
+#endif
+
 void llama_kv_cache_dsv4::clear(bool data) {
     kv_raw->clear(data);
     clear_compressed(-1, true); // DSV4 compressed buffers must never expose stale/uninit rows
