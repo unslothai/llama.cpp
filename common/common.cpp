@@ -61,6 +61,7 @@
 
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -3983,7 +3984,90 @@ static common_state_pool & common_state_get_pool() {
 }
 #endif
 
+// time this thread spent in getting state buffers, for common_state_trace
+static thread_local int64_t common_state_alloc_us = 0;
+
+static int64_t common_state_trace_min_ms() {
+    static const int64_t ms = [] {
+        const char * env = getenv("LLAMA_STATE_TRACE_MS");
+        return env ? (int64_t) atoll(env) : (int64_t) 500;
+    }();
+    return ms;
+}
+
+static void common_state_trace_counters(int64_t usage[6], int64_t vmstat[4]) {
+#if defined(__linux__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) {
+        usage[0] = ru.ru_utime.tv_sec*INT64_C(1000000) + ru.ru_utime.tv_usec;
+        usage[1] = ru.ru_stime.tv_sec*INT64_C(1000000) + ru.ru_stime.tv_usec;
+        usage[2] = ru.ru_minflt;
+        usage[3] = ru.ru_majflt;
+        usage[4] = ru.ru_nvcsw;
+        usage[5] = ru.ru_nivcsw;
+    }
+    std::ifstream f("/proc/vmstat");
+    std::string key;
+    int64_t value;
+    std::fill_n(vmstat, 4, 0);
+    while (f >> key >> value) {
+        if (key.rfind("allocstall", 0) == 0) {
+            vmstat[0] += value;
+        } else if (key == "pgscan_direct") {
+            vmstat[1] = value;
+        } else if (key == "pgsteal_direct") {
+            vmstat[2] = value;
+        } else if (key == "compact_stall") {
+            vmstat[3] = value;
+        }
+    }
+#else
+    GGML_UNUSED(usage);
+    GGML_UNUSED(vmstat);
+#endif
+}
+
+common_state_trace::common_state_trace() : t_start_us(ggml_time_us()), alloc_us(common_state_alloc_us) {
+    if (common_state_trace_min_ms() >= 0) {
+        common_state_trace_counters(usage, vmstat);
+    }
+}
+
+void common_state_trace::device_ready() {
+    t_device_us = ggml_time_us() - t_start_us - (common_state_alloc_us - alloc_us);
+}
+
+void common_state_trace::report(const char * what, size_t size) const {
+    const int64_t t_us   = ggml_time_us() - t_start_us;
+    const int64_t min_ms = common_state_trace_min_ms();
+    if (min_ms < 0 || t_us < min_ms*1000) {
+        return;
+    }
+    int64_t u[6] = {};
+    int64_t v[4] = {};
+    common_state_trace_counters(u, v);
+    for (int i = 0; i < 6; i++) {
+        u[i] -= usage[i];
+    }
+    for (int i = 0; i < 4; i++) {
+        v[i] -= vmstat[i];
+    }
+    LOG_WRN("%s: slow state copy (%s, %.1f MiB): %.0f ms, of it new memory %.0f, waiting for the device %.0f | thread: user %.0f ms, kernel %.0f ms, "
+            "page faults %" PRId64 " + %" PRId64 " from disk, switches %" PRId64 " + %" PRId64 " | system: direct reclaims %" PRId64 " (scanned %" PRId64 ", freed %" PRId64
+            " pages), compaction stalls %" PRId64 "\n", __func__, what, size/1024.0/1024.0, t_us/1000.0, (common_state_alloc_us - alloc_us)/1000.0, t_device_us/1000.0,
+            u[0]/1000.0, u[1]/1000.0, u[2], u[3], u[4], u[5], v[0], v[1], v[2], v[3]);
+}
+
+static void * common_state_alloc_impl(size_t size);
+
 void * common_state_alloc(size_t size) {
+    const int64_t t0 = ggml_time_us();
+    void * ptr = common_state_alloc_impl(size);
+    common_state_alloc_us += ggml_time_us() - t0;
+    return ptr;
+}
+
+static void * common_state_alloc_impl(size_t size) {
     if (!common_state_use_huge_pages(size)) {
         return ::operator new(size);
     }
