@@ -934,6 +934,11 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // ARGMAX only: with on, a row that holds a NaN gives -1 instead of a column (CPU and CUDA; off by default)
+    GGML_API void ggml_argmax_set_nan_null(
+            struct ggml_tensor  * argmax,
+            bool                  on);
+
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
             struct ggml_context * ctx,
