@@ -168,6 +168,12 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
+    /*.op               =*/ LLM_FUSED_OP_OUT_PROD,
+    /*.name             =*/ "outer product",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -364,6 +370,10 @@ llama_context::llama_context(
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
+    // only the Inkling 2 depth mix uses it, skip the probe for the other models
+    cparams.fused_out_prod = true;
+    cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -404,6 +414,14 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#endif
+        // the memory of the model decides which layers go to the file, see the check after create_memory
+        cparams.kv_offload_dir = params.kv_offload_dir;
+    }
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -597,6 +615,12 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
     }
 
     // init backends
@@ -765,7 +789,12 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            // ACCEL devices run ops of the CPU layers
+            const bool is_cpu_accel = device_fused && device_layer &&
+                ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
+                ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
+
+            if (device_fused != device_layer && !is_cpu_accel) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -830,6 +859,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.auto_fcdw = false;
     }
 
+    if (cparams.auto_fop) {
+        resolve(llm_fused_op_out_prod_probe, cparams.fused_out_prod);
+        cparams.auto_fop = false;
+    }
+
     return fa_auto_disabled;
 }
 
@@ -891,7 +925,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
     ggml_backend_sched_set_prefetch_callback(sched.get(), sched_prefetch_mode, this);
     // with the MoE cache a memory measurement counts the staging (see sched_reserve), the cache sizing leaves room for it
-    if (moe_cache) {
+    if (moe_cache && getenv("GGML_SCHED_PREFETCH_HEADROOM_MIB") == nullptr) {
         ggml_backend_sched_set_prefetch_headroom(sched.get(), 0);
     }
 
@@ -1145,6 +1179,12 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+    }
+
+    // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+    if (sched_created && !sched_child && moe_cache && memory &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+        moe_cache->warmup();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -2163,8 +2203,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
+    // the seed mode changes the copy plan only when the experts may be copied whole
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed &&
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && (moe_cache_seed_graph == moe_cache_seed || !prefetch_experts) &&
         ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
@@ -3559,6 +3600,11 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // set here and not where a scheduler is made: a context can have several, and LLAMA_KV_LEND remakes the cache under a scheduler that stays
+    if (moe_cache && moe_cache->early_resident()) {
+        ggml_backend_sched_set_early_readback_callback(sched.get(), sched_early_readback, this);
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3621,6 +3667,13 @@ bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_t
     }
     // nearly every expert is used, copying all of them avoids waiting for the ids
     return ids->ne[1] >= prefetch_min_batch || ggml_nelements(ids) >= 8*src->ne[2];
+}
+
+bool llama_context::sched_early_readback(ggml_backend_t backend, const ggml_cgraph * split_graph, const ggml_cgraph * next_graph,
+        const ggml_tensor * next_weight, const ggml_tensor * next_weight_cpy, int * node_after, const ggml_tensor ** src, void ** dst,
+        ggml_backend_event_t * event, void * user_data) {
+    const auto * lctx = static_cast<const llama_context *>(user_data);
+    return lctx->moe_cache && lctx->moe_cache->early_readback(backend, split_graph, next_graph, next_weight, next_weight_cpy, node_after, src, dst, event);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -5050,6 +5103,7 @@ void llama_context::opt_epoch_iter(
 
             moe_cache_ids.clear();
             auto * gf = model.build_graph(gparams);
+            prefetch_n_tokens = ubatch.n_tokens;
 
             struct ggml_context * ctx_compute_opt;
             {
@@ -5172,6 +5226,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
