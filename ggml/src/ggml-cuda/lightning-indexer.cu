@@ -6,6 +6,7 @@
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include "wmma-f32.h"
 
 #include <atomic>
 
@@ -767,6 +768,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc     = ggml_cuda_info().devices[device].cc;
 
     GGML_ASSERT(k_ids == nullptr || (n_embd == 128 && n_head == 4 && n_batch < LIGHTNING_INDEXER_TILE_TOKENS));
+
+#ifdef GGML_USE_HIP
+    if (k_ids == nullptr && ggml_cuda_li_wmma_try(ctx, dst)) {
+        return;
+    }
+#endif // GGML_USE_HIP
 
     if (n_embd == 128 && n_head == 64) {
         if ((turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) && k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
