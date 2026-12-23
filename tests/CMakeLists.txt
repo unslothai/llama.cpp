@@ -581,6 +581,7 @@ llama_build_and_test(test-fa-pos-mask.cpp  LABEL "behavior backend"  LINK ggml)
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Need non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)
+    llama_build_and_test(test-rope-set-rows-large.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
     llama_build_and_test(test-backend-tensor.cpp LINK ggml)
     llama_build_and_test(test-lm-grow-floor.cpp)
