@@ -140,6 +140,52 @@ static bool test_gpt4o_split() {
     return success;
 }
 
+static bool test_tekken_split() {
+    // Keep in sync with TEKKEN and TEKKEN_NUM3 in llama-vocab.cpp.
+    const std::string words =
+        "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*";
+    const std::string rest   = "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    const std::string tekken = words + "|\\p{N}" + rest;
+    const std::string num3   = words + "|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}" + rest;
+
+    bool success = true;
+    success = check_split("tekken", "x1234 we'll", { tekken }, { "x", "1", "2", "3", "4", " we", "'ll" }) && success;
+    success = check_split("tekken num3", "x1234567 123456 ١٢٣٤", { num3 },
+                          { "x", "1", "234", "567", " ", "123", "456", " ", "١", "٢٣٤" }) && success;
+
+    // The wrapped expression is not dispatched, so it still runs std::regex.
+    const std::vector<std::string> pieces = {
+        "a", "A", "foo", "BAR", "é", "中", "\u0301", "'", "'RE", "!", "/", " ", "\t", "\n", "\r", "\u0085", "\u00a0", "1", "12345", "١", "\u0378",
+    };
+    uint32_t seed = 25071;
+    for (size_t i = 0; i < 4096; ++i) {
+        std::string text;
+        for (size_t j = 0; j < 1 + i % 16; ++j) {
+            seed = seed * 1664525u + 1013904223u;
+            text += pieces[(seed >> 16) % pieces.size()];
+        }
+        for (const auto & regex : { tekken, num3 }) {
+            success = check_split("tekken std::regex parity", text, { regex },
+                                  unicode_regex_split(text, { "(?:" + regex + ")" }, false)) && success;
+        }
+    }
+
+    std::string cjk;
+    for (size_t i = 0; i < (1 << 16); ++i) {
+        cjk += "中";
+    }
+    for (const auto & regex : { tekken, num3 }) {
+        for (const auto & run : { std::string(1 << 17, 'a'), std::string(1 << 17, 'A'), std::string(1 << 17, '\n'), cjk }) {
+            success = check_split("tekken long run", run, { regex }, { run }) && success;
+        }
+    }
+    success = check_split("tekken long digits", std::string(99999, '1'), { tekken },
+                          std::vector<std::string>(99999, "1")) && success;
+    success = check_split("tekken num3 long digits", std::string(99999, '1'), { num3 },
+                          std::vector<std::string>(33333, "111")) && success;
+    return success;
+}
+
 int main() {
     bool success = true;
     const std::vector<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> normalization = {
@@ -258,5 +304,6 @@ int main() {
     }
 
     success = test_gpt4o_split() && success;
+    success = test_tekken_split() && success;
     return success ? 0 : 1;
 }

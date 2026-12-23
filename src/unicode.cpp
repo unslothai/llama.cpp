@@ -1377,6 +1377,10 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
 
 // GPT4O expression with combining marks (also used by Granite and Inkling 2).
 // Match it without std::regex's input-dependent recursion / stack limits.
+// The TEKKEN expressions only differ in having no contractions and other digit groups.
+enum class gpt4o_marks_variant { GPT4O, TEKKEN, TEKKEN_NUM3 };
+
+template <gpt4o_marks_variant variant = gpt4o_marks_variant::GPT4O>
 static std::vector<size_t> unicode_regex_split_custom_gpt4o_marks(const std::string & text, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
     bpe_offsets.reserve(offsets.size());
@@ -1442,6 +1446,11 @@ static std::vector<size_t> unicode_regex_split_custom_gpt4o_marks(const std::str
                 }
                 // Otherwise only ASCII uppercase letters matched: U+ L* wins.
 
+                if (variant != gpt4o_marks_variant::GPT4O) {
+                    bpe_offsets.push_back(pos - token_start);
+                    continue;
+                }
+
                 // Optional ASCII case-insensitive contraction, part of the word.
                 if (get_cpt(pos) == '\'') {
                     const auto next = get_cpt(pos + 1) | 0x20;
@@ -1453,6 +1462,17 @@ static std::vector<size_t> unicode_regex_split_custom_gpt4o_marks(const std::str
                         pos += 3;
                     }
                 }
+            } else if (flags.is_number && variant == gpt4o_marks_variant::TEKKEN) {
+                // \p{N}
+                ++pos;
+            } else if (flags.is_number && variant == gpt4o_marks_variant::TEKKEN_NUM3) {
+                // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): 1234567 -> 1, 234, 567
+                while (get_flags(pos).is_number) {
+                    ++pos;
+                }
+                bpe_offsets.push_back((pos - token_start - 1) % 3 + 1);
+                bpe_offsets.insert(bpe_offsets.end(), (pos - token_start - 1) / 3, 3);
+                continue;
             } else if (flags.is_number) {
                 // \p{N}{1,3}
                 do {
@@ -1522,6 +1542,10 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         bpe_offsets = unicode_regex_split_custom_k2_horizon(text, offsets);
     } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
         bpe_offsets = unicode_regex_split_custom_gpt4o_marks(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_gpt4o_marks<gpt4o_marks_variant::TEKKEN>(text, offsets);
+    } else if (regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_gpt4o_marks<gpt4o_marks_variant::TEKKEN_NUM3>(text, offsets);
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);
