@@ -680,6 +680,28 @@ static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, co
     return false;
 }
 
+// GGML_VK_HC_DOWN_SILU and GGML_VK_GDN_BETA_GATE used to turn on two hand-written fusions of a Qwen4 mat-vec, which the
+// generated epilogues now cover without a switch. The names stay as off switches: 0 keeps the chain on its separate
+// kernels, 1 or unset fuses it. Unsloth Studio also looks for both names before it sets any Qwen4 switch of this backend.
+static bool qwen4_epilogue_disabled(const ggml_tensor * anchor, const vk_epilogue & ep) {
+    auto is_zero = [](const char * v) { return v && v[0] == '0' && !v[1]; };
+    static const bool hc_down_off  = is_zero(getenv("GGML_VK_HC_DOWN_SILU"));
+    static const bool gdn_beta_off = is_zero(getenv("GGML_VK_GDN_BETA_GATE"));
+    if ((!hc_down_off && !gdn_beta_off) || anchor->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    auto has = [&ep](ggml_unary_op op) {
+        return std::any_of(ep.steps.begin(), ep.steps.end(),
+            [op](const vk_epilogue_step & t) { return t.op == GGML_OP_UNARY && t.unary_op == op; });
+    };
+    // the down projection of the hyper-connections: [lo, inject] = SCALE(MUL_MAT), then SILU(lo)
+    if (hc_down_off && ep.n_trunk > 0 && ep.steps[0].op == GGML_OP_SCALE && has(GGML_UNARY_OP_SILU)) {
+        return true;
+    }
+    // the [beta, alpha] projection of the gated delta net: SIGMOID(beta) and SOFTPLUS(alpha + dt)*a
+    return gdn_beta_off && has(GGML_UNARY_OP_SIGMOID) && has(GGML_UNARY_OP_SOFTPLUS);
+}
+
 bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, const vk_epilogue_rules & rules,
                                    vk_epilogue & ep, std::vector<int> & nodes) {
     ep.clear();
@@ -712,6 +734,11 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     const bool computes = std::any_of(ep.steps.begin(), ep.steps.end(),
         [](const vk_epilogue_step & t) { return t.op != GGML_OP_RESHAPE && t.op != GGML_OP_VIEW; });
     if (!ok || !computes || in_place_lost(cgraph, ep, nodes, rules.plan)) {
+        ep.clear();
+        nodes.clear();
+        return false;
+    }
+    if (qwen4_epilogue_disabled(anchor, ep)) {
         ep.clear();
         nodes.clear();
         return false;
@@ -1224,7 +1251,7 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
         return it->second;
     }
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         cache[std::string()] = nullptr;
@@ -1291,7 +1318,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
@@ -1376,7 +1403,7 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             if (plan) {
                 return { mat_vec_type(node->src[0]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
             }
-            return { ggml_vk_use_mul_mat_vec_id(cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
+            return { ggml_vk_use_mul_mat_vec_id(ctx, cgraph, i) && scale_folded(node->src[3]) ? sizeof(vk_mat_vec_id_push_constants) : 0, 6 };
         case GGML_OP_UNARY:
             return { f32 ? sizeof(vk_op_unary_push_constants) : 0, 2 };
         case GGML_OP_ROPE:
@@ -1385,6 +1412,8 @@ static vk_epilogue_anchor_info ggml_vk_epilogue_anchor(ggml_backend_vk_context *
             return { f32 ? sizeof(vk_op_binary_push_constants) : 0, 4 };
         case GGML_OP_SSM_CONV:
             return { f32 ? sizeof(vk_op_ssm_conv_push_constants) : 0, 4 };
+        case GGML_OP_OUT_PROD:
+            return { sizeof(vk_op_binary_push_constants), 3 };
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
@@ -1425,6 +1454,9 @@ static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cg
 static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
     // On Intel Arc, a generated ADD_ID can hurt load scheduling in the MoE mat-vec loop.
     if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+        return false;
+    }
+    if (ggml_vk_qk_rms_keeps(ctx, cgraph, i, plan)) {
         return false;
     }
     if (plan) {
@@ -1727,14 +1759,16 @@ int vk_epilogue_planner::first_hazard(int anchor, const placement & p, const std
     return -1;
 }
 
-// graph_compute only finds a node as the reader of a view if the view comes first, so the views are placed too.
+// The views that the fused nodes read are placed with them, so that each view comes before the node that reads it.
+// graph_compute and the meta backend rely on this order. This includes views that come before the anchor in the
+// graph, since they may not have been placed yet.
 std::vector<int> vk_epilogue_planner::nodes_to_place(int anchor, const placement & p, const std::vector<int> & fused) const {
     std::vector<int> pulled = fused;
     for (int k : fused) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             for (const ggml_tensor * v = graph->nodes[k]->src[s]; v && ggml_op_is_empty(v->op); v = v->src[0]) {
                 auto it = node_index.find(v);
-                if (it == node_index.end() || it->second <= anchor || p.used[it->second] || in_current_set(p, it->second)) {
+                if (it == node_index.end() || p.used[it->second] || in_current_set(p, it->second)) {
                     break;
                 }
                 pulled.push_back(it->second);

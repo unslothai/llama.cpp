@@ -401,6 +401,16 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
+// LLAMA_DFLASH2_HC_MEAN=1 forces the stream mean, =0 the attention input (the mixed rows); launchers look for this name in the
+// library to know that a Qwen4-35B-A3B draft without a declared tap reads the attention input
+static bool hc_tap_stream_mean(bool attn_input) {
+    static const int env = [] {
+        const char * e = getenv("LLAMA_DFLASH2_HC_MEAN");
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : !attn_input;
+}
+
 // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
@@ -577,7 +587,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     for (int il = 0; il < n_layer; ++il) {
         const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
 
-        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+        if (tap_layer_inp && hc_tap_stream_mean(cparams.embeddings_layer_inp_attn)) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -596,7 +606,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_mix.cur;
 
-        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+        if (tap_layer_inp && !hc_tap_stream_mean(cparams.embeddings_layer_inp_attn)) {
             res->t_layer_inp[il] = cur;
             cb(res->t_layer_inp[il], "layer_inp", il);
         }
@@ -1671,6 +1681,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, q_cur);
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
+
+    // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
+    if (sel_rows) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
 
     const auto * mctx_cur = inp->mctx;
 
