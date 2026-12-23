@@ -1418,6 +1418,22 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 void * common_state_alloc(size_t size);
 void   common_state_free(void * ptr, size_t size);
 
+// Where the time of a slow state copy (checkpoint, prompt cache) went. Construct it before the copy, call report() after it: one
+// warning if the copy took LLAMA_STATE_TRACE_MS (default 500, negative: never) or longer, nothing otherwise.
+// Most time as "new memory" or as kernel time with reclaims = the system is short of free memory, waiting = the device was still
+// busy, neither = the thread did not run or the driver waited.
+struct common_state_trace {
+    common_state_trace();
+    void device_ready(); // the device has finished its work, what follows is the copy
+    void report(const char * what, size_t size) const;
+
+    int64_t t_start_us;
+    int64_t t_device_us = 0;
+    int64_t alloc_us;
+    int64_t usage[6]  = {}; // user us, kernel us, minor faults, major faults, voluntary and involuntary switches of this thread
+    int64_t vmstat[4] = {}; // direct reclaims, pages scanned and freed by them, compaction stalls of the system
+};
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
