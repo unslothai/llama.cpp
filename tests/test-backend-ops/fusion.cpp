@@ -7993,6 +7993,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    // prompt-sized ubatches (GGML_CUDA_MOE_REDUCE_COL_GRID): Qwen4 ub 1024, Gemma 4 width, and more tokens than the
+    // 65535 grid rows of the column-block-major grid (its kernels loop over the rest)
+    test_cases.emplace_back(new test_moe_reduce(2048, 8, 1024));
+    test_cases.emplace_back(new test_moe_reduce(2816, 8, 512, false, true));
+    test_cases.emplace_back(new test_moe_reduce(63,   2, 65600));
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
