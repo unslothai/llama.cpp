@@ -81,6 +81,15 @@ static bool llama_fa_pos_mask_enabled() {
     return enabled;
 }
 
+// LLAMA_FA_UNIFIED_MASK=1: the position mask also for the K/V row lists of a unified cache with several sequences
+static bool llama_fa_unified_mask_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_FA_UNIFIED_MASK");
+        return s != nullptr && strcmp(s, "1") == 0;
+    }();
+    return enabled;
+}
+
 static bool use_fa_pos_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -4902,6 +4911,17 @@ bool llm_graph_context::can_use_fa_pos_mask() const {
     if (!llama_fa_pos_mask_enabled() || !cparams.flash_attn || cparams.n_seq_max != 1) {
         return false;
     }
+    return fa_pos_mask_layers_ok();
+}
+
+bool llm_graph_context::can_use_fa_unified_mask() const {
+    if (!llama_fa_unified_mask_enabled() || !cparams.flash_attn || cparams.n_seq_max < 2 || !cparams.kv_unified || !cparams.fused_kv_rows) {
+        return false;
+    }
+    return fa_pos_mask_layers_ok();
+}
+
+bool llm_graph_context::fa_pos_mask_layers_ok() const {
     if (hparams.use_alibi || hparams.f_max_alibi_bias != 0.0f || hparams.n_rel_attn_bkts != 0) {
         return false;
     }
@@ -4990,8 +5010,13 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         const bool allow_pos = can_use_fa_pos_mask();
+        const bool allow_rows = can_use_fa_unified_mask();
         const bool force_causal = hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY;
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, allow_pos, force_causal);
+        if (allow_rows) {
+            inp->self_attn_mask = build_attn_inp_attn_mask_rows(ctx0, mctx_cur->get_base(), ubatch, cparams, allow_pos, force_causal, true);
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams, allow_pos, force_causal);
+        }
     }
 
     {
