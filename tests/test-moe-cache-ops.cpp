@@ -281,6 +281,26 @@ struct host_memory {
     ggml_backend_buffer_ptr buf;
     std::vector<uint8_t>    vec;
 
+    // HIP with GGML_HIP_CPU_EXPERTS=1: host calls need the coherent memory of the backend, which does not call the function for a count of 0
+    void * coherent = nullptr;
+    void (*coherent_free)(void *) = nullptr;
+
+    ~host_memory() {
+        if (coherent != nullptr) {
+            coherent_free(coherent);
+        }
+    }
+
+    uint8_t * alloc_calls(ggml_backend_dev_t dev, size_t size) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto alloc_fn = (void * (*)(ggml_backend_dev_t, size_t, void **)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_alloc_coherent");
+        coherent_free = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_free_coherent");
+        if (alloc_fn != nullptr && coherent_free != nullptr) {
+            coherent = alloc_fn(dev, size, nullptr);
+        }
+        return coherent != nullptr ? (uint8_t *) coherent : alloc(dev, size);
+    }
+
     uint8_t * alloc(ggml_backend_dev_t dev, size_t size) {
         ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
         if (buft != nullptr) {
@@ -785,7 +805,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     }
 
     host_memory host;
-    uint8_t * host_data = host.alloc(dev, size);
+    uint8_t * host_data = host.alloc_calls(dev, size);
     memset(host_data, 0, size);
 
     // false if the device cannot read and write the memory
@@ -845,7 +865,8 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
             const int32_t count = (int32_t) std::count_if(cond[r].begin(), cond[r].end(), [](int32_t v) { return v >= 0; });
-            if (hc.n_calls != 1 || hc.count != count) {
+            const bool called = count > 0 || host.coherent == nullptr;
+            if (hc.n_calls != (called ? 1 : 0) || hc.count != (called ? count : -1)) {
                 err = at + "the function was called " + std::to_string(hc.n_calls) + " times, with the count " + std::to_string(hc.count) + " instead of " + std::to_string(count);
                 return TEST_FAIL;
             }

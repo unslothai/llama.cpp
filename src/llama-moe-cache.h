@@ -35,6 +35,10 @@ struct llama_moe_cache_lookup {
     // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
     // -1 for the other experts, or nullptr
     ggml_tensor * host_ids = nullptr;
+
+    // the copies and the book op of a device without side streams: build_experts adds them after the host call, so that the host computes
+    // while the device copies
+    ggml_tensor * late[2] = { nullptr, nullptr };
 };
 
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);

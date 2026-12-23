@@ -34,8 +34,24 @@ struct ggml_cuda_internal_async {
     std::atomic<host_request *>                     pending{nullptr};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
 
+#if defined(GGML_USE_HIP)
+    std::atomic<bool> hip_active{false}; // the stream may have host calls that did not run yet
+#endif
+
     ~ggml_cuda_internal_async();
 };
+
+#if defined(GGML_USE_HIP)
+// GGML_HIP_CPU_EXPERTS=1 (default off, read once): the MoE cache lookup within the graph and its host calls
+bool ggml_cuda_cpu_experts_enabled();
+
+// fine-grained host memory for the host calls, a thread of the backend serves the calls until it is freed
+void * ggml_cuda_hip_alloc_coherent(size_t size, void ** dev_ptr);
+void   ggml_cuda_hip_free_coherent(void * ptr);
+
+// the stream is idle: no host call is left
+void ggml_cuda_internal_async_idle(ggml_backend_cuda_context & ctx);
+#endif
 
 // true while such an op did not join, a CUDA graph capture cannot end before
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx);
