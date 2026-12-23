@@ -931,7 +931,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
     const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
-    if (pos_mask) {
+    if (pos_mask && kv_rows) {
+        // over kv_rows: one block of row keys then query keys per slice
+        if (mask->ne[3] != Q->ne[3] || mask->ne[0] < n_kv + Q->ne[1] || ggml_flash_attn_ext_has_bias(dst) ||
+                ggml_get_op_params_i32(dst, 4) != 0 || max_bias != 0.0f || !ggml_is_contiguous(mask) || mask->ne[1] != 1 ||
+                mask->ne[2] != 1 || K->ne[1] > INT32_MAX) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+    } else if (pos_mask) {
         if (kv_rows || ggml_flash_attn_ext_has_bias(dst) || ggml_get_op_params_i32(dst, 4) != 0 ||
                 max_bias != 0.0f || Q->ne[3] != 1 || !ggml_is_contiguous(mask) ||
                 mask->ne[1] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
@@ -1064,7 +1071,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
             Q->ne[1] == 1 && logit_softcap == 0.0f && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
-        if (vec_rows) {
+        if (pos_mask) {
+            // the position mask over kv_rows has no kv_rows vec path
+        } else if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;

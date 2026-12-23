@@ -206,6 +206,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     llama_build(test-gbnf-validator.cpp LINK llama)
 
+    llama_build_and_test(test-fa-pos-mask-rows.cpp LABEL behavior)
+    target_include_directories(test-fa-pos-mask-rows PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
     # build test-tokenizer-1-bpe target once and add many tests
     llama_build(test-tokenizer-1-bpe.cpp)
 
