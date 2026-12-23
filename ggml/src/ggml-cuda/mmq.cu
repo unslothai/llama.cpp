@@ -289,7 +289,7 @@ void ggml_cuda_mul_mat_q(
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
         bool src1_q8_1_cached = false;
         void * src1_q8_1_reuse = use_native_fp4 ? nullptr :
-            ggml_cuda_src1_cache_get(ctx, src1, 1 + ggml_cuda_mmq_q8_1_ds_layout_id(src0->type, cc), nbytes_src1_q8_1, &src1_q8_1_cached);
+            ggml_cuda_src1_cache_get(ctx, src1, 1 + ggml_cuda_mmq_q8_1_ds_layout_id(src0->type), nbytes_src1_q8_1, &src1_q8_1_cached);
         ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());
         char * src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_src1_q8_1);
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
