@@ -593,6 +593,42 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     }
 }
 
+#ifdef GGML_USE_HIP
+// Bit masks (ggml_top_k_mask_bits): the mask stride of the kernels is this flag | words per row.
+#define FATTN_BIT_MASK_FLAG (1 << 30)
+
+// words per tile that hold one bit per batch of nbatch_fa K/V cells
+static __host__ __device__ int fattn_bit_mask_n_occ(const int64_t n_kv, const int nbatch_fa) {
+    return int((n_kv/nbatch_fa + 32)/32);
+}
+
+// one thread per output word: which batches of cells does any of the ncols1 queries of a tile read
+template <int ncols1>
+static __global__ void fattn_bit_mask_batches(
+        const uint32_t * __restrict__ mask, uint32_t * __restrict__ occ,
+        const int n_words, const int n_q, const int ntiles, const int n_occ, const int words_per_batch) {
+    const int64_t id = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (id >= int64_t(ntiles)*n_occ) {
+        return;
+    }
+    const int jt = id / n_occ;
+    const int o  = id % n_occ;
+    uint32_t res = 0;
+    for (int j = 0; j < ncols1; ++j) {
+        const uint32_t * row = mask + int64_t((jt*ncols1 + j) % n_q)*n_words;
+        for (int b = 0; b < 32; ++b) {
+            uint32_t any = 0;
+            for (int w = 0; w < words_per_batch; ++w) {
+                const int iw = (o*32 + b)*words_per_batch + w;
+                any |= iw < n_words ? row[iw] : 0;
+            }
+            res |= uint32_t(any != 0) << b;
+        }
+    }
+    occ[id] = res;
+}
+#endif // GGML_USE_HIP
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_pos_mask_to_KV_max(
@@ -893,8 +929,14 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
+#ifdef GGML_USE_HIP
+    const bool bit_mask = !kv_rows && ggml_flash_attn_ext_mask_is_bits(mask, K);
+    const bool pos_mask = mask && mask->type == GGML_TYPE_I32 && !bit_mask;
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || pos_mask || bit_mask);
+#else
     const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
     GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || pos_mask);
+#endif // GGML_USE_HIP
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1035,7 +1077,12 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
+#ifdef GGML_USE_HIP
+    const bool scan_mask = !bit_mask &&
+        !pos_mask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+#else
     const bool scan_mask = !pos_mask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+#endif // GGML_USE_HIP
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1082,6 +1129,22 @@ void launch_fattn(
         }
         CUDA_CHECK(cudaGetLastError());
     }
+
+#ifdef GGML_USE_HIP
+    // bit mask: one bit per tile and K/V batch, the kernel skips the batches that no query of the tile reads
+    ggml_cuda_pool_alloc<uint32_t> batch_bits(pool);
+    if (bit_mask) {
+        GGML_ASSERT(!use_sparse && !bias_indexed && nbatch_fa % 32 == 0 && Q->ne[3] == 1);
+        const int n_occ = fattn_bit_mask_n_occ(n_kv_cols, nbatch_fa);
+        batch_bits.alloc(size_t(ntiles_x)*n_occ);
+        const int block = 256;
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+            dim3((ntiles_x*n_occ + block - 1)/block, 1, 1), dim3(block, 1, 1), 0, main_stream);
+        ggml_cuda_kernel_launch(fattn_bit_mask_batches<ncols1>, launch_params,
+            (const uint32_t *) mask->data, batch_bits.ptr, int(mask->ne[0]), int(Q->ne[1]), ntiles_x, n_occ, nbatch_fa/32);
+        CUDA_CHECK(cudaGetLastError());
+    }
+#endif // GGML_USE_HIP
 
     // K/V are shared by all slices when read through kv_rows
     if (kv_rows) {
@@ -1249,7 +1312,11 @@ void launch_fattn(
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
+#ifdef GGML_USE_HIP
+        kv_rows ? (const int *) kv_rows->data : bit_mask ? (const int *) batch_bits.ptr : nullptr,
+#else
         kv_rows ? (const int *) kv_rows->data : nullptr,
+#endif // GGML_USE_HIP
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
 #ifdef GGML_USE_HIP
         scale, max_bias, m0, m1_arg, n_head_log2 | n_head_log2_flags, logit_softcap,
@@ -1262,7 +1329,11 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+#ifdef GGML_USE_HIP
+        mask ? (pos_mask ? -int32_t(n_kv_cols) : bit_mask ? FATTN_BIT_MASK_FLAG | int32_t(mask->ne[0]) : int32_t(mask->nb[1] / sizeof(half))) : 0,
+#else
         mask ? (pos_mask ? -int32_t(n_kv_cols) : int32_t(mask->nb[1] / sizeof(half))) : 0,
+#endif // GGML_USE_HIP
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,

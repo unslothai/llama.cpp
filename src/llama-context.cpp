@@ -189,6 +189,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_qsa_bit_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_QSA_BIT_MASK,
+    /*.name             =*/ "QSA bit mask",
+    /*.n_tokens_per_seq =*/ 32,
+};
+
 // the routed prompt up staging of the MoE cache (struct llama_context::prompt_up)
 #include "llama-context-prompt-up.inc"
 
@@ -444,6 +450,16 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // LLAMA_QSA_BIT_MASK=1: only the ROCm backend knows the bit mask, the probe then checks that its attention takes it
+    {
+        const char * e = getenv("LLAMA_QSA_BIT_MASK");
+        cparams.qsa_bit_mask = e && atoi(e) != 0 && hparams.indexer_top_k > 0 && !model.devices.empty();
+        for (const auto & dev : model.devices) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+            cparams.qsa_bit_mask = cparams.qsa_bit_mask && reg && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
+        }
+    }
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
@@ -1265,6 +1281,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+        if (cparams.qsa_bit_mask) {
+            if (cparams.flash_attn && cparams.fused_top_k_mask && !cparams.fused_kv_rows && (cparams.kv_unified || cparams.n_seq_max == 1) &&
+                    cparams.n_ubatch >= 32) {
+                resolve(llm_fused_op_qsa_bit_mask_probe, cparams.qsa_bit_mask);
+            } else {
+                cparams.qsa_bit_mask = false;
+            }
+        }
     }
 
     if (cparams.auto_fcdw) {

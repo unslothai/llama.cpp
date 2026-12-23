@@ -146,6 +146,74 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+#ifdef GGML_USE_HIP
+// one bit per cell instead of one fp16 value: one block per row clears its words, then sets the bits of the live picks and the extra cells
+static __global__ void top_k_mask_bits_kernel(
+        const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ blocks, const int32_t * __restrict__ extra,
+        uint32_t * __restrict__ dst, const int n_words, const int n_top, const int n_pick, const int n_blk, const int n_extra,
+        const int64_t sk1, const int64_t ss1, const int64_t sb1, const int64_t se1) {
+    const int64_t ir = blockIdx.x;
+    uint32_t * row = dst + ir*n_words;
+    for (int i = threadIdx.x; i < n_words; i += blockDim.x) {
+        row[i] = 0;
+    }
+    __syncthreads();
+
+    const int32_t n_kv = 32*n_words;
+    // cells of one pick are neighbors: join the bits of one word before the atomic
+    int      w    = -1;
+    uint32_t bits = 0;
+    const auto set = [&](const int32_t c) {
+        if (c < 0 || c >= n_kv) {
+            return;
+        }
+        if (c/32 != w) {
+            if (bits) {
+                atomicOr(row + w, bits);
+            }
+            w    = c/32;
+            bits = 0;
+        }
+        bits |= 1u << (c % 32);
+    };
+    for (int i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
+        if (i >= n_top) {
+            set(extra[ir*se1 + i - n_top]);
+            continue;
+        }
+        const int32_t p = top_k[ir*sk1 + i];
+        if (p < 0 || p >= n_pick || !(score[ir*ss1 + p] > -INFINITY)) {
+            continue;
+        }
+        for (int k = 0; k < n_blk; ++k) {
+            set(blocks[p*sb1 + k]);
+        }
+    }
+    if (bits) {
+        atomicOr(row + w, bits);
+    }
+}
+
+static bool top_k_mask_bits_flat(const ggml_tensor * t) {
+    return t->nb[0] == ggml_element_size(t) && t->nb[1] % t->nb[0] == 0 && t->ne[2] == 1 && t->ne[3] == 1;
+}
+
+static void top_k_mask_bits_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[1];
+    const ggml_tensor * score  = dst->src[2];
+    const ggml_tensor * blocks = dst->src[3];
+    const ggml_tensor * extra  = dst->src[4];
+    GGML_ASSERT(ggml_is_contiguous(dst) && top_k_mask_bits_flat(dst) && top_k_mask_bits_flat(top_k) && top_k_mask_bits_flat(score) &&
+        top_k_mask_bits_flat(blocks) && top_k_mask_bits_flat(extra));
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dim3(dst->ne[1], 1, 1), dim3(256, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(top_k_mask_bits_kernel, launch_params,
+        (const int32_t *) top_k->data, (const float *) score->data, (const int32_t *) blocks->data, (const int32_t *) extra->data, (uint32_t *) dst->data,
+        (int) dst->ne[0], (int) top_k->ne[0], (int) blocks->ne[1], (int) blocks->ne[0], (int) extra->ne[0],
+        (int64_t) (top_k->nb[1]/4), (int64_t) (score->nb[1]/4), (int64_t) (blocks->nb[1]/4), (int64_t) (extra->nb[1]/4));
+}
+#endif // GGML_USE_HIP
+
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_cuda_qsa_topk_sparse_skip(dst)) {
         return;
@@ -161,6 +229,11 @@ void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case GGML_TYPE_F32:
             top_k_mask_cuda<float>(ctx, dst);
             break;
+#ifdef GGML_USE_HIP
+        case GGML_TYPE_I32:
+            top_k_mask_bits_cuda(ctx, dst);
+            break;
+#endif // GGML_USE_HIP
         default:
             GGML_ABORT("unsupported type");
     }

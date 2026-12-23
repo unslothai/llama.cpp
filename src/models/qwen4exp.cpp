@@ -912,6 +912,11 @@ static int64_t qsa_score_chunk_tokens(int64_t n_pool, int64_t n_tokens, int64_t 
     return std::min(chunk, n_tokens);
 }
 
+// prompts with one bit per cell instead of one fp16 value in the selection mask, see ggml_top_k_mask_bits
+static bool qsa_use_bit_mask(const llama_cparams & cparams, int64_t n_tokens, int64_t n_kv) {
+    return cparams.qsa_bit_mask && cparams.flash_attn && cparams.fused_top_k_mask && n_tokens >= 32 && n_kv % 256 == 0;
+}
+
 static int64_t qsa_new_pool_chunk(int64_t n_new) {
     constexpr int64_t k_min_chunk  = 4096;
     constexpr int64_t k_max_chunks = 16;
@@ -1305,6 +1310,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
                 out_bytes = n_res * n_grp * ((int64_t) sizeof(int32_t) + (int64_t) inp->n_group * (int64_t) ggml_type_size(type_mask));
             } else {
                 out_bytes = (int64_t) inp->n_kv * n_tokens * (int64_t) ggml_type_size(type_mask);
+                if (qsa_use_bit_mask(cparams, n_tokens, inp->n_kv)) {
+                    out_bytes = (int64_t) inp->n_kv / 8 * n_tokens;
+                }
             }
             const int64_t c_tok = qsa_score_chunk_tokens((int64_t) n_pool, n_tokens, (int64_t) inp->n_group, out_bytes);
             if (c_tok < n_tokens) {
@@ -1568,6 +1576,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    const bool bits = inp_kpool->mctx && inp_kpool->n_group == 0 && qsa_use_bit_mask(cparams, n_tokens, inp_kpool->n_kv);
 
     if (inp_kpool->score_chunk_tok > 0 && inp_kpool->score_chunk_tok < n_tokens &&
             (inp_kpool->n_group > 0 || cparams.fused_top_k_mask)) {
@@ -1652,6 +1661,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
             ggml_tensor * top_k_c = ggml_top_k(ctx0, score_c, n_top_pool);
             ggml_tensor * sel_c   = ggml_top_k_mask(ctx0, keep, top_k_c, score_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs_chunks[ic]);
 
+            if (bits) { // the fp16 mask above is not part of the graph then
+                sel_c = ggml_top_k_mask_bits(ctx0, inp_kpool->n_kv, top_k_c, score_c, inp_kpool->pool_idxs, inp_kpool->tail_idxs_chunks[ic]);
+                res->add_fused_node({LLM_FUSED_OP_QSA_BIT_MASK, sel_c, il});
+            } else
             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel_c, il});
             ggml_build_forward_expand(gf, sel_c);
             sel_chunks.push_back(sel_c);
@@ -1695,6 +1708,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+        if (bits) {
+            ggml_tensor * sel = ggml_top_k_mask_bits(ctx0, inp_kpool->n_kv, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv/32, n_tokens]
+            res->add_fused_node({LLM_FUSED_OP_QSA_BIT_MASK, sel, il});
+            cb(sel, "indexer_sel", il);
+
+            return sel;
+        }
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
@@ -1827,11 +1848,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
+        const bool bits = sel->type == GGML_TYPE_I32; // [n_kv/32, n_tokens], see ggml_top_k_mask_bits
+        if (bits) {
+            GGML_ASSERT(32*sel->ne[0] == k->ne[2] && n_stream == 1);
+        } else
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);
 
         cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+        if (bits) {
+            res->add_fused_node({LLM_FUSED_OP_QSA_BIT_MASK, cur, il});
+        }
     }
     cb(cur, "kqv_out", il);
 
