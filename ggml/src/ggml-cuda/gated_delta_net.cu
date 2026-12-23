@@ -1,4 +1,5 @@
 #include "gated_delta_net.cuh"
+#include "gdn-rdna4.h"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -723,6 +724,13 @@ static void ggml_cuda_op_gated_delta_net_t(
     if (!src_pend) {
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state_out = state_d;
+#ifdef GGML_USE_HIP
+        if constexpr (std::is_same_v<T, float>) {
+            if (ggml_cuda_gdn_rdna4_launch(ctx, args)) {
+                return;
+            }
+        }
+#endif // GGML_USE_HIP
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
             return;
         }
@@ -732,6 +740,17 @@ static void ggml_cuda_op_gated_delta_net_t(
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state     = state_d;
         args.state_out = state_d;
+#ifdef GGML_USE_HIP
+        if constexpr (std::is_same_v<T, float>) {
+            if (ggml_cuda_gdn_rdna4_supported(ctx.device, args)) {
+                gdn_replay_args rep_only = rep;
+                rep_only.keep = true;
+                GDN_LAUNCH_N(false, false, true, 0, rep_only);
+                ggml_cuda_gdn_rdna4_launch(ctx, args);
+                return;
+            }
+        }
+#endif // GGML_USE_HIP
         if (ggml_cuda_gdn_mma_supported(ctx.device, args)) {
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
