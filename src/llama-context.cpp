@@ -194,6 +194,12 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
+    /*.op               =*/ LLM_FUSED_OP_OUT_PROD,
+    /*.name             =*/ "outer product",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -249,7 +255,8 @@ llama_context::llama_context(
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev  = false;
-    cparams.embeddings_layer_inp_attn = false;
+    // the DFlash2 drafts of Qwen4-35B-A3B were trained on the attention input, and the ones published first do not say so
+    cparams.embeddings_layer_inp_attn = model.arch == LLM_ARCH_QWEN4EXP && model.type == LLM_TYPE_35B_A3B;
     cparams.embeddings_nextn_dev      = false;
     cparams.logits_topk               = 0;
     cparams.ctx_state_src             = nullptr;
@@ -433,6 +440,10 @@ llama_context::llama_context(
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
+    // only the Inkling 2 depth mix uses it, skip the probe for the other models
+    cparams.fused_out_prod = true;
+    cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -478,6 +489,14 @@ llama_context::llama_context(
     cparams.kv_resident = params.kv_resident;
     if (const char * env = getenv("LLAMA_KV_RESIDENT")) {
         cparams.kv_resident = (uint32_t) std::max(0, atoi(env));
+    }
+
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#endif
+        // the memory of the model decides which layers go to the file, see the check after create_memory
+        cparams.kv_offload_dir = params.kv_offload_dir;
     }
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -813,6 +832,12 @@ llama_context::llama_context(
                 "its memory is made again after each growth of the target\n", __func__,
                 kv_lend_src->kv_lend.n_phys, kv_lend_src->kv_lend.n_logical);
         }
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
     }
 
     // init backends
@@ -1137,7 +1162,12 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            // ACCEL devices run ops of the CPU layers
+            const bool is_cpu_accel = device_fused && device_layer &&
+                ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
+                ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
+
+            if (device_fused != device_layer && !is_cpu_accel) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -1200,6 +1230,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fcdw) {
         resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
         cparams.auto_fcdw = false;
+    }
+
+    if (cparams.auto_fop) {
+        resolve(llm_fused_op_out_prod_probe, cparams.fused_out_prod);
+        cparams.auto_fop = false;
     }
 
     return fa_auto_disabled;
@@ -1602,6 +1637,12 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+    }
+
+    // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+    if (sched_created && !sched_child && moe_cache && memory &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+        moe_cache->warmup();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -7646,6 +7687,13 @@ uint32_t llama_context::kv_lend_extent() const {
     return kv ? kv->lend_extent() : 0;
 }
 
+// while the MoE cache is made again, the host experts stay page-locked until the new cache has locked them too
+// (LLAMA_KV_LEND_KEEP_LOCKS=0: unlocked and locked again)
+static std::shared_ptr<void> llama_kv_lend_hold_locks(const llama_moe_cache * cache) {
+    const char * env = getenv("LLAMA_KV_LEND_KEEP_LOCKS");
+    return cache != nullptr && (env == nullptr || atoi(env) != 0) ? cache->hold_host_locks() : nullptr;
+}
+
 static bool llama_kv_lend_compact() {
     const char * env = getenv("LLAMA_KV_LEND_COMPACT");
     return env != nullptr && atoi(env) != 0;
@@ -7718,6 +7766,8 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
         why = "n_ctx_seq differs from n_ctx";
     } else if (cparams.kv_resident > 0) {
         why = "the resident KV window is not audited";
+    } else if (!cparams.kv_offload_dir.empty()) {
+        why = "the K/V are kept in a file (--kv-offload-dir)";
     } else if (n_phys >= n_logical) {
         why = "the initial cells cover the whole context";
     }
@@ -7824,6 +7874,7 @@ void llama_context::kv_lend_measure_compute() {
         size_t c_phys = 0;
         size_t c_log  = 0;
         bool   ok     = false;
+        const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
         try {
             c_phys = kv_lend_measure(memory.get());
             c_log  = kv_lend_measure(kv_lend.mem_log.get());
@@ -7911,6 +7962,7 @@ void llama_context::kv_lend_take_dep(size_t delta) {
     if (!moe_cache) {
         return;
     }
+    const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
     synchronize();
     moe_cache.reset();
     cparams.moe_cache_size += delta;
@@ -7980,6 +8032,8 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     if (moe_cache && llama_kv_lend_carry()) {
         carry = moe_cache->carry_export();
     }
+
+    const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
 
     // the backend allocates too (CUDA graphs, streams) and cannot go on without it: a rebuilt cache leaves this much free
     if (kv_lend.cache_want == 0) {
@@ -8596,6 +8650,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.kv_resident                 =*/ 0,
+        /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

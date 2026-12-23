@@ -142,6 +142,11 @@ llama_build(test-kv-lend.cpp)
 # KV lending and shared compute buffers exclude each other
 llama_build_and_test(test-kv-lend-share.cpp)
 
+# KV lending keeps the host experts page-locked while it makes the MoE cache again (on the mock GPU of test-moe-cache-loop-logits)
+if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test-moe-cache-loop-logits.cpp)
+    llama_build_and_test(test-kv-lend-locks.cpp)
+endif()
+
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-command-r       LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-command-r.gguf)
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-deepseek-coder  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-deepseek-coder.gguf)
