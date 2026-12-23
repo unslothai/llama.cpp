@@ -131,8 +131,8 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 static constexpr int64_t conv_state_seg = 64;
 
 template <typename T, size_t split_d_inner, size_t d_conv>
-static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int src1_nb1,
-                                      T * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, const float * w_ptr, const int64_t src1_nb1,
+                                      T * dst, const int64_t dst_nb1, const int64_t dst_nb2, const int64_t n_t) {
     ggml_cuda_pdl_lc();
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
@@ -146,8 +146,8 @@ static __global__ void ssm_conv_state(const ggml_cuda_ssm_conv_state<T> args, co
 
     const int64_t c = (int64_t) bidy * split_d_inner + tid;
 
-    const int stride_w = src1_nb1 / sizeof(float);
-    const int stride_y = dst_nb1 / sizeof(T);
+    const int64_t stride_w = src1_nb1 / sizeof(float);
+    const int64_t stride_y = dst_nb1 / sizeof(T);
 
     const float * w_block = w_ptr + bidy * split_d_inner * stride_w;
     T *           y_block = (T *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
@@ -225,8 +225,8 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const dim3 blocks(n_s, nr / threads, (n_t + conv_state_seg - 1) / conv_state_seg);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
-    ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
-                            (T *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+    ggml_cuda_kernel_launch(ssm_conv_state<T, threads, 4>, launch_params, args, (const float *) conv_w->data, (int64_t) conv_w->nb[1],
+                            (T *) silu_dst->data, (int64_t) silu_dst->nb[1], (int64_t) silu_dst->nb[2], n_t);
 }
 
 template void ggml_cuda_op_ssm_conv_state<float>(ggml_backend_cuda_context &, const ggml_cuda_ssm_conv_state<float> &, const ggml_tensor *, ggml_tensor *);
