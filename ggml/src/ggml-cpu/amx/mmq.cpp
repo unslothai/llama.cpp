@@ -11,6 +11,7 @@
 #include "quants.h"
 #include "ggml-quants.h"
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 
 #if defined(__gnu_linux__)
@@ -1396,10 +1397,12 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q4_0, float, BLOCK_M, BLOCK_N, BLO
         auto compute = [&](auto col, auto i) {
             // load a and compute compensation
             if constexpr (col == 0) {
-                const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
+                const int8_t * a_qs = A[0 * KB + i].qs;
                 vcomp = _mm512_setzero_si512();
                 for (int k = 0; k < 8; ++k) {
-                    va[k] = _mm512_set1_epi32(a_ptr[k]);
+                    int32_t ak;
+                    memcpy(&ak, a_qs + 4 * k, sizeof(int32_t));
+                    va[k] = _mm512_set1_epi32(ak);
                     vcomp = _mm512_dpbusd_epi32(vcomp, off, va[k]);
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
@@ -1459,9 +1462,11 @@ struct tinygemm_kernel_vnni<block_q8_1, block_q4_1, float, 1, BLOCK_N, BLOCK_K> 
         auto compute = [&](auto col, auto i) {
             // load a
             if constexpr (col == 0) {
-                const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
+                const int8_t * a_qs = A[0 * KB + i].qs;
                 for (int k = 0; k < 8; ++k) {
-                    va[k] = _mm512_set1_epi32(a_ptr[k]);
+                    int32_t ak;
+                    memcpy(&ak, a_qs + 4 * k, sizeof(int32_t));
+                    va[k] = _mm512_set1_epi32(ak);
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
                 vs1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].s));
@@ -1531,9 +1536,11 @@ struct tinygemm_kernel_vnni<block_q8_0, block_q8_0, float, BLOCK_M, BLOCK_N, BLO
         auto compute = [&](auto col, auto i) {
             // load a and add offset 128
             if constexpr (col == 0) {
-                const int32_t * a_ptr = reinterpret_cast<const int32_t *>(A[0 * KB + i].qs);
+                const int8_t * a_qs = A[0 * KB + i].qs;
                 for (int k = 0; k < 8; ++k) {
-                    va[k] = _mm512_set1_epi32(a_ptr[k]);
+                    int32_t ak;
+                    memcpy(&ak, a_qs + 4 * k, sizeof(int32_t));
+                    va[k] = _mm512_set1_epi32(ak);
                     va[k] = _mm512_add_epi8(va[k], off);
                 }
                 vd1 = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(A[0 * KB + i].d));
@@ -2106,11 +2113,15 @@ void tinygemm_kernel_amx(int M, int N, int KB, const void * RESTRICT _A, const v
         }
         // final accumulation
         {
+            // with KB == 1 the loop above never ran, so C holds no partial sums yet:
+            // write it instead of accumulating into whatever dst held before
             int ii = KB - 1;
-            acc_C<TA, TB, true>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
-            acc_C<TA, TB, true>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+            GGML_DISPATCH_BOOL(ii > 0, is_acc, [&] {
+                acc_C<TA, TB, is_acc>::apply(C, ldc, Tile4(C_pre), &A[ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc, ldc, Tile5(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(0, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_N, ldc, Tile6(C_pre), &A[ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+                acc_C<TA, TB, is_acc>::apply(C + TILE_M * ldc + TILE_N, ldc, Tile7(C_pre), &A[TILE_M * KB + ii], KB, B + PACKED_INDEX(1, ii, KB, TILE_SIZE), TILE_M);
+            });
         }
     } else {
         for (int i = 0; i < KB; ++i) {
