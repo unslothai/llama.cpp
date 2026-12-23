@@ -2582,12 +2582,16 @@ bool llama_context::h_nextn_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    // the rows are n_embd_nextn floats wide (4x n_embd_out for Qwen4): at n_embd_out 480 MiB passed as 120 and a 12 GB card ran out of
+    // memory after a second 8K prompt. The call after this one counts the same rows at most as wide, so it finds nothing left to cap
+    lm_batch_cap(llama_lm_h_nextn_row_bytes(model.hparams), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
     lm_batch_cap((size_t) model.hparams.n_embd_out()*sizeof(float), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
 
     ctx_h_nextn_dev.reset(ggml_init(params));
 
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
+    GGML_ASSERT(h_nextn_dev->nb[1] == llama_lm_h_nextn_row_bytes(model.hparams) && "the n_batch cap must count the rows at their width");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
     if (!buf_h_nextn_dev) {
