@@ -6679,6 +6679,7 @@ struct test_qsa_topk_fa : public test_case {
 
 // Dense quantized products over one activation (CUDA multi-matrix mat-vec); row counts are not multiples of the rows per block.
 // pattern 0: q, k, v; 1: attention order; 2: v of another type; 3: bias adds after k, v; 4: reshape between two products; 5: a copy into wk between q and k.
+// pattern 6: four products and a fifth that overflows the launch, with norms between them.
 struct test_mul_mat_vec_multi : public test_case {
     const ggml_type type;
     const int64_t m; // columns
@@ -6713,6 +6714,24 @@ struct test_mul_mat_vec_multi : public test_case {
             qkv = ggml_reshape_3d(ctx, qkv, nq, m, 1);
             ggml_tensor * z = ggml_mul_mat(ctx, wk, act);
             out = ggml_concat(ctx, ggml_reshape_2d(ctx, qkv, nq, m), ggml_silu(ctx, z), 0);
+        } else if (pattern == 6) {
+            ggml_tensor * wg  = ggml_new_tensor_2d(ctx, type, k, nq);
+            ggml_tensor * w5  = ggml_new_tensor_2d(ctx, type, k, 49);
+            ggml_tensor * wqn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 97);
+            ggml_tensor * wkn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nk);
+
+            ggml_tensor * q  = ggml_mul_mat(ctx, wq, act);
+            ggml_tensor * qn = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_view_2d(ctx, q, 97, 2*m, 97*sizeof(float), 0), 1e-6f), wqn);
+            qn               = ggml_reshape_2d(ctx, qn, nq, m);
+
+            ggml_tensor * kc = ggml_mul_mat(ctx, wk, act);
+            ggml_tensor * kn = ggml_mul(ctx, ggml_rms_norm(ctx, kc, 1e-6f), wkn);
+
+            ggml_tensor * vc = ggml_silu(ctx, ggml_mul_mat(ctx, wv, act));
+            ggml_tensor * gc = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wg, act));
+            ggml_tensor * r5 = ggml_mul_mat(ctx, w5, act);
+
+            out = ggml_concat(ctx, ggml_concat(ctx, ggml_mul(ctx, qn, gc), kn, 0), ggml_concat(ctx, vc, r5, 0), 0);
         } else {
             ggml_tensor * q = ggml_mul_mat(ctx, wq, act);
             if (pattern == 1) {
@@ -8175,7 +8194,19 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
         test_cases.emplace_back(new test_mul_mat_vec_multi(type, 3, 2560, 1));
+        // several K iterations per wave, three siblings (HIP: GGML_HIP_MMVQ_DENSE_UNROLL)
+        for (int64_t m : { 2, 3, 4, 7 }) {
+            test_cases.emplace_back(new test_mul_mat_vec_multi(type, m, 5120, 0));
+        }
+        if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K) {
+            for (int64_t m : { 1, 3 }) {
+                test_cases.emplace_back(new test_mul_mat_vec_multi(type, m, 2304, 6));
+            }
+        }
         if (type == GGML_TYPE_Q8_0) {
+            for (int64_t m : { 1, 3 }) {
+                test_cases.emplace_back(new test_mul_mat_vec_multi(GGML_TYPE_IQ4_NL, m, 2304, 6));
+            }
             for (int64_t m : { 2, 3, 8 }) {
                 test_cases.emplace_back(new test_mul_mat_vec_multi(type, m, 512, 5));
             }

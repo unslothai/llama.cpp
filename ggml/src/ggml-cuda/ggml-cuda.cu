@@ -3265,6 +3265,9 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
                 t->src[0]->ne[0] == node->src[0]->ne[0] && t->src[0]->nb[1] == node->src[0]->nb[1] &&
                 std::find(done.begin(), done.end(), t) == done.end() && ggml_cuda_mmvq_multi_candidate(ctx, t)) {
             bool ok = true;
+            if (ggml_hip_mmvq_multi_enabled() && ggml_cuda_mmvq_multi_overlap(act, t)) {
+                ok = false;
+            }
             for (int k = i + 1; k < j && ok; ++k) {
                 const ggml_tensor * u = cgraph->nodes[k];
                 ok = !ggml_cuda_mmvq_multi_overlap(u, t) && (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0]));
@@ -3298,6 +3301,13 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
         const int cc = ggml_cuda_info().devices[ctx->device].cc;
         if (!ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(src0[0]->type, src0[0]->ne[0], nrows_total, cc)) {
             return false;
+        }
+    }
+    if (ggml_hip_mmvq_multi_enabled()) {
+        static std::atomic<bool> logged{ false };
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN("%s: GGML_HIP_MMVQ_MULTI engaged (n=%d, type=%s, K=%lld, ncols=%lld)\n",
+                __func__, n, ggml_type_name(src0[0]->type), (long long) src0[0]->ne[0], (long long) act->ne[1]);
         }
     }
     ggml_cuda_mul_mat_vec_q_multi(*ctx, n, src0, act, dst);

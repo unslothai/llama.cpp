@@ -26,8 +26,13 @@ void ggml_cuda_op_mul_mat_vec_q(
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
+#if defined(GGML_USE_HIP)
+#define MMVQ_MULTI_MAX 4 // GGML_HIP_MMVQ_MULTI
+#else
 #define MMVQ_MULTI_MAX 3 // max. matrices in one multi-matrix mat-vec launch
+#endif // defined(GGML_USE_HIP)
 
+bool ggml_hip_mmvq_multi_enabled();
 bool ggml_cuda_mul_mat_vec_q_multi_supported(ggml_type type, int64_t ne11, int cc);
 bool ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(ggml_type type, int64_t ne00, int64_t nrows_total, int cc);
 
