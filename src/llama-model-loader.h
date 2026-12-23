@@ -108,6 +108,16 @@ struct llama_model_loader {
             return it == ranges.end() ? none : it->second;
         }
 
+        size_t n_bytes() const {
+            size_t res = 0;
+            for (const auto & it : ranges) {
+                for (const auto & range : it.second) {
+                    res += range.second - range.first;
+                }
+            }
+            return res;
+        }
+
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
@@ -137,6 +147,10 @@ struct llama_model_loader {
 
     size_t size_done = 0;
     size_t size_data = 0;
+    // host weights no placement moves off the host: the input-layer tensors (token_embd, per_layer_token_embd, ...) and the lazy
+    // tensors (read on demand from a mapping, never resident), in host buffer types
+    size_t host_bytes_input = 0;
+    size_t host_bytes_lazy  = 0;
     std::vector<std::pair<size_t, size_t>> mmaps_used;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
