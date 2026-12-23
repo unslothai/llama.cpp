@@ -315,6 +315,7 @@ struct llama_hparams {
     // output embedding dimension (0 = use n_embd)
     uint32_t n_embd_out_impl = 0;
 
+    uint32_t dspark_context_rank = 0;
     // width of the hidden state read by the NextN/MTP head (0 = use n_embd_out())
     // e.g. hyper-connection models pass all hc residual streams
     uint32_t n_embd_nextn_impl = 0;
