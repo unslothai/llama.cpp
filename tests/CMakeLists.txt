@@ -422,6 +422,9 @@ llama_test(test-backend-ops NAME test-backend-ops-groups ARGS --check-groups)
 unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 
+# needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
+llama_build(test-qsa-compact-indexer.cpp)
+
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 
