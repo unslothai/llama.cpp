@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Gemma 4 one-token (decode) attention tail fusion: the attention post-norm + residual, the router input and both FFN
 // input norms in one launch. The fused launch runs the same code as the launches it replaces, so the outputs are
