@@ -490,6 +490,11 @@ target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/gg
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
+llama_build_and_test(test-moe-cache-loop-logits.cpp)
+llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
+set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
+llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)
+set_tests_properties(test-moe-cache-loop-no-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=0")
 llama_build_and_test(test-moe-cache-dev-share.cpp)
 llama_build_and_test(test-cpu-expert-pool.cpp LINK ggml)
 if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-moe-host-pool calls the CPU backend directly: not buildable with dynamic loading
