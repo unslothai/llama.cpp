@@ -16,6 +16,35 @@
 // LLAMA_TOKEN_NULL declines before consuming RNG. Does not accept the token.
 LLAMA_API llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n);
 
+// LLAMA_LOGITS_BSUM=1 (default off): the same token as llama_sampler_chain_draw_raw with the same uniform, decided from the
+// device's sums of exp(logit - hi) over blocks of 64 (llama_get_logits_bsum_ith) plus the 64 logits of one block. The block
+// sums may differ from the host's sequential double sums of expf by up to rel_err of the row total; a draw that lands
+// within 2 * rel_err * total of any running sum it could be confused with reads the whole row (get_row) and repeats
+// draw_raw's sums with the uniform already drawn. LLAMA_TOKEN_NULL declines before consuming RNG.
+// *path: 1 decided from the block sums, 2 decided from the whole row.
+typedef bool          (*llama_logits_part_fn)(void * ud, int32_t j0, int32_t n, float * dst);
+typedef const float * (*llama_logits_row_fn) (void * ud);
+LLAMA_API llama_token llama_sampler_chain_draw_raw_bsum(llama_sampler * smpl, int32_t n, float hi, const float * bsum,
+        int32_t nb, double rel_err, llama_logits_part_fn get_part, llama_logits_row_fn get_row, void * ud, int32_t * path);
+
+// LLAMA_LOGITS_BSUM=1: for row i of the last decode that kept its rows on the device (llama_set_logits_topk), the row max
+// and the ceil(n_vocab/64) sums of expf(logit - max) over consecutive blocks of 64 (the last one may be shorter), computed
+// on the device; returns the block count, or 0 when they are not available or the row is not finite
+LLAMA_API int32_t llama_get_logits_bsum_ith(llama_context * ctx, int32_t i, float * hi, const float ** bsum);
+
+// logits [j0, j0 + n) of output row i, from the host copy if the row was fetched, else straight from the device
+LLAMA_API bool llama_get_logits_part_ith(llama_context * ctx, int32_t i, int32_t j0, int32_t n, float * dst);
+
+// LLAMA_LOGITS_BSUM=1: whether the host chain of seq_id draws from the block sums (llama_get_logits_bsum_ith). Set once
+// when the chain is set up (a request starts), never per step: only graphs with an output row of a flagged sequence
+// compute the block sums, so a sequence never flagged (the default) decodes exactly as with LLAMA_LOGITS_BSUM unset.
+// Ids outside [0, n_seq_max) are ignored. No effect unless LLAMA_LOGITS_BSUM=1 and llama_set_logits_topk is on.
+LLAMA_API void llama_set_logits_bsum_seq(llama_context * ctx, llama_seq_id seq_id, bool want);
+
+// true when llama_sampler_chain_draw_raw / _draw_raw_bsum would draw for this chain (a chain of empty stages ending in
+// dist, not initialised as a backend sampler); false for every other sampler or chain
+LLAMA_API bool llama_sampler_chain_draw_raw_ok(const llama_sampler * smpl);
+
 //
 // llama architecture queries
 //
