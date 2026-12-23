@@ -178,6 +178,14 @@ struct llama_test_moe_cache_borrow_info {
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// LLAMA_KV_LEND: the cells the KV holds while it cannot grow to the size of the context for want of device memory, 0 if nothing is wrong
+// llama_decode returns 1 (no memory slot) for the batches that do not fit in them
+LLAMA_API uint32_t llama_kv_lend_stuck_cells(const struct llama_context * ctx);
+
+// free the compute buffers of the idle contexts on the devices of this one, as a layer-major prompt group that does not fit does
+// returns the freed size. Useful for testing purposes.
+LLAMA_API size_t llama_test_lend_idle(struct llama_context * ctx);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

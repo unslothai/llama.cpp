@@ -4117,6 +4117,11 @@ bool ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_
     return ggml_gallocr_alloc_released(sched->galloc, backend_index, size);
 }
 
+void ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow) {
+    GGML_ASSERT(sched);
+    sched->alloc_limit = std::max(sched->alloc_limit, max_grow);
+}
+
 void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow) {
     GGML_ASSERT(sched);
     sched->alloc_limit_on = enable;
