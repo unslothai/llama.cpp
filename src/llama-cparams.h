@@ -65,6 +65,8 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
+    uint32_t kv_resident; // see llama_context_params, 0 = off
+
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
