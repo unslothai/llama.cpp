@@ -183,8 +183,20 @@ public:
 
     bool get_can_shift() const override;
 
+#ifndef LLAMA_DSV4_NO_PREEMPT_POOL
+    // [TAG_PREEMPT_DSV4_POOL] With --kv-unified and several sequences the row-pool layout (llama_dsv4_row_pool) puts every
+    // sequence on the raw cache's one pool of cells, and each compressed pool keeps n_seq_max spare pages, so the raw cells
+    // bound all of them: parking a sequence frees room for another. True only for that layout, and only while
+    // LLAMA_DSV4_PREEMPT_POOL is unset or non-zero (=0 is the kill switch). Any other layout, or a tree without the row
+    // pools: false, as below.
+    bool shares_cells() const override;
+
+    // [TAG_PREEMPT_DSV4_POOL] the raw cache's cells when shares_cells(), else -1 (cannot tell)
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override;
+#else
     // [TAG_PREEMPT] a raw and a compressed stream per sequence, even when unified: parking one frees nothing for another
     bool shares_cells() const override { return false; }
+#endif
 
     void clear(bool data) override;
 
