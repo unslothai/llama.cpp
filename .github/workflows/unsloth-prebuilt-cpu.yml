@@ -367,7 +367,8 @@ jobs:
         run: |
           set -eux
           # Clang-only noise, every other warning stays fatal: get_temporary_buffer in std::stable_sort (libstdc++ 12),
-          # and inner braces around the unions in upstream's Vulkan push constants.
+          # and inner braces around the unions in upstream's Vulkan push constants (-Wno-error, because ggml adds -Wall
+          # after these flags and clang would switch a plain -Wno-missing-braces back on).
           cmake -S . -B build -G Ninja \
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
@@ -377,7 +378,7 @@ jobs:
             -DGGML_RPC=ON \
             -DGGML_VULKAN=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
-            "-DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations -Wno-missing-braces" \
+            "-DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations -Wno-error=missing-braces" \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
