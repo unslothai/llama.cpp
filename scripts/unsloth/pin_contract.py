@@ -46,6 +46,7 @@ job, and it needs a build.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import subprocess
@@ -295,8 +296,92 @@ def rpc_raised(pin_text: str, text: str, allow_newer_series: bool = False) -> bo
             and int(v[1]["PATCH"]) >= int(v[0]["PATCH"]))
 
 
+def later_pins(pins: list[dict], pin: dict) -> list[dict]:
+    """The pins merged after `pin`, in merge order."""
+    return pins[[p["sha"] for p in pins].index(pin["sha"]) + 1:]
+
+
+REPLACEMENTS = Path(__file__).resolve().parent / "pin-replacements.json"
+
+
+def load_replacements(path: Path) -> dict[tuple[str, str], int]:
+    """{(pin, pin it changes): lines} from pin-replacements.json; no file declares nothing."""
+    if not path.is_file():
+        return {}
+    out: dict[tuple[str, str], int] = {}
+    for e in json.loads(path.read_text())["replacements"]:
+        key = (e["pin"], e["replaces"])
+        if key in out or not e["why"].strip():
+            raise SystemExit(f"{path.name}: {key[0]} -> {key[1]} is listed twice or has no reason")
+        out[key] = int(e["lines"])
+    return out
+
+
+def replacement_problems(replaced: list[tuple[str, str, str, str]],
+                         declared: dict[tuple[str, str], int]) -> list[str]:
+    """What differs between the lines later pins replaced and the declared pairs.
+
+    `replaced` holds (pin that adds the line, later pin, path, line) in set order.
+    A line is counted once, for the first pin of the set that adds it; other pins
+    that carry a copy of it need no entry of their own.
+    """
+    first: dict[tuple[str, str, str], str] = {}
+    for old, new, path, line in replaced:
+        first.setdefault((new, path, line), old)
+    found: dict[tuple[str, str], int] = {}
+    for (new, _, _), old in first.items():
+        found[(new, old)] = found.get((new, old), 0) + 1
+    out = []
+    for new, old in sorted(found.keys() | declared.keys()):
+        have, want = found.get((new, old), 0), declared.get((new, old))
+        if want is None:
+            out.append(f"{new} replaces {have} line(s) of {old} and pin-replacements.json does not say so")
+        elif have > want:
+            out.append(f"{new} replaces {have} line(s) of {old}, declared are {want}: a line was lost inside {new}")
+        elif have < want:
+            out.append(f"{new} replaces {have} line(s) of {old}, declared are {want}: the entry is out of date")
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def history(sha: str, base: str, cwd: Path) -> frozenset[str]:
+    """Every commit that `sha` contains and the base tag does not."""
+    return frozenset(git(["rev-list", sha, f"^{base}"], cwd).split())
+
+
+@functools.lru_cache(maxsize=256)
+def text_at(sha: str, path: str, cwd: Path) -> str:
+    return git(["show", f"{sha}:{path}"], cwd, check=False)
+
+
+@functools.lru_cache(maxsize=None)
+def removals(base: str, sha: str, path: str, line: str, cwd: Path) -> frozenset[str]:
+    """Ordinary (non-merge) commits in base..sha after which `path` no longer has `line`."""
+    commits = git(["log", "--no-merges", "--format=%H", f"-S{line}", f"{base}..{sha}", "--", path], cwd).split()
+    return frozenset(c for c in commits if line not in text_at(c, path, cwd) and line in text_at(f"{c}^", path, cwd))
+
+
+def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, cwd: Path) -> str | None:
+    """The later pin that removed `line` on purpose, if there is one.
+
+    A pin may extend an earlier pin of the set and reword its lines. Three things
+    must hold, or the line counts as lost by the merge:
+      * the later pin CONTAINS the exact commit pinned here (not an older head),
+      * its own tree, before any merge of the set, no longer has the line,
+      * an ordinary commit of it removed the line. A removal by a merge commit
+        does not count: that is how a bad resolution looks.
+    """
+    for other in later:
+        if (pin["sha"] in history(other["sha"], base, cwd)
+                and line not in text_at(other["sha"], path, cwd)
+                and removals(base, other["sha"], path, line, cwd) - history(pin["sha"], base, cwd)):
+            return f"{other['src']}#{other['num']}"
+    return None
+
+
 def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
-          threshold: float) -> list[str]:
+          threshold: float, later: list[dict] | None = None,
+          replaced: list[tuple[str, str, str, str]] | None = None) -> list[str]:
     problems = []
 
     for path, names in sorted(contract["symbols"].items()):
@@ -325,6 +410,14 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
         if patch and not rpc_raised(git(["show", f"{pin['sha']}:{path}"], cwd, check=False), text,
                                     allow_newer_series=contract.get("main_op_pin", False)):
             lost += patch
+        kept_out = []
+        for w in lost:
+            by = replaced_by(pin, path, w, later or [], base, cwd)
+            if by is None:
+                kept_out.append(w)
+            elif replaced is not None:
+                replaced.append((f"{pin['src']}#{pin['num']}", by, path, w))
+        lost = kept_out
         if not lost:
             continue
         kept = len(wanted) - len(lost)
@@ -352,6 +445,8 @@ def main() -> int:
     ap.add_argument("--redundant-at", type=float, default=0.95,
                     help="report a pin whose added lines the base tag already has "
                          "at this fraction or more (never fatal)")
+    ap.add_argument("--replacements", default=str(REPLACEMENTS),
+                    help="the declared pairs of a pin and the earlier pin whose lines it changes")
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--emit", action="store_true",
                     help="print the derived contracts and check nothing")
@@ -365,6 +460,7 @@ def main() -> int:
     report: dict = {"base": args.base, "ok": False, "pins": [], "notices": []}
     failed = 0
     notices: list[str] = []
+    all_replaced: list[tuple[str, str, str, str]] = []
 
     for pin in pins:
         name = f"{pin['src']}#{pin['num']}"
@@ -398,7 +494,11 @@ def main() -> int:
                   f"{', '.join(sym) if sym else '-'}")
             continue
 
-        problems = check(pin, contract, root, args.base, cwd, args.threshold)
+        replaced: list[tuple[str, str, str, str]] = []
+        problems = check(pin, contract, root, args.base, cwd, args.threshold,
+                         later_pins(pins, pin), replaced)
+        entry["replaced"] = replaced
+        all_replaced += replaced
         hit, total = redundancy(contract, args.base, cwd)
         entry["problems"] = problems
         entry["redundant_lines"] = [hit, total]
@@ -418,9 +518,18 @@ def main() -> int:
                 print(f"     {p}", file=sys.stderr)
         else:
             print(f"ok   {name}: {len(contract['symbols'])} file(s) with new symbols, "
-                  f"{entry['line_count']} line(s) accounted for")
+                  f"{entry['line_count']} line(s) accounted for"
+                  + (f", {len(replaced)} of them replaced by a later pin" if replaced else ""))
+            for _, by, path, line in replaced:
+                print(f"     {path}: replaced by {by}: {line[:90]}")
 
-    report["ok"] = failed == 0 or args.emit
+    listed = {f"{p['src']}#{p['num']}" for p in pins}
+    declared = {k: n for k, n in load_replacements(Path(args.replacements)).items() if listed.issuperset(k)}  # a pair whose pin is not in this set says nothing about it
+    undeclared = [] if args.emit else replacement_problems(all_replaced, declared)
+    report["replacement_problems"] = undeclared
+    for u in undeclared:
+        print(f"FAIL {u}", file=sys.stderr)
+    report["ok"] = (failed == 0 and not undeclared) or args.emit
     report["notices"] = notices
     if args.report:
         Path(args.report).write_text(json.dumps(report, indent=2))
@@ -433,6 +542,9 @@ def main() -> int:
         print(f"note {n}")
     if failed:
         print(f"\n{failed} pin(s) are not intact in the merged tree", file=sys.stderr)
+        return 1
+    if undeclared:
+        print(f"\n{len(undeclared)} replacement(s) differ from pin-replacements.json", file=sys.stderr)
         return 1
     print(f"\nall {len(pins)} pins are intact in the merged tree"
           + (f", {len(notices)} can be retired" if notices else ""))

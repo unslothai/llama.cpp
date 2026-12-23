@@ -1,0 +1,33 @@
+{
+  "_doc": [
+    "Lines of an earlier pin that a later pin changes on purpose. pin_contract.py accepts a missing line only if",
+    "the later pin contains exactly the pinned commit, its own tree lacks the line, and the pair is listed here",
+    "with the right number of lines. A line that several pins carry counts once, for the first of them."
+  ],
+  "replacements": [
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#720",
+      "lines": 15,
+      "why": "the lendable device buffer is also used for LLAMA_KV_LEND_KEEP and on AMD cards"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#796",
+      "lines": 13,
+      "why": "a KV growth can keep the MoE cache, and the KV can shrink again"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#622",
+      "lines": 4,
+      "why": "the MoE cache constructor takes can_resize (default false)"
+    },
+    {
+      "pin": "unslothai#854",
+      "replaces": "unslothai#705",
+      "lines": 1,
+      "why": "a call of the MoE cache constructor passes the new parameter"
+    }
+  ]
+}
