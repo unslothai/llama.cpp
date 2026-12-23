@@ -142,6 +142,9 @@ LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
+// smallest MoE cache size that caches every layer with all of its experts in host memory, 0 if no layer would be cached
+LLAMA_API size_t llama_model_moe_cache_min_size(const struct llama_model * model);
+
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
