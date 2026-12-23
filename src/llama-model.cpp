@@ -2794,23 +2794,18 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
 // rows of the full head in place. That drops the copy (157.5 MiB at n_embd 2048, 394 MiB at 5120, Q6_K) and gives the same
 // draft logits; --fit counts only the id map, so a spilled MoE target gets the memory back as expert cache. =1 keeps the full
 // head where the copy would not be made either (a layer on the CPU, LLAMA_MTP_DRAFT_HEAD_PARTIAL); =2 also uses the views
-// there, since they cost no target layers. Unset or 0: the copy as before. Returns false to fall back to the copy path.
+// there, since they cost no target layers. 0: the copy; unset: see below. Returns false to fall back to the copy path.
 bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev) const {
-    static const int mode = [] {
+    static const int mode_env = [] {
         const char * e = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW");
-        // the NemoChonk head (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK) is only ever read in place: mode 1 unless the variable says
-        // otherwise; the other archs keep mode 0 (the copy) when it is unset, see below
-        if (e == nullptr && llama_draft_head_nemochonk()) {
-            return 1;
-        }
-        return e != nullptr ? atoi(e) : 0;
+        return e != nullptr ? std::max(0, atoi(e)) : -1;
     }();
+    // unset: 1 for the dense Qwen3.5 / Qwen3.6 / Qwen3.8 models, whose copy (394 MiB at n_embd 5120) does not fit beside a long
+    // context on a 24 GB card any more (then every draft reads the full head), and for the NemoChonk head
+    // (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK), which is only ever read in place; 0 (the copy) for the others
+    const int mode = mode_env >= 0 ? mode_env : arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_NEMOCHONK ? 1 : 0;
     if (mode <= 0) {
         return false;
-    }
-    static const bool view_env_set = getenv("LLAMA_MTP_DRAFT_HEAD_VIEW") != nullptr;
-    if (!view_env_set && arch != LLM_ARCH_NEMOCHONK) {
-        return false; // LLAMA_MTP_DRAFT_HEAD_VIEW unset: mode 0 for every arch but NemoChonk
     }
     const int32_t n_vocab = (int32_t) vocab.n_tokens();
     if (buft != ggml_backend_cpu_buffer_type()) {
