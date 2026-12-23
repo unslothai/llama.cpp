@@ -1346,9 +1346,12 @@ jobs:
 
     - name: Start the programs that are not named llama-*
       run: |
-        cd /
-        env -u LD_LIBRARY_PATH "${GITHUB_WORKSPACE}/llama.cpp/build/bin/llama" --version
-        env -u LD_LIBRARY_PATH "${GITHUB_WORKSPACE}/llama.cpp/build/bin/ggml-rpc-server" --help
+        cd llama.cpp/build
+        # Moved away: the linker's RUNPATH names build/bin, where a program without $ORIGIN still starts.
+        mv bin moved
+        env -u LD_LIBRARY_PATH moved/llama --version
+        env -u LD_LIBRARY_PATH moved/ggml-rpc-server --help
+        mv moved bin
 
     - name: List build artifacts (including ROCm files)
       run: |

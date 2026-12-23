@@ -147,13 +147,13 @@ runs:
         max-size: ${{ inputs.max-size }}
         save: false
 
-    # Both action attempts failed (no unzip, bad download): install the same ccache directly so
+    # Both action attempts failed (bad download): install the same ccache directly so
     # the leg still builds. It starts cold, since the action did not restore the cache.
     - name: ccache (direct install fallback)
       if: steps.ccache.outcome == 'failure' && steps.ccache-retry.outcome == 'failure'
       shell: pwsh
       run: |
-        $ver = '4.13.3'
+        $ver = '4.13.6'
         $dir = Join-Path $env:RUNNER_TEMP "ccache-$ver"
         $zip = "$dir.zip"
         curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 30 -o $zip "https://github.com/ccache/ccache/releases/download/v$ver/ccache-$ver-windows-x86_64.zip"
