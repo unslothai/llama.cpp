@@ -5,6 +5,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-hparams.h"
+#include "llama-lookahead.h"
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
@@ -1071,6 +1072,12 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // LLAMA_LAZY_LOOKAHEAD, LLAMA_LAZY_READ_ONCE: background reads of the table in can_prefetch, null if off
+    std::unique_ptr<llama_row_lookahead> lookahead;
+
+    // the rows of the lazily read table that tokens[n_prev, n_tokens) select, empty if the model does not support the lookahead
+    virtual std::vector<int32_t> lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const;
 
     // see llama_model_lazy_bytes
     size_t lazy_bytes = 0;

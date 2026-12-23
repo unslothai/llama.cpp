@@ -3760,6 +3760,8 @@ static bool cut_writes(const ggml_tensor * node, const ggml_tensor * t, size_t o
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    const llama_row_lookahead::use in_use(model.lookahead.get());
+
     // in-call checkpoints apply to this decode only (llama_set_batch_cuts)
     std::vector<int32_t> cuts;
     cuts.swap(cut_req);
