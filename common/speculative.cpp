@@ -4129,6 +4129,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
         if (std::any_of(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), [](float x) { return x > 0.0f; })) {
             std::copy(std::begin(params_spec.tensor_split), std::end(params_spec.tensor_split), std::begin(result.tensor_split));
         }
+        // the mapped K/V file is for the target model (and its MTP head)
+        result.kv_offload_dir.clear();
 
         // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
         // (the device list is null-terminated, so a single device means size 2)

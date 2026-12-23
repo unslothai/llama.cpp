@@ -7,6 +7,7 @@
 #include "llama-ext.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -70,6 +71,12 @@ bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, in
     return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
         !llama_kv_merged_write_supported(dev, type, n_embd, kv_size*n_stream) && llama_kv_merged_write_supported(dev, type, n_embd, kv_size);
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -231,7 +238,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -313,8 +322,19 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
+    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
+    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    ggml_context_ptr ctx_file;
+
     // resident KV window: the K/V of the requested layers share one buffer whose pages are in device or host memory
     const llama_kv_resident_params * kvres_req = g_kv_resident;
+    if (kvres_req && file_dir) {
+        if (kvres_req->n_cells > 0 && !is_indexer) {
+            LLAMA_LOG_WARN("%s: resident KV window off: the K/V are kept in a file (--kv-offload-dir)\n", __func__);
+        }
+        kvres_req = nullptr;
+    }
     auto kvres_layer = [&](uint32_t il) {
         return kvres_req && hparams.has_kv(il) && (!filter || filter(il)) && kvres_req->layer && kvres_req->layer((int32_t) il);
     };
@@ -552,7 +572,24 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        const bool in_file = file_dir != nullptr && !is_indexer && name_tag[0] == '\0' &&
+                             (filter_mmap == nullptr || filter_mmap(il));
+
+        ggml_context * ctx = nullptr;
+        if (in_file) {
+            if (!ctx_file) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_file.reset(ggml_init(params));
+            }
+            ctx = ctx_file.get();
+            kv_file_layers.insert(il);
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -620,6 +657,70 @@ llama_kv_cache::llama_kv_cache(
         if (set_rows_per_stream) {
             LLAMA_LOG_INFO("%s: writing the cache per stream (%u streams)\n", __func__, n_stream);
         }
+    }
+
+    if (ctx_file && no_alloc) {
+        // no file: an empty buffer of the file's type, so the breakdown counts host memory and the graphs gather as in a real load
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            t->buffer = buf;
+        }
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+    } else if (ctx_file) {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#else
+        const size_t page = 4096;
+
+        size_t size = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                size += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+
+        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
+        kv_file = std::make_unique<kv_file_map>();
+        kv_file->fd = mkstemp(path.data());
+        if (kv_file->fd < 0) {
+            throw std::runtime_error("kv_offload_dir: cannot create " + path);
+        }
+        unlink(path.c_str());
+
+        // sparse file: reads as zeros, uses no disk space until written
+        if (ftruncate(kv_file->fd, size) != 0) {
+            throw std::runtime_error("kv_offload_dir: ftruncate failed");
+        }
+        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
+        if (kv_file->addr == MAP_FAILED) {
+            kv_file->addr = nullptr;
+            throw std::runtime_error("kv_offload_dir: mmap failed");
+        }
+        kv_file->size = size;
+
+        // decode reads few rows per layer: no readahead
+        madvise(kv_file->addr, size, MADV_RANDOM);
+
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+
+        size_t offs = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                ggml_backend_tensor_alloc(buf, t, (char *) kv_file->addr + offs);
+                offs += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src != nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+#endif
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -760,6 +861,10 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (layer_in_file(layer.il)) {
+                // the rotation runs with q/k/v on the device, not with a file-backed cache
+                buft = ggml_backend_dev_buffer_type(model.dev_layer(layer.il));
+            }
             if (buft == kvres.buft) {
                 // the matrices are small and read by every token, keep them out of the paged buffer
                 buft = ggml_backend_dev_buffer_type(ggml_backend_buft_get_device(buft));
@@ -805,9 +910,48 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+#if defined(__linux__) || defined(__APPLE__)
+            if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
+                // drop the pages: the file reads as zeros again and stays sparse, the mapping stays valid
+                const bool ok = ftruncate(kv_file->fd, 0) == 0 && ftruncate(kv_file->fd, kv_file->size) == 0;
+                GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed");
+                continue;
+            }
+#endif
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+uint32_t llama_kv_cache::n_layers_in_file() const {
+    return kv_file_layers.size();
+}
+
+// the file is a CPU_Mapped buffer, which a KV cache uses for nothing else
+static ggml_backend_buffer_type_t kv_file_buft() {
+    static ggml_backend_buffer_type_t buft = [] {
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        ggml_backend_buffer_type_t res = ggml_backend_buffer_get_type(buf);
+        ggml_backend_buffer_free(buf);
+        return res;
+    }();
+    return buft;
+}
+
+bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != nullptr && ggml_backend_buffer_get_type(base->buffer) == kv_file_buft();
+}
+
+llama_kv_cache::kv_file_map::~kv_file_map() {
+#if defined(__linux__) || defined(__APPLE__)
+    if (addr) {
+        munmap(addr, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+#endif
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1993,6 +2137,23 @@ uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     return 1;
 }
 
+bool llama_kv_cache::fa_unified_mask_resplit(const std::vector<llama_ubatch> & ubatches, uint32_t n_seq_max) {
+    static const bool enabled = [] {
+        const char * s = getenv("LLAMA_FA_UNIFIED_MASK");
+        return s != nullptr && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || n_seq_max < 2) {
+        return false;
+    }
+    for (const auto & ubatch : ubatches) {
+        // the same eligibility as use_fa_pos_rows_mask in llama-graph.cpp
+        if (ubatch.n_tokens > 8 && ubatch.n_seqs_unq > 1 && get_n_kv_slices(ubatch) == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // per slice: the sequences whose cells form the list of the slice and the min position of the cells that are not masked by the SWA
 static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & ubatch, uint32_t n_slices, uint32_t n_swa, llama_swa_type swa_type) {
     std::vector<llama_kv_rows_slice> res(n_slices);
@@ -2741,6 +2902,111 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// I32 position mask over the kv_rows slices: per slice, the key of each listed row (-1 if the row is padding, an empty
+// cell or a cell of another sequence) followed by the key of each query of the slice, a query sees a row iff 0 <= key_row <= key_query
+// keys are the positions, for a 2D (M-RoPE) ubatch the dense ranks of (pos, y, x) in lexicographic order, which is the order
+// of the causal M-RoPE rule: a cell is masked iff p0 > p1 || (p0 == p1 && ext0.is_2d_gt(x1, y1))
+static void set_input_attn_pos_mask_rows(
+        const llama_ubatch  * ubatch,
+        const llama_kv_cells & cells,
+        const int32_t * rows,
+        int64_t n_rows,
+        int64_t n_slices,
+        bool block_uniform,
+        int32_t * out,
+        int64_t ne0) {
+    const int64_t n_tokens = ubatch->n_tokens;
+    const int64_t n_tps    = n_tokens/n_slices;
+
+    GGML_ASSERT(n_tokens % n_slices == 0);
+    GGML_ASSERT(ne0 >= n_rows + n_tps);
+
+    const bool is_2d = ubatch->is_pos_2d();
+
+    // first token of each sequence, used when the mask rows are shared within a sequence
+    std::vector<uint32_t> seq_first(LLAMA_MAX_SEQ, ubatch->n_tokens);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const llama_seq_id seq_id = ubatch->seq_id[i][0];
+        seq_first[seq_id] = std::min(seq_first[seq_id], i);
+    }
+
+    using key_t = std::array<llama_pos, 3>;
+    std::vector<key_t> keys;
+
+    for (int64_t s = 0; s < n_slices; ++s) {
+        const int32_t * rows_s = rows + s*n_rows;
+        int32_t       * out_s  = out  + s*ne0;
+        int32_t       * out_q  = out_s + n_rows;
+
+        const llama_seq_id seq_id = ubatch->seq_id[s*n_tps][0];
+
+        llama_pos q_min = std::numeric_limits<llama_pos>::max();
+        llama_pos q_max = std::numeric_limits<llama_pos>::min();
+
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const int64_t i = s*n_tps + ii;
+            GGML_ASSERT(ubatch->seq_id[i][0] == seq_id && "each kv_rows slice must hold the queries of one sequence");
+
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) i;
+
+            out_q[ii] = ubatch->pos[iq];
+            q_min = std::min(q_min, ubatch->pos[iq]);
+            q_max = std::max(q_max, ubatch->pos[iq]);
+        }
+
+        for (int64_t c = 0; c < n_rows; ++c) {
+            const int32_t j = rows_s[c];
+            out_s[c] = (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) ? -1 : cells.pos_get(j);
+        }
+
+        for (int64_t c = n_rows + n_tps; c < ne0; ++c) {
+            out_s[c] = -1;
+        }
+
+        if (!is_2d) {
+            continue;
+        }
+
+        // ranks of the (pos, y, x) of the queries and of the cells at a query position
+        // cells below every query position are seen by all queries, cells above every query position by none
+        keys.clear();
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) (s*n_tps + ii);
+            keys.push_back({ ubatch->pos[iq], ubatch->pos[iq + ubatch->n_tokens], ubatch->pos[iq + ubatch->n_tokens*2] });
+        }
+        for (int64_t c = 0; c < n_rows; ++c) {
+            if (out_s[c] >= q_min && out_s[c] <= q_max) {
+                const auto & ext = cells.ext_get(rows_s[c]);
+                keys.push_back({ out_s[c], ext.y, ext.x });
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+
+        auto rank = [&](const key_t & k) {
+            return (int32_t) (1 + (std::lower_bound(keys.begin(), keys.end(), k) - keys.begin()));
+        };
+
+        for (int64_t c = 0; c < n_rows; ++c) {
+            if (out_s[c] < 0) {
+                continue;
+            }
+            if (out_s[c] < q_min) {
+                out_s[c] = 0;
+            } else if (out_s[c] > q_max) {
+                out_s[c] = -1;
+            } else {
+                const auto & ext = cells.ext_get(rows_s[c]);
+                out_s[c] = rank({ out_s[c], ext.y, ext.x });
+            }
+        }
+        for (int64_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t iq = block_uniform ? seq_first[seq_id] : (uint32_t) (s*n_tps + ii);
+            out_q[ii] = rank({ ubatch->pos[iq], ubatch->pos[iq + ubatch->n_tokens], ubatch->pos[iq + ubatch->n_tokens*2] });
+        }
+    }
+}
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -2762,6 +3028,30 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
+
+        if (dst->type == GGML_TYPE_I32 && rows) {
+            GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+            GGML_ASSERT(n_stream == 1);
+            GGML_ASSERT(ggml_is_contiguous(dst));
+            GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == attn_mask.rows->ne[1]);
+
+            // see llama_non_causal_type, the causal order of one key per cell cannot express the other masks
+            bool causal = causal_attn;
+            if (!causal && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_ONLY) {
+                causal = swa_type == LLAMA_SWA_TYPE_NONE;
+            }
+            GGML_ASSERT(causal && swa_type == LLAMA_SWA_TYPE_NONE && !hparams.use_alibi);
+
+            // logged at the first real use: fit and reserve passes build the graph but never set its inputs
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: FA position mask over kv rows: on (LLAMA_FA_POS_MASK_ROWS=1)\n", __func__);
+            }
+
+            set_input_attn_pos_mask_rows(ubatch, v_cells[0], rows, attn_mask.rows->ne[0], attn_mask.rows->ne[1],
+                    attn_mask.block_uniform, (int32_t *) dst->data, dst->ne[0]);
+            return;
+        }
 
         if (dst->type == GGML_TYPE_I32) {
             GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));

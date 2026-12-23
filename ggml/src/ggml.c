@@ -5669,7 +5669,9 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (kv_rows) {
         // k and v are shared by all q slices, kv_rows picks the rows of each slice
-        GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        if (!mask || mask->type != GGML_TYPE_I32) {
+            GGML_ASSERT(mask && mask->ne[0] == kv_rows->ne[0]);
+        }
         GGML_ASSERT(kv_rows->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_rows));
         GGML_ASSERT(kv_rows->ne[1] == q->ne[3] && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1);
         GGML_ASSERT(k->ne[3] == 1);
@@ -5681,10 +5683,16 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (mask) {
         const bool is_pos_mask = mask->type == GGML_TYPE_I32;
-        GGML_ASSERT(mask->type == GGML_TYPE_F16 ||
-            (is_pos_mask && !kv_rows && max_bias == 0.0f && q->ne[3] == 1 &&
-             mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
-             mask->ne[0] >= k->ne[1] + q->ne[1]));
+        if (is_pos_mask && kv_rows) {
+            // over kv_rows: one block of row keys then query keys per slice
+            GGML_ASSERT(max_bias == 0.0f && mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == q->ne[3] &&
+                mask->ne[0] >= kv_rows->ne[0] + q->ne[1]);
+        } else {
+            GGML_ASSERT(mask->type == GGML_TYPE_F16 ||
+                (is_pos_mask && !kv_rows && max_bias == 0.0f && q->ne[3] == 1 &&
+                 mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
+                 mask->ne[0] >= k->ne[1] + q->ne[1]));
+        }
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
@@ -8268,8 +8276,9 @@ bool ggml_can_fuse_subgraph_ext(const struct ggml_cgraph * cgraph,
             return false;
         }
 
+        // start at the node itself: ggml_cast uses itself as src[1]
         int subgraph_uses = 0;
-        for (int j = i + 1; j < count; ++j) {
+        for (int j = i; j < count; ++j) {
             const struct ggml_tensor * other_node = cgraph->nodes[node_idxs[j]];
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; src_idx++) {
                 if (other_node->src[src_idx] == node) {

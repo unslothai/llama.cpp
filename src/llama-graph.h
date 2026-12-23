@@ -58,6 +58,7 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
     LLM_FUSED_OP_CONV_2D_DW,
+    LLM_FUSED_OP_OUT_PROD,
 };
 
 enum llm_ffn_op_type : int {
@@ -414,6 +415,9 @@ struct llm_attn_mask {
     // compact 1D I32 position causal mask eligibility (opt-in LLAMA_FA_POS_MASK=1)
     bool allow_pos_mask        = false;
     bool pos_mask_force_causal = false;
+
+    // I32 position mask over the kv_rows slices (opt-in LLAMA_FA_POS_MASK_ROWS=1)
+    bool allow_pos_mask_rows   = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -1478,6 +1482,8 @@ struct llm_graph_context {
             ggml_tensor * k_scale = nullptr,
             ggml_tensor * v_scale = nullptr) const;
 
+    void build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor *& v, ggml_tensor *& kv_rows) const;
+
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
     ggml_tensor * build_attn(
@@ -1507,7 +1513,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
                     int   il,
-            ggml_tensor * mask = nullptr) const;
+            ggml_tensor * mask  = nullptr,
+            ggml_tensor * top_k = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1557,6 +1564,11 @@ struct llm_graph_context {
                     int   il) const;
 
     bool can_use_fa_pos_mask() const;
+    // for the K/V row lists of a unified cache with several sequences (LLAMA_FA_UNIFIED_MASK=1)
+    bool can_use_fa_unified_mask() const;
+    // whether every full-attention layer has a kernel for the position mask
+    bool fa_pos_mask_layers_ok() const;
+    bool can_use_fa_pos_mask_rows() const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 
