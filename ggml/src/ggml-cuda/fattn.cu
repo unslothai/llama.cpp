@@ -2283,6 +2283,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_NONE:
             GGML_ABORT("fatal error");
         case BEST_FATTN_KERNEL_TILE:
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_flash_attn_ext_rdna4_512(ctx, dst)) {
+                break;
+            }
+#endif // GGML_USE_HIP
             ggml_cuda_flash_attn_ext_tile(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_VEC:
