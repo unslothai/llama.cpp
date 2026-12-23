@@ -125,6 +125,7 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    bool prefer_loop_experts = false; // single-device fit can prioritize repeatedly visited expert banks
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
