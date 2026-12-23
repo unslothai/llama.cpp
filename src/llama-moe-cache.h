@@ -87,6 +87,10 @@ public:
 
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
+    // true if the experts of layer il are looked up on the device within the graph g (not with random routing),
+    // so that independent work built after the lookup overlaps the fills of the missed experts
+    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
+
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
