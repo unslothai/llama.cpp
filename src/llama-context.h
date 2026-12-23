@@ -411,9 +411,26 @@ private:
         uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
         uint64_t                 n_rows_full  = 0;
         uint64_t                 n_rows_topk  = 0;
+        ggml_context_ptr         ctx_save;
+        ggml_backend_buffer_ptr  buf_save;
+        ggml_tensor            * t_save       = nullptr;
     } logits_dev;
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_preserve();
+    // ... of the other contexts that share the compute buffers of this one
+    void logits_dev_preserve_family();
+
+    // what a later call still reads from the compute buffers is saved: the unfetched logits rows (to_host: copied to the host,
+    // else logits_dev_preserve_family gives them a device buffer of their own) and the routing of the last large ubatch (moe_cache_ids)
+    void compute_bufs_park(bool to_host);
+
+    // before this context computes in, grows or frees the compute buffers: the contexts that share them park what they need.
+    // self: the caller is not a decode, which replaces the outputs of this context, so its own rows are parked too
+    void compute_bufs_claim(bool self);
+
+    // whether each graph kind (sched_slots) keeps compute buffers of its own
+    bool sched_slots_own_bufs() const;
 
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
@@ -569,6 +586,9 @@ private:
 
     // routing of the last large ubatch (expert tensor, ids), valid until the next graph build
     std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> moe_cache_ids;
+
+    // the counts of the entries of moe_cache_ids that compute_bufs_park read (their ids are nullptr)
+    std::map<const ggml_tensor *, std::vector<int32_t>> moe_cache_ids_counts;
 
     llama_seq_id moe_cache_seq     = -1;
     llama_pos    moe_cache_pos_next = -1;
