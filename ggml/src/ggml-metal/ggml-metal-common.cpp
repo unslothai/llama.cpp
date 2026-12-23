@@ -41,12 +41,27 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20) {
+    // keep in sync with the kernel_mul_mm_id_map0_ne20_* instantiations in kernels/mul_mm.metal
+    return (ne20 >= 1 && ne20 <= 24) || ne20 == 32;
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    if (!(has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32)) {
+        return false;
+    }
+
+    // the grouped kernel needs an id map kernel for this n_expert_used, and the map keeps the per
+    // expert counters and the ids of a threadgroup of tokens in threadgroup memory (32 KiB on every
+    // Apple GPU); otherwise the mat-vec kernel handles the op
+    const int64_t ne20 = op->src[2]->ne[0];
+    const size_t  smem = GGML_PAD(2*(size_t) ne02*sizeof(uint32_t) + (size_t) ne02*ne20*sizeof(uint16_t), 16);
+
+    return ggml_metal_mul_mm_id_map0_supported_ne20(ne20) && smem <= 32768;
 }
 
 // the most src1 rows of the few-row MMA kernels
