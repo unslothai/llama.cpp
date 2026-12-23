@@ -6,10 +6,12 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 struct llama_model;
 struct llm_graph_context;
+struct llama_test_moe_cache_borrow_info;
 
 struct llama_moe_cache_layer {
     int32_t       il;
@@ -19,7 +21,6 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
-    mutable int32_t glu = -1;        // ggml_glu_op of a plain gated FFN of the experts (gate/up GLU, then down), -1 otherwise
 };
 
 struct llama_moe_cache_lookup {
@@ -31,11 +32,13 @@ struct llama_moe_cache_lookup {
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
 
-    // CPU expert pool: the device lookup that leaves a share of the misses to the pool (slots has -1 for them), and the layer of the pool
-    ggml_tensor * pool_lookup = nullptr;
-    int32_t       pool_layer  = -1;
-    // with the lookup within the graph: the element of pool_lookup where its CPU plane starts (else -1, the layout of the device lookup)
-    int32_t       pool_cpu_off = -1;
+    // [n_expert_used, n_tokens] misses of a lookup within the graph that the cache computes from the host experts while the graph runs,
+    // -1 for the other experts, or nullptr
+    ggml_tensor * host_ids = nullptr;
+
+    // the copies and the book op of a device without side streams: build_experts adds them after the host call, so that the host computes
+    // while the device copies
+    ggml_tensor * late[2] = { nullptr, nullptr };
 };
 
 using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
@@ -46,14 +49,32 @@ enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_COUNT,
 };
 
-struct llama_moe_cache_stats {
-    uint64_t hits   = 0;
-    uint64_t misses = 0;
-    uint64_t bytes  = 0; // uploaded on misses
+// LLAMA_KV_LEND_CARRY=1 (see llama_context::kv_lend_grow): what a cache held, to fill a new cache of the same model and devices
+// that is made for another budget, so it does not start empty (see llama_moe_cache::carry_export / carry_import)
+struct llama_moe_cache_carry {
+    struct group {
+        std::vector<int32_t> layers;
+        int32_t n_expert = 0;
+        std::vector<float>   crf;      // the ClassLRU state of the group, see moe_cache_lru
+        std::vector<int64_t> last_use;
+        std::vector<int64_t> clock;
+        std::vector<std::pair<int32_t, int8_t>> keys; // (key, class list) of the cached experts, the one evicted last first
+    };
+    std::vector<group> groups;
+
+    size_t n_keys() const {
+        size_t n = 0;
+        for (const auto & g : groups) {
+            n += g.keys.size();
+        }
+        return n;
+    }
 };
 
+// keeps recently and repeatedly used experts of MoE layers in CPU memory (host or other CPU buffers) in a device buffer
 // each layer has a slot map in host memory: when the scheduler copies it to the device, the copy callback uploads the missing experts
 // for small ubatches the device does both within the graph, if it implements the ops and can read the host experts
+// with a CPU share it then also calls the host from within the graph for the misses it leaves to the CPU, which are computed while the device computes the others
 class llama_moe_cache {
 public:
     static constexpr int64_t n_small_max = 32;
@@ -71,7 +92,22 @@ public:
 
     ggml_tensor * get_resident(const ggml_tensor * t) const;
 
+    // true if some experts are in a CPU buffer that is not host memory: they can only be read from the cache
+    static bool required(const llama_model & model);
+
+    // the experts of w in the cache of its first binding (the device of its layer), nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
+
+    // the experts of w in the cache of the device of layer il, nullptr if w is not cached there
+    // for borrowed layers, the banks of the graph being built, nullptr if it has none
+    ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
+
+    // the experts of w in the caches of all devices
+    std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
+
+    // a matmul that reads the cached experts of w runs on the device of the cache
+    // unlike weights, the banks in a compute buffer do not keep the matmul on their device
+    void set_matmul_backend(const llm_graph_context & g, ggml_tensor * mm, const ggml_tensor * w, int32_t il) const;
 
     bool is_slot_map(const ggml_tensor * t) const;
 
@@ -79,11 +115,16 @@ public:
 
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
+    // true if the experts of layer il are looked up on the device within the graph g (not with random routing),
+    // so that independent work built after the lookup overlaps the fills of the missed experts
+    bool can_prefetch(const llm_graph_context & g, int32_t il) const;
+
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
             ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
 
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+    // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const;
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched = nullptr);
 
@@ -104,6 +145,14 @@ public:
     // fills the empty cache at load (LLAMA_MOE_CACHE_WARM=0 disables)
     void warm();
 
+    // the cached experts and the ClassLRU state of every group (the device state is read back first); empty if nothing is cached
+    llama_moe_cache_carry carry_export();
+
+    // fill this cache, still empty, with the experts of carry (a cache of the same model and devices), the ones the old cache
+    // would have evicted last first, as many as its groups hold, and take over their ClassLRU state; the uploads are queued on
+    // the cache's backends and waited for. Returns the bytes uploaded; n_carried / n_dropped count the experts
+    size_t carry_import(const llama_moe_cache_carry & carry, size_t & n_carried, size_t & n_dropped);
+
     bool seed_check() const;
     void seed_verify();
 
@@ -121,12 +170,57 @@ public:
 
     // true if upload_experts reads with direct I/O
     bool direct_io() const;
+    bool has_device_mapping(const ggml_tensor * w) const;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
-    // cumulative lookups of ubatches up to n_small_max tokens (host and device), the large batch copies are not included
-    // read_device = false: the device counters of the last read, no device call (e.g. from a signal handler mid graph)
-    llama_moe_cache_stats get_stats(bool read_device = true) const;
+    // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
+    // LLAMA_MOE_CACHE_WARMUP=0 disables it
+    void warmup();
+
+    // prompt-time loans (LLAMA_MOE_PROMPT_LEND=1, the device buffers of the cache allocated lendable): evict the experts of windows of
+    // slots of the groups on backend's device (each group at most max_frac of its slots) and give the whole chunks of device memory
+    // under them back to the device, about `bytes`; the device is synchronized first. Returns the bytes unmapped (0: nothing lent).
+    // The context returns the loan before selecting the next small graph. prepare() leaves any failed returns for the
+    // next ubatch so lookup ownership stays fixed during execution (LLAMA_MOE_PROMPT_LEND_RETRY_SAFE=0 retries in prepare()).
+    size_t prompt_lend(ggml_backend_t backend, size_t bytes, double max_frac);
+    // map the lent memory again and upload the evicted experts (async on the cache's backend); false if some memory could not be
+    // mapped (it stays lent, its slots unused, and is retried)
+    bool prompt_return();
+    bool prompt_lendable() const;
+    bool prompt_loaned() const; // some slots are lent
+    size_t prompt_lent() const;
+
+    // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use
+    // the graphs of small ubatches have the banks as their first tensors, the large ubatches overwrite them
+
+    // the largest ubatch that copies no host experts to a device, 0 if none
+    uint32_t borrow_n_tokens() const;
+
+    // the same for one device of a model, before a cache exists: 0 also if the device cannot lend its compute buffer (see borrow_backends)
+    static uint32_t borrow_n_tokens(const llama_model & model, ggml_backend_dev_t dev);
+
+    // the devices that can lend their compute buffer
+    std::vector<ggml_backend_t> borrow_backends() const;
+
+    // borrow up to size bytes of the compute buffer of the device, once per context
+    // plan_only: nothing moves to the compute buffer, borrow_size gives what would (for a model that is loaded without allocations)
+    void borrow(ggml_backend_t backend, size_t size, bool plan_only = false);
+    bool borrow_active() const;
+
+    // the context asked this cache once (borrow_backends): a cache that is made again (KV lending, the layer-major reserve) asks again
+    bool borrow_asked() const;
+
+    // size of the experts that the compute buffer of a device holds, nullptr for all the devices
+    size_t borrow_size(ggml_backend_dev_t dev) const;
+
+    // the banks must be filled again, e.g. a graph without them used the compute buffer
+    void borrow_invalidate();
+
+    // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
+    void build_borrow(const llm_graph_context & g, bool decoder) const;
+
+    llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
 private:
     struct impl;

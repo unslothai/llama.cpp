@@ -4,7 +4,7 @@
 #include "ggml-alloc.h"
 
 #ifdef GGML_BACKEND_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BACKEND_BUILD
 #            define GGML_BACKEND_API __declspec(dllexport) extern
 #        else
@@ -380,6 +380,7 @@ extern "C" {
     typedef enum ggml_backend_sched_prefetch_mode (*ggml_backend_sched_prefetch_callback)(const struct ggml_tensor * src, const struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
     // Initialize a backend scheduler, backends with low index are given priority over backends with high index
+    // graph_size is the initial number of graph nodes, the scheduler grows to fit larger graphs
     GGML_API ggml_backend_sched_t ggml_backend_sched_new(ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
     GGML_API void                 ggml_backend_sched_free(ggml_backend_sched_t sched);
 
@@ -387,10 +388,10 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success
 
-    // Make a new scheduler allocate its graphs in the compute buffers of parent, call it before the first reservation; the backends must use the same devices and buffer types
-    // The buffers grow to fit the graphs of the parent and of all the schedulers that share them, see ggml_gallocr_new_child
+    // Create a scheduler that allocates its graphs in the compute buffers of parent, the backends must use the same devices and buffer types
+    // The buffers grow to fit the graphs of the parent and of all its children, see ggml_gallocr_new_child
     // Schedulers that share buffers must not compute at the same time: the caller synchronizes one before the other uses the buffers
-    GGML_API void                 ggml_backend_sched_share_buffers(ggml_backend_sched_t sched, ggml_backend_sched_t parent);
+    GGML_API ggml_backend_sched_t ggml_backend_sched_new_child(ggml_backend_sched_t parent, ggml_backend_t * backends, ggml_backend_buffer_type_t * bufts, int n_backends, size_t graph_size, bool parallel, bool op_offload);
 
     // Returns false if not allocated yet, or if a scheduler that uses the same buffers reallocated them since: build and allocate the graph again
     GGML_API bool                 ggml_backend_sched_can_reuse(ggml_backend_sched_t sched);
@@ -474,7 +475,15 @@ extern "C" {
     GGML_API size_t               ggml_backend_sched_get_compute_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
     // after ggml_backend_sched_release_buffers: allocate the compute buffer of a backend again at size bytes (see ggml_gallocr_alloc_released)
     GGML_API bool                 ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size);
+    GGML_API void                 ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow); // the limit is at least max_grow
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
+    // While enabled (default off), the alloc limit also counts the host weight staging arena the graph still allocates, which comes
+    // out of the same free memory; get_alloc_pending returns those bytes for the last refused graph (0 if none)
+    GGML_API void                 ggml_backend_sched_set_alloc_limit_staging(ggml_backend_sched_t sched, bool enable);
+    GGML_API size_t               ggml_backend_sched_get_alloc_pending(ggml_backend_sched_t sched);
+    // re-enable the host weight prefetch of the backends that support it where it was dropped (a staging arena or a graph allocation
+    // failed for lack of device memory); returns how many backends were re-armed, 0 where there is no prefetch to re-arm
+    GGML_API int                  ggml_backend_sched_prefetch_rearm(ggml_backend_sched_t sched);
 
     //
     // Meta backend

@@ -5,14 +5,18 @@
 #include "log.h"
 #include "sampling-penalty.h"
 #include "reasoning-budget.h"
+#include "sampling-nucleus.h"
 #include "sampling-grammar-tiles.h"
 
 #include "ggml.h"
+#include "../src/llama-ext.h"
+
+#include <atomic>
+#include <cstdlib>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <cinttypes>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -401,7 +405,12 @@ struct common_sampler {
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
+        chain_start_idx = 0;
+
         if (set_logits_dev_topk(ctx, idx)) {
+            return;
+        }
+        if (common_nucleus_set_logits_dev_topk(ctx, idx, params, chain, grmr, rbudget, cur, cur_p, chain_start_idx)) {
             return;
         }
 
@@ -440,6 +449,12 @@ struct common_sampler {
                 }
                 g_topk_scan_n_full.fetch_add(1, std::memory_order_relaxed);
             }
+            if (common_nucleus_mode() != 0 && !grammar_should_apply(this) && !common_reasoning_budget_is_forcing(rbudget) &&
+                    llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+                if (common_nucleus_scan_host(logits, n_vocab, params, chain, vocab, cur, cur_p, chain_start_idx)) {
+                    return;
+                }
+            }
             cur.resize(n_vocab);
             if (common_penalty_scan_enabled() && !grmr && !params.backend_sampling &&
                     (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING) &&
@@ -469,6 +484,19 @@ struct common_sampler {
     bool     gpu_argmax_eligible = false;
     bool     gpu_argmax_on       = false; // the device argmax of this sampler's sequence is attached and live
     uint64_t n_gpu_argmax        = 0;
+
+    int32_t  chain_start_idx     = 0;
+
+    void apply_chain() {
+        if (chain_start_idx <= 0) {
+            llama_sampler_apply(chain, &cur_p);
+            return;
+        }
+        const int32_t n_chain = llama_sampler_chain_n(chain);
+        for (int32_t si = chain_start_idx; si < n_chain; ++si) {
+            llama_sampler_apply(llama_sampler_chain_get(chain, si), &cur_p);
+        }
+    }
 };
 
 std::string common_params_sampling::print() const {
@@ -648,9 +676,24 @@ static bool common_gpu_argmax_backend_init(struct llama_sampler * smpl, ggml_bac
     return sctx->ok;
 }
 
+// LLAMA_SERVER_NONFINITE_GUARD=0 (the switch of llama-server's non-finite logits guard): the device argmax and its
+// LLAMA_TOKEN_NULL result are as before
+static bool common_gpu_argmax_nonfinite_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_NONFINITE_GUARD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
 static void common_gpu_argmax_backend_apply(struct llama_sampler * smpl, struct ggml_context * ctx, struct ggml_cgraph * gf, struct llama_sampler_data * data) {
     auto * sctx = (common_gpu_argmax_ctx *) smpl->ctx;
     sctx->greedy->iface->backend_apply(sctx->greedy, ctx, gf, data);
+    // a row with a NaN logit gives LLAMA_TOKEN_NULL instead of a token, and common_sampler_sample reports the row as
+    // non-finite (the argmax comparisons skip NaN, so a partly NaN row would otherwise give a normal looking token)
+    if (common_gpu_argmax_nonfinite_enabled() && data->sampled != nullptr && data->sampled->op == GGML_OP_ARGMAX) {
+        ggml_argmax_set_nan_null(data->sampled, true);
+    }
     // only the token goes back to the host
     data->logits = nullptr;
 }
@@ -995,6 +1038,12 @@ void common_sampler_free(struct common_sampler * gsmpl) {
         LOG_INF("%s: top-k scan: %llu rows from the scan, %llu fell back to the full vocabulary\n", __func__,
                 (unsigned long long) g_topk_scan_n_fast.load(), (unsigned long long) g_topk_scan_n_full.load());
     }
+    if (common_nucleus_mode() == 2 || getenv("LLAMA_DEV_TOPK_NUCLEUS_STATS")) {
+        LOG_INF("%s: nucleus shortlist: %llu dev_topk, %llu host_scan, %llu full fallback\n", __func__,
+                (unsigned long long) g_nucleus_n_dev_topk.load(),
+                (unsigned long long) g_nucleus_n_host_scan.load(),
+                (unsigned long long) g_nucleus_n_full.load());
+    }
 
     delete gsmpl;
 }
@@ -1095,6 +1144,21 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->greedy     = src->greedy;
 }
 
+bool common_sampler_copy_keep_rng(const common_sampler * src, common_sampler * dst) {
+    if (!src || !dst || src == dst) {
+        return false;
+    }
+
+    const std::mt19937 rng = dst->rng;
+    const bool moved = rng != src->rng;
+
+    common_sampler_copy(src, dst);
+
+    dst->rng = rng;
+
+    return moved;
+}
+
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
     // TODO: measure grammar performance
 
@@ -1137,12 +1201,6 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         LOG_INF("%s:    graphs reused = %10d\n", __func__, data.n_reused);
         LOG_INF("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
 
-        const uint64_t n_moe = data.n_moe_cache_hits + data.n_moe_cache_misses;
-        if (n_moe > 0) {
-            LOG_INF("%s:   MoE cache hits = %10.2f %% (%" PRIu64 " / %" PRIu64 " experts, %.2f MiB uploaded)\n",
-                    __func__, 100.0*data.n_moe_cache_hits/n_moe, data.n_moe_cache_hits, n_moe, data.moe_cache_bytes/1024.0/1024.0);
-        }
-
         common_memory_breakdown_print(ctx);
     }
 }
@@ -1153,6 +1211,35 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     }
 
     return gsmpl->chain;
+}
+
+// set while a caller that reads only the sampled token is on this thread (common_sampler_ids_only_scope)
+static thread_local int common_sampler_ids_only_depth = 0;
+
+common_sampler_ids_only_scope::common_sampler_ids_only_scope() {
+    common_sampler_ids_only_depth++;
+}
+
+common_sampler_ids_only_scope::~common_sampler_ids_only_scope() {
+    common_sampler_ids_only_depth--;
+}
+
+// LLAMA_SAMPLER_RAW_DRAW (no grammar) / LLAMA_SAMPLER_RAW_GRAMMAR (grammar): unset or 1 on, 0 off,
+// "trace" on + log every draw. LLAMA_SAMPLER_DISABLE_FAST_DIST turns both off.
+static int common_sampler_raw_mode(bool grammar) {
+    auto read = [](const char * key) {
+        if (std::getenv("LLAMA_SAMPLER_DISABLE_FAST_DIST")) {
+            return 0;
+        }
+        const char * e = std::getenv(key);
+        if (!e || *e == '\0') {
+            return 1;
+        }
+        return std::strcmp(e, "trace") == 0 ? 2 : int(std::strcmp(e, "0") != 0);
+    };
+    static const int plain = read("LLAMA_SAMPLER_RAW_DRAW");
+    static const int ruled = read("LLAMA_SAMPLER_RAW_GRAMMAR");
+    return grammar ? ruled : plain;
 }
 
 uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
@@ -1173,25 +1260,45 @@ uint64_t common_sampler_n_gpu_argmax(const struct common_sampler * gsmpl) {
     return gsmpl ? gsmpl->n_gpu_argmax : 0;
 }
 
+// LLAMA_SERVER_NONFINITE_GUARD=0 (the switch of llama-server's non-finite logits guard): the greedy argmax does not mark NaN rows
+static bool common_sampler_nonfinite_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_NONFINITE_GUARD");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// set by common_sampler_max when its range holds a NaN, which its comparisons skip (noted in the same pass: one compare
+// per element); cleared and read by common_sampler_sample_argmax
+static thread_local bool g_common_sampler_max_nan = false;
+
 // the largest of x[i0, i1), kept in 16 independent lanes (a single running max is one dependency chain as long as the range)
 static float common_sampler_max(const float * x, int32_t i0, int32_t i1) {
     float lane[16];
+    int   nan_lane[16];
     for (int j = 0; j < 16; ++j) {
         lane[j] = -INFINITY;
+        nan_lane[j] = 0;
     }
     int32_t i = i0;
     for (; i + 16 <= i1; i += 16) {
         for (int j = 0; j < 16; ++j) {
             lane[j] = x[i + j] > lane[j] ? x[i + j] : lane[j];
+            nan_lane[j] |= x[i + j] != x[i + j];
         }
     }
     float res = -INFINITY;
+    int   nan = 0;
     for (int j = 0; j < 16; ++j) {
         res = lane[j] > res ? lane[j] : res;
+        nan |= nan_lane[j];
     }
     for (; i < i1; ++i) {
         res = x[i] > res ? x[i] : res;
+        nan |= x[i] != x[i];
     }
+    g_common_sampler_max_nan = g_common_sampler_max_nan || nan != 0;
     return res;
 }
 
@@ -1258,6 +1365,8 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
 
     llama_token best   = 0;
     float       best_v = -INFINITY;
+    g_common_sampler_max_nan = false;
+    bool        has_nan = false; // a NaN among the biased and penalized tokens
     int32_t     r0 = -1;
     int32_t     r1 = -1;
     int32_t     i0 = 0;
@@ -1274,6 +1383,7 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
             }
         }
         if (k < special.size()) {
+            has_nan = has_nan || std::isnan(special[k].second);
             if (special[k].second > best_v) {
                 best_v = special[k].second;
                 best   = special[k].first;
@@ -1293,6 +1403,11 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
 
     gsmpl->cur.resize(1);
     gsmpl->cur[0] = llama_token_data{best, best_v, 1.0f};
+    // a healthy model gives no NaN logit: one means a broken forward pass. The argmax skips it, so the chosen token
+    // carries a NaN logit for the caller to see (llama-server ends such a task, as for a NaN row on the sampler chain)
+    if ((has_nan || g_common_sampler_max_nan) && common_sampler_nonfinite_enabled()) {
+        gsmpl->cur[0].logit = NAN;
+    }
     gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
     gsmpl->greedy.n_sampled++;
 
@@ -1304,6 +1419,42 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
     const auto tm = gsmpl->tm();
+
+    // token-only draw straight from the logits row for a plain temp 1 dist chain (opt-in, see sampling.h)
+    const int raw_mode = common_sampler_ids_only_depth > 0 && !grammar_first ? common_sampler_raw_mode(gsmpl->grmr != nullptr) : 0;
+    if (raw_mode) {
+        const auto & p = gsmpl->params;
+        if (!p.backend_sampling && !p.n_probs && !p.mirostat &&
+                p.temp == 1.0f && p.top_k <= 0 && p.top_p == 1.0f && p.min_p == 0.0f &&
+                (!gsmpl->grmr || std::strcmp(llama_sampler_name(gsmpl->grmr), "grammar") == 0) &&
+                (!gsmpl->rbudget || common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING) &&
+                llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+            const int n = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+            const llama_token tok = llama_sampler_chain_draw_raw(gsmpl->chain, llama_get_logits_ith(ctx, idx), n);
+            if (tok != LLAMA_TOKEN_NULL) {
+                // Match the usual draw-then-check path. Accept still runs only in the caller.
+                llama_token_data one = { tok, 1.0f, 0.0f };
+                llama_token_data_array trial = { &one, 1, -1, false };
+                if (grammar_should_apply(gsmpl)) {
+                    llama_sampler_apply(gsmpl->grmr, &trial);
+                }
+                const bool valid = trial.data[0].logit != -INFINITY;
+                static std::atomic<uint64_t> hits[2] = {};
+                const auto count = 1 + hits[gsmpl->grmr != nullptr].fetch_add(1, std::memory_order_relaxed);
+                if (raw_mode == 2 || (count & (count - 1)) == 0) {
+                    LOG_INF("raw dist draw: count=%llu grammar=%d valid=%d row=%d vocab=%d\n",
+                            (unsigned long long) count, int(gsmpl->grmr != nullptr), int(valid), idx, n);
+                }
+                if (valid) {
+                    gsmpl->cur_p = { nullptr, 0, -1, true };
+                    return tok;
+                }
+                // The first draw already advanced the real RNG. Retry once with the full mask.
+                grammar_first = true;
+            }
+        }
+    }
 
     llama_token id = LLAMA_TOKEN_NULL;
 
@@ -1323,6 +1474,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
             return id_dev;
         }
+        // no token: the row holds a NaN logit (or has no finite maximum). Its logits stay on the device when every output
+        // of the batch is sampled there, so the host cannot take the argmax: report the row with a NaN logit, which
+        // llama-server ends the task on
+        if (common_gpu_argmax_nonfinite_enabled()) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{0, NAN, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            gsmpl->n_gpu_argmax++;
+
+            return 0;
+        }
     }
 
     if (gsmpl->greedy.on && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
@@ -1340,6 +1502,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
         !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx) &&
         tiles.init(llama_get_logits_ith(ctx, idx), llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))));
+    gsmpl->chain_start_idx = 0;
     if (!ranked || !tiles.select(chain, nullptr, gsmpl->cur, cur_p)) {
         gsmpl->set_logits(ctx, idx);
     }
@@ -1373,7 +1536,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         llama_sampler_apply(grmr, &cur_p);
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    gsmpl->apply_chain();
 
     id = cur_p.data[cur_p.selected].id;
 

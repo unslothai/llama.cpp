@@ -17,6 +17,66 @@
 #include <stdexcept>
 #include <unordered_map>
 
+static thread_local int  llama_kv_cache_global_rows_depth      = 0;
+static thread_local bool llama_kv_cache_global_rows_kvu        = false;
+static thread_local bool llama_kv_cache_global_rows_per_stream = false;
+
+llama_kv_cache_global_rows_scope::llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok) {
+    llama_kv_cache_global_rows_depth++;
+    llama_kv_cache_global_rows_kvu        = kv_unified_requested;
+    llama_kv_cache_global_rows_per_stream = per_stream_ok;
+}
+
+llama_kv_cache_global_rows_scope::~llama_kv_cache_global_rows_scope() {
+    llama_kv_cache_global_rows_depth--;
+    llama_kv_cache_global_rows_kvu        = false;
+    llama_kv_cache_global_rows_per_stream = false;
+}
+
+// what a user can change when one write over all streams of a layer is too large for the device: these caches keep a
+// stream per sequence whatever --kv-unified says, so only the number of slots and the context size help
+static const char * llama_kv_merged_write_hint(bool kv_unified_requested, uint32_t n_stream) {
+    if (n_stream <= 1) {
+        return "use a smaller context";
+    }
+    return kv_unified_requested ? "this cache type does not honor --kv-unified yet, use fewer --parallel slots or a smaller context"
+                                : "use fewer --parallel slots or a smaller context";
+}
+
+// whether dev can run one SET_ROWS into a [n_embd, n_rows] cache tensor of type, as cpy_k/cpy_v do with global row ids
+static bool llama_kv_merged_write_supported(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t n_rows) {
+    ggml_init_params params = {
+        /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    ggml_tensor * dst  = ggml_new_tensor_2d(ctx.get(), type, n_embd, n_rows);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, 1);
+    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, 1);
+    return ggml_backend_dev_supports_op(dev, ggml_set_rows(ctx.get(), dst, rows, ids));
+}
+
+bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream) {
+    if (n_stream <= 1) {
+        return false;
+    }
+    if (const char * env = getenv("LLAMA_KV_SET_ROWS_PER_STREAM")) {
+        return atoi(env) != 0;
+    }
+    if (ggml_row_size(type, n_embd)*kv_size*n_stream > UINT32_MAX) {
+        return true;
+    }
+    return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+        !llama_kv_merged_write_supported(dev, type, n_embd, kv_size*n_stream) && llama_kv_merged_write_supported(dev, type, n_embd, kv_size);
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -156,6 +216,9 @@ bool llama_mtp_verify_kv_enabled() {
     return mtp_verify_kv_requested() && mtp_verify_kv_allowed.load();
 }
 
+// see llama-kv-cache.h
+thread_local uint32_t llama_kv_cache_restore_need = 0;
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -174,7 +237,9 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+               const char * mmap_dir,
+    const layer_filter_cb & filter_mmap) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -256,8 +321,19 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // keep the K/V of the sparse attention layers in a file in mmap_dir, mapped to host memory
+    // a no-alloc load picks the same layers, so --fit sees them in host memory and reserves the same graphs
+    const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
+    ggml_context_ptr ctx_file;
+
     // resident KV window: the K/V of the requested layers share one buffer whose pages are in device or host memory
     const llama_kv_resident_params * kvres_req = g_kv_resident;
+    if (kvres_req && file_dir) {
+        if (kvres_req->n_cells > 0 && !is_indexer) {
+            LLAMA_LOG_WARN("%s: resident KV window off: the K/V are kept in a file (--kv-offload-dir)\n", __func__);
+        }
+        kvres_req = nullptr;
+    }
     auto kvres_layer = [&](uint32_t il) {
         return kvres_req && hparams.has_kv(il) && (!filter || filter(il)) && kvres_req->layer && kvres_req->layer((int32_t) il);
     };
@@ -457,9 +533,62 @@ llama_kv_cache::llama_kv_cache(
             buft = kvres.buft;
         }
 
+        // with several streams a write without per-stream ids is one SET_ROWS over all streams of the layer; where the device cannot
+        // run that (e.g. Vulkan above its storage buffer range) the scheduler would abort on the pre-allocated tensor. Then write
+        // per stream if the writer can (any cache outside a llama_kv_cache_global_rows_scope, or one that allows it), else keep
+        // the layer in system memory. LLAMA_KV_HOST_FALLBACK=0: keep it on the device
+        ggml_backend_dev_t dev_kv = buft != ggml_backend_cpu_buffer_type() ? ggml_backend_buft_get_device(buft) : nullptr;
+        const uint32_t n_embd_v_kv = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        auto write_supported = [&](int64_t n_rows) {
+            return llama_kv_merged_write_supported(dev_kv, type_k, hparams.n_embd_k_gqa(il), n_rows) &&
+                (is_mla || llama_kv_merged_write_supported(dev_kv, type_v, n_embd_v_kv, n_rows));
+        };
+        bool relocate = false;
+        if (dev_kv != nullptr && !write_supported(int64_t(kv_size)*n_stream)) {
+            // with one stream there is no smaller write to fall back to
+            const bool per_stream_ok = n_stream > 1 && (llama_kv_cache_global_rows_depth == 0 || llama_kv_cache_global_rows_per_stream);
+            if (per_stream_ok && write_supported(kv_size)) {
+                merged_write_unsupported = true;
+            } else {
+                relocate = llama_kv_cache_global_rows_depth > 0;
+            }
+        }
+        if (relocate) {
+            static const bool host_fallback = [] {
+                const char * env = getenv("LLAMA_KV_HOST_FALLBACK");
+                return env == nullptr || atoi(env) != 0;
+            }();
+            const int64_t n_rows = int64_t(kv_size)*n_stream;
+            if (host_fallback) {
+                LLAMA_LOG_WARN("%s: layer %u K cache (%.2f MiB, %u streams) cannot be written on %s: one write covers the whole layer, "
+                    "keeping this layer's cache in system memory (LLAMA_KV_HOST_FALLBACK=0 to keep it on the device); to keep it on the device, %s\n",
+                    __func__, il, ggml_row_size(type_k, hparams.n_embd_k_gqa(il))*double(n_rows)/1024.0/1024.0, n_stream, dev_name,
+                    llama_kv_merged_write_hint(llama_kv_cache_global_rows_kvu, n_stream));
+                buft     = ggml_backend_cpu_buffer_type();
+                dev_name = "CPU";
+            }
+        }
+
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        const bool in_file = file_dir != nullptr && !is_indexer && name_tag[0] == '\0' &&
+                             (filter_mmap == nullptr || filter_mmap(il));
+
+        ggml_context * ctx = nullptr;
+        if (in_file) {
+            if (!ctx_file) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_file.reset(ggml_init(params));
+            }
+            ctx = ctx_file.get();
+            kv_file_layers.insert(il);
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -515,6 +644,8 @@ llama_kv_cache::llama_kv_cache(
         if (env) {
             set_rows_per_stream = atoi(env) != 0;
         } else {
+            // a device that cannot write all streams of a layer at once (see the layer loop) needs per-stream writes too
+            set_rows_per_stream = merged_write_unsupported;
             for (const auto & layer : layers) {
                 if ((layer.k && ggml_nbytes(layer.k) > UINT32_MAX) || (layer.v && ggml_nbytes(layer.v) > UINT32_MAX)) {
                     set_rows_per_stream = true;
@@ -525,6 +656,70 @@ llama_kv_cache::llama_kv_cache(
         if (set_rows_per_stream) {
             LLAMA_LOG_INFO("%s: writing the cache per stream (%u streams)\n", __func__, n_stream);
         }
+    }
+
+    if (ctx_file && no_alloc) {
+        // no file: an empty buffer of the file's type, so the breakdown counts host memory and the graphs gather as in a real load
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            t->buffer = buf;
+        }
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+    } else if (ctx_file) {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#else
+        const size_t page = 4096;
+
+        size_t size = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                size += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+
+        std::string path = std::string(file_dir) + "/llama-kv-XXXXXX";
+        kv_file = std::make_unique<kv_file_map>();
+        kv_file->fd = mkstemp(path.data());
+        if (kv_file->fd < 0) {
+            throw std::runtime_error("kv_offload_dir: cannot create " + path);
+        }
+        unlink(path.c_str());
+
+        // sparse file: reads as zeros, uses no disk space until written
+        if (ftruncate(kv_file->fd, size) != 0) {
+            throw std::runtime_error("kv_offload_dir: ftruncate failed");
+        }
+        kv_file->addr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, kv_file->fd, 0);
+        if (kv_file->addr == MAP_FAILED) {
+            kv_file->addr = nullptr;
+            throw std::runtime_error("kv_offload_dir: mmap failed");
+        }
+        kv_file->size = size;
+
+        // decode reads few rows per layer: no readahead
+        madvise(kv_file->addr, size, MADV_RANDOM);
+
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(kv_file->addr, size);
+
+        size_t offs = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src == nullptr) {
+                ggml_backend_tensor_alloc(buf, t, (char *) kv_file->addr + offs);
+                offs += GGML_PAD(ggml_nbytes(t), page);
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_file.get()); t; t = ggml_get_next_tensor(ctx_file.get(), t)) {
+            if (t->view_src != nullptr) {
+                ggml_backend_view_init(t);
+            }
+        }
+
+        LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (%zu layers, file-backed in %s)\n", __func__,
+                "mmap", size/1024.0/1024.0, kv_file_layers.size(), file_dir);
+
+        ctxs_bufs.bufs.emplace_back(std::move(ctx_file), ggml_backend_buffer_ptr(buf));
+#endif
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
@@ -665,6 +860,10 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (layer_in_file(layer.il)) {
+                // the rotation runs with q/k/v on the device, not with a file-backed cache
+                buft = ggml_backend_dev_buffer_type(model.dev_layer(layer.il));
+            }
             if (buft == kvres.buft) {
                 // the matrices are small and read by every token, keep them out of the paged buffer
                 buft = ggml_backend_dev_buffer_type(ggml_backend_buft_get_device(buft));
@@ -710,9 +909,48 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
+#if defined(__linux__) || defined(__APPLE__)
+            if (kv_file && ggml_backend_buffer_get_base(buf.get()) == kv_file->addr) {
+                // drop the pages: the file reads as zeros again and stays sparse, the mapping stays valid
+                const bool ok = ftruncate(kv_file->fd, 0) == 0 && ftruncate(kv_file->fd, kv_file->size) == 0;
+                GGML_ASSERT(ok && "kv_offload_dir: ftruncate failed");
+                continue;
+            }
+#endif
             ggml_backend_buffer_clear(buf.get(), 0);
         }
     }
+}
+
+uint32_t llama_kv_cache::n_layers_in_file() const {
+    return kv_file_layers.size();
+}
+
+// the file is a CPU_Mapped buffer, which a KV cache uses for nothing else
+static ggml_backend_buffer_type_t kv_file_buft() {
+    static ggml_backend_buffer_type_t buft = [] {
+        ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(nullptr, 0);
+        ggml_backend_buffer_type_t res = ggml_backend_buffer_get_type(buf);
+        ggml_backend_buffer_free(buf);
+        return res;
+    }();
+    return buft;
+}
+
+bool llama_kv_cache::tensor_in_file(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer != nullptr && ggml_backend_buffer_get_type(base->buffer) == kv_file_buft();
+}
+
+llama_kv_cache::kv_file_map::~kv_file_map() {
+#if defined(__linux__) || defined(__APPLE__)
+    if (addr) {
+        munmap(addr, size);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+#endif
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -1607,6 +1845,42 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 }
 
+int32_t llama_kv_cache::n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const {
+    // a set, so an id given twice is one owner
+    llama_kv_cells::seq_set_t free_set;
+    for (size_t j = 0; n_reclaimable && j < n_seq_free; ++j) {
+        if (seq_free[j] >= 0 && seq_free[j] < LLAMA_MAX_SEQ) {
+            free_set.set(seq_free[j]);
+        }
+    }
+
+    int64_t n_used    = 0;
+    int64_t n_reclaim = 0;
+
+    for (const auto & cells : v_cells) {
+        n_used += cells.get_used();
+
+        if (!n_reclaimable) {
+            continue;
+        }
+
+        // a cell is reclaimable when every sequence holding it is in seq_free
+        const uint32_t n = cells.used_max_p1();
+
+        for (uint32_t i = cells.used_min(); i < n; ++i) {
+            if (!cells.is_empty(i) && (cells.seq_get_all(i) & ~free_set).none()) {
+                n_reclaim++;
+            }
+        }
+    }
+
+    if (n_reclaimable) {
+        *n_reclaimable = (int32_t) n_reclaim;
+    }
+
+    return (int32_t) n_used;
+}
+
 bool llama_kv_cache::get_can_shift() const {
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
@@ -1622,6 +1896,89 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
+    const uint32_t n_src = src.get_size();
+    const uint32_t n_dst = get_size();
+    if (n_src > n_dst || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
+            other != nullptr || src.other != nullptr || !sc_info.empty() || !src.sc_info.empty() ||
+            kvres.n_cells > 0 || src.kvres.n_cells > 0) {
+        return false;
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        if (src.v_cells[s].get_has_shift() || v_cells[s].get_used() > 0) {
+            return false;
+        }
+    }
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const kv_layer & a = src.layers[il];
+        const kv_layer & b = layers[il];
+        // the K/V scales are model tensors (<layer>.attn_k.k_scale, F32 {1}, e.g. qwen4exp), not cache state: the rows hold
+        // K/V divided by them, so a verbatim copy stays valid while both caches use the same ones
+        if (a.il != b.il || (a.k == nullptr) != (b.k == nullptr) || (a.v == nullptr) != (b.v == nullptr) ||
+                a.k_scale != b.k_scale || a.v_scale != b.v_scale ||
+                (a.k && a.k->type != b.k->type) || (a.v && a.v->type != b.v->type) ||
+                a.k_stream.size() != n_stream || a.v_stream.size() != n_stream) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
+    if (!lend_can_copy_from(src)) {
+        return false;
+    }
+
+    const uint32_t n_src = src.get_size();
+    const uint32_t n_dst = get_size();
+
+    std::vector<uint8_t> buf;
+    for (size_t il = 0; il < layers.size(); ++il) {
+        const kv_layer & a = src.layers[il];
+        const kv_layer & b = layers[il];
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            if (a.k) {
+                // a row per cell: the first n_src rows
+                const size_t n = a.k_stream[s]->nb[1]*n_src;
+                buf.resize(n);
+                ggml_backend_tensor_get(a.k_stream[s], buf.data(), 0, n);
+                ggml_backend_tensor_set(b.k_stream[s], buf.data(), 0, n);
+            }
+            if (a.v) {
+                if (!v_trans) {
+                    const size_t n = a.v_stream[s]->nb[1]*n_src;
+                    buf.resize(n);
+                    ggml_backend_tensor_get(a.v_stream[s], buf.data(), 0, n);
+                    ggml_backend_tensor_set(b.v_stream[s], buf.data(), 0, n);
+                } else {
+                    // transposed: a row of kv_size elements per embedding channel, the first n_src elements of each
+                    const size_t  el = ggml_type_size(a.v->type);
+                    const int64_t ne = a.v_stream[s]->ne[0];
+                    buf.resize(el*n_src*ne);
+                    ggml_backend_tensor_get_2d(a.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_src, el*n_src);
+                    ggml_backend_tensor_set_2d(b.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_dst, el*n_src);
+                }
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        v_cells[s].set(0, src.v_cells[s].cp(0, n_src));
+        v_heads[s] = src.v_heads[s];
+    }
+
+    return true;
+}
+
+uint32_t llama_kv_cache::lend_extent() const {
+    uint32_t res = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        res = std::max(res, std::max(v_heads[s], v_cells[s].used_max_p1()));
+    }
+    return res;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
@@ -1950,11 +2307,41 @@ static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tenso
     return res;
 }
 
-void llama_kv_cache::disable_set_rows_per_stream() {
+void llama_kv_cache::disable_set_rows_per_stream(bool kv_unified_requested) {
     if (set_rows_per_stream) {
         LLAMA_LOG_INFO("%s: caller writes with global row ids, per-stream writes off\n", __func__);
     }
     set_rows_per_stream = false;
+
+    static const bool check = [] {
+        const char * env = getenv("LLAMA_KV_MERGED_WRITE_CHECK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (n_stream <= 1 || !check) {
+        return;
+    }
+
+    // with global row ids every write is one SET_ROWS into all streams of a layer (cpy_k/cpy_v); a backend that cannot
+    // run it on the device holding the cache (e.g. Vulkan, whose storage buffer binding is limited to 4 GiB) would make
+    // the scheduler abort on the pre-allocated cache tensor, so fail here with the sizes instead
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t == nullptr || t->buffer == nullptr || !ggml_is_contiguous(t)) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            if (!llama_kv_merged_write_supported(dev, t->type, t->ne[0], t->ne[1]*t->ne[2])) {
+                throw std::runtime_error(format(
+                    "layer %u %s cache (%.2f MiB, %u streams) cannot be written on %s: one write covers the whole layer, which this "
+                    "backend does not support at this size; %s",
+                    layer.il, t == layer.k ? "K" : "V", ggml_nbytes(t)/1024.0/1024.0, n_stream, ggml_backend_dev_name(dev),
+                    llama_kv_merged_write_hint(kv_unified_requested, n_stream)));
+            }
+        }
+    }
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
@@ -3052,6 +3439,13 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
     io.write(&n_stream, sizeof(n_stream));
 
+    if (io.layout_only()) {
+        io.write(&n_swa, sizeof(n_swa));
+        io.write(&swa_type, sizeof(swa_type));
+        state_write_data(io, { 0, {} });
+        return;
+    }
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
 
@@ -3332,6 +3726,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         // single sequence
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            llama_kv_cache_restore_need = cell_count;
             return false;
         }
 
@@ -3416,6 +3811,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
             sinfo = find_slot(ubatch, false);
             if (sinfo.empty()) {
                 LLAMA_LOG_ERROR("%s: failed to find %d available cells in kv cache\n", __func__,  cell_count);
+                llama_kv_cache_restore_need = cell_count;
                 return false;
             }
         }
@@ -3448,6 +3844,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
         if (cell_count > cells.size()) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
+            llama_kv_cache_restore_need = cell_count;
             return false;
         }
 
@@ -3540,6 +3937,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     if (cell_count > cells.size()) {
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+        llama_kv_cache_restore_need = cell_count;
         return false;
     }
 

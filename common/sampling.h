@@ -48,6 +48,8 @@ void                    common_sampler_accept(struct common_sampler * gsmpl, lla
 void                    common_sampler_reset (struct common_sampler * gsmpl);
 struct common_sampler * common_sampler_clone (struct common_sampler * gsmpl);
 void                    common_sampler_copy  (const struct common_sampler * src, struct common_sampler * dst);
+// like common_sampler_copy, but dst keeps its own rejection-sampling rng; returns true when src->rng != dst->rng
+bool                    common_sampler_copy_keep_rng(const struct common_sampler * src, struct common_sampler * dst);
 
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
@@ -88,6 +90,18 @@ uint64_t common_sampler_n_gpu_argmax(const struct common_sampler * gsmpl);
 // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+
+// Server only. While one is alive on a thread, common_sampler_sample and common_sampler_sample_and_accept_n on that
+// thread promise no candidate array (common_sampler_get_candidates) after the draw, which lets a plain temp 1 dist
+// chain draw the token straight from the logits row. On by default; LLAMA_SAMPLER_RAW_DRAW=0 (no grammar) and
+// LLAMA_SAMPLER_RAW_GRAMMAR=0 (grammar) turn it off, LLAMA_SAMPLER_DISABLE_FAST_DIST turns both off. The drawn token
+// and the RNG stream match the full path.
+struct common_sampler_ids_only_scope {
+    common_sampler_ids_only_scope();
+    ~common_sampler_ids_only_scope();
+    common_sampler_ids_only_scope(const common_sampler_ids_only_scope &) = delete;
+    common_sampler_ids_only_scope & operator=(const common_sampler_ids_only_scope &) = delete;
+};
 
 // generalized version of common_sampler_sample
 //

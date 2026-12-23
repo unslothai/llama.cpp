@@ -6,6 +6,8 @@
 #include "llama-memory.h"
 
 #include <cstdint>
+#include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -34,6 +36,25 @@ struct llama_kv_resident_scope {
 //
 // llama_kv_cache
 //
+
+// while one is alive, the caches created on this thread are written with global row ids, one SET_ROWS across all streams of
+// a layer (DSV4): their ctor keeps a layer whose merged write the device cannot run in system memory.
+// kv_unified_requested: --kv-unified was given but these caches keep a stream per sequence (for the messages)
+// per_stream_ok: the writer switches to per-stream ids when the cache turns per-stream writes on, so only a layer whose single
+// stream the device cannot write either is kept in system memory
+struct llama_kv_cache_global_rows_scope {
+    llama_kv_cache_global_rows_scope(bool kv_unified_requested, bool per_stream_ok = false);
+    ~llama_kv_cache_global_rows_scope();
+};
+
+// whether a cache layer of n_stream x [n_embd, kv_size] on dev will be written per stream: above UINT32_MAX bytes, where dev
+// cannot write all streams at once but can write one, or as LLAMA_KV_SET_ROWS_PER_STREAM says (for writers that must size
+// their cache for it before creating it)
+bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, int64_t n_embd, int64_t kv_size, uint32_t n_stream);
+
+// cells a failed state read of this thread wanted (a sequence longer than the cache, or no free slot), 0 if none
+// the context uses it to grow a lent KV (LLAMA_KV_LEND) and read the state again
+extern thread_local uint32_t llama_kv_cache_restore_need;
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -134,9 +155,18 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
+                 const char *   mmap_dir = nullptr,
+        const layer_filter_cb & filter_mmap = nullptr);
 
     ~llama_kv_cache() = default;
+
+    // the K/V of layer il are in the file-backed host buffer
+    bool layer_in_file(int32_t il) const { return kv_file_layers.count(il) > 0; }
+
+    // t (or the tensor it views) is in a --kv-offload-dir file, also in a no-alloc load
+    static bool tensor_in_file(const ggml_tensor * t);
 
     //
     // llama_memory_i
@@ -153,6 +183,12 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] one stream: every sequence draws on the same cells
+    bool shares_cells() const override { return get_n_stream() == 1; }
+
+    // [TAG_PREEMPT] counted from the cells of every stream
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override;
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -166,6 +202,8 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t n_layers_in_file() const override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -176,6 +214,25 @@ public:
     //
 
     uint32_t get_size()     const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of src (same layers, types and streams) takes its cells and K/V at the same
+    // cell indices, so the cell layout (and with it the attention over the cells) is the one an unlent cache would have;
+    // false if the caches differ in a way the copy does not handle
+    bool lend_copy_from(const llama_kv_cache & src);
+
+    // KV lend: whether lend_copy_from(src) would copy (it changes nothing when it would not), so a memory that grows
+    // two caches together (llama_memory_hybrid_idx: attention KV and indexer) can copy both or neither
+    bool lend_can_copy_from(const llama_kv_cache & src) const;
+
+    // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
+    // largest over the streams of max(head, last used cell + 1)
+    uint32_t lend_extent() const;
+
+    // KV lend: a copy of the cells and setting them back; a cache made to share these cells (a Gemma4 assistant's view)
+    // resets them in its constructor, which is harmless only while they are empty
+    llama_kv_cells_vec lend_cells() const { return v_cells; }
+    void lend_set_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
+
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -232,7 +289,8 @@ public:
     ggml_tensor * get_v_scale(int32_t il) const;
 
     // for callers that build their own global row ids instead of using set_input_k_idxs / set_input_v_idxs
-    void disable_set_rows_per_stream();
+    // kv_unified_requested: --kv-unified was given but this cache keeps a stream per sequence (for the error hint)
+    void disable_set_rows_per_stream(bool kv_unified_requested = false);
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
@@ -341,6 +399,9 @@ private:
     // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
     bool set_rows_per_stream = false;
 
+    // a layer's device cannot run one SET_ROWS over all its streams but can per stream: write per stream
+    bool merged_write_unsupported = false;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -363,6 +424,16 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+
+    // K/V of the sparse attention layers in a file mapped to host memory (--kv-offload-dir)
+    struct kv_file_map {
+        void * addr = nullptr;
+        size_t size = 0;
+        int    fd   = -1;
+        ~kv_file_map();
+    };
+    std::unique_ptr<kv_file_map> kv_file;
+    std::set<int32_t>            kv_file_layers;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

@@ -47,6 +47,25 @@ static int64_t inkling2_dense_kv_max() {
     return v;
 }
 
+// ROCm: ubatches of at least this many tokens take the dense attention with the indexed relative bias (the FA tile
+// kernel) instead of the banded op. The banded MMA kernel needs NVIDIA Turing or newer, so on ROCm a ubatch past the
+// banded decode kernel runs the scalar F32 kernel, one warp per query over every cell: 74% of an 8K prompt on a
+// 7900 XTX, where the dense path is 3.2x faster at 8K tokens and 4x at 16K. Smaller ubatches (drafts, speculative
+// verify, prompt tails) keep the banded decode kernel. LLAMA_INKLING_ROCM_DENSE_NMIN=0 keeps the banded op for every ubatch
+static constexpr int64_t n_tokens_rocm_dense_min = n_tokens_banded_min + 1;
+
+static int64_t inkling2_rocm_dense_n_min() {
+    static const int64_t v = inkling2_env_i64("LLAMA_INKLING_ROCM_DENSE_NMIN", n_tokens_rocm_dense_min);
+    return v == 0 ? INT64_MAX : v;
+}
+
+// a ROCm prompt ubatch of n_tokens on the layer device dev: the dense path with flash attention reads the relative
+// bias through its indices and never materializes it, so it runs in one FA call per layer, not in query-row chunks
+static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
+    return dev && n_tokens >= inkling2_rocm_dense_n_min() &&
+        strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+}
+
 static int inkling2_banded_pos_mode() {
     static const int mode = [] {
         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
@@ -211,6 +230,15 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+llama_model::memory_layers llama_model_inkling2::get_memory_layers(const llama_memory_params &, const llama_cparams &) const {
+    memory_layers res;
+
+    res.attn = [](uint32_t) { return true; };
+    res.recr = [](uint32_t) { return true; };
+
+    return res;
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -225,8 +253,7 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
 }
 
-// attention over the depth: mix the earlier block outputs and cur with learned queries
-// the normalized blocks, newest first, [n_embd, n, n_tokens] and transposed [n, n_embd, n_tokens]
+// the normalized blocks, newest first, [n_embd, n, n_tokens], and without OUT_PROD also transposed [n, n_embd, n_tokens]
 // a block is normalized once per graph, and each block list is stacked once and shared by every mix over it
 const llama_model_inkling2::graph::block_stack * llama_model_inkling2::graph::stack(const std::vector<ggml_tensor *> & blocks, int il) {
     if (blocks.empty()) {
@@ -242,14 +269,15 @@ const llama_model_inkling2::graph::block_stack * llama_model_inkling2::graph::st
     const block_stack * prev = stack(prefix, il);
 
     ggml_tensor * normed = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, blocks.back(), n_embd, 1, n_tokens), 1e-6f);
-    ggml_tensor * normed_t = ggml_reshape_3d(ctx0, normed, 1, n_embd, n_tokens);
+    ggml_tensor * normed_t = cparams.fused_out_prod ? nullptr : ggml_reshape_3d(ctx0, normed, 1, n_embd, n_tokens);
 
     block_stack st;
     st.states   = prev ? ggml_concat(ctx0, normed,   prev->states,   1) : normed;
-    st.states_t = prev ? ggml_concat(ctx0, normed_t, prev->states_t, 0) : normed_t;
+    st.states_t = prev && normed_t ? ggml_concat(ctx0, normed_t, prev->states_t, 0) : normed_t;
     return &block_stacks.emplace(key, st).first->second;
 }
 
+// attention over the depth: mix the earlier block outputs and cur with learned queries, [n_embd, n_queries, n_tokens]
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il) {
     // rows [blocks.back(), ..., blocks.front(), cur], each RMS-normalized; shared by every mix over the same blocks and cur
     const ggml_backend_dev_t dev = il < 0 ? nullptr : model.dev_layer(il);
@@ -258,14 +286,13 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     block_stack & all = mix_states[key];
     if (!all.states) {
         ggml_tensor * normed   = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), 1e-6f);
-        ggml_tensor * normed_t = ggml_reshape_3d(ctx0, normed, 1, n_embd, n_tokens);
+        ggml_tensor * normed_t = cparams.fused_out_prod ? nullptr : ggml_reshape_3d(ctx0, normed, 1, n_embd, n_tokens);
 
         const block_stack * st = stack(blocks, il);
         all.states   = st ? ggml_concat(ctx0, st->states,   normed,   1) : normed;
-        all.states_t = st ? ggml_concat(ctx0, st->states_t, normed_t, 0) : normed_t;
+        all.states_t = st && normed_t ? ggml_concat(ctx0, st->states_t, normed_t, 0) : normed_t;
     }
-    ggml_tensor * states   = all.states;
-    ggml_tensor * states_t = all.states_t;
+    ggml_tensor * states = all.states;
 
     // one token: the query broadcasts as is
     ggml_tensor * queries = n_tokens == 1 ? query :
@@ -274,7 +301,21 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, states_t); // [n_queries, n_embd, n_tokens]
+    // without OUT_PROD, the weighted sum is a mul_mat over a transposed copy of states
+    if (!cparams.fused_out_prod) {
+        return ggml_mul_mat(ctx0, all.states_t, scores);
+    }
+
+    ggml_tensor * mixed = ggml_out_prod(ctx0, states, ggml_transpose(ctx0, scores));
+    if (il >= 0) {
+        res->add_fused_node({LLM_FUSED_OP_OUT_PROD, mixed, il});
+    }
+    return mixed;
+}
+
+// the output of query q of a mix, [n_embd, n_tokens], a view with the row stride of the mix
+ggml_tensor * llama_model_inkling2::graph::mix_query(ggml_tensor * mixed, int q) {
+    return ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], q*mixed->nb[1]);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -365,6 +406,9 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
         return false;
     }
     if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+        return false;
+    }
+    if (inkling2_rocm_dense(dev, n_tokens)) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -506,12 +550,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t n_embd_head  = hparams.n_embd_head_k(il);
     const int64_t n_embd_k_gqa = n_embd_head*n_head_kv;
 
-    // the messages [LOOP_CTRL_COUNT, n_embd, n_tokens] as rows [n_embd, LOOP_CTRL_COUNT, n_tokens], and those rows
-    // RMS-normalized once; the message of controller ctrl, [n_embd, n_tokens], is a view of either
-    ggml_tensor * messages_rows = messages ? ggml_cont(ctx0, ggml_transpose(ctx0, messages)) : nullptr;
-    ggml_tensor * messages_norm = messages_rows ? ggml_rms_norm(ctx0, messages_rows, 1e-6f) : nullptr;
+    // the messages are the rows [n_embd, LOOP_CTRL_COUNT, n_tokens] of a mix, RMS-normalized once; the message of
+    // controller ctrl, [n_embd, n_tokens], is a view of either
+    ggml_tensor * messages_norm = messages ? ggml_rms_norm(ctx0, messages, 1e-6f) : nullptr;
     auto message = [&](ggml_tensor * t, int ctrl) {
-        return ggml_view_2d(ctx0, t, n_embd, n_tokens, t->nb[2], ctrl*t->nb[1]);
+        return mix_query(t, ctrl);
     };
     // the message norms first, so that each controller's ops, from the norm of its input on, are consecutive and backends can fuse them
     if (messages_norm) {
@@ -528,13 +571,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query, il);
-        if (is_swa) {
-            // one query, already contiguous
-            inputs[0] = inputs[1] = inputs[2] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
-        } else {
-            for (int j = 0; j < 3; ++j) {
-                inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], j*mixed->nb[0])), n_embd, n_tokens);
-            }
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = is_swa && j > 0 ? inputs[0] : mix_query(mixed, j);
         }
     }
 
@@ -546,7 +584,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             inputs_norm[j] = j > 0 && inputs[j] == inputs[0] ? inputs_norm[0] : ggml_rms_norm(ctx0, inputs[j], 1e-6f);
         }
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = control(inputs[j], inputs_norm[j], message(messages_rows, LOOP_CTRL_Q + j), message(messages_norm, LOOP_CTRL_Q + j),
+            inputs[j] = control(inputs[j], inputs_norm[j], message(messages, LOOP_CTRL_Q + j), message(messages_norm, LOOP_CTRL_Q + j),
                     *loop, LOOP_CTRL_Q + j);
         }
     }
@@ -695,6 +733,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             const int64_t n_rows_all = std::max({ int64_t(64), n_kq_bias_max/(n_kv_max*n_head)/64*64,
                     GGML_PAD((n_tokens + n_kq_chunk_max - 1)/n_kq_chunk_max, 64) });
             const int64_t n_rows_max = std::min(n_seq_tokens, (n_rows_all + n_stream - 1)/n_stream);
+            // a ROCm prompt ubatch with flash attention: one FA call, the chunks would only add compute buffer
+            if (cparams.flash_attn && inkling2_rocm_dense(model.dev_layer(il), n_tokens)) {
+                cur = build_attn(inp,
+                        nullptr, nullptr,
+                        Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
+            } else
             if (n_rows_max == n_seq_tokens) {
                 cur = build_attn(inp,
                         nullptr, nullptr,
@@ -747,9 +791,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(ffn_inp, "ffn_inp", il);
 
     // MoE
-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query, il), n_embd, n_tokens);
+    cur = mix_query(mix(blocks, cur, layer.ffn_res_query, il), 0);
     if (messages) {
-        cur = control(cur, ggml_rms_norm(ctx0, cur, 1e-6f), message(messages_rows, LOOP_CTRL_FFN), message(messages_norm, LOOP_CTRL_FFN),
+        cur = control(cur, ggml_rms_norm(ctx0, cur, 1e-6f), message(messages, LOOP_CTRL_FFN), message(messages_norm, LOOP_CTRL_FFN),
                 *loop, LOOP_CTRL_FFN);
     }
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
@@ -781,7 +825,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 }
 
 void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
+    cur = mix_query(mix(blocks, cur, model.output_res_query, -1), 0);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
     // DSpark target features: the last one is the final norm output of every token

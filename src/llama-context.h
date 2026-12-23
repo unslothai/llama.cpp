@@ -8,6 +8,8 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-lm-auto-off.h"
+#include "llama-lm-lend-size.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -15,7 +17,6 @@
 #include <mutex>
 
 #include <array>
-#include <atomic>
 #include <map>
 #include <unordered_set>
 #include <unordered_map>
@@ -69,6 +70,8 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    bool uses_kv_rows() const { return kv_rows_active; }
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -106,6 +109,8 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    // row of the h_nextn device buffer free for seq 0 (seq s: + s), see llama_get_embeddings_nextn_tail_row(); -1 if none
+    int64_t       get_h_nextn_tail_row() const;
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -136,6 +141,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     void set_dflash2_head_full(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -231,6 +237,20 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    size_t test_lend_idle() {
+        lm_lend_any = true;
+        const size_t freed = lm_lend_idle();
+        lm_lend_any = false;
+        return freed;
+    }
+
+    // whether this context allows sched_shared_parent, as the parent or as the child
+    bool sched_shareable() const;
+
     //
     // training
     //
@@ -281,6 +301,8 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    // caps cparams.n_batch so a device buffer of row_bytes per batch row leaves the layer-major floor free (see the definition)
+    void lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what);
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
@@ -307,7 +329,77 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
     bool set_sampler_parked(llama_seq_id seq_id, bool parked);
 
+    // KV-tail lending (LLAMA_KV_LEND=<initial cells>): whether this context allocated fewer KV cells than its context
+    // and lent the rest to its MoE cache; the KV is made again (larger) when the context reaches the allocated cells
+    bool     kv_lend_on()    const { return kv_lend.active; }
+    uint32_t kv_lend_cells() const { return kv_lend.active ? kv_lend.n_phys : 0; }
+    int      kv_lend_grows() const { return kv_lend.n_grow; }
+    uint32_t kv_lend_stuck() const { return kv_lend.active && kv_lend.stuck ? kv_lend.n_phys : 0; }
+
+    // llama_set_ubatch_cut / llama_layer_major_prompts
+    void set_ubatch_cut(llama_seq_id seq_id, llama_pos pos) {
+        ubatch_cut_seq = pos >= 0 ? seq_id : -1;
+        ubatch_cut_pos = pos >= 0 ? pos    : -1;
+    }
+    bool layer_major_prompts() const { return lm_enabled; }
+
 private:
+    // see kv_lend_on(), llama-context.cpp "KV-tail lending"
+    struct kv_lend_info {
+        bool     active      = false;
+        bool     planned     = false; // memory fitting (no allocation): the same launch with allocations lends
+        uint32_t n_logical   = 0; // cparams.n_ctx
+        uint32_t n_phys      = 0; // cells allocated now
+        size_t   budget      = 0; // device bytes of the MoE cache + KV + compute buffers, fixed at init
+        size_t   compute_max = 0; // device compute bytes the budget keeps for the logical size
+        size_t   lent_kv     = 0;
+        size_t   lent_compute = 0;
+        size_t   compute_log  = 0; // this context's own device compute buffers at the logical size
+        size_t   lent_deps   = 0; // compute buffers of the dependent contexts at their lent size
+        int      n_grow      = 0;
+        double   t_grow_ms   = 0.0;
+        bool     stuck       = false; // the last growth failed for want of memory, the KV kept its size
+        int64_t  t_stuck_us  = 0;     // when: no other try for a moment, each one empties the MoE cache
+        size_t   cache_want  = 0;     // MoE cache size to go back to once there is memory again, 0 = it has its size
+        size_t   free_keep   = 0;     // device memory a rebuilt MoE cache leaves free
+        bool     lm_off      = false; // layer-major prompts were turned off with the MoE cache
+        bool     broken      = false; // no memory for the compute buffers (or a MoE cache the model needs): nothing can be decoded
+        llama_memory_params mem_params = {};
+        std::unique_ptr<llama_memory_i> mem_log; // the logical memory without allocation (no device memory), for the compute measurements
+        std::vector<llama_context *> deps; // contexts whose memory views this context's KV (Gemma4 assistant)
+    };
+    kv_lend_info kv_lend;
+
+    // a context whose memory views the KV of a lending context (kv_lend.deps of kv_lend_src)
+    llama_context *     kv_lend_src = nullptr;
+    llama_memory_params kv_lend_dep_params = {};
+
+    // bumped when this context's memory module is replaced, so batches that captured the old one are pointed at the new one
+    uint32_t mem_epoch = 0;
+
+    bool     kv_lend_init(const llama_memory_params & params_mem);
+    void     kv_lend_measure_compute();
+    size_t   kv_lend_measure(llama_memory_i * mem);
+    void     kv_lend_dep_measure();
+    void     kv_lend_take_dep(size_t delta);
+    void     kv_lend_set_budget();
+    uint32_t kv_lend_used() const;
+    uint32_t kv_lend_extent() const;
+    bool     kv_lend_grow(uint32_t need, const char * why);
+    bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
+    bool     kv_lend_rebuild(size_t cache_size);
+    size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;
+    size_t   kv_lend_dev_compute() const;
+    size_t   kv_lend_dev_free() const;
+
+    // the state reads without the KV lend retry (a sequence longer than the allocated cells grows the KV and is read again)
+    size_t state_set_data_once    (const uint8_t * src, size_t size);
+    size_t state_seq_set_data_once(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+    bool   state_load_file_once    (const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
+    size_t state_seq_load_file_once(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out);
+    bool   kv_lend_restore_can_retry() const;
+    bool   kv_lend_restore_retry(const char * what);
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_result * gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype);
@@ -327,25 +419,27 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_share_buffers
+    static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+            ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx, bool sched_created);
+
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
 
-    static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
-            ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
     static ggml_backend_sched_prefetch_mode sched_prefetch_mode(const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -357,7 +451,8 @@ private:
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
-    void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // returns true if auto flash attention was resolved to disabled
+    bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -373,6 +468,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -380,6 +476,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -397,9 +494,14 @@ private:
         uint64_t                 n_rows_kept  = 0; // stats (LLAMA_LOGITS_TOPK_STATS=1)
         uint64_t                 n_rows_full  = 0;
         uint64_t                 n_rows_topk  = 0;
+        ggml_context_ptr         ctx_save;
+        ggml_backend_buffer_ptr  buf_save;
+        ggml_tensor            * t_save       = nullptr;
     } logits_dev;
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
+    void logits_dev_preserve();
+    void logits_dev_preserve_family();
 
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
@@ -560,6 +662,11 @@ private:
     llama_pos    moe_cache_pos_next = -1;
 
     bool lm_enabled = false;
+
+    // llama_set_ubatch_cut: the next batch holding ubatch_cut_seq at ubatch_cut_pos is split as two batches (-1 = none)
+    llama_seq_id ubatch_cut_seq = -1;
+    llama_pos    ubatch_cut_pos = -1;
+    int64_t      n_ubatch_cuts  = 0;
     bool lm_auto    = false;
     int  lm_ub_max  = 16;     // LLAMA_MOE_LAYER_MAJOR_UB_MAX
     bool lm_verbose = false;  // LLAMA_MOE_LAYER_MAJOR_LOG
@@ -580,9 +687,20 @@ private:
     // their first-reserve size (lm_buf_normal_dev) instead of to zero; =0: to zero, and the next graphs grow them again at each ubatch
     bool lm_release_to_reserve = true;
     std::vector<std::pair<ggml_backend_t, size_t>> lm_buf_normal_dev; // per device backend: compute buffer after the first reserve
-    // LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB (default 512): a group grows the compute buffers only while this much device memory stays
-    // free (the scheduler's alloc headroom during the group is max(lm_pool_reserve, this)); =0: lm_pool_reserve alone
+    // LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB (default 512 on devices of 15 GiB and more, 0 below: llama-lm-floor.h): a group grows the
+    // compute buffers only while this much device memory stays free (the scheduler's alloc headroom during the group is
+    // max(lm_pool_reserve, this)); =0: lm_pool_reserve alone
     size_t lm_grow_floor = 512u << 20;
+    // LLAMA_MOE_LAYER_MAJOR_RESERVE_AUTO (default 1, llama-lm-reserve.h): the grow floor is fitted to each group (the headroom that
+    // stays free after its growth, up to lm_grow_floor) unless LLAMA_MOE_LAYER_MAJOR_GROW_FLOOR_MIB is set, and with
+    // LLAMA_MOE_LAYER_MAJOR_RESERVE_MIB unset the MoE cache keeps free what a group needs beyond the free memory after load, only
+    // when not even a group of 2 fits; =0: the fixed floor and no reserve (the previous behaviour)
+    bool   lm_floor_adaptive = false;
+    size_t lm_grow_headroom  = 0;
+    // LLAMA_MOE_LAYER_MAJOR_GROW_HEADROOM_CAP (default 1): the adaptive headroom is at most this many times the group's need
+    // (its growth and lm_pool_reserve); 0: up to lm_grow_floor
+    int    lm_headroom_cap   = 1;
+    int lm_reserve_mode = 0; // llama_lm_reserve_mode
     // LLAMA_MOE_LAYER_MAJOR_LEND: a group that does not fit frees the compute buffers of idle contexts on its devices (e.g. the
     // MTP or DFlash draft context, idle while the target computes); they allocate them again at their next graph
     bool    lm_lend     = true;
@@ -592,7 +710,18 @@ private:
     // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
+    // LLAMA_MOE_PROMPT_LEND=1 (default off): a group that still does not fit borrows MoE cache slots for the prompt; their device
+    // memory is unmapped while the prompt runs and mapped again, with the experts uploaded, before the next small ubatch
+    // (llama_moe_cache::prompt_lend). _FRAC: at most this share of each cache group's slots (0.25); _MARGIN_MIB: asked beyond the
+    // group's need (32)
+    bool    lm_prompt_lend        = false;
+    double  lm_prompt_lend_frac   = 0.25;
+    size_t  lm_prompt_lend_margin = 32u << 20;
+    int64_t lm_n_prompt_lend      = 0;
+    size_t  lm_prompt_lent_bytes  = 0;
+    // frees the compute buffers of the idle contexts on the devices of this one (16 MiB or more each), returns the freed size
     size_t lm_lend_idle();
+    bool lm_lend_any = false; // see test_lend_idle
     static std::mutex                   lm_ctx_mtx;
     static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
@@ -613,6 +742,10 @@ private:
     std::vector<uint8_t>                 lm_meta;
     int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
     int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
+    // the auto off rule over groups with whole expert copies (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS, llama-lm-auto-off.h)
+    llama_lm_auto_off lm_off_state;
+    // growth per member measured on the first range of earlier groups (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH, llama-lm-lend-size.h)
+    llama_lm_growth_learned lm_growth_learned;
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it
@@ -731,7 +864,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
 
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
     // placeholders for the target tensors of a shared MTP head measured without a target, see cparams.tok_embd_tgt
@@ -781,7 +914,4 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
-
-    llama_moe_cache_stats moe_stats_base; // MoE cache stats at the last perf reset
-    std::atomic<bool> in_compute{false}; // encode / decode running: perf reads must not touch the device
 };
