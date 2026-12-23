@@ -2,7 +2,7 @@
 
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -62,6 +62,7 @@ struct ggml_cuda_graph {
         // GGML_CUDA_GRAPH_STABLE: the src types, since F16 and BF16 (or Q3_K and IQ3_S) sources have the same ne and nb, so a
         // capture for one type would match the other; zero with GGML_CUDA_GRAPH_STABLE=0, as before
         int32_t  node_src_type[GGML_MAX_SRC];
+        void *   extra_data;
     };
     std::vector<node_properties> node_props;
 
