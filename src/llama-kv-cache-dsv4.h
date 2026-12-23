@@ -235,6 +235,9 @@ public:
 
     uint32_t get_n_seq_max() const;
 
+    // positions of the next batch at which the state of a sequence is read (llama_batch_allocr::state_reads), per sequence
+    std::vector<std::vector<llama_pos>> state_reads;
+
     // unified compressed caches: the row pools, nullptr in the per-sequence stream layout
     const llama_dsv4_row_pool * get_csa_pool() const;
     const llama_dsv4_row_pool * get_hca_pool() const;
@@ -500,6 +503,8 @@ public:
 
     const std::vector<llama_pos> & get_output_pos() const;
     const std::vector<llama_pos> & get_p_min() const;
+    // per sequence, the positions inside this batch at which its state is read (the prune keeps the rows before them)
+    const std::vector<std::vector<llama_pos>> & get_state_reads() const { return state_reads; }
 
     uint32_t get_n_rs_seq() const;
 
@@ -542,4 +547,5 @@ private:
 
     std::vector<llama_pos> output_pos;
     std::vector<llama_pos> p_min;
+    std::vector<std::vector<llama_pos>> state_reads;
 };
