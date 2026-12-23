@@ -12,6 +12,7 @@
 #include "ggml.h"
 
 #include "llama-impl.h"
+#include "llama-cpu-limit.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -56,6 +57,11 @@ struct llama_moe_host_pool {
     bool init(ggml_backend_reg_t cpu_reg, int64_t n_embd, int32_t n_ids_max, int32_t n_tokens_max) {
         if (!enabled() || pool != nullptr) {
             return pool != nullptr;
+        }
+        // the workers would need all the CPUs of a container or of an affinity mask, and share them with the thread that waits for the device
+        if (getenv("LLAMA_MOE_CPU_POOL_THREADS") == nullptr && llama_moe_cpu_limited(llama_get_cpu_limits())) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CPU_POOL: the process can use only a part of the CPUs, the threads of the context compute the CPU share\n", __func__);
+            return false;
         }
         auto api_fn = (ggml_cpu_expert_pool_api_t) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_cpu_expert_pool_api");
         api = api_fn ? api_fn(GGML_CPU_EXPERT_POOL_VERSION) : nullptr;
