@@ -517,6 +517,7 @@ struct server_slot {
         }
 
         const int64_t t_start = ggml_time_us();
+        common_state_trace trace;
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
@@ -531,6 +532,8 @@ struct server_slot {
             return false;
         }
 
+        llama_synchronize(ctx_tgt); // the copy waits for it anyway
+        trace.device_ready();
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
@@ -540,6 +543,7 @@ struct server_slot {
         }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+        trace.report("prompt cache", cur_size);
 
         return true;
     }
@@ -4022,6 +4026,11 @@ private:
 
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
+        common_state_trace trace;
+        if (data_tgt == nullptr) {
+            llama_synchronize(ctx_tgt); // the copy waits for it anyway
+        }
+        trace.device_ready();
 
         cur.id_task = id_task;
 
@@ -4044,6 +4053,7 @@ private:
             // stash the draft's speculative state with the checkpoint
             common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
         }
+        trace.report("checkpoint", cur.size());
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
