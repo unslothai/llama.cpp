@@ -97,6 +97,17 @@ bool common_speculative_process_async(common_speculative * spec, const common_ba
 // finish any work left in flight by common_speculative_process_async
 void common_speculative_sync(common_speculative * spec);
 
+// return true when common_speculative_process_overlap() may be queued before llama_synchronize(ctx_tgt)
+// (opt-in via LLAMA_MTP_OVERLAP_TARGET=1 on async device h_nextn backends)
+bool common_speculative_can_overlap_target(const common_speculative * spec);
+
+// queue speculative catch-up and pinned target h_nextn readback while ctx_tgt is still executing on device;
+// call common_speculative_finish_target_read() right after llama_synchronize(ctx_tgt)
+bool common_speculative_process_overlap(common_speculative * spec, const common_batch & batch);
+
+// copy pinned target h_nextn rows queued by common_speculative_process_overlap() after llama_synchronize(ctx_tgt)
+void common_speculative_finish_target_read(common_speculative * spec);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

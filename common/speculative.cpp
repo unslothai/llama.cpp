@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -218,6 +219,18 @@ struct common_speculative_impl {
 
     // set while process() runs from common_speculative_process_async: outputs may be read in sync() instead
     bool defer_outputs = false;
+
+    // set while process() runs from common_speculative_process_overlap (before llama_synchronize(ctx_tgt))
+    bool defer_target_read = false;
+
+    // true when process() can be queued before llama_synchronize(ctx_tgt) and completed by finish_target_read()
+    virtual bool can_overlap_target() const { return false; }
+
+    // true when process() is a no-op that reads neither target nor draft state
+    virtual bool is_process_noop() const { return false; }
+
+    // copy any pinned target readback queued during process() after llama_synchronize(ctx_tgt) completes
+    virtual void finish_target_read() {}
 
     // (optional) finish the work process() left in flight
     virtual void sync() {}
@@ -1143,6 +1156,20 @@ protected:
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }
 
+        // the hidden state the draft was trained on: the layer input (default) or the attention input
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+                std::strcmp(tap, "layer_input") != 0) {
+                if (std::strcmp(tap, "attn_input") != 0) {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                }
+            }
+        }
+
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
         {
             const char * env = getenv("LLAMA_DFLASH_DEV");
@@ -1500,9 +1527,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
+        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1576,7 +1604,7 @@ public:
             }
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1598,7 +1626,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1665,6 +1693,17 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }
@@ -2276,6 +2315,56 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return enabled;
     }
 
+    // LLAMA_MTP_OVERLAP_TARGET=1 queues catch-up and pinned verify_h D2H before llama_synchronize(ctx_tgt)
+    static bool mtp_overlap_target_enabled() {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_MTP_OVERLAP_TARGET");
+            return env != nullptr && strcmp(env, "1") == 0;
+        }();
+        return enabled;
+    }
+
+    struct deferred_h_read {
+        llama_seq_id  seq_id;
+        const float * src;
+        int32_t       n_rows;
+        bool          all_rows;
+    };
+    std::vector<deferred_h_read> pending_reads;
+    bool overlap_stage_dirty = false;
+    bool overlap_logged      = false;
+
+    bool can_overlap_target() const override {
+        return mtp_overlap_target_enabled() && dev_rows && llama_has_embeddings_nextn_async_read(params.ctx_tgt);
+    }
+
+    void finish_target_read() override {
+        if (!pending_reads.empty()) {
+            const size_t row_bytes = (size_t) n_embd * sizeof(float);
+            for (const auto & r : pending_reads) {
+                if (r.all_rows) {
+                    std::memcpy(verify_h[r.seq_id].data(), r.src, (size_t) r.n_rows * row_bytes);
+                    std::memcpy(pending_h[r.seq_id].data(),
+                            verify_h[r.seq_id].data() + (size_t) (r.n_rows - 1) * n_embd, row_bytes);
+                } else {
+                    std::memcpy(pending_h[r.seq_id].data(), r.src, row_bytes);
+                }
+            }
+            pending_reads.clear();
+        }
+        if (overlap_stage_dirty) {
+            llama_reset_embeddings_nextn_stage(params.ctx_tgt);
+            overlap_stage_dirty = false;
+        }
+    }
+
+    void sync() override {
+        if (!pending_reads.empty() || overlap_stage_dirty) {
+            llama_synchronize(params.ctx_tgt);
+            finish_target_read();
+        }
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2284,8 +2373,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
@@ -2433,6 +2522,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
+        if (!pending_reads.empty()) {
+            llama_synchronize(ctx_tgt);
+            finish_target_read();
+        }
+
+        const bool overlap_read = defer_target_read && can_overlap_target();
+        if (overlap_read) {
+            if (!overlap_logged) {
+                overlap_logged = true;
+                SPC_INF("%s: MTP target overlap active (LLAMA_MTP_OVERLAP_TARGET=1)\n", __func__);
+            }
+            overlap_stage_dirty = true;
+        }
+
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
@@ -2535,6 +2638,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // doing a second blocking device read whenever a draft token is rejected
                 verify_row0[seq_id] = -1;
                 verify_h[seq_id].resize((size_t) h_rows * n_embd);
+                if (overlap_read) {
+                    if (const float * staged = llama_queue_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows)) {
+                        pending_reads.push_back({ seq_id, staged, h_rows, true });
+                        continue;
+                    }
+                    if (!pending_reads.empty()) {
+                        llama_synchronize(ctx_tgt);
+                        finish_target_read();
+                    }
+                }
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset, h_rows, verify_h[seq_id].data());
                 std::memcpy(pending_h[seq_id].data(),
                         verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
@@ -2544,6 +2657,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
+                if (overlap_read) {
+                    if (const float * staged = llama_queue_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1)) {
+                        pending_reads.push_back({ seq_id, staged, 1, false });
+                        continue;
+                    }
+                    if (!pending_reads.empty()) {
+                        llama_synchronize(ctx_tgt);
+                        finish_target_read();
+                    }
+                }
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
                 continue;
             }
@@ -2563,6 +2686,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
+        if (!pending_reads.empty()) {
+            sync();
+        }
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
@@ -2729,6 +2855,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+        if (!pending_reads.empty()) {
+            sync();
+        }
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -2797,6 +2926,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         // noop
     }
 
+    bool is_process_noop() const override { return true; }
+
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
         return true;
@@ -2844,6 +2975,8 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 
         common_ngram_map_begin(config[seq_id], prompt);
     }
+
+    bool is_process_noop() const override { return true; }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
@@ -3002,6 +3135,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
     }
+
+    bool is_process_noop() const override { return true; }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
@@ -3173,6 +3308,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             result.erase(result.begin());
         }
     }
+
+    bool is_process_noop() const override { return true; }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
@@ -3517,6 +3654,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3983,6 +4121,54 @@ void common_speculative_sync(common_speculative * spec) {
 
     for (auto & impl : spec->impls) {
         impl->sync();
+    }
+}
+
+bool common_speculative_can_overlap_target(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return false;
+    }
+
+    bool any_overlap = false;
+    for (const auto & impl : spec->impls) {
+        if (impl->can_overlap_target()) {
+            any_overlap = true;
+        } else if (!impl->is_process_noop()) {
+            return false;
+        }
+    }
+
+    return any_overlap;
+}
+
+bool common_speculative_process_overlap(common_speculative * spec, const common_batch & batch) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        struct defer_scope {
+            bool & f1;
+            bool & f2;
+            defer_scope(bool & a, bool & b) : f1(a), f2(b) { f1 = true; f2 = true; }
+            ~defer_scope() { f1 = false; f2 = false; }
+        } scope(impl->defer_outputs, impl->defer_target_read);
+
+        result = result && impl->process(batch);
+    }
+
+    return result;
+}
+
+void common_speculative_finish_target_read(common_speculative * spec) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->finish_target_read();
     }
 }
 
