@@ -38,6 +38,9 @@ struct ggml_cuda_internal_async {
     std::atomic<bool> hip_active{false}; // the stream may have host calls that did not run yet
 #endif
 
+    std::shared_ptr<struct ggml_cuda_host_mailbox> mailbox; // the host calls without a host function of the runtime (GGML_CUDA_HOST_MAILBOX=0: off)
+    bool mailbox_failed = false;
+
     ~ggml_cuda_internal_async();
 };
 
@@ -53,6 +56,10 @@ void   ggml_cuda_hip_free_coherent(void * ptr);
 void ggml_cuda_internal_async_idle(ggml_backend_cuda_context & ctx);
 #endif
 
+// mailbox: a graph with host calls is about to run / the stream is idle
+void ggml_cuda_internal_mailbox_begin(ggml_backend_cuda_context & ctx);
+void ggml_cuda_internal_mailbox_end(ggml_backend_cuda_context & ctx);
+
 // true while such an op did not join, a CUDA graph capture cannot end before
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx);
 
@@ -64,3 +71,7 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// before a copy between the device and host memory on the stream: a copy with pageable memory returns only when the stream got there,
+// so the calling thread has to call the functions of the host calls first, or each of them runs after its time is up
+void ggml_cuda_internal_async_serve_copy(ggml_backend_cuda_context & ctx, const void * host);
