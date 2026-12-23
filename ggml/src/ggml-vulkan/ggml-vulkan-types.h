@@ -1718,6 +1718,7 @@ struct vk_fa_tuning_params {
     bool flip_direct;
     bool flip_no_prefetch;
     bool kv_rows;
+    bool direct_kv_512 = false;
     uint32_t limit_occupancy_shmem;
 
     void print() const {

@@ -1,4 +1,6 @@
 #include "llama-context.h"
+#include "llama-lm-batch-cap.h"
+#include "llama-lm-lend-size.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -607,6 +609,13 @@ llama_context::llama_context(
         // free the pair rarely fits and gained nothing measurable
         const bool lm_partial = lm_server && getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PARTIAL")) != 0;
         lm_lend = getenv("LLAMA_MOE_LAYER_MAJOR_LEND") ? atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LEND")) != 0 : lm_server;
+        lm_prompt_lend = getenv("LLAMA_MOE_PROMPT_LEND") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND")) != 0;
+        if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_FRAC")) {
+            lm_prompt_lend_frac = std::clamp(atof(e), 0.0, 0.5);
+        }
+        if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_MARGIN_MIB")) {
+            lm_prompt_lend_margin = (size_t) std::max(0, atoi(e)) << 20;
+        }
         {
             std::lock_guard<std::mutex> lk(lm_ctx_mtx);
             lm_ctxs.push_back(this);
@@ -2382,6 +2391,49 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+// A layer-major n_batch raise above the default window (LLAMA_MOE_LAYER_MAJOR_BATCH, a -b above 4096) grows the device buffers
+// that hold one row per batch token and are allocated after the fit placed the MoE cache: the DFlash target features
+// (n_layers x n_embd floats per token) and the MTP h_nextn rows (n_embd_out floats). The fit did not price them, so the cache
+// kept that memory: on an RTX 4090 (Qwen4-35B-A3B + DFlash2, n_batch 16384: 640 MiB of target features) the device ran out on
+// the first prompt (cudaGraphInstantiate out of memory). Before such a buffer is allocated, n_batch is capped to the largest
+// multiple of n_ubatch whose rows leave LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB (default 384) of the device free; never below the
+// 4096 window. Nothing comes out of the MoE cache. With n_ubatch dividing the old n_batch the ubatch boundaries stay, so the
+// outputs are those of the raised n_batch. Measured: 4090 DFlash, free when the features are allocated ~750 MiB, the default
+// window then leaves 248 MiB at the start of a group, n_batch 9216 (360 MiB of features) ran, 16384 (640 MiB) did not.
+// LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off (the old behaviour)
+void llama_context::lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what) {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_CAP");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    static const size_t floor_bytes = [] {
+        const char * e = getenv("LLAMA_MOE_LAYER_MAJOR_BATCH_FLOOR_MIB");
+        return (size_t) std::max(0, e ? atoi(e) : 384) << 20;
+    }();
+    const uint32_t window = 4096;
+    if (!enabled || dev == nullptr || row_bytes == 0 || cparams.moe_cache_size == 0 || cparams.n_batch <= window ||
+            cparams.n_ubatch == 0 || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(dev, &free, &total);
+    const size_t   need    = (size_t) (cparams.n_batch + rows_extra)*row_bytes;
+    const uint32_t n_batch = llama_lm_batch_cap_rows(cparams.n_batch, cparams.n_ubatch, rows_extra, row_bytes, free, floor_bytes, window);
+    if (n_batch >= cparams.n_batch) {
+        return;
+    }
+    LLAMA_LOG_INFO("%s: %s of n_batch %u would take %.2f MiB of %.2f MiB free (floor %zu MiB): n_batch = %u for layer-major prompts (LLAMA_MOE_LAYER_MAJOR_BATCH_CAP=0: off)\n",
+        __func__, what, cparams.n_batch, need/1048576.0, free/1048576.0, floor_bytes >> 20, n_batch);
+    cparams.n_batch = n_batch;
+    // the other per-token buffer follows the smaller n_batch
+    if (layer_inp_dev != nullptr && layer_inp_dev->ne[1] > (int64_t) cparams.n_batch) {
+        layer_inp_dev_alloc();
+    }
+    if (h_nextn_dev != nullptr && h_nextn_dev->ne[1] > (int64_t) (cparams.n_batch + cparams.n_seq_max)) {
+        h_nextn_dev_alloc();
+    }
+}
+
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
@@ -2408,6 +2460,8 @@ void llama_context::layer_inp_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) n_layer_inp*model.hparams.n_embd*sizeof(float), 0, model.dev_output(), "the DFlash target features");
+
     ctx_layer_inp_dev.reset(ggml_init(params));
 
     layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
@@ -2436,6 +2490,10 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
     }
+}
+
+int64_t llama_context::get_h_nextn_tail_row() const {
+    return h_nextn_dev != nullptr ? h_nextn_dev->ne[1] - (int64_t) cparams.n_seq_max : -1;
 }
 
 // LLAMA_MTP_ASYNC_HROWS=0 keeps the h_nextn row uploads and the reader's wait on the host, see h_nextn_dev_alloc()
@@ -2499,6 +2557,8 @@ bool llama_context::h_nextn_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
+    lm_batch_cap((size_t) model.hparams.n_embd_out()*sizeof(float), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
+
     ctx_h_nextn_dev.reset(ggml_init(params));
 
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
@@ -3100,6 +3160,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first
+    if (moe_cache && ubatch.n_tokens <= llama_moe_cache::n_small_max && moe_cache->prompt_loaned()) {
+        moe_cache->prompt_return();
     }
 
     auto * res = gf_small_select(ubatch, mctx, gtype);
@@ -4387,6 +4452,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
     bool lm_lent_group = false;
+    bool lm_topup_done = false; // one prompt-loan top-up per group (run_range)
     // LLAMA_MOE_LAYER_MAJOR_LEND_RETRY: "1" on, any other value off, unset = on with the adaptive grow floor (#705 v2). That floor
     // asks the pre-group fit for the growth only, so the up-front idle lend no longer fires and a group whose real growth
     // exceeds the estimate was split ("split at 2", "0 lends so far" on 16 GB); the retry lends once before splitting
@@ -4399,6 +4465,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return e != nullptr && strcmp(e, "1") == 0;
     }();
     static const bool lm_guard = getenv("LLAMA_MOE_LAYER_MAJOR_GUARD") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GUARD")) != 0;
+    // LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH (default on, =0 restores the earlier asks): the prompt loan sized from the growth the
+    // scheduler measures, its staging slots counted, above the merged graph cap too (llama-lm-lend-size.h)
+    static const bool lm_lend_from_growth = []() {
+        const char * e = getenv("LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH");
+        return e == nullptr || atoi(e) != 0;
+    }();
     // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
     const bool lm_guarded = lm_guard && lm_largest_host > 0;
     if (lm_guarded) {
@@ -4490,6 +4562,52 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 k_sync   = k_sync_fit;
                 if (lm_verbose) {
                     LLAMA_LOG_INFO("%s: %.2f MiB of compute buffers of idle contexts freed (LLAMA_MOE_LAYER_MAJOR_LEND)\n", __func__, lent/1048576.0);
+                }
+            }
+        }
+        // still smaller than the largest group the batch allows: the MoE cache lends slots for the prompt (LLAMA_MOE_PROMPT_LEND),
+        // sized to that group's need in the mode the choice below takes for it; the memory comes back before decode
+        if (lm_prompt_lend && moe_cache && moe_cache->prompt_lendable()) {
+            const int64_t n_left = (n_tokens_all - n_tokens_prev + (int64_t) cparams.n_ubatch - 1)/(int64_t) cparams.n_ubatch;
+            const int k_t = (int) std::min<int64_t>(ub_max, n_left);
+            if (k_t >= 2 && std::max(k_pf, k_sync) < k_t && free_min != SIZE_MAX) {
+                const bool sync_first = lm_sync_ok && lm_union_ok && lm_cached_frac() >= lm_whole_max;
+                const size_t need_s = lm_sync_ok ? need(k_t, false) : SIZE_MAX;
+                const size_t need_p = need(k_t, true);
+                // a growth per member measured on an earlier group, at or before the end of this one, where it is above the estimate
+                const int64_t pos_t      = pos0 + (int64_t) k_t*cparams.n_ubatch;
+                const size_t  pm_learned = lm_lend_from_growth ? lm_growth_learned.at(!sync_first, pos_t) : 0;
+                const size_t  need_t     = sync_first ? need_s : need_p;
+                const size_t  need_l     = need_t != SIZE_MAX ? llama_lm_lend_need(need_t, k_t, per_member(k_t), pm_learned) : need_t;
+                if (lm_verbose && need_l != need_t) {
+                    LLAMA_LOG_INFO("%s: prompt loan of a group of %d sized from a measured growth of %.2f MiB per member (estimate %.2f MiB): "
+                        "%.2f -> %.2f MiB (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH)\n", __func__, k_t, pm_learned/1048576.0,
+                        per_member(k_t)/1048576.0, need_t/1048576.0, need_l/1048576.0);
+                }
+                // prefetch mode (staging slots, the uploads overlap the previous layer) where the choice below prefers it
+                const size_t target = need_l;
+                if (target != SIZE_MAX && target > free_min) {
+                    const size_t ask = target - free_min + lm_prompt_lend_margin;
+                    size_t lent = 0;
+                    for (auto & bk : backend_ptrs) {
+                        ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                            lent += moe_cache->prompt_lend(bk, ask, lm_prompt_lend_frac);
+                        }
+                    }
+                    if (lent > 0) {
+                        lm_n_prompt_lend++;
+                        lm_prompt_lent_bytes += lent;
+                        const size_t free_before = free_min;
+                        free_min = measure_free();
+                        fit_both();
+                        k_pf   = k_pf_fit;
+                        k_sync = k_sync_fit;
+                        if (lm_verbose) {
+                            LLAMA_LOG_INFO("%s: MoE cache lent %.2f MiB for a group of %d (asked %.2f): %.2f -> %.2f MiB free (LLAMA_MOE_PROMPT_LEND)\n", __func__,
+                                lent/1048576.0, k_t, ask/1048576.0, free_before/1048576.0, free_min/1048576.0);
+                        }
+                    }
                 }
             }
         }
@@ -5129,6 +5247,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
     // a merged graph that would grow the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB is split in halves
     static const size_t lm_grow_max = (size_t) (getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_LAYER_MAJOR_GROW_MIB"))) : 1024) << 20;
+    // the alloc limit of the group's graphs: raised to the measured growth of a range a prompt loan covers; the staging slots are
+    // counted while prompt loans can cover them (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH)
+    size_t lm_grow_lim     = lm_grow_max;
+    bool   lm_staging_acct = lm_lend_from_growth && lm_prompt_lend && moe_cache && moe_cache->prompt_lendable();
+    // whole expert copies of this group (the auto off rule below)
+    const int64_t lm_whole0 = lm_n_whole;
     int n_sub = 0;
     size_t n_done = 0; // a fallback must not compute these again (recurrent states would advance twice)
     bool first_run = true;
@@ -5225,6 +5349,11 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
+        if (lm_grow_lim != lm_grow_max) {
+            // LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH: a range a prompt loan covers runs with the limit raised to its growth
+            ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_lim);
+        }
+        ggml_backend_sched_set_alloc_limit_staging(sched.get(), lm_staging_acct);
         if (lm_guarded) {
             ggml_backend_sched_set_alloc_headroom(sched.get(), lm_pool_reserve);
             if (lm_grow_floor > lm_pool_reserve) {
@@ -5241,6 +5370,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_status st = run(g);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
+        ggml_backend_sched_set_alloc_limit_staging(sched.get(), false);
         lm_merged_active = false;
         if (lend_grow > 0 && st == GGML_STATUS_SUCCESS) {
             const size_t c_group = kv_lend_dev_compute();
@@ -5263,6 +5393,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         const size_t lm_grow_max    = lm_grow_unlent + lend_grow;
         GGML_UNUSED(lm_grow_max);
         const size_t over = ggml_backend_sched_get_alloc_over(sched.get());
+        const size_t pending = lm_staging_acct ? ggml_backend_sched_get_alloc_pending(sched.get()) : 0;
         for (auto & [node, arr] : srcs) {
             std::copy(arr.begin(), arr.end(), node->src);
         }
@@ -5287,6 +5418,111 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                         __func__, lent/1048576.0, a, b);
                 }
                 return run_range(a, b);
+            }
+        }
+        // LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH: the growth of the first range of a group (the buffers still at their size before
+        // it) is kept for the up-front ask of later groups; the second ask covers the measured growth and the staging slots still to
+        // allocate, above the merged graph cap too, and a covered range runs with the alloc limit raised to its growth
+        if (lm_lend_from_growth && over > 0 && n_sub == 0 && a == 0 && b - a >= 2) {
+            const llama_ubatch & ub_last = *group[b - 1].ub;
+            lm_growth_learned.add(!lm_sync_mode, (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1, llama_lm_member_growth(over, b - a));
+        }
+        if (lm_lend_from_growth && lm_prompt_lend && !lm_topup_done && moe_cache && moe_cache->prompt_lendable()) {
+            lm_topup_done = true;
+            size_t fm = SIZE_MAX;
+            for (auto & bk : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    fm = std::min(fm, fr);
+                }
+            }
+            // the headroom the alloc limit of the retry keeps free (as set in run_range above)
+            size_t headroom = (size_t) 512 << 20;
+            if (lm_guarded) {
+                headroom = lm_grow_floor > lm_pool_reserve ? (lm_floor_adaptive ? lm_grow_headroom : lm_grow_floor) : lm_pool_reserve;
+            }
+            const size_t ask  = fm != SIZE_MAX ? llama_lm_topup_ask(over, pending, headroom, fm, lm_prompt_lend_margin) : SIZE_MAX;
+            size_t       lent = 0;
+            if (ask != SIZE_MAX && ask > 0) {
+                for (auto & bk : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        lent += moe_cache->prompt_lend(bk, ask, lm_prompt_lend_frac);
+                    }
+                }
+                if (lent > 0) {
+                    lm_n_prompt_lend++;
+                    lm_prompt_lent_bytes += lent;
+                }
+            }
+            if (ask != SIZE_MAX && (ask == 0 || lent >= ask - lm_prompt_lend_margin)) {
+                lm_grow_lim = llama_lm_topup_limit(over, lm_grow_max, true);
+                if (lm_verbose) {
+                    LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB plus %.2f MiB "
+                        "of staging slots (%.2f MiB free): MoE cache lent %.2f MiB more (asked %.2f), alloc limit %.2f MiB, not split "
+                        "(LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH)\n", a, b, over/1048576.0, pending/1048576.0, fm/1048576.0, lent/1048576.0,
+                        ask/1048576.0, lm_grow_lim/1048576.0);
+                }
+                return run_range(a, b);
+            }
+            if (lm_verbose) {
+                LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB plus %.2f MiB "
+                    "of staging slots (%.2f MiB free): MoE cache lent %.2f of %.2f MiB asked, the loan share is spent "
+                    "(LLAMA_MOE_PROMPT_LEND_FRAC)%s\n", a, b, over/1048576.0, pending/1048576.0, fm == SIZE_MAX ? -1.0 : fm/1048576.0,
+                    lent/1048576.0, ask == SIZE_MAX ? -1.0 : ask/1048576.0, pending > 0 ? ", retried without counting the staging slots" : "");
+            }
+            if (pending > 0) {
+                // not covered: as before this switch, the scheduler alone decides about the staging slots
+                lm_staging_acct = false;
+                return run_range(a, b);
+            }
+        }
+        // the scheduler measured the real growth of this graph: with prompt loans on, borrow what is missing once per group and
+        // compute the range in one graph (the guard's estimate is low before the first group has grown the compute buffers,
+        // and splitting copies the routed union once per piece); the growth is learned as on a split
+        if (lm_prompt_lend && !lm_topup_done && over <= lm_grow_max && moe_cache && moe_cache->prompt_lendable()) {
+            lm_topup_done = true;
+            size_t fm = SIZE_MAX;
+            for (auto & bk : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    size_t fr = 0, tot = 0;
+                    ggml_backend_dev_memory(dev, &fr, &tot);
+                    fm = std::min(fm, fr);
+                }
+            }
+            const size_t headroom = lm_guarded ? std::max(lm_pool_reserve, lm_grow_floor) : (size_t) 512 << 20;
+            if (fm != SIZE_MAX && over + headroom > fm) {
+                const size_t ask = over + headroom - fm + lm_prompt_lend_margin;
+                size_t lent = 0;
+                for (auto & bk : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+                    if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        lent += moe_cache->prompt_lend(bk, ask, lm_prompt_lend_frac);
+                    }
+                }
+                if (lent > 0) {
+                    lm_n_prompt_lend++;
+                    lm_prompt_lent_bytes += lent;
+                }
+                if (lent >= ask - lm_prompt_lend_margin) {
+                    if (lm_guarded && b - a >= 2 && lm_buf_seen > 0 && buf_before >= lm_buf_seen && lm_lend) {
+                        const llama_ubatch & ub_last = *group[b - 1].ub;
+                        const int64_t pos_end = (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1;
+                        if (lm_learned_pm == 0 || pos_end < lm_learned_pos) {
+                            lm_learned_pos = pos_end;
+                        }
+                        lm_learned_pm = std::max(lm_learned_pm, over/(b - a - 1));
+                    }
+                    if (lm_verbose) {
+                        LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB (%.2f MiB free): "
+                            "MoE cache lent %.2f MiB more (asked %.2f), not split (LLAMA_MOE_PROMPT_LEND)\n",
+                            a, b, over/1048576.0, fm/1048576.0, lent/1048576.0, ask/1048576.0);
+                    }
+                    return run_range(a, b);
+                }
             }
         }
         lm_n_split++;
@@ -5371,11 +5607,43 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    // A whole copy also follows a transient fallback (the scheduler dropped its prefetch for lack of device memory): the prefetch is
+    // re-armed and layer-major turns off only after LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS (default 2) such groups in a row, at once
+    // where there is nothing to re-arm (llama-lm-auto-off.h; 0 = never off). With LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS=1 the rule
+    // below decides exactly as before (cumulative, no re-arm); otherwise it is skipped for this group (lm_auto restored after it).
+    // LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM=0 keeps the scheduler state (every trip then turns it off at once)
+    const bool lm_auto_rule = lm_auto;
+    if (lm_auto) {
+        static const int32_t lm_off_trips = llama_lm_auto_off_trips_max(getenv("LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS"));
+        static const bool    lm_rearm_env = getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM") == nullptr ||
+            atoi(getenv("LLAMA_MOE_LAYER_MAJOR_PREFETCH_REARM")) != 0;
+        lm_off_state.trips_max = lm_off_trips;
+        if (lm_off_trips != 1) {
+            const int64_t n_whole_group = lm_n_whole - lm_whole0;
+            int n_rearm = 0;
+            if (n_whole_group > 0 && llama_lm_auto_off_rearm(lm_off_state, lm_rearm_env)) {
+                n_rearm = ggml_backend_sched_prefetch_rearm(sched.get());
+            }
+            const llama_lm_auto_off_verdict verdict = llama_lm_auto_off_update(lm_off_state, n_whole_group, lm_n_whole, n_rearm > 0);
+            if (n_whole_group > 0) {
+                LLAMA_LOG_INFO("%s: MoE cache: %" PRId64 " expert copies of a group of %zu not prefetched, uploaded whole; tripped group %d "
+                    "in a row (%" PRId64 " so far), off at %d (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS)%s\n", __func__, n_whole_group,
+                    group.size(), lm_off_state.streak, lm_off_state.n_trips, lm_off_state.trips_max,
+                    n_rearm > 0 ? "; scheduler prefetch re-armed" : "; no prefetch to re-arm");
+            }
+            if (verdict == LLAMA_LM_AUTO_OFF_OFF && lm_enabled) {
+                lm_enabled = false;
+                LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
+            }
+            lm_auto = false;
+        }
+    }
     // no scheduler prefetch (e.g. a backend it does not support): whole copies cost more than the cache-aware usual path
     if (lm_auto && lm_n_whole > 0) {
         lm_enabled = false;
         LLAMA_LOG_INFO("%s: MoE cache: expert copies were not prefetched, layer-major prompts off\n", __func__);
     }
+    lm_auto = lm_auto_rule;
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %" PRId64 " routed-union copies so far\n", __func__, lm_n_union);
@@ -8701,6 +8969,9 @@ void llama_context::opt_epoch_iter(
             res->reset();
 
             moe_cache_ids.clear();
+            if (moe_cache && moe_cache->prompt_loaned()) {
+                moe_cache->prompt_return();
+            }
             auto * gf = model.build_graph(gparams);
             prefetch_n_tokens = ubatch.n_tokens;
 
@@ -9163,6 +9434,10 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+int64_t llama_get_embeddings_nextn_tail_row(const llama_context * ctx) {
+    return ctx->get_h_nextn_tail_row();
 }
 
 bool llama_has_embeddings_nextn_async_read(const llama_context * ctx) {
