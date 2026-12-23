@@ -1,5 +1,9 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-math.cuh"
 #include "fattn-common.cuh"
+#include "fattn-vec-quant.cuh"
 
 static int ggml_cuda_fattn_vec_get_nthreads_host(const int cc) {
     return 128;
@@ -281,6 +285,22 @@ static __global__ void flash_attn_ext_vec(
     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
+
+        // Skip K/V reads when a warp's 32 cells are -inf for every column (exp(-inf)=0 adds nothing); a negative m1 disables this.
+        if constexpr (!bias_indexed) {
+            if (mask && max_bias <= 0.0f && m1 >= 0.0f) {
+                bool live = false;
+#pragma unroll
+                for (int j = 0; j < ncols; ++j) {
+                    if (ncols == 1 || ic0 + j < int(ne01.z)) {
+                        live = live || __half2float(maskh[j*ne11 + tid]) != -INFINITY;
+                    }
+                }
+                if (!warp_reduce_any(live)) {
+                    continue;
+                }
+            }
+        }
 
         // Calculate KQ tile and keep track of new maximum KQ values:
         float KQ_reg[ncols]; // KQ in registers.
