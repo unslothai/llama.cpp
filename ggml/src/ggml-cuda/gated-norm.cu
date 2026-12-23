@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "gated-norm.cuh"
 #include "unary.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 #include <climits>
 #include <cstdlib>
