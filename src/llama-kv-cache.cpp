@@ -1944,7 +1944,8 @@ uint32_t llama_kv_cache::get_size() const {
 bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
     const uint32_t n_src = src.get_size();
     const uint32_t n_dst = get_size();
-    if (n_src > n_dst || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
+    // a smaller cache takes them if no cell in use, and no cell a search would start at, is behind its end
+    if ((n_src > n_dst && src.lend_extent() > n_dst) || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
             other != nullptr || src.other != nullptr || !sc_info.empty() || !src.sc_info.empty() ||
             kvres.n_cells > 0 || src.kvres.n_cells > 0) {
         return false;
@@ -1975,14 +1976,46 @@ bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
         return false;
     }
 
-    const uint32_t n_src = src.get_size();
+    const uint32_t n_all = src.get_size();
     const uint32_t n_dst = get_size();
+    const uint32_t n_src = std::min(n_all, n_dst); // the cells to copy
+
+    // LLAMA_KV_LEND_DEV_COPY=1 (default: on with LLAMA_KV_LEND_KEEP=1, else off): the rows of the cells are copied within the device,
+    // not through host memory
+    const char * env_keep = getenv("LLAMA_KV_LEND_KEEP");
+    const char * env_copy = getenv("LLAMA_KV_LEND_DEV_COPY");
+    const bool dev_copy = env_copy != nullptr ? atoi(env_copy) != 0 : env_keep != nullptr && atoi(env_keep) != 0;
+    ggml_context_ptr ctx_views;
+    if (dev_copy) {
+        ctx_views.reset(ggml_init({ /*.mem_size =*/ 2*ggml_tensor_overhead(), /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true }));
+    }
+    // the first n_src rows of t; both tensors have the same row size
+    auto copy_rows = [&](ggml_tensor * from, ggml_tensor * to) {
+        if (!ctx_views || from->ne[2] != 1 || from->ne[1] != (int64_t) n_all || from->nb[1] != to->nb[1] || from->ne[0] != to->ne[0]) {
+            return false;
+        }
+        ggml_reset(ctx_views.get());
+        ggml_tensor * view[2] = {
+            ggml_view_2d(ctx_views.get(), from, to->ne[0], n_src, to->nb[1], 0),
+            ggml_view_2d(ctx_views.get(), to,   to->ne[0], n_src, to->nb[1], 0),
+        };
+        for (ggml_tensor * v : view) {
+            if (v == nullptr || ggml_backend_view_init(v) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        ggml_backend_tensor_copy(view[0], view[1]);
+        return true;
+    };
 
     std::vector<uint8_t> buf;
     for (size_t il = 0; il < layers.size(); ++il) {
         const kv_layer & a = src.layers[il];
         const kv_layer & b = layers[il];
         for (uint32_t s = 0; s < n_stream; ++s) {
+            if (a.k && copy_rows(a.k_stream[s], b.k_stream[s]) && (!a.v || (!v_trans && copy_rows(a.v_stream[s], b.v_stream[s])))) {
+                continue;
+            }
             if (a.k) {
                 // a row per cell: the first n_src rows
                 const size_t n = a.k_stream[s]->nb[1]*n_src;
@@ -2001,7 +2034,7 @@ bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
                     const size_t  el = ggml_type_size(a.v->type);
                     const int64_t ne = a.v_stream[s]->ne[0];
                     buf.resize(el*n_src*ne);
-                    ggml_backend_tensor_get_2d(a.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_src, el*n_src);
+                    ggml_backend_tensor_get_2d(a.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_all, el*n_src);
                     ggml_backend_tensor_set_2d(b.v_stream[s], buf.data(), 0, el*n_src, ne, el*n_dst, el*n_src);
                 }
             }

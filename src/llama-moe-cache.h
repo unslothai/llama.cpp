@@ -82,7 +82,8 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT);
+    // can_resize: with LLAMA_KV_LEND_KEEP=1 the device buffer is mapped in chunks if the backend can do that (see resize), which takes longer
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT, bool can_resize = false);
     ~llama_moe_cache();
 
     ggml_backend_t backend(int32_t il) const;
@@ -169,6 +170,20 @@ public:
     // would have evicted last first, as many as its groups hold, and take over their ClassLRU state; the uploads are queued on
     // the cache's backends and waited for. Returns the bytes uploaded; n_carried / n_dropped count the experts
     size_t carry_import(const llama_moe_cache_carry & carry, size_t & n_carried, size_t & n_dropped);
+
+    // KV lending with LLAMA_KV_LEND_KEEP=1 (see llama_context::kv_lend_grow_keep): the device buffer of the cache is mapped in chunks
+    bool resizable() const;
+
+    // make the cache as large as one made for `size` bytes, up to the size it was made with, and keep its experts: the ones that would be
+    // evicted first are dropped, the others move on the device where they have to, and the memory behind them goes back to the device
+    // (or comes back). false: nothing changed. The caller reserves again before the next graph: the graphs made before read other slots
+    bool resize(size_t size, size_t & n_moved, size_t & n_dropped);
+
+    // true: a resize() found no device memory for the state of the lookup within the graph. The cache is right but slow: make it again
+    bool resize_lost() const;
+
+    size_t device_size() const; // device memory of the cache now, without the experts in the compute buffers
+    size_t n_cached();          // experts in the slots (the device state is read back first)
 
     bool seed_check() const;
     void seed_verify();

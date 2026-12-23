@@ -623,6 +623,18 @@ extern "C" {
     // pos < 0 clears it. [EXPERIMENTAL]
     LLAMA_API void llama_set_ubatch_cut(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos);
 
+    // KV lending (LLAMA_KV_LEND) with LLAMA_KV_LEND_GROW_ONCE=1: n_tokens more tokens of a prompt are about to be decoded. If they need two
+    // or more growths of the KV, it grows once now, to the step that holds them. No effect otherwise. [EXPERIMENTAL]
+    // With LLAMA_KV_LEND_STEP=N it always grows here, to a multiple of N cells.
+    LLAMA_API void llama_kv_lend_prepare(struct llama_context * ctx, uint32_t n_tokens);
+
+    // KV lending with LLAMA_KV_LEND_SHRINK=N (and LLAMA_KV_LEND_KEEP=1): call it once at the start of a request, when no other sequence is
+    // being decoded and the cells of the last request that the new one does not use are removed; n_tokens of its prompt are still to be
+    // decoded. If neither this prompt nor one of the N requests before needs the larger KV, the KV goes back to a smaller step and the MoE
+    // cache gets the memory. No effect otherwise. [EXPERIMENTAL]
+    // Also without these switches: a MoE cache that a failed growth left small gets its size back here once the device memory is free again.
+    LLAMA_API void llama_kv_lend_trim(struct llama_context * ctx, uint32_t n_tokens);
+
     // true when prompts are decoded layer-major (one sweep over the host MoE experts for the ubatches of a batch) [EXPERIMENTAL]
     LLAMA_API bool llama_layer_major_prompts(const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
