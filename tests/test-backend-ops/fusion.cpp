@@ -1971,6 +1971,67 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// The qwen4exp prompt hyper-connection block that GGML_CUDA_HC_PROMPT_FUSE (NVIDIA) / GGML_HIP_HC_PROMPT_FUSE (HIP RDNA)
+// fuse in ggml_cuda_try_fuse_hc_prompt, built in qwen4exp's node order:
+//   VIEW(inject) -> SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT(Q8_0 down+inject)
+//   -> SCALE -> VIEW -> SILU -> MUL_MAT(Q8_0 up) -> RESHAPE -> DSV4_HC_PRE(gated)
+// Both the new residual streams and the mixed stream are compared.
+struct test_hc_prompt_fuse : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    ggml_tensor * hp    = nullptr;
+    ggml_tensor * mixed = nullptr;
+
+    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_PROMPT_FUSE";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { hp, mixed }; }
+    double max_nmse_err() override { return 5e-4; }
+    // Vulkan has no such fusion: its separate kernels sum the 4*n_embd long Q8_0 products in 16-bit floats, a larger distance to the CPU
+    double max_nmse_err(ggml_backend_t backend) override {
+        return strncmp(ggml_backend_name(backend), "Vulkan", 6) == 0 ? 5e-3 : max_nmse_err();
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+
+        ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_tokens);
+        ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, hc, n_tokens);
+        ggml_tensor * lo_prv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_lo + hc, n_tokens); // previous block's down + inject rows
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, hc);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hc * n_embd, n_lo + hc);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, hc * n_embd);
+
+        ggml_tensor * inject = ggml_view_2d(ctx, lo_prv, hc, n_tokens, lo_prv->nb[1], ggml_row_size(lo_prv->type, n_lo));
+        ggml_tensor * w      = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+        hp = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
+
+        ggml_tensor * xn  = ggml_mul(ctx, ggml_rms_norm(ctx, hp, 1e-6f), w_norm);
+        ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc * n_embd, n_tokens);
+
+        ggml_tensor * lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn2), 1.0f / (float) hc);
+        ggml_tensor * lo        = ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0);
+        ggml_tensor * gate      = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+
+        mixed = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn2,  n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+        ggml_set_name(mixed, "out");
+        return mixed;
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -6925,6 +6986,11 @@ struct test_qk_rms_pair : public test_case {
 };
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // qwen4exp prompt hyper-connection block (fused under GGML_CUDA_HC_PROMPT_FUSE / GGML_HIP_HC_PROMPT_FUSE)
+    for (int64_t n_tokens : {64, 512, 513}) {
+        test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
+    }
+    test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
     // several batch-1 Q8_0 x F32 mat-vecs over one activation in one launch (CUDA: mmvq-f32 multi)
     for (int64_t k : {2048, 4096}) {
         for (int pattern : {0, 1, 2, 3}) {
