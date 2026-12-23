@@ -3080,6 +3080,11 @@ private:
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
+                // the next turn of this chat finds its prompt here, as after a new task that clears the idle slots
+                if (params_base.cache_idle_slots && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
+
                 slot.prompt_clear();
 
                 res = true;
