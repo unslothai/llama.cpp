@@ -346,6 +346,8 @@ struct server_slot {
     llama_tokens generated_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
+    int32_t n_progress_sent = -1; // last prompt count reported to this stream, including cache hits
+
     std::vector<completion_token_output> generated_token_probs;
 
     bool has_next_token = true;
@@ -479,6 +481,7 @@ struct server_slot {
         stop           = STOP_TYPE_NONE;
         stopping_word  = "";
         n_sent_text    = 0;
+        n_progress_sent = -1;
 
         id_slot_donor  = -1;
         id_task_donor  = -1;
@@ -2624,6 +2627,22 @@ private:
             res->progress.total     = slot.task->n_tokens();
             res->progress.cache     = slot.stats.n_prompt_cached;
             res->progress.processed = slot.prompt.tokens.size();
+
+            // prompt.tokens also lists the rows of the batch that are not decoded yet, and a view can hold rows of other
+            // slots only: report the decoded rows, and only when there are more of them than in the last event
+            // a child starts from a copy of its parent's counters and keeps the listed count
+            // LLAMA_SERVER_DECODED_PROGRESS=0: the listed count after every view, as before
+            static const bool decoded_progress = [] {
+                const char * env = getenv("LLAMA_SERVER_DECODED_PROGRESS");
+                return env == nullptr || std::strcmp(env, "0") != 0;
+            }();
+            if (decoded_progress && !slot.task->is_child()) {
+                res->progress.processed = slot.stats.n_prompt_cached + slot.stats.n_prompt_processed;
+                if (res->progress.processed <= slot.n_progress_sent) {
+                    return;
+                }
+                slot.n_progress_sent = res->progress.processed;
+            }
             res->progress.time_ms   = slot.stats.t_elapsed_us() / 1000;
         }
         if (is_begin) {
