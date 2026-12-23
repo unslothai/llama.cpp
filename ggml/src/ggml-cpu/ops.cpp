@@ -1628,11 +1628,21 @@ static void ggml_compute_forward_argmax_f32(
     const size_t nb01 = src0->nb[1];
     const size_t nb0 = dst->nb[0];
 
+    const bool nan_null = ggml_get_op_params_i32(dst, 0) != 0; // ggml_argmax_set_nan_null
+
     for (int64_t i1 = 0; i1 < ne01; i1++) {
         float * src = (float *) ((char *) src0->data + i1*nb01);
         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
         int v = 0;
         ggml_vec_argmax_f32(ne00, &v, src);
+        if (nan_null) {
+            for (int64_t i0 = 0; i0 < ne00; i0++) {
+                if (src[i0] != src[i0]) {
+                    v = -1;
+                    break;
+                }
+            }
+        }
         dst_[0] = v;
     }
 }
