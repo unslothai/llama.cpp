@@ -24,6 +24,22 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+#ifdef GGML_USE_HIP
+// The tile kernel keeps the value sum over the KV cache in fp32. Only the products of one KV tile are summed in fp16,
+// a sum of all KV cells in fp16 loses more and more small products as it grows.
+// GGML_CUDA_FA_FP16_SUM=1 brings back the fp16 sum of all KV cells.
+// The kernels get the switch in the highest bit of n_head_log2.
+#define FATTN_FP16_SUM_BIT (1u << 31)
+
+static inline uint32_t ggml_cuda_fattn_fp16_sum_flag() {
+    static const bool fp16_sum = [] {
+        const char * env = getenv("GGML_CUDA_FA_FP16_SUM");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return fp16_sum ? FATTN_FP16_SUM_BIT : 0;
+}
+#endif // GGML_USE_HIP
+
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
@@ -841,6 +857,9 @@ void launch_fattn(
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
+#ifdef GGML_USE_HIP
+    , const uint32_t n_head_log2_flags = 0 // or-ed into the n_head_log2 of the kernel
+#endif // GGML_USE_HIP
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
@@ -1232,7 +1251,11 @@ void launch_fattn(
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+#ifdef GGML_USE_HIP
+        scale, max_bias, m0, m1_arg, n_head_log2 | n_head_log2_flags, logit_softcap,
+#else
         scale, max_bias, m0, m1_arg, n_head_log2, logit_softcap,
+#endif // GGML_USE_HIP
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
