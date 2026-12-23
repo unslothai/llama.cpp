@@ -199,6 +199,8 @@ llama_model::memory_layers llama_model_nemochonk::get_memory_layers(const llama_
         res.recr = [](uint32_t)        { return false; };
         if (res.idx) {
             res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+            // also the marker Unsloth Studio reads from libllama to keep the MTP drafter of NemoChonk
+            LLAMA_LOG_DEBUG("%s: NemoChonk MTP draft context keeps its indexer cache\n", __func__);
         }
     }
 
