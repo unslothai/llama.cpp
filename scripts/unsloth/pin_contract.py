@@ -368,13 +368,14 @@ def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, c
     must hold, or the line counts as lost by the merge:
       * the later pin CONTAINS the exact commit pinned here (not an older head),
       * its own tree, before any merge of the set, no longer has the line,
-      * an ordinary commit of it removed the line. A removal by a merge commit
-        does not count: that is how a bad resolution looks.
+      * an ordinary commit on top of that pinned commit removed the line. A removal by
+        a merge commit does not count (that is how a bad resolution looks), nor one on a
+        side branch that never held this pin.
     """
     for other in later:
         if (pin["sha"] in history(other["sha"], base, cwd)
                 and line not in text_at(other["sha"], path, cwd)
-                and removals(base, other["sha"], path, line, cwd) - history(pin["sha"], base, cwd)):
+                and any(pin["sha"] in history(c, base, cwd) for c in removals(base, other["sha"], path, line, cwd))):
             return f"{other['src']}#{other['num']}"
     return None
 

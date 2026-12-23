@@ -457,7 +457,7 @@ check("a PATCH bump only under #if 0 fails the pin", rc == 1 and "RPC_PROTO_PATC
 OLD, NEW = "void build_inkling_with_banded_bias() { do_the_banded_thing(); }", "void build_inkling_with_banded_bias() { do_the_banded_thing(2); }"
 
 
-def two_pins(first_sha=None, by_merge=False, keep=False):
+def two_pins(first_sha=None, by_merge=False, keep=False, side_removes=False):
     """make_repo() plus pin 2 on top of pin 1; pin 2 rewords pin 1's line in a commit, or only in a merge."""
     d, ps, sha = make_repo()
     f = d / "src" / "inkling.cpp"
@@ -467,8 +467,12 @@ def two_pins(first_sha=None, by_merge=False, keep=False):
         git(d, "add", "-A"); git(d, "commit", "-qm", "more"); sha = git(d, "rev-parse", "HEAD").stdout.strip()
         git(d, "checkout", "-q", "pin2")
     if by_merge:
-        git(d, "checkout", "-qb", "side"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n")
-        git(d, "add", "-A"); git(d, "commit", "-qm", "side"); git(d, "checkout", "-q", "pin2")
+        git(d, "checkout", "-qb", "side", "b1" if side_removes else "pin2"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n")
+        git(d, "add", "-A"); git(d, "commit", "-qm", "side")
+        if side_removes:                # the side branch never held pin 1, adds the same line itself and removes it again
+            f.write_text(OLD + "\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "side adds the line")
+            f.unlink(); git(d, "add", "-A"); git(d, "commit", "-qm", "side removes the line")
+        git(d, "checkout", "-q", "pin2")
         git(d, "merge", "-q", "--no-ff", "--no-commit", "side"); f.write_text(NEW + "\n")
         git(d, "add", "-A"); git(d, "commit", "-qm", "merge side")
     else:
@@ -505,6 +509,9 @@ check("a line the later pin still has was lost by the merge", rc == 1 and "FAIL 
 d, ps = two_pins(by_merge=True)
 rc, rep, err = run(d, ps, *declare(1))
 check("a line that only a merge commit of the later pin dropped is lost", rc == 1 and "FAIL unslothai#1" in err, err)
+d, ps = two_pins(by_merge=True, side_removes=True)
+rc, rep, err = run(d, ps, *declare(1))
+check("a removal on a side branch that never held the earlier pin does not count", rc == 1 and "FAIL unslothai#1" in err, err)
 d, ps = two_pins(first_sha="newer")
 rc, rep, err = run(d, ps, *declare(1))
 check("a later pin with an older head of this one explains nothing", rc == 1 and "FAIL unslothai#1" in err, err)
