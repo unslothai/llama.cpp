@@ -163,6 +163,23 @@ describe("createHarness", () => {
     });
   });
 
+  it("times each call by its id with its wall-clock start and end", async () => {
+    const { client } = scriptedClient([[callEvent("first", "second")], []]);
+    const before = Date.now();
+    const events = await collect(client, [tool("first"), tool("second")]);
+    const toolCalls = (last(events) as { timings: { agentic: { toolCalls: unknown[] } } }).timings
+      .agentic.toolCalls as Array<{ id: string; startedAt: number; endedAt: number }>;
+
+    expect(toolCalls.map((timing) => timing.id)).toEqual(["call_0", "call_1"]);
+
+    for (const timing of toolCalls) {
+      expect(timing.startedAt).toBeGreaterThanOrEqual(before);
+      expect(timing.endedAt).toBeGreaterThanOrEqual(timing.startedAt);
+    }
+
+    expect(toolCalls[1].startedAt).toBeGreaterThanOrEqual(toolCalls[0].endedAt);
+  });
+
   it("emits a streaming tool's updates before its result", async () => {
     const { client } = scriptedClient([[callEvent("shell")], []]);
     const events = await collect(client, [
@@ -304,6 +321,73 @@ describe("createHarness", () => {
         predicted_n: 5,
       },
     });
+  });
+
+  it("sends the list prepareTurn resolves, and later turns add to it", async () => {
+    const compacted: Message[] = [{ content: "summary", role: "user" }];
+    const seen: number[] = [];
+    const { client, requests } = scriptedClient([[callEvent("read")], [{ delta: "done", type: "text" }]]);
+
+    await collect(client, [tool("read")], {
+      prepareTurn: async (messages) => {
+        seen.push(messages.length);
+
+        return seen.length === 2 ? compacted : undefined;
+      },
+    });
+
+    expect(seen).toEqual([1, 3]);
+    expect(requests[0].messages).toEqual(USER);
+    expect(requests[1].messages).toEqual(compacted);
+  });
+
+  it("ends aborted when the signal aborts while prepareTurn runs", async () => {
+    const controller = new AbortController();
+    const { client, requests } = scriptedClient([[{ delta: "never", type: "text" }]]);
+    const events = await collect(
+      client,
+      [],
+      {
+        prepareTurn: async () => {
+          controller.abort();
+
+          throw new DOMException("aborted", "AbortError");
+        },
+      },
+      controller.signal,
+    );
+
+    expect(requests).toHaveLength(0);
+    expect(last(events)).toMatchObject({ reason: "aborted", type: "done" });
+  });
+
+  it("ends with an error event when prepareTurn fails", async () => {
+    const { client } = scriptedClient([]);
+    const events = await collect(client, [], {
+      prepareTurn: async () => {
+        throw new Error("no summary");
+      },
+    });
+
+    expect(types(events)).toEqual(["error"]);
+    expect(last(events)).toMatchObject({ error: { message: "no summary" } });
+  });
+
+  it("runs none of the tool calls of a response that was cut off", async () => {
+    let ran = false;
+    const { client, requests } = scriptedClient([[callEvent("read"), { reason: "length", type: "finish" }]]);
+    const events = await collect(client, [
+      tool("read", async () => {
+        ran = true;
+
+        return { content: "read" };
+      }),
+    ]);
+
+    expect(ran).toBe(false);
+    expect(requests).toHaveLength(1);
+    expect(events.find((event) => event.type === "message")).toMatchObject({ final: true, toolCalls: undefined });
+    expect(last(events)).toMatchObject({ reason: "length", type: "done" });
   });
 
   it("reports the last request's timings alone when no tool ran", async () => {
