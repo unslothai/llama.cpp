@@ -28,6 +28,18 @@
       "replaces": "unslothai#705",
       "lines": 1,
       "why": "a call of the MoE cache constructor passes the new parameter"
+    },
+    {
+      "pin": "unslothai#866",
+      "replaces": "unslothai#523",
+      "lines": 1,
+      "why": "the check of a MUL_MAT that runs early also looks at the norm scratch of the nodes in between; the old conditions are all still there"
+    },
+    {
+      "pin": "unslothai#867",
+      "replaces": "unslothai#550",
+      "lines": 1,
+      "why": "the prefetch of a launch takes the row offsets of a group when it is one; a launch of one matrix computes the same address as before"
     }
   ]
 }
