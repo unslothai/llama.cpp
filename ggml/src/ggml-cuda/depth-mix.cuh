@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Fused depth mix (attention over earlier block outputs), the chain after normed = rms_norm(x) [ncols, 1, T]:
 //   states_t = concat(prev_t, reshape(normed), 0) (CONCAT, [n - 1, ncols, T] + [1, ncols, T])
