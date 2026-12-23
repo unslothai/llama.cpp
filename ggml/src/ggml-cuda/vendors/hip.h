@@ -59,6 +59,7 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaError_t hipError_t
 #define CUresult hipError_t
+#define CUDA_SUCCESS hipSuccess
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define CUDA_ERROR_OUT_OF_MEMORY hipErrorOutOfMemory
 #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled

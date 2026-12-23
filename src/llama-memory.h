@@ -29,6 +29,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // KV lending: the SWA cache is not allocated, the one of the memory that this one replaces moves over
+    bool swa_moves = false;
 };
 
 // the tensor contexts and backend buffers of a memory instance

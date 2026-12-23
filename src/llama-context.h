@@ -337,6 +337,10 @@ public:
     bool     kv_lend_on()    const { return kv_lend.active; }
     uint32_t kv_lend_cells() const { return kv_lend.active ? kv_lend.n_phys : 0; }
     int      kv_lend_grows() const { return kv_lend.n_grow; }
+    void     kv_lend_prepare(uint32_t n_tokens); // see llama_kv_lend_prepare
+    void     kv_lend_trim   (uint32_t n_tokens); // see llama_kv_lend_trim
+    void     kv_lend_cache_retry();
+    void     kv_lend_reserve_deps();
     uint32_t kv_lend_stuck() const { return kv_lend.active && kv_lend.stuck ? kv_lend.n_phys : 0; }
 
     // llama_set_ubatch_cut / llama_layer_major_prompts
@@ -353,6 +357,12 @@ private:
         bool     planned     = false; // memory fitting (no allocation): the same launch with allocations lends
         uint32_t n_logical   = 0; // cparams.n_ctx
         uint32_t n_phys      = 0; // cells allocated now
+        uint32_t n_init      = 0; // cells allocated at the start, the KV never gets smaller
+        uint32_t reach       = 0; // the furthest cell that the request now asked for, see kv_lend_trim
+        std::vector<uint32_t> reach_before; // the same of the requests before, the last one at the end
+        size_t   compute_init = 0; // device compute bytes with n_init cells
+        size_t   kv_init      = 0; // device bytes of the KV at the start
+        size_t   cache_made   = 0; // the size that the MoE cache was made with: it cannot grow past it
         size_t   budget      = 0; // device bytes of the MoE cache + KV + compute buffers, fixed at init
         size_t   compute_max = 0; // device compute bytes the budget keeps for the logical size
         size_t   lent_kv     = 0;
@@ -360,11 +370,17 @@ private:
         size_t   compute_log  = 0; // this context's own device compute buffers at the logical size
         size_t   lent_deps   = 0; // compute buffers of the dependent contexts at their lent size
         int      n_grow      = 0;
+        int      n_shrink    = 0;
+        int      n_req       = 0;     // requests seen by kv_lend_trim
+        int      n_req_first = 0;     // the last one that gave the cells back at once (LLAMA_KV_LEND_SHRINK_FIRST), 0 = none
+        int      n_wait      = 0;     // requests that do not do so, because a growth came right after it
         double   t_grow_ms   = 0.0;
         bool     stuck       = false; // the last growth failed for want of memory, the KV kept its size
         int64_t  t_stuck_us  = 0;     // when: no other try for a moment, each one empties the MoE cache
         size_t   cache_want  = 0;     // MoE cache size to go back to once there is memory again, 0 = it has its size
+        int64_t  t_retry_us  = 0;     // when a try to go back to it got less than it asked for, see kv_lend_cache_retry
         size_t   free_keep   = 0;     // device memory a rebuilt MoE cache leaves free
+        size_t   mem_total   = 0;     // device memory of this context and free, when the MoE cache had its size the last time
         bool     lm_off      = false; // layer-major prompts were turned off with the MoE cache
         bool     lm_no_staging = false; // groups with staging slots failed for want of memory: only groups without them from now on
         bool     broken      = false; // no memory for the compute buffers (or a MoE cache the model needs): nothing can be decoded
@@ -392,6 +408,15 @@ private:
     bool     kv_lend_grow(uint32_t need, const char * why);
     bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
     bool     kv_lend_rebuild(size_t cache_size);
+    int      kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new);
+    bool     kv_lend_shrink(uint32_t n_new, uint32_t need);
+    uint32_t kv_lend_step(uint64_t need) const;
+    size_t   kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const;
+    void     kv_lend_note_buffers();
+    void     kv_lend_release_compute();
+    bool     kv_lend_compute_back(size_t need);
+    size_t   kv_lend_dev_total() const;
+    bool     kv_lend_short() const;
     size_t   kv_lend_dev_bytes(const llama_memory_i * mem) const;
     size_t   kv_lend_dev_compute() const;
     size_t   kv_lend_dev_free() const;

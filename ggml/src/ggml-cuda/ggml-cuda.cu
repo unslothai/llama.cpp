@@ -887,8 +887,12 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 };
 
-// pool with virtual memory
-#if defined(GGML_USE_VMM)
+// HIP: the lendable buffers map their memory in chunks without the pool with virtual memory (GGML_HIP_NO_VMM, the default)
+#if (defined(GGML_USE_VMM) || defined(GGML_USE_HIP)) && !defined(GGML_USE_MUSA)
+#define GGML_CUDA_LENDABLE_AVAILABLE
+#endif
+
+#if defined(GGML_USE_VMM) || defined(GGML_CUDA_LENDABLE_AVAILABLE)
 // cuMemSetAccess on a just-mapped range can return a transient CUDA_ERROR_NOT_READY on a nearly full device (Windows / WSL2): retry with a short sleep
 static CUresult ggml_cuda_mem_set_access(CUdeviceptr ptr, size_t size, const CUmemAccessDesc * desc, size_t count) {
     CUresult r = cuMemSetAccess(ptr, size, desc, count);
@@ -905,6 +909,10 @@ static CUresult ggml_cuda_mem_set_access(CUdeviceptr ptr, size_t size, const CUm
 #endif // !defined(GGML_USE_MUSA)
     return r;
 }
+#endif // defined(GGML_USE_VMM) || defined(GGML_CUDA_LENDABLE_AVAILABLE)
+
+// pool with virtual memory
+#if defined(GGML_USE_VMM)
 
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
@@ -1863,10 +1871,6 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 // gives whole chunks of an idle range back to the device (decommit: cudaMemGetInfo sees them free, other allocations may use them)
 // and maps them again later (recommit) at the same addresses, so tensors, views and captured graphs keep their pointers. A kernel
 // must never touch a decommitted range (it faults): the owner keeps its contents unreferenced while it is lent.
-#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#define GGML_CUDA_LENDABLE_AVAILABLE
-#endif
-
 struct ggml_cuda_lendable_mem {
     int    device  = 0;
     int    phys    = 0;
@@ -1889,6 +1893,57 @@ static CUmemAccessDesc ggml_cuda_lendable_access(int phys) {
     return acc;
 }
 
+// the address of chunk c
+static CUdeviceptr ggml_cuda_lendable_at(const ggml_cuda_lendable_mem * mem, size_t c) {
+    return (CUdeviceptr) (c*mem->chunk + (uintptr_t) mem->va);
+}
+
+// CUDA reads the granularity with the device list. HIP asks for it here, and only with GGML_HIP_LENDABLE=1 (default off):
+// 0 = no lendable buffers on this device
+static size_t ggml_cuda_lendable_granularity(int device) {
+#if defined(GGML_USE_HIP)
+    static const bool on = [] {
+        const char * env = getenv("GGML_HIP_LENDABLE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!on) {
+        return 0;
+    }
+    const int phys = ggml_cuda_info().devices[device].physical_device;
+    int vmm = 0;
+    if (cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, phys) != CUDA_SUCCESS || !vmm) {
+        GGML_LOG_WARN("%s: device %d has no virtual memory management\n", __func__, device);
+        return 0;
+    }
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = phys;
+    size_t res = 0;
+    if (cuMemGetAllocationGranularity(&res, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS) {
+        return 0;
+    }
+    return res;
+#else
+    return ggml_cuda_info().devices[device].vmm ? ggml_cuda_info().devices[device].vmm_granularity : 0;
+#endif // defined(GGML_USE_HIP)
+}
+
+// unmap n chunks from chunk c on; HIP unmaps each mapping on its own
+static CUresult ggml_cuda_lendable_unmap(ggml_cuda_lendable_mem * mem, size_t c, size_t n) {
+#if defined(GGML_USE_HIP)
+    for (size_t i = 0; i < n; ++i) {
+        const CUresult r = cuMemUnmap(ggml_cuda_lendable_at(mem, c + i), mem->chunk);
+        if (r != CUDA_SUCCESS) {
+            return r;
+        }
+    }
+    return CUDA_SUCCESS;
+#else
+    return cuMemUnmap(ggml_cuda_lendable_at(mem, c), n*mem->chunk);
+#endif // defined(GGML_USE_HIP)
+}
+
 // map chunk c; the handle is released at once, the mapping keeps the memory until it is unmapped
 static CUresult ggml_cuda_lendable_map(ggml_cuda_lendable_mem * mem, size_t c, bool access = true) {
     CUmemAllocationProp prop = {};
@@ -1900,7 +1955,7 @@ static CUresult ggml_cuda_lendable_map(ggml_cuda_lendable_mem * mem, size_t c, b
     if (r != CUDA_SUCCESS) {
         return r;
     }
-    r = cuMemMap(mem->va + c*mem->chunk, mem->chunk, 0, h, 0);
+    r = cuMemMap(ggml_cuda_lendable_at(mem, c), mem->chunk, 0, h, 0);
     cuMemRelease(h);
     if (r != CUDA_SUCCESS) {
         return r;
@@ -1908,9 +1963,9 @@ static CUresult ggml_cuda_lendable_map(ggml_cuda_lendable_mem * mem, size_t c, b
     mem->mapped[c] = 1;
     if (access) {
         const CUmemAccessDesc acc = ggml_cuda_lendable_access(mem->phys);
-        r = ggml_cuda_mem_set_access(mem->va + c*mem->chunk, mem->chunk, &acc, 1);
+        r = ggml_cuda_mem_set_access(ggml_cuda_lendable_at(mem, c), mem->chunk, &acc, 1);
         if (r != CUDA_SUCCESS) {
-            cuMemUnmap(mem->va + c*mem->chunk, mem->chunk);
+            (void) cuMemUnmap(ggml_cuda_lendable_at(mem, c), mem->chunk);
             mem->mapped[c] = 0;
             return r;
         }
@@ -1926,7 +1981,7 @@ static void ggml_cuda_lendable_mem_free(ggml_cuda_lendable_mem * mem) {
         CUDA_CHECK(cudaDeviceSynchronize());
         for (size_t c = 0; c < mem->n_chunk; ++c) {
             if (mem->mapped[c]) {
-                cuMemUnmap(mem->va + c*mem->chunk, mem->chunk);
+                (void) cuMemUnmap(ggml_cuda_lendable_at(mem, c), mem->chunk);
             }
         }
         cuMemAddressFree(mem->va, mem->size);
@@ -1944,11 +1999,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_lendable_buffer_alloc(ggml_backen
     }
     ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
     const int device = buft_ctx->device;
-    if (!ggml_cuda_info().devices[device].vmm || ggml_cuda_info().devices[device].vmm_granularity == 0) {
+    const size_t gran = ggml_cuda_lendable_granularity(device);
+    if (gran == 0) {
         return nullptr;
     }
     ggml_cuda_set_device(device);
-    const size_t gran = ggml_cuda_info().devices[device].vmm_granularity;
     size_t chunk = std::max(gran, GGML_PAD(chunk_hint, gran));
     while ((size + chunk - 1)/chunk > 8192) {
         chunk += gran;
@@ -1973,7 +2028,11 @@ static ggml_backend_buffer_t ggml_backend_cuda_lendable_buffer_alloc(ggml_backen
     }
     if (r != CUDA_SUCCESS) {
         const char * es = nullptr;
+#if defined(GGML_USE_HIP)
+        es = hipGetErrorString(r);
+#else
         cuGetErrorString(r, &es);
+#endif // defined(GGML_USE_HIP)
         GGML_LOG_ERROR("%s: %.2f MiB in chunks of %zu KiB on device %d: %s\n", __func__, size/1048576.0, chunk/1024, device, es ? es : "?");
         ggml_cuda_lendable_mem_free(mem);
         (void) cudaGetLastError();
@@ -2026,7 +2085,7 @@ static size_t ggml_backend_cuda_lendable_decommit(ggml_backend_buffer_t buffer, 
         while (e < c1 && mem->mapped[e]) {
             e++;
         }
-        CU_CHECK(cuMemUnmap(mem->va + c*mem->chunk, (e - c)*mem->chunk));
+        CU_CHECK(ggml_cuda_lendable_unmap(mem, c, e - c));
         for (size_t k = c; k < e; ++k) {
             mem->mapped[k] = 0;
         }
@@ -2065,7 +2124,7 @@ static size_t ggml_backend_cuda_lendable_recommit(ggml_backend_buffer_t buffer, 
         }
         mem->n_unmapped--;
         any = true;
-        CUDA_CHECK(cudaMemsetAsync((void *) (mem->va + c*mem->chunk), 0, mem->chunk, cudaStreamPerThread));
+        CUDA_CHECK(cudaMemsetAsync((void *) ggml_cuda_lendable_at(mem, c), 0, mem->chunk, cudaStreamPerThread));
     }
     if (any) {
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
