@@ -343,6 +343,14 @@ struct test_flash_attn_ext : public test_case {
         return 5e-4;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // Q and P may be converted to FP8 (Vulkan fp8 flash attention)
+        if (type_K == GGML_TYPE_F8_E4M3 && type_V == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
+            return 5e-3;
+        }
+        return max_nmse_err();
+    }
+
     uint64_t op_flops(ggml_tensor * t) override {
         GGML_UNUSED(t);
         // Just counting matmul costs:
@@ -1309,6 +1317,14 @@ struct test_flash_attn_ext_kv_rows : public test_case {
         return 5e-4;
     }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        // Q and P may be converted to FP8 (Vulkan fp8 flash attention)
+        if (type_KV == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
+            return 5e-3;
+        }
+        return max_nmse_err();
+    }
+
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
                                 bool widening = false)
@@ -1391,9 +1407,11 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
 // GGML_OP_FLASH_ATTN_EXT with the sparse hint (n_kv_max) and a top-k like mask, sized for the chunked mask compaction of the
 // CUDA backend (mask->ne[0] >= 4096 cells, 256 cells per chunk up to 64k cells). The compaction lists per query tile (ncols1 =
-// 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. The
-// mask fills most lists to that capacity, the causal tail (highest cells, written last) carries most of the softmax mass: a
-// compaction that lists masked cells as visible overflows the list and drops the tail. Cells masked for every query hold
+// 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. Every
+// mask row holds at most n_kv_max finite cells (the ggml_flash_attn_ext_set_n_kv_max contract: the HIP sparse tile kernel
+// lists each query on its own, n_kv_max cells). The mask fills most lists to the most cells that bound allows (capacity for
+// ncols1 1), the causal tail (highest cells, written last) carries most of the softmax mass: a compaction that lists masked
+// cells as visible overflows the list and drops the tail. Cells masked for every query hold
 // large K/V values, so a kernel that reads one without its -inf mask changes the output.
 // misaligned: the mask is a view whose sequence stride (nb[2], nb[3]) is not a multiple of 16 bytes, which takes the scalar
 // (non-int4) compaction kernels. The data and the row stride stay 16-byte aligned (with ne[2] = ne[3] = 1 that stride is
@@ -1420,6 +1438,7 @@ struct test_flash_attn_ext_sparse_compact : public test_case {
                                        bool misaligned = false)
         : hs(hs), gqa(gqa), kv(kv), nb(nb), n_kv_max(n_kv_max), misaligned(misaligned) {
         GGML_ASSERT(kv >= nb + n_tail + 1024);
+        GGML_ASSERT(n_kv_max > n_tail);
     }
 
     // cells never visible to any query: 8-cell blocks, so the int4 loads of the compaction see whole -inf groups
@@ -1487,13 +1506,21 @@ struct test_flash_attn_ext_sparse_compact : public test_case {
                     in_list[c] = 1;
                 }
             }
-            // every 5th list sees only its tail (empty chunks), the others are filled to capacity minus 0..3 cells
-            const int64_t target = l % 5 == 4 ? n_union : cap - l % 4;
+            // every row sees its n_tail cells plus at most room scattered cells, so no row has more than n_kv_max finite cells
+            const int64_t room = n_kv_max - n_tail;
+            std::vector<int64_t> room_left(q1 - q0, room);
+            // every 5th list sees only its tail (empty chunks), the others are filled to the most cells the rows allow
+            // (capacity for ncols1 1) minus 0..3 cells
+            const int64_t target = l % 5 == 4 ? n_union : std::min(cap, n_union + (q1 - q0)*room) - l % 4;
             GGML_ASSERT(target - n_union <= int64_t(cand.size()));
             std::shuffle(cand.begin(), cand.end(), gen);
             for (int64_t j = 0; j < target - n_union; ++j) {
-                const int64_t i = q0 + int64_t(gen() % uint32_t(q1 - q0)); // each scattered cell is seen by one query
-                f[i*kv + cand[j]] = dis(gen);
+                int64_t i = int64_t(gen() % uint32_t(q1 - q0)); // each scattered cell is seen by one query
+                while (room_left[i] == 0) {
+                    i = (i + 1) % (q1 - q0);
+                }
+                room_left[i]--;
+                f[(q0 + i)*kv + cand[j]] = dis(gen);
             }
         }
         return f;
@@ -2471,7 +2498,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {
-                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_F8_E4M3, }) {
                     test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
                 }
             }
@@ -2626,6 +2653,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // prefill over a quantized cache in the cache layout, long enough that coopmat2 converts it to f16 first
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
+    // FP8 cache, dense cache layout, long prefill over the dequant-KV path
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
         for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
@@ -2638,6 +2667,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(192, 128, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(320, 256, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
     test_cases.emplace_back(new test_flash_attn_ext(576, 512, 4, {1, 1}, 256, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3));
+    // cache layout with an odd head count, K/V rows aligned to 16 but not 32 bytes
+    test_cases.emplace_back(new test_flash_attn_ext( 48,  48, 3, {1, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(144, 144, 3, {1, 1}, 1024, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
 
     // bidirectional (unmasked) square self-attention (n_q == n_kv > 1, mask == nullptr)
     test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 4, {1, 1}, 64, 64, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -3310,6 +3342,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     for (int kv : { 113, 512, 4096 }) {
         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
         test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {64, 1}, kv, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {128, 1}, kv, 4, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {48, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext( 64,  64, 1, {64, 1}, kv, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {40, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
@@ -3489,6 +3523,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    for (int kv : { 4096, 32768 }) {
+        for (int nb : { 1, 2, 4, 8 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {128, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {128, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        }
     }
 
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,

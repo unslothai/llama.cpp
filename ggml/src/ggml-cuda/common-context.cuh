@@ -3,10 +3,14 @@
 #include "common.cuh"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+// set once a backend created a stream on the device: only then can the device have ggml work in flight
+extern std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES];
 
 #if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
@@ -61,6 +65,8 @@ static bool ggml_cuda_is_view_or_noop(const ggml_tensor * t) {
 struct ggml_cuda_device_info {
     int device_count;           // number of (possibly virtual) devices exposed to the rest of ggml
     int physical_device_count;  // number of physical CUDA devices actually present
+    int driver_version;         // can be older than CUDART_VERSION; 0 with HIP and MUSA
+    int runtime_version;        // 0 with HIP and MUSA
 
     struct cuda_device_info {
         int     cc;                             // compute capability
@@ -295,6 +301,7 @@ struct ggml_backend_cuda_context {
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
+            ggml_cuda_device_has_stream[device].store(true);
         }
         return streams[device][stream];
     }

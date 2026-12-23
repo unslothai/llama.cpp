@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include <string>
 #include <vector>
@@ -146,7 +147,16 @@ struct common_device_memory_data {
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+// the model and the context of a measurement, loaded with no_alloc
+// for a caller that measures a second context which is created with this one as its ctx_other:
+// the context of some draft models (e.g. DFlash) cannot be created without the context of its target
+struct common_fit_loaded {
+    llama_model_ptr   model;
+    llama_context_ptr ctx; // declared last, so it is freed before the model
+};
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
+// loaded: if not null, it receives the model and the context, which are freed otherwise
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -156,12 +166,22 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level);
+                  common_fit_loaded * loaded,
+                     ggml_log_level   log_level); // log_level goes last
 
 // unified memory: the free memory an integrated GPU keeps once the host weights no placement moves (the input layer, for example a
 // per-layer embedding table of 11-20 GB) are resident in the same memory. host_avail is the free host memory (-1 if unknown: the
 // resident bytes are subtracted from dev_free instead)
 int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);
+
+// unified memory: the part of an integrated GPU's memory that cannot be host RAM, a BIOS carve-out (dedicated VRAM, e.g. 96 GB of a
+// 128 GB Strix Halo given to the GPU in firmware, so the OS sees 32 GB). The GPU's reported total then exceeds the host's total
+// memory, and at least the difference is device memory the host input layer does not compete for. Counted only when the excess is
+// at least max(4 GiB, host_total / 8); 0 = no carve-out (or unknown)
+int64_t common_fit_uma_dedicated(int64_t dev_total, int64_t host_total);
+
+// common_fit_uma_free for a device with `dedicated` bytes of carve-out: only the rest of its free memory is capped by the host
+int64_t common_fit_uma_free_dedicated(int64_t dev_free, int64_t dedicated, int64_t host_avail, int64_t host_resident);
 
 // unified memory: whether the load maps the input-layer weights instead of holding them resident (then common_fit_uma_free is not
 // applied). auto_maps: load mode auto maps on these devices; mlock_maps: mmap+mlock counts as mapped (its lazily read tables are
