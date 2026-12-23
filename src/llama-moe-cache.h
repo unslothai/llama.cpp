@@ -174,6 +174,10 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // fill the empty slots of every group with whole layers, front to back, until each group is full, once, after borrowing
+    // LLAMA_MOE_CACHE_WARMUP=0 disables it
+    void warmup();
+
     // prompt-time loans (LLAMA_MOE_PROMPT_LEND=1, the device buffers of the cache allocated lendable): evict the experts of windows of
     // slots of the groups on backend's device (each group at most max_frac of its slots) and give the whole chunks of device memory
     // under them back to the device, about `bytes`; the device is synchronized first. Returns the bytes unmapped (0: nothing lent).
