@@ -1156,7 +1156,14 @@ struct server_slot {
             return;
         }
 
-        generated_token_probs.push_back(token);
+        // Only requested probabilities are copied into the final result.
+        static const bool skip_unused = [] {
+            const char * env = getenv("LLAMA_SERVER_SKIP_UNUSED_PROBS");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        if (!skip_unused || task->params.sampling.n_probs > 0) {
+            generated_token_probs.push_back(token);
+        }
     }
 
     int get_n_draft_max() const {
@@ -3341,9 +3348,26 @@ private:
         slot.has_next_token = true;
 
         // check if there is incomplete UTF-8 character at the end
-        bool incomplete = validate_utf8(slot.generated.text) < slot.generated.text.size();
+        const size_t valid = validate_utf8(slot.generated.text);
+        bool incomplete = valid < slot.generated.text.size();
+        static const bool flush_tail = [] {
+            const char * env = getenv("LLAMA_SERVER_STOP_TAIL");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+
+        // A token can finish a stop and start a multi-byte character. Waiting for
+        // another token can move the stop outside the next token's search window.
+        if (incomplete && flush_tail && valid > slot.n_sent_text && !slot.task->params.antiprompt.empty()) {
+            const std::string ready = slot.generated.text.substr(slot.n_sent_text, valid - slot.n_sent_text);
+            const size_t match = slot.find_stopping_strings(ready, ready.size(), true);
+            if (match != std::string::npos) {
+                slot.generated.truncate(slot.n_sent_text + match);
+                incomplete = false;
+            }
+        }
 
         // search stop word and delete it
+        bool pending_stop = false;
         if (!incomplete) {
             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
 
@@ -3367,10 +3391,12 @@ private:
                 // add the token to slot queue and cache
             } else {
                 result.text_to_send = "";
+                // A prefix is only a possible stop while another token can follow.
+                pending_stop = flush_tail && slot.task->params.stream;
             }
 
             slot.add_token(result);
-            if (slot.task->params.stream) {
+            if (slot.task->params.stream && !pending_stop) {
                 send_partial_response(slot, result, false);
             }
         }
@@ -3398,6 +3424,18 @@ private:
         }
 
         const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
+
+        // Stream finalization has no content. If the last piece ends mid-character,
+        // release only complete bytes, including a stop prefix held on an earlier step.
+        const bool flush_valid = hit_token_or_context_limit && incomplete && flush_tail && slot.task->params.stream &&
+                                 !slot.task->params.antiprompt.empty() && valid > slot.n_sent_text;
+        if (pending_stop || flush_valid) {
+            if (hit_token_or_context_limit) {
+                result.text_to_send = slot.generated.text.substr(slot.n_sent_text, valid - slot.n_sent_text);
+                slot.n_sent_text = valid;
+            }
+            send_partial_response(slot, result, false);
+        }
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
