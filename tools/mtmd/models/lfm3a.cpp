@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <algorithm>
+#include <memory>
+
 // streaming encoder state: base position, conv left context, short-conv taps and attention window
 // a zero state gives the same result as encoding the whole clip
 std::vector<c2w_state_slot> list_lfm3a_state_slots(const mtmd_hparams & hparams, const mtmd_model & model) {
