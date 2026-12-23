@@ -9588,6 +9588,16 @@ static int ggml_fa_decode_rows_mode() {
 #if defined(__AVX512F__) || (defined(__AVX__) && defined(__F16C__)) || (defined(GGML_SIMD) && defined(__ARM_NEON))
 #define GGML_FA_DR_SUPPORTED 1
 
+// Opt in on top of GGML_CPU_FA_DECODE_ROWS. Keep the online softmax and
+// accumulate four consecutive value rows without spilling the numerator.
+static int ggml_fa_dr_v4_mode() {
+    static const int mode = [] {
+        const char * s = getenv("GGML_CPU_FA_V4");
+        return s == nullptr ? 0 : strcmp(s, "trace") == 0 ? 2 : strcmp(s, "1") == 0 ? 1 : 0;
+    }();
+    return mode;
+}
+
 // s[r] = ggml_vec_dot_f16_f32(n, x, y[r]) for r < nr: the K row x is converted once per block,
 // each row keeps the accumulators, reduction and tail of ggml_vec_dot_f16_f32
 static void ggml_fa_dr_dot_f16_f32(const int n, const int nr, float * GGML_RESTRICT s,
@@ -9736,6 +9746,7 @@ static void ggml_fa_dr_mad_f16_f32(const int n, const int nr, float * const * y,
 
 // rows [ir0, ir1) share iq3 and the K/V head; same result as one_chunk(ir0, ir1, ic_start, ic_end, partials,
 // partial_stride) row by row
+template<int R = 0>
 static void ggml_compute_forward_flash_attn_ext_f16_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9796,7 +9807,19 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
     GGML_ASSERT(ggml_get_type_traits_cpu(GGML_TYPE_F16)->vec_dot_type == GGML_TYPE_F32);
 
     const int nr = ir1 - ir0;
+    if constexpr (R != 0) {
+        if (nr != R) { GGML_UNREACHABLE(); } // the kernels <2> and <4> are only called for that many rows
+    }
     GGML_ASSERT(nr >= 1 && nr <= GGML_FA_DR_MAX);
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__))
+    if constexpr (R == 0) {
+        if (!partials && (nr == 2 || nr == 4) && DV % 16 == 0 && ggml_fa_dr_v4_mode()) {
+            const auto kernel = nr == 4 ? ggml_compute_forward_flash_attn_ext_f16_rows<4>
+                                        : ggml_compute_forward_flash_attn_ext_f16_rows<2>;
+            return kernel(params, dst, ir0, ir1, ic_start, ic_end, partials, partial_stride);
+        }
+    }
+#endif
 
     alignas(64) float       vkq[GGML_FA_DR_MAX][512];
     alignas(64) float       qf [GGML_FA_DR_MAX][512];
@@ -9858,6 +9881,21 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
     float vs[GGML_FA_DR_MAX];
     bool  act[GGML_FA_DR_MAX];
 
+    // Queue only fully visible V rows. Flush in arrival order before
+    // rescaling a numerator, handling a partial mask or finalizing a row.
+    const ggml_fp16_t * pending_v[4];
+    float pending_vs[4][GGML_FA_DR_MAX];
+    int pending = 0;
+    int quads = 0;
+    auto drain = [&]() {
+        for (int j = 0; j < pending; ++j) {
+            for (int r = 0; r < R; ++r) {
+                ggml_vec_mad_f16_f32(DV, yv[r], pending_v[j], pending_vs[j][r]);
+            }
+        }
+        pending = 0;
+    };
+
     for (int64_t ic = ic_start; ic < ic_end; ++ic) {
         const int64_t ik1 = rows ? rows[ic] : ic;
         int n_act = 0;
@@ -9900,6 +9938,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
             if (sr > M[r]) {
                 M[r] = sr;
                 ms = expf(Mold - M[r]);
+                if constexpr (R != 0) { drain(); }
                 ggml_vec_scale_f32(DV, vkq[r], ms);
             } else {
                 v1 = expf(sr - M[r]);
@@ -9909,7 +9948,49 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
         }
 
         const ggml_fp16_t * v_data = (const ggml_fp16_t *) ((const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3));
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__))
+        if constexpr (R != 0) {
+            if (n_act == R) {
+                pending_v[pending] = v_data;
+                memcpy(pending_vs[pending], vs, R*sizeof(float));
+                if (++pending == 4) {
+                    // DV is a multiple of 16. Keep the same four FMAs per
+                    // output element with one load and store of the numerator.
+                    for (int i = 0; i < DV; i += GGML_F32_EPR) {
+                        GGML_F32_VEC y[R];
+                        for (int r = 0; r < R; ++r) {
+                            y[r] = GGML_F32_VEC_LOAD(yv[r] + i);
+                        }
+                        for (int j = 0; j < 4; ++j) {
+#if defined(__AVX512F__)
+                            const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(pending_v[j] + i)));
+#else
+                            const __m256 x = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(pending_v[j] + i)));
+#endif
+                            for (int r = 0; r < R; ++r) {
+                                y[r] = GGML_F32_VEC_FMA(y[r], x, GGML_F32_VEC_SET1(pending_vs[j][r]));
+                            }
+                        }
+                        for (int r = 0; r < R; ++r) {
+                            GGML_F32_VEC_STORE(yv[r] + i, y[r]);
+                        }
+                    }
+                    ++quads;
+                    pending = 0;
+                }
+                continue;
+            }
+            drain();
+        }
+#endif
         ggml_fa_dr_mad_f16_f32((int) DV, nr, yv, v_data, vs, act);
+    }
+    if constexpr (R != 0) {
+        drain();
+        if (ir0 == 0 && ggml_fa_dr_v4_mode() == 2) {
+            GGML_LOG_INFO("GGML_CPU_FA_V4 engaged R=%d D=%d N=%d cols=%d quads=%d\n",
+                    R, (int) DV, (int) neq1, (int) (ic_end - ic_start), quads);
+        }
     }
 
     for (int r = 0; r < nr; ++r) {
