@@ -149,6 +149,9 @@ struct llama_context {
     void set_draft_head_full(llama_seq_id seq_id, bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool          has_h_nextn_async_read() const;
+    const float * queue_h_nextn_rows(int64_t row0, int64_t n_rows);
+    void          reset_h_nextn_stage();
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -756,6 +759,9 @@ private:
     // pinned host memory for set_h_nextn_rows(), n_seq_max rows, see h_nextn_dev_alloc()
     ggml_backend_buffer_ptr buf_h_nextn_stage;
     size_t                  h_nextn_stage_used = 0;
+    // pinned host memory for queued h_nextn readback (LLAMA_MTP_OVERLAP_TARGET=1)
+    ggml_backend_buffer_ptr buf_h_nextn_read;
+    size_t                  h_nextn_read_used  = 0;
     bool                    h_nextn_async      = false;
 
     // keep copies of the per-sequence memory on the device
