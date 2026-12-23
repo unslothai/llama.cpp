@@ -196,6 +196,12 @@ struct test_rwkv_wkv6 : public test_case {
     }
 };
 
+// GGML_HIP_GDN_CHUNK16=1 (RDNA4) multiplies fp16 operands: rms error 0.03 to 0.04 %, the limit of the fp32 kernels is 0.03 %
+static bool gdn_fp16_chunks(ggml_backend_t backend) {
+    const char * e = getenv("GGML_HIP_GDN_CHUNK16");
+    return e && atoi(e) != 0 && strncmp(ggml_backend_name(backend), "ROCm", 4) == 0;
+}
+
 // GGML_OP_GATED_DELTA_NET
 struct test_gated_delta_net : public test_case {
     const ggml_type type;
@@ -230,6 +236,9 @@ struct test_gated_delta_net : public test_case {
     double max_nmse_err(ggml_backend_t backend) override {
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
+        }
+        if (gdn_fp16_chunks(backend) && !kda && head_size == 128 && n_seq_tokens >= 64) {
+            return 5e-7;
         }
         return test_case::max_nmse_err(backend);
     }
@@ -347,6 +356,9 @@ struct test_gated_delta_net_replay : public test_case {
     double max_nmse_err(ggml_backend_t backend) override {
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
+        }
+        if (gdn_fp16_chunks(backend) && !kda && head_size == 128 && n_seq_tokens >= 64) {
+            return 5e-7;
         }
         return test_case::max_nmse_err(backend);
     }
