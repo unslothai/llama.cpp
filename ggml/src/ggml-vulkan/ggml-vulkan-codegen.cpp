@@ -966,10 +966,15 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
     if (last && last->op == GGML_OP_SET_ROWS) {
         // Row c1 of x goes to the row of dst given by rows[c1, c2 % rows->ne[1], c3 % rows->ne[2]].
         const ggml_tensor * rows = ep.tensors[last->index].tensor;
-        c << in << "const uint row = uint(" << load_index(ep, last->index,
-                 coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0)) + " + " +
-                 coordinate(2, last->ne) + " % " + u32(rows->ne[1]) + " * " + u32(element_stride(rows, 1)) + " + " +
-                 coordinate(3, last->ne) + " % " + u32(rows->ne[2]) + " * " + u32(element_stride(rows, 2))) << ");\n";
+        // A dimension of size 1 is left out. It adds nothing, but its stride can be the number of tokens,
+        // and then every prompt length would compile its own pipeline.
+        std::string row_offset = coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0));
+        for (int d = 1; d <= 2; ++d) {
+            if (rows->ne[d] > 1) {
+                row_offset += " + " + coordinate(d + 1, last->ne) + " % " + u32(rows->ne[d]) + " * " + u32(element_stride(rows, d));
+            }
+        }
+        c << in << "const uint row = uint(" << load_index(ep, last->index, row_offset) << ");\n";
         dst_offset = coordinate(0, last->ne) + " * " + u32(element_stride(dst, 0)) + " + row * " + u32(element_stride(dst, 1)) + " + " +
                      coordinate(2, last->ne) + " * " + u32(element_stride(dst, 2)) + " + " + coordinate(3, last->ne) + " * " + u32(element_stride(dst, 3));
     }
@@ -986,9 +991,12 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
         }
         const std::string c_x = coord[dim];
         coord[dim] = last->x_is_src1 ? "(" + c_x + " + " + u32(n_other) + ")" : c_x;
+        const int64_t n_pass = (n_other + n - 1) / n;
+        // With one pass k is 0, and the code doesn't depend on n (e.g. the number of tokens).
+        const std::string step = n_pass > 1 ? " + k * " + u32(n) : "";
         c << in << element(ep, out, offset_of(dst, coord)) << " = " << glsl_type(dst->type) << "(x);\n" <<
-             in << "for (uint k = 0u; k < " << u32((n_other + n - 1) / n) << "; ++k) {\n" <<
-             in << "    const uint c = " << c_x << " + k * " << u32(n) << ";\n" <<
+             in << "for (uint k = 0u; k < " << u32(n_pass) << "; ++k) {\n" <<
+             in << "    const uint c = " << c_x << step << ";\n" <<
              in << "    if (c < " << u32(n_other) << ") {\n";
         coord[dim] = "c";
         const std::string src = element(ep, last->operand, offset_of(other, coord));
