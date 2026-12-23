@@ -4047,6 +4047,10 @@ struct llama_moe_cache::impl {
         // while a layer is seeded, its slots are filled after its copies, so the copies read the slots it had before
         const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
         const int32_t * slots = pil == g.sd.il ? g.sd.old_slots.data() : g.lru.slot_map[pil];
+        if (pil == g.sd.il && (g.sd.done & (1u << b.ip)) != 0) {
+            // this tensor is seeded already, so its slots hold the new experts: a later visit of a looped layer reads them
+            slots = g.lru.slot_map[pil];
+        }
         if (slots == nullptr || slots[e] >= g.n_slots) {
             return 0;
         }
@@ -4253,10 +4257,40 @@ struct llama_moe_cache::impl {
     }
 
     void count_upload(const ggml_tensor * w, size_t n_experts, size_t bytes) {
+        w = bindings.find(w) == bindings.end() ? llama_moe_cache_view_root(w) : w; // count the later visits of a looped layer too
         if (bindings.find(w) != bindings.end()) {
             stats_upload.misses += n_experts;
             stats_upload.bytes  += bytes;
             stats_upload.calls  += 1;
+        }
+    }
+
+    // w is a later visit of a looped layer (a view of the weight of its first visit) and that weight is cached outside the compute buffer
+    bool has_loop_copies(const ggml_tensor * w) const {
+        static const bool loop_copy = [] {
+            const char * env = getenv("LLAMA_MOE_CACHE_LOOP_COPY");
+            const bool on = env == nullptr || atoi(env) != 0;
+            LLAMA_LOG_INFO("llama_moe_cache: later visits of looped layers %s (LLAMA_MOE_CACHE_LOOP_COPY=%d)\n",
+                on ? "copy their cached experts on the device" : "upload all of their experts", on);
+            return on;
+        }();
+        const ggml_tensor * root = llama_moe_cache_view_root(w);
+        if (!loop_copy || root == w || bindings.find(w) != bindings.end()) {
+            return false;
+        }
+        const binding * pb = find_binding_any(root);
+        return pb != nullptr && get_experts(*pb) != nullptr;
+    }
+
+    // count_batch and count_upload skip these visits, as they do not know their view
+    void count_loop_copies(const ggml_tensor * w, const std::vector<ggml_backend_copy_region> & regions, bool batched) {
+        n_batches += batched;
+        for (const auto & r : regions) {
+            const size_t n = r.size/w->nb[2];
+            stats & st = r.src == w ? stats_upload : stats_copy;
+            (r.src == w ? st.misses : st.hits) += n;
+            st.bytes += r.size;
+            st.calls += 1;
         }
     }
 
@@ -5291,6 +5325,8 @@ struct llama_moe_cache::impl {
         if (n_large_ubatches > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu ubatches, copies per ubatch: %.1f from the cache, %.1f uploads, in %.1f batched calls\n",
                 n_large_ubatches, (double) stats_copy.calls/n_large_ubatches, (double) stats_upload.calls/n_large_ubatches, (double) n_batches/n_large_ubatches);
+            LLAMA_LOG_INFO("llama_moe_cache: large batches: per ubatch: %.1f MiB from the cache, %.1f MiB uploaded\n",
+                stats_copy.bytes/1048576.0/n_large_ubatches, stats_upload.bytes/1048576.0/n_large_ubatches);
         }
         if (stats_seed.misses > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts admitted to the cache, %.2f MiB\n", stats_seed.misses, stats_seed.bytes/1024.0/1024.0);
@@ -5747,6 +5783,14 @@ void llama_moe_cache::count_large_ubatch() {
 
 void llama_moe_cache::count_upload(const ggml_tensor * w, size_t n_experts, size_t bytes) {
     pimpl->count_upload(w, n_experts, bytes);
+}
+
+bool llama_moe_cache::has_loop_copies(const ggml_tensor * w) const {
+    return pimpl->has_loop_copies(w);
+}
+
+void llama_moe_cache::count_loop_copies(const ggml_tensor * w, const std::vector<ggml_backend_copy_region> & regions, bool batched) {
+    pimpl->count_loop_copies(w, regions, batched);
 }
 
 void llama_moe_cache::seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
