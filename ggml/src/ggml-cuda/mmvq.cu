@@ -1752,16 +1752,24 @@ static void mul_mat_vec_q_switch_type(
 }
 
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
-static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
+static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream,
+        const bool reuse = true) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
         return src1_q8_1_d;
     }
     const size_t  ts_src1     = ggml_type_size(src1->type);
     const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-    src1_q8_1.alloc(src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
+    const size_t  nbytes_src1_q8_1 = src1->ne[3]*src1->ne[2] * src1->ne[1]*ne10_padded * sizeof(block_q8_1)/QK8_1;
+    // a previous MUL_MAT of the same graph may have quantized the same src1 already
+    bool   src1_q8_1_cached = false;
+    void * src1_q8_1_reuse  = reuse ? ggml_cuda_src1_cache_get(ctx, src1, /*layout =*/ 0, nbytes_src1_q8_1, &src1_q8_1_cached) : nullptr;
+    if (src1_q8_1_cached) {
+        return src1_q8_1_reuse;
+    }
+    char * src1_q8_1_ptr = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1.alloc(nbytes_src1_q8_1);
+    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_ptr, src1->ne[0], src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
         ne10_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
-    return src1_q8_1.get();
+    return src1_q8_1_ptr;
 }
 
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
@@ -2010,7 +2018,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream);
+    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream, /*reuse =*/ ids == nullptr);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
