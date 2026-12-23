@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused shared-expert gate dot + sigmoid + scale + routed-expert residual add:
+//   g[t]      = sigmoid(dot(gate_w[0..K-1], x[t, 0..K-1]))
+//   dst[t, c] = moe[t, c] + g[t] * shexp[t, c]
+// One single-subgroup workgroup (BLOCK_SIZE == subgroup_size) per token, matching
+// mul_mat_vec_f32_f32_f32_subgroup_no_shmem's exact 4-unrolled vec4 dot + subgroupAdd
+// reduction order and separate multiply/add rounding (bit-exact across all n_tokens).
+layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform params {
+    uint ncols;
+    uint n_tokens;
+    uint off_gate_w;
+    uint off_x;
+    uint off_shexp;
+    uint off_moe;
+    uint off_dst;
+} pc;
+
+layout(binding = 0, std430) readonly  buffer GateW  { float gate_w[]; };
+layout(binding = 1, std430) readonly  buffer InputX { float x[];      };
+layout(binding = 2, std430) readonly  buffer ShExp  { float shexp[];  };
+layout(binding = 3, std430) readonly  buffer MoeOut { float moe[];    };
+layout(binding = 4, std430) writeonly buffer Dst    { float dst[];    };
+
+void dot_step(inout float acc, const uint col, const uint base_x) {
+    const uint ig = pc.off_gate_w + col;
+    const uint ix = pc.off_x + base_x + col;
+    const vec4 v = vec4(gate_w[ig], gate_w[ig + 1u], gate_w[ig + 2u], gate_w[ig + 3u]);
+    const vec4 b = vec4(x[ix],      x[ix + 1u],      x[ix + 2u],      x[ix + 3u]);
+    acc += dot(v, b);
+}
+
+void main() {
+    const uint tok = gl_WorkGroupID.x;
+    if (tok >= pc.n_tokens) {
+        return;
+    }
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ncols = pc.ncols;
+    const uint base = tok * ncols;
+    const uint stride = 4u * BLOCK_SIZE;
+
+    uint num_iters = ncols / stride;
+    if (num_iters * stride + 4u * tid < ncols) {
+        num_iters++;
+    }
+
+    float sum = 0.0f;
+    uint i = 0u;
+    uint unrolled4 = num_iters & ~3u;
+    while (i < unrolled4) {
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            dot_step(sum, i * stride + 4u * tid, base);
+            i++;
+        }
+    }
+    uint unrolled2 = num_iters & ~1u;
+    while (i < unrolled2) {
+        [[unroll]] for (uint k = 0u; k < 2u; ++k) {
+            dot_step(sum, i * stride + 4u * tid, base);
+            i++;
+        }
+    }
+    while (i < num_iters) {
+        dot_step(sum, i * stride + 4u * tid, base);
+        i++;
+    }
+
+    const float total = subgroupAdd(sum);
+    // Ensure all Phase-1 loads of x[tok, :] complete before Phase-2 stores to dst[tok, :]
+    // so exact in-place aliasing (dst == moe, dst == shexp, or dst == x) is race-free.
+    subgroupBarrier();
+
+    const float g = 1.0f / (1.0f + exp(-total));
+
+    for (uint col = 4u * tid; col < ncols; col += stride) {
+        const uint sx = pc.off_shexp + base + col;
+        const uint mx = pc.off_moe   + base + col;
+        const uint dx = pc.off_dst   + base + col;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            precise float prod = shexp[sx + c] * g;
+            precise float res  = moe[mx + c] + prod;
+            dst[dx + c] = res;
+        }
+    }
+}
