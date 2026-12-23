@@ -11,6 +11,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
@@ -841,6 +842,12 @@ llama_context::llama_context(
                 kvres_params.n_cells = cparams.kv_resident;
                 kvres_params.layer   = [&hparams = model.hparams](int32_t il) {
                     return il >= 0 && (uint32_t) il < hparams.n_layer() && !hparams.is_recr(il) && hparams.dsv4_compress_ratios[il] > 0;
+                };
+            } else if (model.arch == LLM_ARCH_NEMOCHONK && hparams.indexer_top_k > 0 && llama_kv_resident_dsa_enabled()) {
+                LLAMA_LOG_INFO("%s: resident KV window on the DSA layers of %s (LLAMA_KV_RESIDENT_DSA=1)\n", __func__, llm_arch_name(model.arch));
+                kvres_params.n_cells = std::max<uint32_t>(cparams.kv_resident, 2*hparams.indexer_top_k);
+                kvres_params.layer   = [&model = this->model](int32_t il) {
+                    return il >= 0 && (uint32_t) il < model.hparams.n_layer() && !model.hparams.is_recr(il) && model.layers[il].indexer_attn_k != nullptr;
                 };
             } else {
                 LLAMA_LOG_WARN("%s: resident KV window off: %s has no sparse-attention layers\n", __func__, llm_arch_name(model.arch));

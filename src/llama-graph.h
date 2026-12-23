@@ -1537,7 +1537,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * mask  = nullptr,
-            ggml_tensor * top_k = nullptr) const;
+            ggml_tensor * top_k = nullptr,
+                int64_t   n_kv_max = 0) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

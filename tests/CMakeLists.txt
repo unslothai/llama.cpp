@@ -364,6 +364,10 @@ llama_build(test-fusion.cpp)
 # resident KV window equivalence, needs a CUDA device and a model: test-kv-resident MODEL.gguf [f16|q8_0|q4_0]
 llama_build(test-kv-resident.cpp LINK llama)
 
+# LLAMA_KV_RESIDENT_DSA: when the rows are gathered, and gathered attention against masked attention (CPU)
+llama_build_and_test(test-kv-resident-dsa.cpp LINK llama)
+target_include_directories(test-kv-resident-dsa PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")

@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-kv-resident-dsa.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -4269,7 +4270,8 @@ ggml_tensor * llm_graph_context::build_attn(
             float     kq_scale,
             int       il,
         ggml_tensor * mask,
-        ggml_tensor * top_k) const {
+        ggml_tensor * top_k,
+            int64_t   n_kv_max) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (top_k) {
@@ -4308,6 +4310,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * v;
 
     ggml_tensor * kv_rows = inp->self_attn_mask.rows;
+    bool kv_in_file = false;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -4326,7 +4329,9 @@ ggml_tensor * llm_graph_context::build_attn(
                 k->ne[3] == 1 && llama_kv_cache::tensor_in_file(k) && llama_kv_cache::tensor_in_file(v) &&
                 mask->ne[0] == k->ne[2] && mask->ne[1] == n_tokens && n_top*n_tokens < k->ne[2];
 
+            kv_in_file = gather_host_kv;
             if (gather_host_kv) {
+                n_kv_max = 0;
                 kv_rows = build_rows_in_cell_order(ctx0, top_k, n_tokens);
                 ggml_tensor * sel_mask = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, mask, 1, mask->ne[0], n_tokens), kv_rows);
                 mask = ggml_cast(ctx0, ggml_reshape_4d(ctx0, sel_mask, n_top, 1, 1, n_tokens), GGML_TYPE_F16);
@@ -4349,8 +4354,12 @@ ggml_tensor * llm_graph_context::build_attn(
     }
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
+    // the windowed K/V of a DSA layer are gathered under its own top-k mask, without the row list (LLAMA_KV_RESIDENT_DSA)
+    if (top_k && !kv_in_file && cparams.kv_resident > 0 && llama_kv_resident_dsa_enabled()) {
+        kv_rows = nullptr;
+    }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
