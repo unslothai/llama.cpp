@@ -886,6 +886,7 @@ static void CUDART_CB host_call_gate(void * data) {
     }
 }
 
+#include "internal-ops-mailbox.cuh"
 #endif // defined(GGML_USE_HIP)
 
 static void * ggml_cuda_internal_address(const ggml_tensor * op, const int i) {
@@ -941,6 +942,21 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         args, (char *) hip_host_dev_ptr(host), (int32_t *) dst->data, (uint64_t) (uintptr_t) fn, (uint64_t) (uintptr_t) user);
     CUDA_CHECK(cudaGetLastError());
 #else
+    if (ggml_cuda_host_mailbox::enabled(ggml_cuda_info().devices[ctx.device].cc) && !as.mailbox && !as.mailbox_failed) {
+        as.mailbox = std::make_shared<ggml_cuda_host_mailbox>();
+        if (!as.mailbox->init()) {
+            as.mailbox.reset();
+            as.mailbox_failed = true;
+        }
+    }
+    if (as.mailbox) {
+        // on the stream of the graph: the nodes after it run while the host computes, until the add
+        as.mailbox->begin();
+        host_call_store_mailbox<<<1, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(
+            args, host, (int32_t *) dst->data, as.mailbox->hdr, as.mailbox->dev, (uint64_t) (uintptr_t) fn, (uint64_t) (uintptr_t) user);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     ggml_cuda_internal_async::host_request * req = nullptr;
     for (const auto & r : as.requests) {
         if (r->fn == fn && r->user == user) {
@@ -1082,6 +1098,18 @@ static void ggml_cuda_internal_host_add(ggml_backend_cuda_context & ctx, ggml_te
             (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, host_dev, (float *) dst->data, (int64_t) dst->ne[0]);
     }
 #else
+    if (ctx.internal_async->mailbox) {
+        ggml_cuda_host_mailbox & mb = *ctx.internal_async->mailbox;
+        const ggml_cuda_host_mailbox::header * hdr = mb.hdr;
+        if (vec4) {
+            ggml_cuda_kernel_launch(host_add_mailbox<true>, launch_params,
+                (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, mb.dev, host, (float *) dst->data, (int64_t) dst->ne[0]);
+        } else {
+            ggml_cuda_kernel_launch(host_add_mailbox<false>, launch_params,
+                (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, hdr, mb.dev, host, (float *) dst->data, (int64_t) dst->ne[0]);
+        }
+        return;
+    }
     if (vec4) {
         ggml_cuda_kernel_launch(host_add<true>, launch_params,
             (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
@@ -1124,6 +1152,26 @@ void ggml_cuda_internal_async_idle(ggml_backend_cuda_context & ctx) {
     hip_host_worker::get().end(ctx.internal_async->hip_active);
 }
 #endif
+
+void ggml_cuda_internal_mailbox_begin(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->mailbox) {
+        ctx.internal_async->mailbox->begin();
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_mailbox_end(ggml_backend_cuda_context & ctx) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->mailbox) {
+        ctx.internal_async->mailbox->end();
+    }
+#else
+    GGML_UNUSED(ctx);
+#endif
+}
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
 #if defined(GGML_USE_HIP)
@@ -1225,6 +1273,23 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
     hip_host_worker::get().begin(ctx.internal_async->hip_active);
 #else
     GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_async_serve_copy(ggml_backend_cuda_context & ctx, const void * host) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_ASYNC
+    if (ctx.internal_async->requests.empty()) {
+        return; // no host call needs this thread
+    }
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, host) != cudaSuccess) {
+        (void) cudaGetLastError();
+    } else if (attr.type == cudaMemoryTypeHost) {
+        return; // pinned: the copy is only queued
+    }
+    ggml_cuda_internal_async_serve(ctx);
+#else
+    GGML_UNUSED_VARS(ctx, host);
 #endif
 }
 
