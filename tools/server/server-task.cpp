@@ -57,6 +57,7 @@ json task_params::to_json(bool only_metrics) const {
             {"repeat_penalty",            sampling.penalty_repeat},
             {"presence_penalty",          sampling.penalty_present},
             {"frequency_penalty",         sampling.penalty_freq},
+            {"penalize_prompt",           sampling.penalize_prompt},
             {"dry_multiplier",            sampling.dry_multiplier},
             {"dry_base",                  sampling.dry_base},
             {"dry_allowed_length",        sampling.dry_allowed_length},
@@ -109,6 +110,7 @@ json task_params::to_json(bool only_metrics) const {
         {"repeat_penalty",            sampling.penalty_repeat},
         {"presence_penalty",          sampling.penalty_present},
         {"frequency_penalty",         sampling.penalty_freq},
+        {"penalize_prompt",           sampling.penalize_prompt},
         {"dry_multiplier",            sampling.dry_multiplier},
         {"dry_base",                  sampling.dry_base},
         {"dry_allowed_length",        sampling.dry_allowed_length},
@@ -358,10 +360,21 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
         {"tokens_cached",       n_tokens_cached},
         {"timings",             stats.to_json()},
     };
+    if (preempt_report) {
+        res["preempt"] = preempt_to_json();
+    }
     if (!stream && !probs_output.empty()) {
         res["completion_probabilities"] = completion_token_output::probs_vector_to_json(probs_output, post_sampling_probs);
     }
     return response_fields.empty() ? res : json_get_nested_values(response_fields, res);
+}
+
+// [TAG_PREEMPT] how the request was served: a recompute resume re-prefilled its tokens, so its continuation is not the bytes that were parked
+json server_task_result_cmpl_final::preempt_to_json() const {
+    return json {
+        {"parks",      n_preempt},
+        {"recomputes", n_recompute},
+    };
 }
 
 json server_task_result_cmpl_final::usage_json_oaicompat() {
@@ -408,6 +421,9 @@ json server_task_result_cmpl_final::to_json_oaicompat() {
     }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
+        if (preempt_report) {
+            res["preempt"] = preempt_to_json();
+        }
     }
 
     return res;
@@ -456,6 +472,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
     }
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
+        if (preempt_report) {
+            res["preempt"] = preempt_to_json();
+        }
     }
 
     return res;
@@ -517,6 +536,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
 
     if (stats.is_set()) {
         deltas.back()["timings"] = stats.to_json();
+        if (preempt_report) {
+            deltas.back()["preempt"] = preempt_to_json();
+        }
     }
 
     // extra fields for debugging purposes
@@ -636,6 +658,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp() {
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
         }},
     };
+    if (preempt_report) {
+        res["preempt"] = preempt_to_json();
+    }
 
     return res;
 }
@@ -777,10 +802,15 @@ json server_task_result_cmpl_final::to_json_oaicompat_resp_stream() {
                     {"output_tokens", n_decoded},
                     {"total_tokens",  n_decoded + n_prompt_tokens},
                     {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
-                }}
+                }},
             }},
         }}
     });
+
+    // [TAG_PREEMPT] inside the response object, where the non-streaming body carries it: that object is what a client keeps from the stream
+    if (preempt_report) {
+        server_sent_events.back().at("data").at("response")["preempt"] = preempt_to_json();
+    }
 
     if (stats.is_set()) {
         server_sent_events.back().at("data")["timings"] = stats.to_json();
@@ -801,6 +831,9 @@ json server_task_result_cmpl_final::to_json_oaicompat_asr() {
             {"input_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
         }},
     };
+    if (preempt_report) {
+        event["preempt"] = preempt_to_json();
+    }
     return event;
 }
 
@@ -864,8 +897,11 @@ json server_task_result_cmpl_final::to_json_anthropic() {
             {"cache_read_input_tokens", n_prompt_tokens_cache},
             {"input_tokens", n_prompt_tokens - n_prompt_tokens_cache},
             {"output_tokens", n_decoded}
-        }}
+        }},
     };
+    if (preempt_report) {
+        res["preempt"] = preempt_to_json();
+    }
 
     if (stats.is_set()) {
         res["timings"] = stats.to_json();
@@ -1051,6 +1087,9 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
             }}
         }}
     });
+    if (preempt_report) {
+        events.back()["data"]["preempt"] = preempt_to_json();
+    }
 
     if (stats.is_set()) {
         events.back().at("data")["timings"] = stats.to_json();
@@ -1109,6 +1148,14 @@ void server_task_result_cmpl_partial::update(task_result_state & state) {
             state.oai_resp_fc_id = diff.tool_call_delta.id;
         }
     }
+}
+
+json server_task_result_preempt_notice::to_json() {
+    return json {
+        {"preempted",  parked},
+        {"recomputed", recomputed},
+        {"n_preempt",  n_preempt},
+    };
 }
 
 json server_task_result_cmpl_partial::to_json() {
@@ -1749,6 +1796,18 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_evictions_total",
             "Disk prompt cache: Number of files removed to stay under the size limit",
             (double) cache_disk.n_evictions
+        }, {
+            "n_preempt_total",
+            "Preemption: Total slots parked to make room in the unified KV cache",
+            (double) metrics.n_preempt
+        }, {
+            "n_resume_total",
+            "Preemption: Total parked slots put back",
+            (double) metrics.n_resume
+        }, {
+            "preempt_recompute_total",
+            "Preemption: Total parks that dropped their cells, whose resume re-prefills instead of restoring the saved bytes",
+            (double) metrics.n_preempt_recompute
         },
     };
 
@@ -1781,6 +1840,14 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_disk_bytes",
             "Disk prompt cache: Size of the directory in bytes",
             (double) cache_disk.size
+        }, {
+            "requests_preempted",
+            "Preemption: Number of requests currently parked for room in the unified KV cache, including those whose copy out or back in is still in flight",
+            (double) n_preempted_slots
+        }, {
+            "preempt_ram_bytes",
+            "Preemption: Host RAM held for parking: parked sequences plus the pinned buffers kept for reuse after a restore",
+            (double) preempt_ram_bytes
         },
     };
 

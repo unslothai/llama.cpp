@@ -3,6 +3,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-fastdiv.cuh"
+#include "common-launch.cuh"
 
 #include "convert.cuh"
 #include "mmq-config.cuh"
@@ -10,6 +11,8 @@
 
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, const char * __restrict__ x_gate, int * x_tile,
     const int kbx0, const int i_max, const int stride);
@@ -59,7 +62,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type t
             } else {
                 GGML_UNUSED(y_scale_used);
             }
-            dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale);
+            dst[(int64_t) ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale);
         }
     }
 }
@@ -132,7 +135,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                     } else {
                         GGML_UNUSED(y_scale_used);
                     }
-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
+                    dst[(int64_t) ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
                 }
             }
         }
@@ -148,11 +151,37 @@ struct ggml_cuda_mmq_util_funcs {
     int              vdr;
     ggml_cuda_mmq_load_tiles_t load_tiles;
     ggml_cuda_mmq_vec_dot_t    vec_dot;
+    ggml_cuda_mmq_vec_dot_t    vec_dot_cvt; // vec_dot with I2F (GGML_CUDA_MMQ_EXACT_CVT=0); = vec_dot if none
 
     constexpr __host__ __device__ ggml_cuda_mmq_util_funcs(
-            int vdr, ggml_cuda_mmq_load_tiles_t load_tiles, ggml_cuda_mmq_vec_dot_t vec_dot) :
-        vdr(vdr), load_tiles(load_tiles), vec_dot(vec_dot) {}
+            int vdr, ggml_cuda_mmq_load_tiles_t load_tiles, ggml_cuda_mmq_vec_dot_t vec_dot,
+            ggml_cuda_mmq_vec_dot_t vec_dot_cvt = nullptr) :
+        vdr(vdr), load_tiles(load_tiles), vec_dot(vec_dot), vec_dot_cvt(vec_dot_cvt ? vec_dot_cvt : vec_dot) {}
 };
+
+// device code for sm 80 only: elsewhere the second vec_dot would only cost registers and code size
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE)
+static constexpr bool ggml_cuda_mmq_exact_cvt_build = true;
+#else
+static constexpr bool ggml_cuda_mmq_exact_cvt_build = false;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ == GGML_CUDA_CC_AMPERE)
+
+// a helper rather than "cond ? f<...> : nullptr": nvcc with an MSVC host rejects that in constant evaluation
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_vec_dot_q8_0_cvt() {
+    if constexpr (ggml_cuda_mmq_exact_cvt_build) {
+        return ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, ds_layout, false>;
+    } else {
+        return nullptr;
+    }
+}
+
+// x scales of these types are an fp16 d times a small integer or power of two, so ggml_cuda_mmq_cvt_mul is exact
+static constexpr __host__ __device__ bool ggml_cuda_mmq_exact_cvt_type(const ggml_type type) {
+    return type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 ||
+        type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+        type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL;
+}
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
@@ -236,6 +265,21 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                     VDR_IQ1_S_Q8_1_MMQ,
                     ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>,
                     ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>);
+            case GGML_TYPE_IQ1_XS:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_IQ1_XS_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_iq1_xs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>);
+            case GGML_TYPE_IQ1_XXS:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_IQ1_XXS_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_iq1_xxs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>);
+            case GGML_TYPE_IQ1_XXXS:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_IQ1_XXXS_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_iq1_xxxs<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a<type, J, fallback>);
             case GGML_TYPE_IQ2_XXS:
                 return ggml_cuda_mmq_util_funcs(
                     VDR_IQ2_XXS_Q8_1_MMQ,
@@ -250,6 +294,11 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 return ggml_cuda_mmq_util_funcs(
                     VDR_IQ2_S_Q8_1_MMQ,
                     ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
+                    ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>);
+            case GGML_TYPE_IQ1_M:
+                return ggml_cuda_mmq_util_funcs(
+                    VDR_IQ1_M_Q8_1_MMQ,
+                    ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
                     ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>);
             case GGML_TYPE_IQ3_XXS:
                 return ggml_cuda_mmq_util_funcs(
@@ -319,17 +368,20 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q1_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_Q2_0:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_Q4_0:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q4_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_DS4>());
         case GGML_TYPE_Q4_1:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -339,7 +391,8 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q5_0<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_Q5_1:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -349,7 +402,8 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_q8_0<type, J, fallback, has_fusion>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_TQ1_0:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -396,11 +450,27 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 -1,
                 ggml_cuda_mmq_load_tiles_iq1_s<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>);
+        case GGML_TYPE_IQ1_XS:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_iq1_xs<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>);
+        case GGML_TYPE_IQ1_XXS:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_iq1_xxs<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>);
+        case GGML_TYPE_IQ1_XXXS:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_iq1_xxxs<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma<type, J, fallback>);
         case GGML_TYPE_IQ2_XXS:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_iq2_xxs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_IQ2_XS:
             return ggml_cuda_mmq_util_funcs(
                 -1,
@@ -411,26 +481,35 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 -1,
                 ggml_cuda_mmq_load_tiles_iq2_s<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+        case GGML_TYPE_IQ1_M:
+            return ggml_cuda_mmq_util_funcs(
+                -1,
+                ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>);
         case GGML_TYPE_IQ3_XXS:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_IQ3_S:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_IQ4_XS:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_iq4_xs<type, J, fallback, has_fusion>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
         case GGML_TYPE_IQ4_NL:
             return ggml_cuda_mmq_util_funcs(
                 -1,
                 ggml_cuda_mmq_load_tiles_iq4_nl<type, J, fallback>,
-                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>);
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4, ggml_cuda_mmq_exact_cvt_build>,
+                ggml_cuda_mmq_vec_dot_q8_0_cvt<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>());
 // ---------------------------------------------------------------------------------------------
         case GGML_TYPE_MXFP4:
             return ggml_cuda_mmq_util_funcs(
@@ -462,6 +541,11 @@ static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot() 
     return ggml_cuda_mmq_get_util_funcs<type, J, fallback, prec_src1, false>().vec_dot;
 }
 
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+static constexpr __device__ ggml_cuda_mmq_vec_dot_t ggml_cuda_mmq_get_vec_dot_cvt() {
+    return ggml_cuda_mmq_get_util_funcs<type, J, fallback, prec_src1, false>().vec_dot_cvt;
+}
+
 // Writes the sums of a tile to dst, a tensor of type type_dst, with the write-back of the data layout of the config.
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, ggml_type type_dst>
 static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
@@ -479,6 +563,21 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // ---------------------------------------------------------------------------------------------
 
+// cvt (GGML_CUDA_MMQ_EXACT_CVT=0): the vec_dot with I2F; same values either way, a uniform branch per call
+#define MMQ_VEC_DOT(k00_)                                       \
+    do {                                                        \
+        if constexpr (vec_dot_cvt != vec_dot) {                 \
+            if (cvt) {                                          \
+                vec_dot_cvt(tile_x, tile_y, sum, (k00_));       \
+            } else {                                            \
+                vec_dot(tile_x, tile_y, sum, (k00_));           \
+            }                                                   \
+        } else {                                                \
+            GGML_UNUSED(cvt);                                   \
+            vec_dot(tile_x, tile_y, sum, (k00_));               \
+        }                                                       \
+    } while (0)
+
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
@@ -488,7 +587,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst, const bool cvt) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -498,6 +597,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot_cvt = ggml_cuda_mmq_get_vec_dot_cvt<type, J, fallback, prec_src1>();
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
@@ -533,7 +633,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        MMQ_VEC_DOT(0);
 
         __syncthreads();
 
@@ -549,7 +649,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        MMQ_VEC_DOT(MMQ_TILE_NE_K);
 
         __syncthreads();
     }
@@ -607,13 +707,16 @@ static __device__ __forceinline__ void mmq_get_tile_indices(
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 // force_tiling lets the host use the native tiled path for configs that normally use Stream-K.
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ>
-__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
+// occ_mult > 1: the same kernel with a register budget for occ_mult times the configured occupancy, see ggml_cuda_mmq_moe_occ_on.
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false, mmq_iter_order iter_order = MMQ_ITER_ORDER_IWZJ,
+    int occ_mult = 1>
+__launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), occ_mult*ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, void * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
+        const bool cvt,
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -635,12 +738,18 @@ static __global__ void mul_mat_q(
 #else
     constexpr bool jiwz_available = false;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr bool occ_mult_available = true;
+#else
+    constexpr bool occ_mult_available = false;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 
     // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4
     // and the JIWZ order on GB10):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available))) ||
-            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available)) {
+            (iter_order == MMQ_ITER_ORDER_JIWZ && !jiwz_available) ||
+            (occ_mult > 1 && !occ_mult_available)) {
         NO_DEVICE_CODE;
         return;
     }
@@ -738,7 +847,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, cvt);
         return;
     }
 
@@ -816,7 +925,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, cvt);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -884,7 +993,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, cvt);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -1046,6 +1155,255 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// GGML_CUDA_MMQ_FIXUP_FAST=1: opt-in stream-K fixup with the same FP32 summation order as mul_mat_q_stream_k_fixup.
+// Differences: out-of-range rows/columns exit before tmp_last_tile is read, one block per tile when there are fewer
+// tiles than stream-K blocks, J split into chunks over blockIdx.z (fewer registers, more blocks), PDL launch.
+inline bool ggml_cuda_mmq_fixup_fast_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_CUDA_MMQ_FIXUP_FAST");
+        const bool on = v != nullptr && std::strcmp(v, "1") == 0;
+        if (on) {
+            GGML_LOG_INFO("%s: GGML_CUDA_MMQ_FIXUP_FAST=1, per-tile J-chunked stream-K MMQ fixup enabled\n", __func__);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+static constexpr __host__ __device__ int mul_mat_q_stream_k_fixup_j_chunk(const int J, const int nwarps_fixup, const bool is_gcn) {
+    if (is_gcn) {
+        return J;
+    }
+    if (J >= 32 && J % 16 == 0 && 16 % nwarps_fixup == 0) {
+        return 16;
+    }
+    if (J >= 16 && J % 8 == 0 && 8 % nwarps_fixup == 0) {
+        return 8;
+    }
+    return J;
+}
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+__launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 2)
+static __global__ void mul_mat_q_stream_k_fixup_fast(
+        const int32_t * ids_dst_ptr, const ggml_cuda_mm_id_tile_spec * tile_spec_ptr, float * dst_ptr,
+        const float * tmp_last_tile_ptr, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
+        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
+        const int stride_sample_dst, const uint3 ntj, const uint3 ntizw, const int nblocks_sk) {
+    const int32_t * GGML_CUDA_RESTRICT                   ids_dst       = ids_dst_ptr;
+    const ggml_cuda_mm_id_tile_spec * GGML_CUDA_RESTRICT tile_spec     = tile_spec_ptr;
+    float * GGML_CUDA_RESTRICT                           dst           = dst_ptr;
+    const float * GGML_CUDA_RESTRICT                     tmp_last_tile = tmp_last_tile_ptr;
+
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
+    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
+    constexpr int blocks_per_iter = ITER_K / qk;
+#ifdef GCN
+    constexpr bool is_gcn_device = true;
+#else
+    constexpr bool is_gcn_device = false;
+#endif // GCN
+    constexpr int J_CHUNK = mul_mat_q_stream_k_fixup_j_chunk(J, nwarps, is_gcn_device);
+
+    const int i           = blockIdx.y*warp_size + threadIdx.x;
+    const int j_chunk_beg = blockIdx.z*J_CHUNK;
+    const int nti         = (nrows_x + I - 1) / I;
+    const int64_t total_kbc = int64_t(nsamples_y.z*nchannels_y.z*ntj.z*nti*blocks_per_ne00.z);
+
+    const bool per_tile = gridDim.x < (unsigned) nblocks_sk;
+    int bidx0;
+    int kbc0;
+    int tile_idx;
+
+    if (per_tile) {
+        // gridDim.x == number of tiles < nblocks_sk: block bidx0 is the last stream-K block that worked on the tile.
+        // The tile needs a fixup if and only if that block did not start at the beginning of the tile.
+        tile_idx = blockIdx.x;
+        bidx0    = (int) ((int64_t(tile_idx + 1)*nblocks_sk - 1) / gridDim.x);
+        kbc0     = (int) (int64_t(bidx0)*total_kbc / nblocks_sk);
+        kbc0    -= fastmodulo(kbc0, blocks_per_ne00) % blocks_per_iter;
+        if (kbc0 <= tile_idx*(int) blocks_per_ne00.z) {
+            return;
+        }
+    } else {
+        bidx0 = blockIdx.x;
+        kbc0  = (int) (int64_t(bidx0)*total_kbc / nblocks_sk);
+        int kbc0_stop = (int) (int64_t(bidx0 + 1)*total_kbc / nblocks_sk);
+
+        kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
+        kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
+
+        const bool did_not_have_any_data   = kbc0 == kbc0_stop;
+        const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
+        const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) && fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
+        if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
+            return;
+        }
+        tile_idx = fastdiv(kbc0, blocks_per_ne00);
+    }
+
+    // Only GB10 with J == 128 selects the tile order at runtime.
+#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+    constexpr bool jiwz_available = J == 128;
+#else
+    constexpr bool jiwz_available = false;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
+
+    int it, wt, zt, jt;
+    if (jiwz_available && ntizw.z != 0) {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_JIWZ>(tile_idx, ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    } else {
+        mmq_get_tile_indices<MMQ_ITER_ORDER_IWZJ>(tile_idx, ntj, nchannels_y, nsamples_y, ntizw, it, wt, zt, jt);
+    }
+
+    // Out-of-range rows and columns exit before tmp_last_tile is read.
+    // With ids_dst only block-uniform exits may come before the __syncthreads() below.
+    const int i_max = nrows_x - it*I - 1;
+    if (fallback && (ids_dst ? (int) (blockIdx.y*warp_size) > i_max : i > i_max)) {
+        return;
+    }
+
+    int j_sup = 0;
+    if (!ids_dst) {
+        j_sup = ncols_dst - jt*J;
+        if (j_chunk_beg >= j_sup) {
+            return;
+        }
+    }
+
+    __shared__ int ids_dst_shared[J_CHUNK];
+
+    ggml_cuda_pdl_sync();
+
+    if (ids_dst) {
+        const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+        zt                 = tsj.expert;
+        const int col_low  = tsj.col_low;
+        const int col_high = tsj.col_high;
+        j_sup              = col_high - col_low;
+        if (j_chunk_beg >= j_sup) {
+            return;
+        }
+        for (int jj = threadIdx.y*warp_size + threadIdx.x; jj < J_CHUNK; jj += nwarps*warp_size) {
+            ids_dst_shared[jj] = ids_dst[col_low + j_chunk_beg + jj];
+        }
+        __syncthreads();
+        if (fallback && i > i_max) {
+            return;
+        }
+    }
+
+    float sum[J_CHUNK / nwarps] = {0.0f};
+    bool any_fixup = false;
+
+    // Same downward block order as mul_mat_q_stream_k_fixup, so the FP32 sums are bit-identical.
+    int bidx     = bidx0 - 1;
+    int kbc_stop = kbc0;
+    while (true) {
+        int kbc = (int) (int64_t(bidx)*total_kbc / nblocks_sk);
+        kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
+
+        if (kbc == kbc_stop) { // Did not have any data.
+            bidx--;
+            kbc_stop = kbc;
+            continue;
+        }
+
+        any_fixup = true;
+
+#pragma unroll
+        for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+            const int j = j_chunk_beg + jj0 + threadIdx.y;
+
+            sum[jj0/nwarps] += tmp_last_tile[bidx*(J*I) + j*I + i];
+        }
+
+        // If this block started in a previous tile we are done and don't need to combine additional partial results.
+        if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < (uint32_t) tile_idx) {
+            break;
+        }
+        bidx--;
+        kbc_stop = kbc;
+    }
+
+    if (!any_fixup) {
+        return;
+    }
+
+    if (!ids_dst) {
+        const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
+        dst += offset_dst;
+
+#pragma unroll
+        for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+            const int j = j_chunk_beg + jj0 + threadIdx.y;
+
+            if (j >= j_sup) {
+                return;
+            }
+
+            dst[j*stride_col_dst + i] += sum[jj0/nwarps];
+        }
+        return;
+    }
+
+    dst += it*I;
+
+#pragma unroll
+    for (int jj0 = 0; jj0 < J_CHUNK; jj0 += nwarps) {
+        const int jj = jj0 + threadIdx.y;
+
+        if (j_chunk_beg + jj >= j_sup) {
+            return;
+        }
+
+        dst[ids_dst_shared[jj]*stride_col_dst + i] += sum[jj0/nwarps];
+    }
+}
+
+// GGML_CUDA_MMQ_EXACT_CVT=0 disables it. Only cc 8.0: on sm 12.x the integer adds share the FP32 lanes and it measured 1-5% slower.
+static bool ggml_cuda_mmq_exact_cvt_on(const int cc) {
+    static const bool env_on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_EXACT_CVT");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    const bool on = env_on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_AMPERE;
+    if (on) {
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_cuda: MMQ exact int-to-float product on (GGML_CUDA_MMQ_EXACT_CVT=0 disables)\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+    }
+    return on;
+}
+
+// MoE (MUL_MAT_ID) prefill: with the usual 8-48 tokens per expert the tiles are narrow (J <= 48), so each tile does
+// little MMA work per weight byte it loads. One 256-thread block per SM leaves the SM idle while a tile loads.
+// The kernel with twice the occupancy (register budget halved) overlaps the loads of one block with the MMA of another.
+// NVIDIA cc >= 8.0 only, if two blocks fit the shared memory of an SM. GGML_CUDA_MMQ_MOE_OCC=0 disables it.
+static bool ggml_cuda_mmq_moe_occ_on(const int cc, const ggml_cuda_mmq_config & config, const size_t nbytes_shared, const size_t smpbo) {
+    static const bool env_on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_MOE_OCC");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    // smpbo + 1 KiB is the shared memory of an SM on cc 8.6/8.9/12.x, each block also reserves 1 KiB.
+    const bool on = env_on && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_AMPERE &&
+        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && config.occupancy == 1 &&
+        2*(nbytes_shared + 1024) <= smpbo + 1024;
+    if (on) {
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_cuda: MMQ MoE tiles at 2 blocks per SM (GGML_CUDA_MMQ_MOE_OCC=0 disables)\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+    }
+    return on;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
@@ -1059,6 +1417,9 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
 
     const dim3 block_dims(warp_size, nwarps, 1);
+
+    const bool cvt = ggml_cuda_mmq_exact_cvt_build && ggml_cuda_mmq_exact_cvt_type(type) && config.use_mma_data_layout(cc) &&
+        !ggml_cuda_mmq_exact_cvt_on(cc);
 
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
 
@@ -1092,6 +1453,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+             cvt,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
@@ -1124,6 +1486,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
             (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+             cvt,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
@@ -1134,8 +1497,17 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
+    // MoE tiles at twice the occupancy, see ggml_cuda_mmq_moe_occ_on. The tiles and the work split are unchanged, only the block count per SM.
+    constexpr bool moe_occ_compiled = !has_fusion && !fallback && J >= 16 && J <= 48;
+    const bool moe_occ = moe_occ_compiled && args.ids_dst &&
+        ggml_cuda_mmq_moe_occ_on(cc, config, nbytes_shared, ggml_cuda_info().devices[id].smpbo);
+    const int nsm_k = moe_occ ? 2*nsm : nsm;
+    const int64_t tiles_nwaves_k = (ntiles_dst + nsm_k - 1) / nsm_k;
+    const int64_t tiles_efficiency_percent_k = moe_occ ? int64_t(100) * ntiles_dst / (nsm_k*tiles_nwaves_k) : tiles_efficiency_percent;
+
     const int nwork = ntiles_dst * k_chunks; // Maximum number of CUDA blocks that can do useful work.
-    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent >= 90) ? ntiles_dst : std::min(stream_k_blocks, nwork);
+    int nblocks_stream_k = GGML_CUDA_CC_IS_NVIDIA(cc) && (tiles_by_col || tiles_efficiency_percent_k >= 90) ? ntiles_dst :
+        std::min(moe_occ ? nsm_k : stream_k_blocks, nwork);
     if (multi_block_cu && ntiles_dst < nsm) {
         // Use a 512-thread budget per CU when the tiles do not fill the device.
         nblocks_stream_k = std::min(nwork, nsm * std::max(1, 512 / config.nthreads));
@@ -1166,6 +1538,12 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
     auto kernel = mul_mat_q<type, J, fallback, prec_src1, has_fusion>;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (moe_occ_compiled) {
+        if (moe_occ) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_IWZJ, 2>), nbytes_shared);
+            kernel = mul_mat_q<type, J, fallback, prec_src1, false, false, MMQ_ITER_ORDER_IWZJ, 2>;
+        }
+    }
 #ifdef __CUDA_ARCH_LIST__
     constexpr bool has_gb10 = ggml_cuda_has_arch(GGML_CUDA_CC_GB10);
 #else
@@ -1181,6 +1559,7 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (args.x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
+         cvt,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
@@ -1191,6 +1570,18 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     }
 
     CUDA_CHECK(cudaGetLastError());
+    // the fast fixup writes an F32 dst, a BF16 dst keeps the fixup below
+    if (args.type_dst == GGML_TYPE_F32 && ggml_cuda_mmq_fixup_fast_enabled()) {
+        const int j_chunk    = mul_mat_q_stream_k_fixup_j_chunk(J, nwarps_fixup, GGML_CUDA_CC_IS_GCN(cc));
+        const int n_i_strips = nti == 1 ? (int) ((args.nrows_x + warp_size - 1) / warp_size) : config.I / warp_size;
+        const int grid_x     = std::min(ntiles_dst, (int) block_nums_stream_k.x);
+        const ggml_cuda_kernel_launch_params fixup_launch(dim3(grid_x, n_i_strips, J / j_chunk), block_dims_fixup, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_q_stream_k_fixup_fast<type, J, fallback, prec_src1>, fixup_launch,
+            args.ids_dst, args.tile_spec, (float *) args.dst, (const float *) tmp_fixup.ptr, blocks_per_ne00_fd, (int) args.nrows_x,
+            (int) args.ncols_dst, (int) args.nrows_dst, nchannels_y_fd, (int) args.stride_channel_dst, nsamples_y_fd,
+            (int) args.stride_sample_dst, ntj_fd, ntizw_fd, (int) block_nums_stream_k.x);
+        return;
+    }
     switch (args.type_dst) {
         case GGML_TYPE_F32:
             mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, GGML_TYPE_F32><<<block_nums_fixup, block_dims_fixup, 0, stream>>>

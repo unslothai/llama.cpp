@@ -1,20 +1,48 @@
-{%- macro content(message, state) -%}
+{#- Mirrors mistral_common (tokenizer v15) InstructTokenizerV15 + InstructRequestNormalizerV15 -#}
+{%- macro content(message, state, strip=false) -%}
     {%- set state.sep = '\n\n' if state.text else '' -%}
     {%- if message.content is string and message.content -%}
-        {{- state.sep + message.content -}}
-        {%- set state.text = true -%}
+        {%- set c = message.content -%}
+        {%- if message.role in ['user', 'tool'] and '<__media_' in c -%}
+            {#- upstream llama.cpp server: media markers inside a string, no separator before an image -#}
+            {%- if state.img_first and c.endswith('__>') -%}
+                {#- the moved image was emitted after [INST]; slicing keeps llama.cpp's media mark on the marker -#}
+                {%- set c = c[:(c.split('<__media_')[0] | length)] -%}
+            {%- endif -%}
+            {%- if c.startswith('<__media_') -%}
+                {%- set state.sep = '' -%}
+            {%- endif -%}
+            {%- if c -%}
+                {{- state.sep + c -}}
+                {%- set state.text = not c.endswith('__>') -%}
+            {%- endif -%}
+        {%- else -%}
+            {{- state.sep + (c.rstrip(' ') if strip else c) -}}
+            {%- set state.text = true -%}
+        {%- endif -%}
     {%- elif message.content -%}
+        {%- set last = namespace(idx=-1) -%}
+        {%- if strip -%}
+            {%- for part in message.content if part.type == 'text' and part.text -%}
+                {%- set last.idx = loop.index0 -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- set texts = namespace(idx=0) -%}
         {%- for part in message.content -%}
             {%- if part.type == 'text' -%}
                 {%- if part.text -%}
-                    {{- state.sep + part.text -}}
+                    {{- state.sep + (part.text.rstrip(' ') if texts.idx == last.idx else part.text) -}}
+                    {%- set texts.idx = texts.idx + 1 -%}
                     {%- set state.sep = '' -%}
                     {%- set state.text = true -%}
                 {%- endif -%}
-            {%- elif part.type in ['image', 'image_url'] and message.role in ['user', 'tool'] -%}
-                {{- '[IMG]' -}}
-                {%- set state.sep = '' -%}
-                {%- set state.text = false -%}
+            {%- elif part.type in ['image', 'image_url', 'media_marker'] and message.role in ['user', 'tool'] -%}
+                {#- the user turn's single trailing image is moved to the front of the turn, like mistral_common -#}
+                {%- if not state.img_first -%}
+                    {{- part.text if part.type == 'media_marker' else '[IMG]' -}}
+                    {%- set state.sep = '' -%}
+                    {%- set state.text = false -%}
+                {%- endif -%}
             {%- elif part.type == 'thinking' and message.role == 'assistant' -%}
                 {{- '[THINK]' + part.thinking -}}
                 {%- set state.sep = '' -%}
@@ -30,12 +58,68 @@
 {%- endmacro -%}
 
 {{- bos_token -}}
-{%- set ns = namespace(first_user=true, calls=[], results=[], text=false) -%}
+{#- one pass over the runs of consecutive messages with the same role -#}
+{%- set pre = namespace(runs=[], n_img=0, n_text=0, last_img=false, img='', think=false, strip_idx=-1) -%}
+{%- for m in messages -%}
+    {%- set mi = loop.index0 -%}
+    {%- if loop.first or messages[mi - 1].role != m.role -%}
+        {%- set pre.n_img = 0 -%}
+        {%- set pre.n_text = 0 -%}
+        {%- set pre.last_img = false -%}
+        {%- set pre.img = '' -%}
+        {%- set pre.think = false -%}
+        {%- set pre.strip_idx = -1 -%}
+    {%- endif -%}
+    {%- if m.reasoning_content or m.reasoning -%}
+        {%- set pre.think = true -%}
+    {%- endif -%}
+    {%- if m.content is string -%}
+        {%- set pieces = m.content.split('<__media_') if m.role == 'user' else [m.content] -%}
+        {%- if pieces[0] or (pieces | length > 1 and not m.content.endswith('__>')) -%}
+            {%- set pre.n_text = pre.n_text + 1 -%}
+            {%- set pre.strip_idx = mi -%}
+        {%- endif -%}
+        {%- if pieces | length > 1 -%}
+            {%- set pre.n_img = pre.n_img + pieces | length - 1 -%}
+            {%- set pre.img = m.content[(m.content | length) - (pieces[-1] | length) - 9:] -%}
+            {%- set pre.last_img = m.content.endswith('__>') -%}
+        {%- elif m.content -%}
+            {%- set pre.last_img = false -%}
+        {%- endif -%}
+    {%- elif m.content -%}
+        {%- for part in m.content -%}
+            {%- if part.type == 'text' and part.text -%}
+                {%- set pre.n_text = pre.n_text + 1 -%}
+                {%- set pre.last_img = false -%}
+                {%- set pre.strip_idx = mi -%}
+            {%- elif part.type in ['image', 'image_url', 'media_marker'] -%}
+                {%- set pre.n_img = pre.n_img + 1 -%}
+                {%- set pre.last_img = true -%}
+                {%- set pre.img = part.text if part.type == 'media_marker' else '[IMG]' -%}
+            {%- elif part.type == 'thinking' -%}
+                {%- set pre.think = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- if loop.last or messages[loop.index].role != m.role -%}
+        {%- set pre.runs = pre.runs + [{'n_img': pre.n_img, 'n_text': pre.n_text, 'last_img': pre.last_img, 'img': pre.img, 'think': pre.think, 'strip_idx': pre.strip_idx}] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set ns = namespace(first_user=true, calls=[], results=[], text=false, img_first=false, strip_idx=-1, run=0) -%}
 {%- for message in messages -%}
+    {%- set idx = loop.index0 -%}
     {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
     {%- set last = loop.last or messages[loop.index].role != message.role -%}
     {%- if first or message.role == 'system' -%}
         {%- set ns.text = false -%}
+    {%- endif -%}
+    {%- if first -%}
+        {%- set run = pre.runs[ns.run] -%}
+        {%- set ns.run = ns.run + 1 -%}
+        {%- set ns.img_first = message.role == 'user' and run.n_img == 1 and run.last_img and run.n_text > 0 -%}
+        {%- set ns.img = run.img -%}
+        {#- a pure-text assistant turn has its trailing spaces stripped -#}
+        {%- set ns.strip_idx = run.strip_idx if message.role == 'assistant' and not run.think else -1 -%}
     {%- endif -%}
     {%- if message.role == 'system' -%}
         {{- '[SYSTEM_PROMPT]' + content(message, ns) + '[/SYSTEM_PROMPT]' -}}
@@ -57,20 +141,29 @@
                 {{- raise_exception('reasoning_effort must be low, high or max') -}}
             {%- endif -%}
             {%- set settings = {'reasoning_effort': effort} -%}
-            {%- if json_schema is defined and json_schema is not none -%}
-                {%- set settings = {'json_schema': json_schema, 'reasoning_effort': effort} -%}
+            {%- set schema = json_schema if json_schema is defined else none -%}
+            {%- if schema is none and response_format is defined and response_format is not none -%}
+                {%- if response_format.type == 'json_schema' -%}
+                    {%- set schema = (response_format.json_schema or {}).schema -%}
+                {%- elif response_format.type == 'json_object' -%}
+                    {%- set schema = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+                {%- endif -%}
+            {%- endif -%}
+            {%- if schema is not none -%}
+                {%- set settings = {'json_schema': schema, 'reasoning_effort': effort} -%}
             {%- endif -%}
             {{- '[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]' -}}
         {%- endif -%}
-        {%- if first %}{{ '[INST]' }}{% endif -%}
+        {%- if first %}{{ '[INST]' + (ns.img if ns.img_first else '') }}{% endif -%}
         {{- content(message, ns) -}}
         {%- if last %}{{ '[/INST]' }}{% endif -%}
     {%- elif message.role == 'assistant' -%}
-        {%- if message.reasoning_content -%}
-            {{- '[THINK]' + message.reasoning_content + '[/THINK]' -}}
+        {%- set reasoning = message.reasoning_content or message.reasoning -%}
+        {%- if reasoning -%}
+            {{- '[THINK]' + reasoning + '[/THINK]' -}}
             {%- set ns.text = false -%}
         {%- endif -%}
-        {{- content(message, ns) -}}
+        {{- content(message, ns, idx == ns.strip_idx) -}}
         {%- if first %}{% set ns.calls = [] %}{% endif -%}
         {%- set ns.calls = ns.calls + (message.tool_calls or []) -%}
         {%- if last -%}
@@ -87,11 +180,11 @@
             {%- set ids = ns.calls | map(attribute='id') | list -%}
             {%- for id in ids if id -%}
                 {%- for result in ns.results if result.tool_call_id == id -%}
-                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                    {{- '[TOOL_RESULTS]' + content(result, namespace(text=false, img_first=false)) + '[/TOOL_RESULTS]' -}}
                 {%- endfor -%}
             {%- endfor -%}
             {%- for result in ns.results if not result.tool_call_id or result.tool_call_id not in ids -%}
-                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false)) + '[/TOOL_RESULTS]' -}}
+                {{- '[TOOL_RESULTS]' + content(result, namespace(text=false, img_first=false)) + '[/TOOL_RESULTS]' -}}
             {%- endfor -%}
             {%- set ns.results = [] -%}
             {%- set ns.calls = [] -%}

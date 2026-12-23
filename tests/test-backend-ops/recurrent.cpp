@@ -613,6 +613,12 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 32,  1, 2, 2, false, 3, keep));
         test_cases.emplace_back(new test_gated_delta_net_replay(4, 64,  3, 2, 1, true,  4, keep));
     }
+    // NemoChonk GDP: 3 updates of the state per token, 2 draft tokens of rollback room, so 9 pending updates
+    for (bool keep : { true, false }) {
+        for (int64_t n_upd : { 3, 6, 9 }) {
+            test_cases.emplace_back(new test_gated_delta_net_replay(16, 128, n_upd, 1, 1, false, 9, keep));
+        }
+    }
     // Prefill sized to exercise chunked kernels that support replay.
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, false, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,  257, 1, 3, false, 4, false));

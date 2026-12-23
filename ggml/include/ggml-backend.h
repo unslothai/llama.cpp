@@ -412,6 +412,11 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // During an expert copy callback, get a disjoint next weight and a queue
+    // joined after this split. The caller must suppress the matching second copy.
+    GGML_API ggml_backend_t ggml_backend_sched_next_expert_copy(ggml_backend_sched_t sched, ggml_backend_t backend,
+            struct ggml_cgraph * graph, struct ggml_tensor ** src, struct ggml_tensor ** dst, struct ggml_cgraph ** next);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 
@@ -441,6 +446,10 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // From a copy callback only: wait for an external transfer before node i in this split.
+    // The caller owns the event and must wait immediately if the request is declined.
+    GGML_API bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i, ggml_backend_event_t event);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
@@ -462,6 +471,11 @@ extern "C" {
     // synchronize, then free the compute buffers and the host weight prefetch staging; the next graph allocates what it needs
     // (e.g. after a graph that grew them far beyond what the following graphs use)
     GGML_API void                 ggml_backend_sched_release_buffers(ggml_backend_sched_t sched);
+    // the compute buffer of a backend alone (no staging arena)
+    GGML_API size_t               ggml_backend_sched_get_compute_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
+    // after ggml_backend_sched_release_buffers: allocate the compute buffer of a backend again at size bytes (see ggml_gallocr_alloc_released)
+    GGML_API bool                 ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_t backend, size_t size);
+    GGML_API void                 ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow); // the limit is at least max_grow
     GGML_API size_t               ggml_backend_sched_get_alloc_over(ggml_backend_sched_t sched);
 
     //
