@@ -487,6 +487,11 @@ target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/gg
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-dev-share.cpp)
+llama_build_and_test(test-cpu-expert-pool.cpp LINK ggml)
+if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-moe-host-pool calls the CPU backend directly: not buildable with dynamic loading
+llama_build_and_test(test-moe-host-pool.cpp LINK ggml)
+target_include_directories(test-moe-host-pool PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+endif()
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-cuda-keepalive-policy.cpp LABEL behavior LINK ggml)
