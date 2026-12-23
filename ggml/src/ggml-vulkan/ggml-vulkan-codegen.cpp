@@ -1429,6 +1429,9 @@ static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_c
     if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         return false;
     }
+    if (ggml_vk_qk_rms_keeps(ctx, cgraph, i, plan)) {
+        return false;
+    }
     if (plan) {
         return !(ggml_can_fuse_subgraph(cgraph, i, ggml_vk_topk_moe_norm_pattern(cgraph, i, TOPK_MOE_SIGMOID_NORM_BIAS, true), { i + 4, i + 10 }) &&
                  ggml_check_edges(cgraph, i, topk_moe_sigmoid_norm_bias_edges)) &&
