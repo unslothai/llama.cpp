@@ -796,6 +796,22 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
+    // [TAG_SWA_PURGE] with a sliding window, apply_ubatch() also purges cells outside the slot: the positions of a sequence below the
+    // one it overwrites. A later ubatch moves the window on, so it can purge cells that an earlier ubatch of this batch still attends
+    // to. The states above do not hold them, so they are recorded here and restored too; without them that earlier ubatch would run
+    // with holes in its window. It takes a batch of several ubatches, and several sequences in one unified SWA cache or a window that
+    // state_read() put back in another order than the ring had
+    std::vector<size_t> swa_undo_n;  // number of purges before each ubatch
+
+    // LLAMA_KV_SWA_RESTORE_PURGED=0 leaves the purged cells out, as before
+    static const bool restore_purged = [] {
+        const char * env = getenv("LLAMA_KV_SWA_RESTORE_PURGED");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    swa_undo.clear();
+    swa_trial = restore_purged && ubatches.size() > 1;
+
     bool success = true;
 
     for (const auto & ubatch : ubatches) {
@@ -822,9 +838,13 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             states.push_back(std::move(state));
         }
 
+        swa_undo_n.push_back(swa_undo.size());
+
         // now emplace the ubatch
         apply_ubatch(sinfo_new, ubatch);
     }
+
+    swa_trial = false;
 
     GGML_ASSERT(!states.empty() || !success);
 
@@ -839,6 +859,13 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             cells.set(sinfo.idxs[s], it->v_cells[s]);
             head = it->v_heads_old[s];
         }
+
+        // [TAG_SWA_PURGE] the last purge first: a cell of several sequences can be in more than one
+        for (; swa_undo.size() > swa_undo_n.back(); swa_undo.pop_back()) {
+            v_cells[swa_undo.back().strm].set(swa_undo.back().idxs, swa_undo.back().cells);
+        }
+
+        swa_undo_n.pop_back();
     }
 
     if (!success) {
@@ -1228,6 +1255,21 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
             LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
                     __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+
+            // [TAG_SWA_PURGE] a trial of prepare(): remember the cells, the ubatches before this one may still attend to them
+            if (swa_trial) {
+                swa_purge purge = { seq_to_stream[s], {}, {} };
+
+                for (uint32_t i = 0; i < cells.size(); ++i) {
+                    if (!cells.is_empty(i) && cells.seq_has(i, s) && cells.pos_get(i) <= seq_pos_max_rm[s]) {
+                        purge.idxs.push_back(i);
+                    }
+                }
+
+                purge.cells = cells.cp(purge.idxs);
+
+                swa_undo.push_back(std::move(purge));
+            }
 
             seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
         }
