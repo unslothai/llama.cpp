@@ -2008,7 +2008,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             if (is_split_host_copy) {
-                                ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
+                                ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), src->name, i_split);
                             } else {
                                 ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
                             }
@@ -4181,6 +4181,11 @@ bool ggml_backend_sched_alloc_released(ggml_backend_sched_t sched, ggml_backend_
     const int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
     return ggml_gallocr_alloc_released(sched->galloc, backend_index, size);
+}
+
+void ggml_backend_sched_raise_alloc_limit(ggml_backend_sched_t sched, size_t max_grow) {
+    GGML_ASSERT(sched);
+    sched->alloc_limit = std::max(sched->alloc_limit, max_grow);
 }
 
 void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable, size_t max_grow) {

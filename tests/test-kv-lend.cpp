@@ -9,27 +9,36 @@
 // runs on the CPU with LLAMA_KV_LEND_ANY_DEVICE=1 (no GPU / MoE cache needed for the growth path)
 
 #include "llama.h"
+#include "ggml-cpu.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int g_n_on     = 0;
 static int g_n_grow   = 0;
 static int g_n_off    = 0;
+static int g_n_fail   = 0;
 static bool g_verbose = false;
 
 static void log_cb(ggml_log_level level, const char * text, void *) {
     if (strstr(text, "KV lend: on")) {
         g_n_on++;
     }
-    if (strstr(text, "KV lend: growth")) {
+    if (strstr(text, "KV lend: growth ") && !strstr(text, "KV lend: growth failed")) {
         g_n_grow++;
     }
+    if (strstr(text, "KV lend: growth failed")) {
+        g_n_fail++;
+    } else
     if (strstr(text, "KV lend off")) {
         g_n_off++;
     }
@@ -270,8 +279,79 @@ static result script_midedit(llama_model * model, const cfg & c, bool lend, int 
     return r;
 }
 
-// script C: a sequence state saved from a plain context and restored into this one (longer than the lent cells), then decode
-static result script_restore(llama_model * model, const cfg & c, bool lend, const std::vector<uint8_t> & state, const std::vector<llama_token> & toks, int n_saved) {
+// the CPU buffer type with allocations that fail on request: as a device whose memory another program took
+static ggml_backend_buffer_t (*g_alloc)(ggml_backend_buffer_type_t, size_t) = nullptr;
+static int g_alloc_skip = -1; // allocations that still work, < 0: all of them
+static int g_alloc_fail = 0;  // allocations that fail after them
+static int g_n_refused  = 0;
+
+static ggml_backend_buffer_t alloc_or_fail(ggml_backend_buffer_type_t buft, size_t size) {
+    if (g_alloc_skip >= 0) {
+        if (g_alloc_skip > 0) {
+            g_alloc_skip--;
+        } else if (g_alloc_fail > 0) {
+            g_alloc_fail--;
+            g_n_refused++;
+            return nullptr;
+        }
+    }
+    return g_alloc(buft, size);
+}
+
+// script F: allocations fail while the KV grows (from token n_from on the first n_skip ones work, then n_fail do not). A decode may refuse the batch, but the
+// context must stay usable with everything it holds: after the memory is back, the same batch and the rest give the plain logits
+static result script_alloc_fail(llama_model * model, const cfg & c, bool lend, int n_total, int n_from, int n_skip, int n_fail, bool & hit) {
+    result r;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    rng g = {31};
+    std::vector<llama_token> toks(n_total);
+    for (auto & t : toks) {
+        t = (llama_token) (g.next() % (uint32_t) n_vocab);
+    }
+    const int on0 = g_n_on, gr0 = g_n_grow;
+    llama_context * ctx = make_ctx(model, c, lend);
+    if (!ctx) {
+        r.ok = false;
+        return r;
+    }
+    const int refused0 = g_n_refused;
+    llama_pos pos = 0;
+    try {
+        for (int i = 0; r.ok && i < n_total; i += 64) {
+            const int i1 = std::min(n_total, i + 64);
+            // every batch may be the one that grows
+            g_alloc_skip = lend && i >= n_from && g_n_refused == refused0 ? n_skip : -1;
+            g_alloc_fail = n_fail;
+            const llama_pos pos0  = pos;
+            const size_t    rows0 = r.rows.size();
+            r.ok = feed(ctx, toks, i, i1, 0, pos, 64, n_vocab, r.rows);
+            g_alloc_skip = -1;
+            if (!r.ok && g_n_refused > refused0) {
+                // the memory is back: the same batch again, once the context is willing to try
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+                pos = pos0;
+                r.rows.resize(rows0);
+                r.ok = feed(ctx, toks, i, i1, 0, pos, 64, n_vocab, r.rows);
+            }
+        }
+    } catch (const std::exception & err) {
+        g_alloc_skip = -1;
+        printf("decode threw: %s\n", err.what());
+        fflush(stdout);
+        r.ok = false;
+    }
+    g_alloc_skip = -1;
+    hit = g_n_refused > refused0;
+    llama_free(ctx);
+    r.n_on   = g_n_on - on0;
+    r.n_grow = g_n_grow - gr0;
+    return r;
+}
+
+// script C: a sequence state saved from a plain context and restored into this one (longer than the lent cells), then decode;
+// from host memory, or from a sequence state file (a server slot) or a context state file
+static result script_restore(llama_model * model, const cfg & c, bool lend, const std::vector<uint8_t> & state, const std::vector<llama_token> & toks, int n_saved,
+        const char * seq_file = nullptr, const char * ctx_file = nullptr) {
     result r;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const int on0 = g_n_on, gr0 = g_n_grow;
@@ -280,9 +360,21 @@ static result script_restore(llama_model * model, const cfg & c, bool lend, cons
         r.ok = false;
         return r;
     }
-    const size_t n = llama_state_seq_set_data(ctx, state.data(), state.size(), 0);
-    if (n != state.size()) {
-        fprintf(stderr, "state restore read %zu of %zu bytes\n", n, state.size());
+    bool   ok = false;
+    size_t n  = 0;
+    if (seq_file || ctx_file) {
+        // the files hold the state and the tokens it was saved with
+        std::vector<llama_token> got(n_saved);
+        size_t n_got = 0;
+        ok = seq_file ? llama_state_seq_load_file(ctx, seq_file, 0, got.data(), got.size(), &n_got) > 0 :
+                        llama_state_load_file(ctx, ctx_file, got.data(), got.size(), &n_got);
+        ok = ok && n_got == got.size() && std::equal(got.begin(), got.end(), toks.begin());
+    } else {
+        n  = llama_state_seq_set_data(ctx, state.data(), state.size(), 0);
+        ok = n == state.size();
+    }
+    if (!ok) {
+        fprintf(stderr, "state restore failed (%zu of %zu bytes)\n", n, state.size());
         r.ok = false;
         llama_free(ctx);
         return r;
@@ -446,6 +538,10 @@ int main(int argc, char ** argv) {
             state.resize(llama_state_seq_get_size(ctx, 0));
             ok = llama_state_seq_get_data(ctx, state.data(), state.size(), 0) == state.size();
         }
+        const std::string seq_file = "test-kv-lend-seq.bin";
+        const std::string ctx_file = "test-kv-lend-ctx.bin";
+        ok = ok && llama_state_seq_save_file(ctx, seq_file.c_str(), 0, toks.data(), n_saved) > 0 &&
+             llama_state_save_file(ctx, ctx_file.c_str(), toks.data(), n_saved);
         if (ctx) {
             llama_free(ctx);
         }
@@ -456,7 +552,43 @@ int main(int argc, char ** argv) {
             const result a = script_restore(model, cc, false, state, toks, n_saved);
             const result b = script_restore(model, cc, true,  state, toks, n_saved);
             all &= compare("seq state restore past the cells", a, b, 1);
+            const result fa = script_restore(model, cc, false, state, toks, n_saved, seq_file.c_str());
+            const result fb = script_restore(model, cc, true,  state, toks, n_saved, seq_file.c_str());
+            all &= compare("seq state file past the cells", fa, fb, 1);
+            const result ga = script_restore(model, cc, false, state, toks, n_saved, nullptr, ctx_file.c_str());
+            const result gb = script_restore(model, cc, true,  state, toks, n_saved, nullptr, ctx_file.c_str());
+            all &= compare("context state file past the cells", ga, gb, 1);
         }
+        std::remove(seq_file.c_str());
+        std::remove(ctx_file.c_str());
+    }
+
+    {
+        cfg cc = c;
+        cc.fa = true;
+        const int n_part = std::min(n_total, (int) (5*c.lend));
+        ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        g_alloc = buft->iface.alloc_buffer;
+        buft->iface.alloc_buffer = alloc_or_fail;
+        bool hit = false;
+        const result a = script_alloc_fail(model, cc, false, n_part, 0, 0, 0, hit);
+        // at the second growth twice the cells and the needed cells differ: one failure makes the KV grow in a smaller step
+        for (int n_from : { 0, (int) (2*c.lend) })
+        for (int n_fail : { 1, 1000000 }) {
+            for (int n_skip = 0; n_skip < 64; ++n_skip) {
+                const int fail0 = g_n_fail;
+                const result b = script_alloc_fail(model, cc, true, n_part, n_from, n_skip, n_fail, hit);
+                if (!hit) {
+                    // a growth makes no more than n_skip allocations: every one of them has failed once
+                    all &= n_skip > 0;
+                    break;
+                }
+                const std::string name = "from " + std::to_string(n_from) + ": alloc " + std::to_string(n_skip) + (n_fail == 1 ? " fails once" : " and later fail");
+                all &= compare(name.c_str(), a, b, 1);
+                printf("  growths that failed: %d\n", g_n_fail - fail0);
+            }
+        }
+        buft->iface.alloc_buffer = g_alloc;
     }
 
     llama_model_free(model);

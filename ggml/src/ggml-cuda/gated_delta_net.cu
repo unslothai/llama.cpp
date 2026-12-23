@@ -5,9 +5,106 @@
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml-cuda/common-fastdiv.cuh"
 #include "ggml-cuda/convert.cuh"
+#include "ggml-cuda/norm.cuh"
 
 #include <cstdint>
 #include <cstdlib>
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+#include <atomic>
+#include <cuda_pipeline.h>
+#if __has_include("ggml-cuda/common-arch.cuh")
+#include "ggml-cuda/common-arch.cuh"
+#endif
+
+// Two warps share a head's Q/K row. Each group of eight lanes owns one state
+// column, with the same 16 products per lane and butterfly order as the scalar GDN.
+static __global__ __launch_bounds__(64) void gdn_prefill_24(
+        const float * q, const float * k, const float * v, const float * g, const float * beta,
+        const float * initial, float * dst, float * state, int n, float scale) {
+#ifdef CP_ASYNC_AVAILABLE
+    struct alignas(16) row {
+        float q[128], k[128], aux[10]; // eight V columns, log gate, beta
+    };
+    __shared__ row ring[4];
+    const int h = blockIdx.x;
+    const int base = 8*blockIdx.y;
+    const int tid = threadIdx.x;
+    const int col = base + tid/8;
+    const int lane = tid % 8;
+    const int addr = (h*128 + col)*128 + lane;
+
+    const float * aux = tid == 8 ? g + h : tid == 9 ? beta + h : v + h*128 + base + tid%8;
+    const int aux_stride = tid < 8 ? 24*128 : 24;
+
+    // Every lane commits a group, including empty ones to drain the tail.
+    auto stage = [&](int t) {
+        if (t < n) {
+            row & r = ring[t & 3];
+            const int off = (t*24 + h)*128;
+            const int j = 4*(tid % 32);
+            __pipeline_memcpy_async((tid < 32 ? r.k : r.q) + j, (tid < 32 ? k : q) + off + j, 16);
+            if (tid < 10) {
+                __pipeline_memcpy_async(r.aux + tid, aux + t*aux_stride, 4);
+            }
+            __syncwarp();
+        }
+        __pipeline_commit();
+    };
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        stage(i);
+    }
+    float s[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        s[i] = initial[addr + 8*i];
+    }
+#pragma unroll 1
+    for (int t = 0; t < n; ++t) {
+        // Slots t, t+1, t+2 are committed. The barrier also retires all
+        // readers of t-1 before that slot is reused for t+3.
+        __pipeline_wait_prior(2);
+        __syncthreads();
+        stage(t + 3);
+        const row & r = ring[t & 3];
+        const float decay = expf(r.aux[8]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            kv += s[i]*r.k[lane + 8*i];
+        }
+        const float delta = (r.aux[tid/8] - decay*warp_reduce_sum<8>(kv))*r.aux[9];
+        float attn = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            s[i] = decay*s[i] + r.k[lane + 8*i]*delta;
+            attn += s[i]*r.q[lane + 8*i];
+        }
+        const float out = warp_reduce_sum<8, true>(attn);
+        if (lane == 0) {
+            dst[(t*24 + h)*128 + col] = out*scale;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        state[addr + 8*i] = s[i];
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+static bool gdn_prefill_24_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_GDN_PREFILL_24");
+        return e && e[0] == '1' && e[1] == 0;
+    }();
+    return enabled;
+}
+#endif
 
 // largest ubatch that still takes the prologue variant: it wins up to 8-16 tokens and ties at 16
 // (RDNA3.5/4, T4, A100), and loses from 32 tokens on
@@ -41,9 +138,10 @@ struct gdn_replay_args {
     const float *   a;
 };
 
-// the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
-static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
-    const float4 x = ((const float4 *) row)[lane % 32];
+// the scale of rms_norm_f32<T, 32, 1, true> for a row of 128 values, with the same order of the sums
+template <typename T>
+static __device__ __forceinline__ float gdn_rms_norm_scale(const T * row, const int lane, const float eps) {
+    const float4 x = rms_norm_load4(row, lane % 32);
     float tmp = 0.0f;
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
     tmp = warp_reduce_sum<32>(tmp);
@@ -80,7 +178,7 @@ gated_delta_net_cuda(const T *     q,
                                      int64_t       state_slot_stride,
                                      int           K,
                                      const gdn_replay_args rep) {
-    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128 && std::is_same_v<T, float>), "the prologue is for F32, S_v 128 without KDA");
+    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
 
@@ -194,15 +292,16 @@ gated_delta_net_cuda(const T *     q,
         }
 
         if constexpr (prologue) {
-            // each step rounds as the op it stands for
+            // each step rounds as the op it stands for, to T
+            const auto round_t = [](const float x) { return ggml_cuda_cast<float>(ggml_cuda_cast<T>(x)); };
             const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
             const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r]  = scale_k * k_reg[r];
-                k_reg[r] *= rep.qk_scale;
-                q_reg[r]  = scale_q * q_reg[r];
-                q_reg[r] *= rep.qk_scale;
+                k_reg[r] = round_t(scale_k * k_reg[r]);
+                k_reg[r] = round_t(k_reg[r] * rep.qk_scale);
+                q_reg[r] = round_t(scale_q * q_reg[r]);
+                q_reg[r] = round_t(q_reg[r] * rep.qk_scale);
             }
 
             beta_val = 1.0f / (1.0f + expf(-beta_val));
@@ -354,7 +453,7 @@ static void launch_gated_delta_net(
     const uint3 rq3_magic   = init_fastdiv_values(rq3);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
-    if constexpr (!KDA && !keep_rs_t && std::is_same_v<T, float>) {
+    if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
             ggml_cuda_kernel_launch(gated_delta_net_cuda<T, 128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
@@ -463,16 +562,24 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     if (ggml_cuda_gdn_prologue_disabled() || (max_tokens >= 0 && v->ne[2] > max_tokens)) {
         return false;
     }
-    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || dst->src[0]->type != GGML_TYPE_F32) {
+    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1) {
         return false;
     }
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
     }
-    ggml_cuda_gdn_mma_args<float> args = ggml_cuda_gdn_mma_args_from_tensor<float>(dst);
-    args.state_out = cache.data;
-    return !ggml_cuda_gdn_mma_supported(device, args);
+    const auto mma_runs = [&](auto type_tag) {
+        using T = decltype(type_tag);
+        ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
+        args.state_out = cache.data;
+        return ggml_cuda_gdn_mma_supported(device, args);
+    };
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:  return !mma_runs(float{});
+        case GGML_TYPE_BF16: return !mma_runs(nv_bfloat16{});
+        default:             return false;
+    }
 }
 
 template <typename T>
@@ -508,39 +615,32 @@ static void ggml_cuda_op_gated_delta_net_t(
     GGML_ASSERT(nek3 == neq3);
     const int64_t rq3 = nev3 / neq3;
 
-    const T *     q_d = (const T *) src_q->data;
-    const T *     k_d = (const T *) src_k->data;
+    // with a prologue the kernel reads what the q, k, g and beta nodes read
+    const ggml_tensor * q_rows = pro ? pro->q : src_q;
+    const ggml_tensor * k_rows = pro ? pro->k : src_k;
+    GGML_ASSERT(q_rows->type == src_q->type && k_rows->type == src_q->type);
+    const T *     q_d = (const T *) q_rows->data;
+    const T *     k_d = (const T *) k_rows->data;
     const T *     v_d = (const T *) src_v->data;
-    const float * g_d = (const float *) src_g->data;
-    const float * b_d = (const float *) src_beta->data;
-    if constexpr (std::is_same_v<T, float>) {
-        // with a prologue the kernel reads what the q, k, g and beta nodes read
-        if (pro) {
-            q_d = pro->q;
-            k_d = pro->k;
-            g_d = pro->alpha;
-            b_d = pro->beta;
-        }
-    } else {
-        GGML_ASSERT(pro == nullptr);
-    }
+    const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
+    const float * b_d = pro ? pro->beta  : (const float *) src_beta->data;
 
     const float * s_d   = (const float *) src_state->data;
     float *       dst_d = (float *) dst->data;
 
-    GGML_ASSERT(ggml_is_contiguous_rows(src_q));
-    GGML_ASSERT(ggml_is_contiguous_rows(src_k));
+    GGML_ASSERT(ggml_is_contiguous_rows(q_rows));
+    GGML_ASSERT(ggml_is_contiguous_rows(k_rows));
     GGML_ASSERT(ggml_is_contiguous_rows(src_v));
-    GGML_ASSERT(ggml_are_same_stride(src_q, src_k));
+    GGML_ASSERT(ggml_are_same_stride(q_rows, k_rows));
     GGML_ASSERT(src_g->ne[0] == 1 || kda);
     GGML_ASSERT(ggml_is_contiguous(src_g));
     GGML_ASSERT(ggml_is_contiguous(src_beta));
     GGML_ASSERT(ggml_is_contiguous(src_state));
 
     // strides in elements (beta strides used for both g and beta offset computation)
-    const int64_t sq1 = pro ? pro->sq1 : nbq1 / sizeof(T);
-    const int64_t sq2 = pro ? pro->sq2 : nbq2 / sizeof(T);
-    const int64_t sq3 = pro ? pro->sq3 : nbq3 / sizeof(T);
+    const int64_t sq1 = q_rows->nb[1] / sizeof(T);
+    const int64_t sq2 = q_rows->nb[2] / sizeof(T);
+    const int64_t sq3 = q_rows->nb[3] / sizeof(T);
     const int64_t sv1 = nbv1 / sizeof(T);
     const int64_t sv2 = nbv2 / sizeof(T);
     const int64_t sv3 = nbv3 / sizeof(T);
@@ -640,6 +740,38 @@ static void ggml_cuda_op_gated_delta_net_t(
             return;
         }
     }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
+    // Nano GDP expands one token to three GDN updates. Keep the ordinary
+    // layout and produce every output, even for non-padded inputs.
+    if (H == 24 && neqk1 == 24 && n_tokens >= 192 && n_tokens <= INT_MAX/(24*128) &&
+            S_v == 128 && neq0 == 128 && n_seqs == 1 && !kda && K == 1 && !rep.keep && !rep.st[0] &&
+            gdn_prefill_24_enabled() && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_BLACKWELL &&
+            cp_async_available(ggml_cuda_info().devices[ctx.device].cc) &&
+            src_q->type == GGML_TYPE_F32 && src_k->type == GGML_TYPE_F32 && src_v->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(src_q, src_v) && ggml_are_same_shape(src_k, src_v) &&
+            ggml_are_same_shape(src_g, src_beta) && src_g->ne[1] == H && src_g->ne[2] == n_tokens &&
+            ggml_is_contiguous(src_q) && ggml_is_contiguous(src_k) && ggml_is_contiguous(src_v) &&
+            (((uintptr_t) v_d | (uintptr_t) g_d | (uintptr_t) b_d) & 3) == 0 &&
+            (((uintptr_t) q_d | (uintptr_t) k_d) & 15) == 0) {
+        // As for the MMA path, commit pending updates first on this stream.
+        if (src_pend) {
+            gdn_replay_args rep_only = rep;
+            rep_only.keep = true;
+            GDN_LAUNCH_N(false, false, true, 0, rep_only);
+        }
+        ggml_cuda_kernel_launch(gdn_prefill_24, ggml_cuda_kernel_launch_params(dim3(24, 16), dim3(64), 0, stream),
+            (const float *) q_d, (const float *) k_d, (const float *) v_d, g_d, b_d,
+            src_pend ? (const float *) state_d : s_d, dst_d, state_d, (int) n_tokens, scale);
+        static std::atomic<unsigned> calls { 0 };
+        const unsigned count = ++calls;
+        if ((count & (count - 1)) == 0) {
+            GGML_LOG_INFO("%s: GGML_CUDA_GDN_PREFILL_24=1 launch %u, %d updates, replay %d\n",
+                    __func__, count, (int) n_tokens, int(src_pend != nullptr));
+        }
+        return;
+    }
+#endif
 
     if (kda) {
         if (keep_rs) {

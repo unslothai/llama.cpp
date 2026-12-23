@@ -194,6 +194,12 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
+    /*.op               =*/ LLM_FUSED_OP_OUT_PROD,
+    /*.name             =*/ "outer product",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -438,10 +444,21 @@ llama_context::llama_context(
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
+    // only the Inkling 2 depth mix uses it, skip the probe for the other models
+    cparams.fused_out_prod = true;
+    cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // the ubatch stride (common_fit_apply_lm_batch, LLAMA_MOE_LAYER_MAJOR_STRIDE=1) is the n_batch the caller started from: it must
+    // divide the grown n_batch and be smaller than it, else it is off
+    cparams.n_ubatch_stride = params.n_ubatch_stride;
+    if (cparams.n_ubatch_stride > 0 && (cparams.n_ubatch_stride >= cparams.n_batch || cparams.n_batch % cparams.n_ubatch_stride != 0)) {
+        cparams.n_ubatch_stride = 0;
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -483,6 +500,14 @@ llama_context::llama_context(
     cparams.kv_resident = params.kv_resident;
     if (const char * env = getenv("LLAMA_KV_RESIDENT")) {
         cparams.kv_resident = (uint32_t) std::max(0, atoi(env));
+    }
+
+    if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
+#if !defined(__linux__) && !defined(__APPLE__)
+        throw std::runtime_error("kv_offload_dir is only supported on Linux and macOS");
+#endif
+        // the memory of the model decides which layers go to the file, see the check after create_memory
+        cparams.kv_offload_dir = params.kv_offload_dir;
     }
 
     // resolved after flash attention, see resolve_fused_ops()
@@ -530,7 +555,13 @@ llama_context::llama_context(
         }
         // no group is larger than the ubatches of one batch
         if (cparams.n_ubatch > 0) {
+            const int lm_ub_max_env = lm_ub_max;
             lm_ub_max = std::max(1, std::min<int>(lm_ub_max, (int) ((cparams.n_batch + cparams.n_ubatch - 1)/cparams.n_ubatch)));
+            if (cparams.n_ubatch_stride > 0) {
+                // each stride piece is split on its own (e.g. -b 2048 -ub 1536 grown to 4096: 1536, 512, 1536, 512)
+                const int n_ub_stride = (int) ((cparams.n_batch/cparams.n_ubatch_stride)*((cparams.n_ubatch_stride + cparams.n_ubatch - 1)/cparams.n_ubatch));
+                lm_ub_max = std::max(1, std::min<int>(lm_ub_max_env, n_ub_stride));
+            }
         }
         lm_verbose = getenv("LLAMA_MOE_LAYER_MAJOR_LOG") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOG")) != 0;
         // LLAMA_MOE_LAYER_MAJOR_SERVER=0 turns off all of the following (server prompts: samplers, MTP targets, memory reserve and
@@ -651,6 +682,9 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
     LLAMA_LOG_INFO("%s: n_batch               = %u\n",   __func__, cparams.n_batch);
     LLAMA_LOG_INFO("%s: n_ubatch              = %u\n",   __func__, cparams.n_ubatch);
+    if (cparams.n_ubatch_stride > 0) {
+        LLAMA_LOG_INFO("%s: n_ubatch_stride       = %u (ubatches split as in batches of %u tokens, LLAMA_MOE_LAYER_MAJOR_STRIDE)\n", __func__, cparams.n_ubatch_stride, cparams.n_ubatch_stride);
+    }
     LLAMA_LOG_INFO("%s: causal_attn           = %d\n",   __func__, cparams.causal_attn);
     LLAMA_LOG_INFO("%s: flash_attn            = %s\n",   __func__, llama_flash_attn_type_name(params.flash_attn_type));
     LLAMA_LOG_INFO("%s: kv_unified            = %s\n",   __func__, cparams.kv_unified ? "true" : "false");
@@ -809,7 +843,7 @@ llama_context::llama_context(
         }
 
         // a Gemma4 assistant views the KV tensors and cells of its target: when the target lends its KV tail, this
-        // memory is made again after each growth of the target's KV (kv_lend_rebind)
+        // memory is made again after each growth of the target's KV (kv_lend_remake)
         if (memory && model.arch == LLM_ARCH_GEMMA4_ASSISTANT && cparams.ctx_other && cparams.ctx_other->kv_lend.active) {
             kv_lend_src        = cparams.ctx_other;
             kv_lend_dep_params = params_mem;
@@ -817,6 +851,12 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: KV lend: this draft context views the KV of its target (%u of %u cells allocated), "
                 "its memory is made again after each growth of the target\n", __func__,
                 kv_lend_src->kv_lend.n_phys, kv_lend_src->kv_lend.n_logical);
+        }
+
+        // a model whose memory keeps no layer in the file does not support it (the draft heads may have none)
+        if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
+                (!memory || memory->n_layers_in_file() == 0)) {
+            throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
         }
     }
 
@@ -1142,7 +1182,12 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            // ACCEL devices run ops of the CPU layers
+            const bool is_cpu_accel = device_fused && device_layer &&
+                ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
+                ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
+
+            if (device_fused != device_layer && !is_cpu_accel) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
@@ -1205,6 +1250,11 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fcdw) {
         resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
         cparams.auto_fcdw = false;
+    }
+
+    if (cparams.auto_fop) {
+        resolve(llm_fused_op_out_prod_probe, cparams.fused_out_prod);
+        cparams.auto_fop = false;
     }
 
     return fa_auto_disabled;
@@ -1607,6 +1657,12 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
         moe_cache->borrow(backend, have > need + margin ? have - need - margin : 0, model.no_alloc());
+    }
+
+    // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
+    if (sched_created && !sched_child && moe_cache && memory &&
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+        moe_cache->warmup();
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -3514,6 +3570,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+    // init() cleared it: only decode splits by the stride (the memory splits the whole batch in init_batch below)
+    balloc->set_ubatch_stride(cparams.n_ubatch_stride);
 
     // llama_set_ubatch_cut: init() cleared the cut; the memory splits the whole batch in init_batch below
     if (ubatch_cut_pos >= 0) {
@@ -3621,7 +3679,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
-    sched_reserve();
+    if (kv_lend.broken && kv_lend_rebuild(kv_lend.cache_want) && moe_cache) {
+        moe_cache->warm();
+    }
+    if (!kv_lend.broken) {
+        sched_reserve();
+    }
 
     bool did_optimize = false;
 
@@ -3636,6 +3699,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (ext + n_tokens_all > kv_lend.n_phys) {
             kv_lend_grow(std::max(kv_lend_used(), ext) + n_tokens_all, "decode");
         }
+    }
+    if (kv_lend.broken) {
+        LLAMA_LOG_ERROR("%s: KV lend: not enough device memory to compute\n", __func__);
+        return -2;
     }
 
     llama_memory_context_ptr mctx;
@@ -5089,6 +5156,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // KV lend: the usual graphs of a lent context hold smaller compute buffers than those of an unlent one, so the same group
+        // grows them by more. The limit counts from the size at the logical context, as without lending; the headroom below still
+        // keeps the group inside the free memory (LLAMA_KV_LEND_GROUP_GROW=0: count from the current size)
+        static const bool lend_group_grow = getenv("LLAMA_KV_LEND_GROUP_GROW") == nullptr || atoi(getenv("LLAMA_KV_LEND_GROUP_GROW")) != 0;
+        const size_t lend_c_now = kv_lend.active && lend_group_grow ? kv_lend_dev_compute() : 0;
+        const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_guarded) {
@@ -5101,10 +5174,21 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_headroom);
             }
         }
+        if (lend_grow > 0) {
+            ggml_backend_sched_raise_alloc_limit(sched.get(), lm_grow_max + lend_grow);
+        }
         ggml_status st = run(g);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
         lm_merged_active = false;
+        if (lend_grow > 0 && st == GGML_STATUS_SUCCESS) {
+            const size_t c_group = kv_lend_dev_compute();
+            static std::atomic<bool> logged { false };
+            if (c_group > lend_c_now + lm_grow_max && !logged.exchange(true)) {
+                LLAMA_LOG_INFO("decode_layer_major: KV lend: a group of %zu ubatches grew the compute buffers %.2f -> %.2f MiB, above the %.0f MiB limit "
+                    "without the lent share (LLAMA_KV_LEND_GROUP_GROW=0 disables)\n", b - a, lend_c_now/1048576.0, c_group/1048576.0, lm_grow_max/1048576.0);
+            }
+        }
         if (st != GGML_STATUS_ALLOC_FAILED) {
             n_sub++;
             if (st == GGML_STATUS_SUCCESS) {
@@ -5113,6 +5197,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
             return st;
         }
+        // from here on lm_grow_max is the limit this graph had, with the lent share
+        const size_t lm_grow_unlent = lm_grow_max;
+        const size_t lm_grow_max    = lm_grow_unlent + lend_grow;
+        GGML_UNUSED(lm_grow_max);
         const size_t over = ggml_backend_sched_get_alloc_over(sched.get());
         for (auto & [node, arr] : srcs) {
             std::copy(arr.begin(), arr.end(), node->src);
@@ -7199,8 +7287,12 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 // KV lend: a state read that failed for want of cells (llama_kv_cache_restore_need) grows the KV and reads it again
+bool llama_context::kv_lend_restore_can_retry() const {
+    return kv_lend.active && kv_lend.n_phys < kv_lend.n_logical && llama_kv_cache_restore_need > 0;
+}
+
 bool llama_context::kv_lend_restore_retry(const char * what) {
-    if (!kv_lend.active || kv_lend.n_phys >= kv_lend.n_logical || llama_kv_cache_restore_need == 0) {
+    if (!kv_lend_restore_can_retry()) {
         return false;
     }
     const uint32_t need = llama_kv_cache_restore_need;
@@ -7227,19 +7319,40 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    // the file readers throw where the host readers return 0: a read that failed for want of cells is tried again as well
+    const auto load = [&]() {
+        try {
+            return state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+        } catch (const std::exception &) {
+            if (!kv_lend_restore_can_retry()) {
+                throw;
+            }
+            return false;
+        }
+    };
     llama_kv_cache_restore_need = 0;
-    bool res = state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+    bool res = load();
     while (!res && kv_lend_restore_retry("state file restore")) {
-        res = state_load_file_once(filepath, tokens_out, n_token_capacity, n_token_count_out);
+        res = load();
     }
     return res;
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    const auto load = [&]() -> size_t {
+        try {
+            return state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+        } catch (const std::exception &) {
+            if (!kv_lend_restore_can_retry()) {
+                throw;
+            }
+            return 0;
+        }
+    };
     llama_kv_cache_restore_need = 0;
-    size_t res = state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+    size_t res = load();
     while (res == 0 && kv_lend_restore_retry("sequence state file restore")) {
-        res = state_seq_load_file_once(seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
+        res = load();
     }
     return res;
 }
@@ -7539,7 +7652,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
 // on only for a target context on a single GPU with a MoE cache; off with shared compute buffers
 // (LLAMA_SHARE_COMPUTE_BUFFERS), non-unified multi-stream KV, the resident KV window and memory modules other than
 // llama_kv_cache / _iswa / llama_memory_hybrid / _iswa / _idx. A Gemma4 assistant (draft-mtp on gemma4) views the KV of its
-// target: its memory is made again after each growth (kv_lend_rebind).
+// target: its memory is made again after each growth (kv_lend_remake).
 // llama_memory_hybrid_idx (qwen4exp, glm5-next, kimi-k31) keeps an indexer cache beside the attention KV, on the same
 // cells and slots: both are lent and grow together, cell for cell at the same indices, so the k-pool layout (which names
 // cells) moves over as it is; the recurrent states keep their size and move over by pointer.
@@ -7670,6 +7783,21 @@ size_t llama_context::kv_lend_dev_compute() const {
         ggml_backend_dev_t dev = ggml_backend_get_device(b);
         if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
             res += ggml_backend_sched_get_buffer_size(sched.get(), b);
+        }
+    }
+    return res;
+}
+
+// the free memory of the GPU, SIZE_MAX without one
+size_t llama_context::kv_lend_dev_free() const {
+    size_t res = SIZE_MAX;
+    for (auto * b : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            size_t fr = 0;
+            size_t tot = 0;
+            ggml_backend_dev_memory(dev, &fr, &tot);
+            res = std::min(res, fr);
         }
     }
     return res;
@@ -7975,6 +8103,7 @@ void llama_context::kv_lend_set_budget() {
 
     kv_lend.budget      = cache + kv_dev + c_dev;
     kv_lend.compute_max = c_dev + kv_lend.lent_compute;
+    kv_lend.compute_log = kv_lend.compute_max;
 
     LLAMA_LOG_INFO("%s: KV lend: device budget %.2f MiB = MoE cache %.2f + KV %.2f + compute %.2f MiB; "
         "the cache gives back %.2f MiB (KV) + %.2f MiB (compute) as the KV grows to %u cells\n", __func__,
@@ -7988,8 +8117,13 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     }
 
     const uint32_t n_old = kv_lend.n_phys;
-    const uint32_t n_new = (uint32_t) std::min<uint64_t>(kv_lend.n_logical, GGML_PAD(std::max<uint64_t>(2ull*n_old, need), 256));
+    uint32_t       n_new = (uint32_t) std::min<uint64_t>(kv_lend.n_logical, GGML_PAD(std::max<uint64_t>(2ull*n_old, need), 256));
     if (n_new <= n_old) {
+        return false;
+    }
+
+    // a growth that failed for want of memory is not tried again for each of the smaller batches the caller falls back to
+    if (kv_lend.stuck && ggml_time_us() - kv_lend.t_stuck_us < 1000000) {
         return false;
     }
 
@@ -8000,132 +8134,48 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     // pending shifts and copies go into the K/V before the cells are saved
     memory_update(false);
 
-    // 1. the attention KV that grows is copied cell for cell into the larger one (llama_kv_cache::lend_copy_from), which
-    //    keeps the cell layout of an unlent cache; LLAMA_KV_LEND_COMPACT=1 (or a cache the copy does not handle) goes
-    //    through the state API instead: it saves the cells and their K/V to host memory here and reads them back
-    //    packed from cell 0, a layout that changes the order of the attention sums on some backends (CUDA)
-    //    the SWA cache and the recurrent states keep their size and move over as they are
-    //    an indexer cache (llama_memory_hybrid_idx) is copied with the attention KV, both in place or both packed; packed,
-    //    it takes the cells the attention KV was read into, and every k-pool is grouped and pooled again
-    std::vector<uint8_t> state;
-    auto state_save = [&state](llama_memory_i * mem) {
-        const auto kvs = llama_kv_lend_grown(mem);
-        llama_io_write_dummy io_size(false);
-        for (llama_kv_cache * kv : kvs) {
-            kv->state_write(io_size);
-        }
-        state.resize(io_size.n_bytes());
-        llama_io_write_host io(state.data(), state.size());
-        for (llama_kv_cache * kv : kvs) {
-            kv->state_write(io);
-        }
-    };
-    const bool compact = llama_kv_lend_compact();
-    if (compact) {
-        state_save(memory.get());
-    }
-
     const size_t kv_old    = kv_lend_dev_bytes(memory.get());
-    const bool   had_cache = moe_cache != nullptr;
-    const size_t cache_old = had_cache ? cparams.moe_cache_size : 0;
+    const size_t cache_old = std::max(moe_cache ? cparams.moe_cache_size : 0, kv_lend.cache_want);
+    const bool   had_cache = cache_old > 0;
     // LLAMA_KV_LEND_CARRY: what the cache holds, taken before it is freed (host memory only: the experts are not copied)
     llama_moe_cache_carry carry;
-    if (had_cache && llama_kv_lend_carry()) {
+    if (moe_cache && llama_kv_lend_carry()) {
         carry = moe_cache->carry_export();
     }
 
-    // 2. free the views of the dependent contexts and the MoE cache
-    for (llama_context * d : kv_lend.deps) {
-        d->memory.reset();
+    // the backend allocates too (CUDA graphs, streams) and cannot go on without it: a rebuilt cache leaves this much free
+    if (kv_lend.cache_want == 0) {
+        const size_t free_old = kv_lend_dev_free();
+        kv_lend.free_keep = free_old == SIZE_MAX ? 0 : std::min<size_t>(256u << 20, free_old/2);
     }
+
+    // 1. the MoE cache makes room
     moe_cache.reset();
 
-    // 3. the memory again, larger: it takes over the parts that keep their size, then the old one is freed and the
-    //    cells of the attention KV are read back
-    llama_cparams cp = cparams;
-    cp.n_ctx     = n_new;
-    cp.n_ctx_seq = n_new;
-    bool copied = false;
-    {
-        llama_memory_ptr mem_old = std::move(memory);
-        memory.reset(model.create_memory(kv_lend.mem_params, cp));
-        if (!llama_kv_lend_transplant(mem_old.get(), memory.get())) {
-            GGML_ABORT("KV lend: the parts of the memory that keep their size changed size (%u -> %u cells)", n_old, n_new);
-        }
-        if (!compact) {
-            const auto kv_src = llama_kv_lend_grown(mem_old.get());
-            const auto kv_dst = llama_kv_lend_grown(memory.get());
-            copied = kv_src.size() == kv_dst.size();
-            for (size_t i = 0; copied && i < kv_dst.size(); ++i) {
-                copied = kv_dst[i]->lend_can_copy_from(*kv_src[i]);
-            }
-            for (size_t i = 0; copied && i < kv_dst.size(); ++i) {
-                if (!kv_dst[i]->lend_copy_from(*kv_src[i])) {
-                    GGML_ABORT("KV lend: the in-place copy of cache %zu failed after its check passed", i);
-                }
-            }
-            if (!copied) {
-                // nothing was copied yet: save the old cells through the state API
-                state_save(mem_old.get());
-            }
-        }
-    }
-    if (!copied) {
-        try {
-            const auto kvs = llama_kv_lend_grown(memory.get());
-            llama_io_read_host io(state.data(), state.size());
-            // the indexer adopts the cells the attention KV was read into, see llama_memory_hybrid_idx::state_read
-            llama_kv_cache::slot_info_vec_t sinfos;
-            kvs[0]->state_read_sinfo(io, -1, 0, kvs.size() > 1 ? &sinfos : nullptr, nullptr);
-            if (kvs.size() > 1) {
-                kvs[1]->state_read_sinfo(io, -1, 0, nullptr, &sinfos);
-                static_cast<llama_memory_hybrid_idx *>(memory.get())->lend_stale_all();
-            }
-        } catch (const std::exception & err) {
-            GGML_ABORT("KV lend: restoring %zu bytes of KV state into %u cells failed: %s", state.size(), n_new, err.what());
-        }
-    }
-    const size_t state_bytes = state.size();
-    state.clear();
-    state.shrink_to_fit();
-
-    kv_lend.n_phys = n_new;
-    mem_epoch++;
-
-    // the views of the dependents share the cells of the attention caches and reset them when they are made: keep the cells
-    if (!kv_lend.deps.empty()) {
-        std::vector<std::pair<llama_kv_cache *, llama_kv_cells_vec>> cells;
-        llama_kv_cache_iswa * iswa = llama_kv_lend_iswa(memory.get());
-        for (llama_kv_cache * kv : { iswa ? iswa->get_base() : llama_kv_lend_attn(memory.get()), iswa ? iswa->get_swa() : nullptr }) {
-            if (kv != nullptr) {
-                cells.emplace_back(kv, kv->lend_cells());
-            }
-        }
-        for (llama_context * d : kv_lend.deps) {
-            d->kv_lend_rebind();
-        }
-        for (auto & [kv, c] : cells) {
-            kv->lend_set_cells(c);
-        }
+    // 2. the memory again, larger, with twice the cells or, if they do not fit, only the cells that are needed
+    const uint32_t n_min = (uint32_t) std::min<uint64_t>(n_new, GGML_PAD(std::max<uint64_t>((uint64_t) n_old + 1, need), 256));
+    const bool   compact     = llama_kv_lend_compact();
+    bool         copied      = false;
+    size_t       state_bytes = 0;
+    bool         grown       = kv_lend_remake(n_new, compact, copied, state_bytes);
+    if (!grown && n_min < n_new) {
+        n_new = n_min;
+        grown = kv_lend_remake(n_new, compact, copied, state_bytes);
     }
 
-    // 4. the MoE cache gets what is left of the budget; the compute buffers keep their size at the logical context
+    // 3. the MoE cache gets what is left of the budget; the compute buffers keep their size at the logical context
     const size_t kv_new = kv_lend_dev_bytes(memory.get());
     size_t cache_new = 0;
     if (had_cache) {
-        const size_t c_keep = std::max(kv_lend.compute_max, kv_lend_dev_compute());
-        cache_new = kv_lend.budget > kv_new + c_keep ? kv_lend.budget - kv_new - c_keep : 0;
-        cache_new = std::min(cache_new, cache_old);
-        cparams.moe_cache_size = cache_new;
-        if (cache_new > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cache_new, cparams.moe_cache_cpu_share, cparams.ctx_type);
-        } else {
-            lm_enabled = false;
+        cache_new = cache_old;
+        if (grown) {
+            const size_t c_keep = std::max(kv_lend.compute_max, kv_lend_dev_compute());
+            cache_new = kv_lend.budget > kv_new + c_keep ? kv_lend.budget - kv_new - c_keep : 0;
+            cache_new = std::min(cache_new, cache_old);
         }
     }
-
-    sched_need_reserve = true;
-    sched_reserve();
+    const bool usable = kv_lend_rebuild(cache_new);
+    cache_new = moe_cache ? cparams.moe_cache_size : 0;
 
     // after the reserve: it makes the group that borrows the compute buffer, which needs the cache still empty
     if (moe_cache) {
@@ -8153,6 +8203,14 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
 
     const size_t c_new = kv_lend_dev_compute();
     const double t_ms  = (ggml_time_us() - t_start_us)/1000.0;
+    kv_lend.stuck = !grown;
+    if (!grown) {
+        kv_lend.t_stuck_us = ggml_time_us();
+        LLAMA_LOG_ERROR("%s: KV lend: growth failed (%s, need %u): not enough device memory for %u cells, the KV keeps its %u of %u cells, "
+            "MoE cache %.2f -> %.2f MiB, %.1f ms\n", __func__, why, need, n_new, n_old, kv_lend.n_logical,
+            cache_old/1048576.0, cache_new/1048576.0, t_ms);
+        return false;
+    }
     kv_lend.n_grow++;
     kv_lend.t_grow_ms += t_ms;
 
@@ -8166,15 +8224,179 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
             (cache_new + kv_new + c_new)/1048576.0, kv_lend.budget/1048576.0);
     }
 
+    return usable;
+}
+
+// makes the memory again with n_new cells and moves everything over; false if there is no memory for it: then nothing has changed
+bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes) {
+    // the attention KV that grows is copied cell for cell into the larger one (llama_kv_cache::lend_copy_from), which
+    // keeps the cell layout of an unlent cache; LLAMA_KV_LEND_COMPACT=1 (or a cache the copy does not handle) goes
+    // through the state API instead: it saves the cells and their K/V to host memory and reads them back
+    // packed from cell 0, a layout that changes the order of the attention sums on some backends (CUDA)
+    // the SWA cache and the recurrent states keep their size and move over as they are
+    // an indexer cache (llama_memory_hybrid_idx) is copied with the attention KV, both in place or both packed; packed,
+    // it takes the cells the attention KV was read into, and every k-pool is grouped and pooled again
+    llama_cparams cp = cparams;
+    cp.n_ctx     = n_new;
+    cp.n_ctx_seq = n_new;
+
+    llama_memory_ptr              mem_new;
+    std::vector<llama_memory_ptr> views;
+    std::vector<std::pair<llama_kv_cache *, llama_kv_cells_vec>> cells;
+    bool moved = false;
+
+    // the views of the dependents share the cells of the attention caches and reset them when they are made: keep the cells
+    auto cells_back = [&cells]() {
+        for (auto & [kv, c] : cells) {
+            kv->lend_set_cells(c);
+        }
+        cells.clear();
+    };
+
+    try {
+        // the old memory stays until the new one is complete
+        mem_new.reset(model.create_memory(kv_lend.mem_params, cp));
+
+        const auto kv_src = llama_kv_lend_grown(memory.get());
+        const auto kv_dst = llama_kv_lend_grown(mem_new.get());
+        copied = !compact && kv_src.size() == kv_dst.size();
+        for (size_t i = 0; copied && i < kv_dst.size(); ++i) {
+            copied = kv_dst[i]->lend_can_copy_from(*kv_src[i]);
+        }
+        std::vector<uint8_t> state;
+        if (!copied) {
+            llama_io_write_dummy io_size(false);
+            for (llama_kv_cache * kv : kv_src) {
+                kv->state_write(io_size);
+            }
+            state.resize(io_size.n_bytes());
+            llama_io_write_host io(state.data(), state.size());
+            for (llama_kv_cache * kv : kv_src) {
+                kv->state_write(io);
+            }
+        }
+        state_bytes = state.size();
+
+        if (!llama_kv_lend_transplant(memory.get(), mem_new.get())) {
+            GGML_ABORT("KV lend: the parts of the memory that keep their size changed size (%u -> %u cells)", kv_lend.n_phys, n_new);
+        }
+        moved = true;
+
+        if (copied) {
+            for (size_t i = 0; i < kv_dst.size(); ++i) {
+                if (!kv_dst[i]->lend_copy_from(*kv_src[i])) {
+                    GGML_ABORT("KV lend: the in-place copy of cache %zu failed after its check passed", i);
+                }
+            }
+        } else {
+            llama_io_read_host io(state.data(), state.size());
+            // the indexer adopts the cells the attention KV was read into, see llama_memory_hybrid_idx::state_read
+            llama_kv_cache::slot_info_vec_t sinfos;
+            kv_dst[0]->state_read_sinfo(io, -1, 0, kv_dst.size() > 1 ? &sinfos : nullptr, nullptr);
+            if (kv_dst.size() > 1) {
+                kv_dst[1]->state_read_sinfo(io, -1, 0, nullptr, &sinfos);
+                static_cast<llama_memory_hybrid_idx *>(mem_new.get())->lend_stale_all();
+            }
+        }
+
+        if (!kv_lend.deps.empty()) {
+            llama_kv_cache_iswa * iswa = llama_kv_lend_iswa(mem_new.get());
+            for (llama_kv_cache * kv : { iswa ? iswa->get_base() : llama_kv_lend_attn(mem_new.get()), iswa ? iswa->get_swa() : nullptr }) {
+                if (kv != nullptr) {
+                    cells.emplace_back(kv, kv->lend_cells());
+                }
+            }
+            // a view is made of llama_get_memory(ctx_other) (create_memory): the new memory stands in for the old one meanwhile
+            std::swap(memory, mem_new);
+            try {
+                for (llama_context * d : kv_lend.deps) {
+                    llama_memory_params pm = d->kv_lend_dep_params;
+                    pm.mem_other = memory.get();
+                    views.emplace_back(d->model.create_memory(pm, d->cparams));
+                }
+            } catch (...) {
+                std::swap(memory, mem_new);
+                throw;
+            }
+            std::swap(memory, mem_new);
+            cells_back();
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: KV lend: %u cells: %s\n", __func__, n_new, err.what());
+        cells_back();
+        if (moved) {
+            llama_kv_lend_transplant(mem_new.get(), memory.get());
+        }
+        return false;
+    }
+
+    // the views go before the memory they view
+    for (size_t i = 0; i < views.size(); ++i) {
+        llama_context * d = kv_lend.deps[i];
+        d->memory = std::move(views[i]);
+        d->mem_epoch++;
+        d->sched_need_reserve = true;
+    }
+    memory = std::move(mem_new);
+    mem_epoch++;
+    kv_lend.n_phys = n_new;
+
     return true;
 }
 
-void llama_context::kv_lend_rebind() {
-    llama_memory_params pm = kv_lend_dep_params;
-    pm.mem_other = kv_lend_src->memory.get();
-    memory.reset(model.create_memory(pm, cparams));
-    mem_epoch++;
-    sched_need_reserve = true;
+// the MoE cache and the compute buffers for the memory as it is now; with too little free device memory the cache gets smaller until both fit
+// false if nothing fits: then decode() refuses to run, and the next growth or decode tries again
+bool llama_context::kv_lend_rebuild(size_t cache_size) {
+    const bool required = llama_moe_cache::required(model);
+
+    kv_lend.broken     = false;
+    kv_lend.cache_want = 0;
+
+    for (size_t size = cache_size; ; ) {
+        moe_cache.reset();
+        const char * what = "the MoE cache";
+        try {
+            if (size > 0) {
+                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share, cparams.ctx_type);
+            } else if (required) {
+                throw std::runtime_error("the experts that are not in host memory need it");
+            }
+            cparams.moe_cache_size = size;
+            if (cache_size > 0 && !moe_cache && lm_enabled) {
+                lm_enabled     = false;
+                kv_lend.lm_off = true;
+            } else if (moe_cache && kv_lend.lm_off) {
+                lm_enabled     = true;
+                kv_lend.lm_off = false;
+            }
+            what = "the compute buffers";
+            sched_need_reserve = true;
+            sched_reserve();
+            const size_t free_now  = kv_lend_dev_free();
+            const size_t free_keep = size < cache_size ? std::max<size_t>(kv_lend.free_keep, 128u << 20) : kv_lend.free_keep;
+            if (size == 0 || free_now >= free_keep) {
+                if (size < cache_size) {
+                    kv_lend.cache_want = cache_size;
+                }
+                return true;
+            }
+            LLAMA_LOG_WARN("%s: KV lend: a MoE cache of %.2f MiB leaves only %.2f MiB of device memory free, %.2f MiB are kept\n", __func__,
+                size/1048576.0, free_now/1048576.0, free_keep/1048576.0);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("%s: KV lend: no memory for %s next to a MoE cache of %.2f MiB: %s\n", __func__, what, size/1048576.0, err.what());
+            sched_need_reserve = true;
+        }
+        if (size == 0) {
+            break;
+        }
+        size = size > (64u << 20) ? size/4*3 : 0;
+    }
+
+    moe_cache.reset();
+    kv_lend.cache_want = cache_size;
+    kv_lend.broken     = true;
+
+    return false;
 }
 
 //
@@ -8535,7 +8757,9 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.n_ubatch_stride             =*/ 0,
         /*.kv_resident                 =*/ 0,
+        /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -9393,6 +9617,10 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+uint32_t llama_kv_lend_stuck_cells(const llama_context * ctx) {
+    return ctx->kv_lend_stuck();
 }
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {
