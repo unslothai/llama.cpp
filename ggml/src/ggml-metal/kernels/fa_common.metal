@@ -4,6 +4,8 @@ constant bool FC_flash_attn_ext_has_bias  [[function_constant(FC_FLASH_ATTN_EXT 
 constant bool FC_flash_attn_ext_has_scap  [[function_constant(FC_FLASH_ATTN_EXT + 3)]];
 constant bool FC_flash_attn_ext_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT + 4)]];
 constant bool FC_flash_attn_ext_has_rel   [[function_constant(FC_FLASH_ATTN_EXT + 5)]];
+// indexed bias: rel is the F32 table [n_bins, n_head, ne01*ne03], ib the bins [ne11, ne01*ne03]
+constant bool FC_flash_attn_ext_has_ib    [[function_constant(FC_FLASH_ATTN_EXT + 6)]];
 
 constant bool FC_flash_attn_ext_bc_mask [[function_constant(FC_FLASH_ATTN_EXT + 10)]];
 
@@ -61,7 +63,8 @@ void kernel_flash_attn_ext_impl(
         threadgroup  half * shmem_f16,
         uint3   tgpig,
         ushort  tiisg,
-        ushort  sgitg) {
+        ushort  sgitg,
+        device const char * ib) {
     using q4_t    = typename value_type_4   <q_t>::type;
     using q8x8_t  = typename value_type_8x8 <q_t>::type;
     using k4x4_t  = typename value_type_4x4 <k_t>::type;
@@ -459,6 +462,27 @@ void kernel_flash_attn_ext_impl(
                     }
                 }
 
+                // indexed bias: column ic0*C + 2*tiisg and the next one, in F32 like the CPU reference
+                if (FC_flash_attn_ext_has_ib && iq1 + j < args.ne01) {
+                    device const float   * pr = (device const float   *) (rel + iq2*args.nb_r1 + (iq1 + j)*args.nb_r2 + iq3*args.nb_r3);
+                    device const int32_t * pb = (device const int32_t *) (ib + (iq1 + j)*args.nb_i1 + iq3*args.nb_i3);
+
+                    const int32_t ik = ic0*C + 2*tiisg;
+
+                    if (ik < args.ne11) {
+                        const int32_t b = pb[ik];
+                        if ((uint) b < (uint) args.ne_r0) {
+                            s2[0] += pr[b];
+                        }
+                    }
+                    if (ik + 1 < args.ne11) {
+                        const int32_t b = pb[ik + 1];
+                        if ((uint) b < (uint) args.ne_r0) {
+                            s2[1] += pr[b];
+                        }
+                    }
+                }
+
                 // mqk = mqk + slope*mask
                 if (blk_cur != 2) {
                     if (FC_flash_attn_ext_has_bias) {
@@ -736,19 +760,23 @@ kernel void kernel_flash_attn_ext(
         device const char * blk,
         device       char * dst,
         device const char * rel,
+        device const char * ib,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
 #define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, shmem_f16, tgpig, tiisg, sgitg
+// indexed bias: the impl takes the bins last
+#define FWD_ARGS_IB FWD_ARGS, ib
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
-      //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS); break;
-      //case 2: kernel_flash_attn_ext_impl<FWD_TMPL, 2>(FWD_ARGS); break;
-        case 4: kernel_flash_attn_ext_impl<FWD_TMPL, 4>(FWD_ARGS); break;
-        case 8: kernel_flash_attn_ext_impl<FWD_TMPL, 8>(FWD_ARGS); break;
+      //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS_IB); break;
+      //case 2: kernel_flash_attn_ext_impl<FWD_TMPL, 2>(FWD_ARGS_IB); break;
+        case 4: kernel_flash_attn_ext_impl<FWD_TMPL, 4>(FWD_ARGS_IB); break;
+        case 8: kernel_flash_attn_ext_impl<FWD_TMPL, 8>(FWD_ARGS_IB); break;
     }
 #undef FWD_TMPL
+#undef FWD_ARGS_IB
 #undef FWD_ARGS
 }
