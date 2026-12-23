@@ -1633,6 +1633,9 @@ static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
 // cm1 and cm2: native fp8 QK and PV MMA, K/V read straight from the e4m3 cache
 static constexpr uint32_t FA_FLAG_FP8 = 4096;
 
+// Separate cache key and SPIR-V. No staged loads exist in the direct variant.
+static constexpr uint32_t FA_FLAG_DIRECT_512 = 2048u;
+
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
                                                   uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8) {
@@ -1650,6 +1653,10 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                      (params.flip_no_prefetch ? 2048 : 0) |
                      (use_kv_rows       ? 512 : 0) |
                      (use_fp8           ? FA_FLAG_FP8 : 0);
+
+    if (params.direct_kv_512) {
+        flags |= FA_FLAG_DIRECT_512;
+    }
 
     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
 
@@ -2956,6 +2963,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (f32acc) { shader_data = flash_attn_f32_f16_cm1_intel_data;        shader_size = flash_attn_f32_f16_cm1_intel_len; }
                 else        { shader_data = flash_attn_f32_f16_f16acc_cm1_intel_data; shader_size = flash_attn_f32_f16_f16acc_cm1_intel_len; }
                 name = aligned ? "flash_attn_f32_f16_aligned_cm1_intel" : "flash_attn_f32_f16_cm1_intel";
+            } else if (fa.first.flags & FA_FLAG_DIRECT_512) {
+                shader_data = flash_attn_f32_f16_direct512_cm1_data;
+                shader_size = flash_attn_f32_f16_direct512_cm1_len;
+                name = "flash_attn_f32_f16_direct512_cm1";
             } else {
                 if (f32acc) { shader_data = FP8_SEL_DATA(fp8_native, flash_attn_f32_f16_cm1);        shader_size = FP8_SEL_LEN(fp8_native, flash_attn_f32_f16_cm1); }
                 else        { shader_data = FP8_SEL_DATA(fp8_native, flash_attn_f32_f16_f16acc_cm1); shader_size = FP8_SEL_LEN(fp8_native, flash_attn_f32_f16_f16acc_cm1); }
@@ -11301,7 +11312,7 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t kvshstride = (params.shmem_staging ? std::max(hsk_pad, hsv_pad) : MatBr) / 4 + 2;
     const uint32_t vsh_stride = MatBc / 4 * row_split;
     const uint32_t sg_split = params.flip ? 1 : params.row_split / row_split;
-    const uint32_t ksh = ((sg_split * kvshstride >= vsh_stride) ? (sg_split * Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
+    const uint32_t ksh = params.direct_kv_512 ? 0u : ((sg_split * kvshstride >= vsh_stride) ? (sg_split * Bc * kvshstride) : (Bc * vsh_stride)) * f16vec4;
 
     const uint32_t slope = Br * acctype;
 
@@ -11321,6 +11332,9 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     const uint32_t bias_rows_sh = ggml_vk_fa_cm1_intel(device, params.subgroup_size) ? Br * 2 * (uint32_t)sizeof(uint32_t) : 0;
 
     uint32_t total_size = tmpsh + iq_shmem + Qf + Psh + sfsh + ksh + pvsh + slope + qs_sh + kv_rows_sh + bias_rows_sh + params.limit_occupancy_shmem * 16;
+    if (params.direct_kv_512 && params.limit_occupancy_shmem == 0) {
+        total_size += 16; // occupancy_limiter still declares one vec4
+    }
 
     if (params.flip) {
         const uint32_t d_pad = std::max(hsk_pad, hsv_pad);
@@ -11461,6 +11475,38 @@ static vk_fa_fp8_sel ggml_vk_fa_fp8_select(ggml_backend_vk_context * ctx, const 
         }
     }
     return sel;
+}
+
+// The Windows 8060S has 32 KiB LDS. With aligned dense F16 KV and full
+// 16-wide head tiles, the ordinary CM1 shader never needs its 8 KiB kvsh.
+// On by default; GGML_VK_FA_DIRECT_512=0 keeps the stock shader selection.
+static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params& params, uint32_t n, uint32_t kv) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_VK_FA_DIRECT_512");
+        return !(value && strcmp(value, "0") == 0);
+    }();
+    if (!enabled || params.path != FA_SCALAR || vk_instance.device_indices.size() != 1 ||
+        device->vendor_id != VK_VENDOR_ID_AMD || device->driver_id != vk::DriverId::eAmdProprietary ||
+        !device->fp16 || !device->uma || !strstr(device->properties.deviceName.data(), "8060S") ||
+        device->properties.limits.maxComputeSharedMemorySize != 32768 || device->subgroup_size != 64 ||
+        !device->coopmat1_fa_support || !device->coopmat_support_16x16x16_f32acc ||
+        !device->coopmat_support_16x16x16_f16acc) {
+        return;
+    }
+
+    auto cm = get_fa_tuning_params_coopmat1(device, 512, 512, n, kv, 2, GGML_TYPE_F16, GGML_TYPE_F16, true, 8, false, false);
+    if (cm.block_rows != 16 || cm.block_cols != 64 || cm.shmem_staging || cm.flip || cm.q_in_regs || cm.kv_rows) {
+        return;
+    }
+    cm.direct_kv_512 = true;
+    if (ggml_vk_flash_attn_coopmat_shmem_support(device, cm, 512, 512, true)) {
+        params = cm;
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_vulkan: selected direct512 CM1 prefill (16x64, F16 KV, F32 scores; GGML_VK_FA_DIRECT_512=0 disables)\n");
+            return true;
+        }();
+        GGML_UNUSED(logged);
+    }
 }
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
@@ -11794,6 +11840,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const bool flip_strides_aligned = q_stride_eff % 8 == 0 && k_stride % k_stride_align == 0 && v_stride % v_stride_align == 0 && (nbq2 | nbq3) % 16 == 0;
         return flip_strides_aligned && !use_sparse && !(use_kv_rows && tp.flip_direct) && gqa_ratio == 1 && kv_16b;
     };
+    // Check the final strides, including any existing KV transpose, before
+    // selecting a shader with no clamped, gathered or dequantizing loads.
+    if (HSK == 512 && HSV == 512 && N >= 64 && KV >= 1024 && neq2 == 16 && nek2 == 2 && nev2 == 2 &&
+        f32acc && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+        !use_sparse && gqa_ratio == 1 && !use_kv_rows && !bias_bins && gqa_tok == 1 &&
+        KV % 64 == 0 && ((q_stride_eff | k_stride | v_stride) & 7) == 0 &&
+        ((nbk2_eff | nbv2_eff | nbk3_eff | nbv3_eff) & 7) == 0 &&
+        (use_dequant_kv || (((uintptr_t)k->data | (uintptr_t)v->data) & 7) == 0)) {
+        ggml_vk_try_direct_512(ctx->device, tuning_params, N, KV);
+    }
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
 

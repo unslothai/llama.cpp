@@ -8,6 +8,8 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-lm-auto-off.h"
+#include "llama-lm-lend-size.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -107,6 +109,8 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    // row of the h_nextn device buffer free for seq 0 (seq s: + s), see llama_get_embeddings_nextn_tail_row(); -1 if none
+    int64_t       get_h_nextn_tail_row() const;
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -297,6 +301,8 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    // caps cparams.n_batch so a device buffer of row_bytes per batch row leaves the layer-major floor free (see the definition)
+    void lm_batch_cap(size_t row_bytes, size_t rows_extra, ggml_backend_dev_t dev, const char * what);
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
@@ -719,6 +725,15 @@ private:
     // the growth per member learned from a refused graph and the position its group ended at (the masks grow with it)
     size_t  lm_learned_pm  = 0;
     int64_t lm_learned_pos = -1;
+    // LLAMA_MOE_PROMPT_LEND=1 (default off): a group that still does not fit borrows MoE cache slots for the prompt; their device
+    // memory is unmapped while the prompt runs and mapped again, with the experts uploaded, before the next small ubatch
+    // (llama_moe_cache::prompt_lend). _FRAC: at most this share of each cache group's slots (0.25); _MARGIN_MIB: asked beyond the
+    // group's need (32)
+    bool    lm_prompt_lend        = false;
+    double  lm_prompt_lend_frac   = 0.25;
+    size_t  lm_prompt_lend_margin = 32u << 20;
+    int64_t lm_n_prompt_lend      = 0;
+    size_t  lm_prompt_lent_bytes  = 0;
     // frees the compute buffers of the idle contexts on the devices of this one (16 MiB or more each), returns the freed size
     size_t lm_lend_idle();
     bool lm_lend_any = false; // see test_lend_idle
@@ -742,6 +757,10 @@ private:
     std::vector<uint8_t>                 lm_meta;
     int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
     int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
+    // the auto off rule over groups with whole expert copies (LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS, llama-lm-auto-off.h)
+    llama_lm_auto_off lm_off_state;
+    // growth per member measured on the first range of earlier groups (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH, llama-lm-lend-size.h)
+    llama_lm_growth_learned lm_growth_learned;
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it

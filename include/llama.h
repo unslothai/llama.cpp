@@ -1358,6 +1358,11 @@ extern "C" {
     LLAMA_API void llama_set_draft_head_full(struct llama_context * ctx, llama_seq_id seq_id, bool value);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // The row of the h_nextn device buffer free for seq 0 after the last decode (seq s: + s), -1 if there is no buffer. It is
+    // n_batch unless the buffer holds fewer batch rows (n_batch capped when the buffer was allocated, or a buffer sized per decode);
+    // read it after each target decode, before setting or reading these rows.
+    LLAMA_API int64_t llama_get_embeddings_nextn_tail_row(const struct llama_context * ctx);
+
     // Async pinned staging helpers for h_nextn device readback (LLAMA_MTP_OVERLAP_TARGET=1).
     // llama_queue_embeddings_nextn_rows() queues a D2H copy into pinned host memory on the h_nextn stream
     // without synchronizing; the returned pointer becomes readable after llama_synchronize(ctx) until
