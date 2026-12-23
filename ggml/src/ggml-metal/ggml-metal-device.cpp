@@ -7,6 +7,7 @@
 #include "ggml-impl.h"
 
 #include <cassert>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -2017,6 +2018,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
+
     char base[256];
     char name[256];
 
@@ -2027,6 +2031,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
 
     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
     snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_rel=%d_rt=%d", base, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_rel, rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2040,6 +2045,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         ggml_metal_cv_set_bool(cv, has_kvpad, FC_FLASH_ATTN_EXT_TENSOR + 5);
 
         ggml_metal_cv_set_int32(cv, rel_type, FC_FLASH_ATTN_EXT_TENSOR + 6);
+        ggml_metal_cv_set_bool (cv, has_ib,   FC_FLASH_ATTN_EXT_TENSOR + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2064,6 +2070,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         bool    has_rel,
         int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
+
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
     char base[256];
     char name[256];
@@ -2101,6 +2110,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             nsg,
             has_rel,
             rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2112,6 +2122,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT + 3);
         ggml_metal_cv_set_bool(cv, has_kvpad, FC_FLASH_ATTN_EXT + 4);
         ggml_metal_cv_set_bool(cv, has_rel,   FC_FLASH_ATTN_EXT + 5);
+        ggml_metal_cv_set_bool(cv, has_ib,    FC_FLASH_ATTN_EXT + 6);
 
         ggml_metal_cv_set_bool(cv, bc_mask, FC_FLASH_ATTN_EXT + 10);
 
@@ -2191,6 +2202,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
+    // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
+    const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
+
     char base[256];
     char name[256];
 
@@ -2231,6 +2245,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             nsg, nwg,
             has_rel,
             rel_type);
+    snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2244,6 +2259,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         ggml_metal_cv_set_bool(cv, has_sparse, FC_FLASH_ATTN_EXT_VEC + 5);
         ggml_metal_cv_set_bool(cv, has_rows,   FC_FLASH_ATTN_EXT_VEC + 6);
         ggml_metal_cv_set_bool(cv, has_rel,    FC_FLASH_ATTN_EXT_VEC + 7);
+        ggml_metal_cv_set_bool(cv, has_ib,     FC_FLASH_ATTN_EXT_VEC + 8);
 
         ggml_metal_cv_set_int32(cv, ns10, FC_FLASH_ATTN_EXT_VEC + 20);
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT_VEC + 21);
