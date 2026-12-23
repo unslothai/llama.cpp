@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-moe-cache.h"
 #include "llama-memory-recurrent.h"
@@ -362,7 +363,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * top_k = build_indexer_top_k(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
+    int64_t n_kv_max = 0;
+    if (top_k && cparams.kv_resident > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_kv_resident_dsa_enabled()) {
+        // windowed K/V: gather the selected rows for a few queries, a prompt ubatch keeps the dense path
+        n_kv_max = llama_kv_resident_dsa_n_kv_max(hparams.indexer_top_k, n_tokens, inp->get_attn()->self_attn_mask.raw->ne[0]);
+    }
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k, n_kv_max);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {

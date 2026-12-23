@@ -2182,6 +2182,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "kv-resident-dsa.cuh"
+#endif // LLAMA_KV_RESIDENT_DSA
+
 #if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "fattn-split-d.cuh"
 #endif
@@ -2198,6 +2202,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #endif
     ggml_cuda_set_device(ctx.device);
     const auto kernel = ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst);
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (kv_resident_dsa::try_launch(ctx, dst, kernel)) {
+        return;
+    }
+#endif
 #ifdef GGML_CUDA_SPLIT_D_RESERVE
     if (kernel == BEST_FATTN_KERNEL_MMA_F16 && compact_split_d(ctx.device, dst)) {
         // Never fall through to a full conversion on a shortened allocation.

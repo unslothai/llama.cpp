@@ -18,5 +18,8 @@ ggml_backend_buffer_type_t ggml_backend_cuda_kv_resident_buffer_type(ggml_backen
 // returns the number of pages moved into VRAM, -1 for a buffer of another type
 int ggml_backend_cuda_kv_resident_set_hot(ggml_backend_buffer_t buffer, const int32_t * pages, int n_pages);
 
+// whether every page of [data, data + size) is in VRAM. False for memory outside the buffer or a buffer of another type
+bool ggml_backend_cuda_kv_resident_in_vram(ggml_backend_buffer_t buffer, const void * data, size_t size);
+
 // counters: [0] pages in VRAM, [1] pages total, [2] pages moved in, [3] pages moved out, [4] calls that moved pages
 void ggml_backend_cuda_kv_resident_stats(ggml_backend_buffer_t buffer, uint64_t * out);
