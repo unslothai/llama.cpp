@@ -852,7 +852,12 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+extern "C" const struct ggml_cpu_expert_pool_i * ggml_cpu_expert_pool_api(int32_t version);
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_cpu_expert_pool_api") == 0) {
+        return (void *)ggml_cpu_expert_pool_api;
+    }
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;

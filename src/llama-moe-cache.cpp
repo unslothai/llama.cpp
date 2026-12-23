@@ -8,6 +8,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-moe-cache-share.h"
+#include "llama-moe-host-pool.h"
 #include "llama-model.h"
 
 #include "ggml.h"
@@ -1711,6 +1712,8 @@ struct llama_moe_cache::impl {
             ggml_cgraph * graph = nullptr;
             int64_t n_ids    = 0;
             int64_t n_result = 0;
+            int32_t pool_layer = -1; // LLAMA_MOE_CPU_POOL: the experts of the graph in the worker pool, -1: the graph is computed
+            int32_t n_tokens   = 0;
         };
 
         bool    ok = false;
@@ -1741,6 +1744,7 @@ struct llama_moe_cache::impl {
 
         std::atomic<size_t> n_cpu{0}; // misses computed since the last download
         std::atomic<bool>   failed{false};
+        llama_moe_host_pool pool; // LLAMA_MOE_CPU_POOL=1: workers of their own for the experts of serve()
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
@@ -3380,6 +3384,9 @@ struct llama_moe_cache::impl {
         hp.scratch.resize(max_in_graph);
         hp.id = id;
         hp.ok = true;
+        if (!no_alloc && n_in == n_out) {
+            hp.pool.init(cpu_reg, n_in, n_expert_used, max_in_graph);
+        }
         return true;
     }
 
@@ -3391,6 +3398,9 @@ struct llama_moe_cache::impl {
     // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve():
     // with all the CPUs in use by the threads of the context, that thread would slow them down a lot
     static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens) {
+        if (llama_moe_host_pool::active()) {
+            return true; // the experts of the host are computed by the workers of the pool, not by the threads of the context
+        }
         return host_threads(cparams, n_tokens) + 2 <= (int32_t) std::thread::hardware_concurrency();
     }
 
@@ -3500,6 +3510,8 @@ struct llama_moe_cache::impl {
         res->n_ids    = ggml_nelements(selected);
         res->n_result = ggml_nelements(out);
         res->graph    = graph;
+        res->n_tokens = (int32_t) n_tokens;
+        res->pool_layer = hp.pool.add(graph, out, map[t_ids], map[t_input]);
         return res.get();
     }
 
@@ -3523,6 +3535,12 @@ struct llama_moe_cache::impl {
             n_miss += host_ids[i] >= 0 && std::find(host_ids, host_ids + i, host_ids[i]) == host_ids + i;
         }
         hp.n_cpu.fetch_add(n_miss);
+
+        if (p.pool_layer >= 0) {
+            const size_t size_ids = GGML_PAD(p.n_ids*sizeof(int32_t), 64);
+            hp.pool.compute(p.pool_layer, p.n_tokens, (int32_t) (p.n_ids/p.n_tokens), host_ids, (const float *) (hp.base + 64 + 2*size_ids), (float *) (hp.base + hp.off_result));
+            return;
+        }
 
         const int32_t n_threads = hp.n_threads_next.load();
         if (n_threads != hp.n_threads) {
