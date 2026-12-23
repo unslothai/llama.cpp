@@ -1620,6 +1620,15 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// GGML_CUDA_SSM_CONV_FUSE_PREFILL=0 keeps the fused conv state kernel to batches of at most 32 tokens
+static bool ggml_cuda_ssm_conv_fuse_prefill() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_SSM_CONV_FUSE_PREFILL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // ggml_cast: a CPY that is its own src[1]
 static bool ggml_cuda_is_cast(const ggml_tensor * t) {
     return t->op == GGML_OP_CPY && t->src[1] == t;
@@ -1675,7 +1684,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && !ggml_cuda_ssm_conv_fuse_prefill()) ||
+        cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
@@ -1787,7 +1797,8 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         }
     }
     // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 ||
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || (n_t > 32 && !ggml_cuda_ssm_conv_fuse_prefill()) ||
+        cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
