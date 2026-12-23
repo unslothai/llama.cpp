@@ -367,7 +367,8 @@ jobs:
         run: |
           set -eux
           # Llama-cpp-binaries Vulkan wheel recipe. -Wno-deprecated-declarations: clang-19 + GCC 12 libstdc++
-          # flags get_temporary_buffer in std::stable_sort (failed 08-27); every other warning stays fatal.
+          # flags get_temporary_buffer in std::stable_sort (failed 08-27). -Wno-missing-braces: upstream's Vulkan push
+          # constants hold a union, clang asks for inner braces and GCC does not (failed 12-22). Every other warning stays fatal.
           cmake -S . -B build -G Ninja \
             -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_UI=OFF \
             -DCMAKE_BUILD_TYPE=Release \
@@ -377,7 +378,7 @@ jobs:
             -DGGML_RPC=ON \
             -DGGML_VULKAN=ON \
             -DLLAMA_FATAL_WARNINGS=ON \
-            -DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations \
+            "-DCMAKE_CXX_FLAGS=-Wno-deprecated-declarations -Wno-missing-braces" \
             -DLLAMA_BUILD_TESTS=OFF \
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
@@ -494,6 +495,22 @@ jobs:
           set -eux
           mkdir -p src
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
+
+      - name: Ensure unzip for the ccache action
+        # The Windows images dropped Git Bash's unzip; without it the ccache action fails and the leg builds uncached.
+        # Same step as in .github/actions/unsloth-cuda-windows-setup.
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          if (Get-Command unzip -ErrorAction SilentlyContinue) { exit 0 }
+          if (Test-Path (Join-Path $env:ProgramFiles 'Git\usr\bin\unzip.exe')) { exit 0 }
+          foreach ($i in 1..3) {
+            choco install unzip -y --no-progress
+            if ($LASTEXITCODE -eq 0) { break }
+            Write-Output "::warning::choco install unzip failed ($LASTEXITCODE), attempt $i of 3"
+            if ($i -lt 3) { Start-Sleep -Seconds (20 * $i) }
+          }
+          exit 0
 
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
