@@ -21,6 +21,7 @@
 #include "mmvq.cuh"
 #include "scale.cuh"
 #include "moe-weighted-reduction.cuh"
+#include "moe-ffn-wmma-fuse.cuh"
 #include "internal-ops.cuh"
 #include "fwht.cuh"
 #include "norm.cuh"
@@ -3418,7 +3419,32 @@ static int ggml_cuda_try_fuse_router_topk_moe(ggml_backend_cuda_context * cuda_c
     return ops.size() - 1;
 }
 
+// the routed SwiGLU block of a prompt with its weighted sum on RDNA4, see moe-ffn-wmma.cu
+static int ggml_cuda_try_fuse_moe_ffn_wmma(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_moe_ffn_wmma m;
+    ggml_cuda_moe_weighted_reduction_match red;
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !ggml_cuda_moe_ffn_wmma_match(cgraph, i, m) || m.next >= cgraph->n_nodes) {
+        return 0;
+    }
+    int j = m.next;
+    while (j < cgraph->n_nodes && (cgraph->nodes[j]->op == GGML_OP_NONE || cgraph->nodes[j]->op == GGML_OP_RESHAPE)) {
+        ++j;
+    }
+    if (j >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, j, red) || red.experts != m.down || red.expert_scale != nullptr ||
+            red.dst->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // dst may take the memory of the products, the ids and the weights: the products are staged elsewhere, the ids are read before the
+    // first write to dst, and weights that dst covers are copied (see ggml_cuda_op_moe_ffn_wmma)
+    ggml_cuda_op_moe_ffn_wmma(*cuda_ctx, m, red.weights, red.dst);
+    return j + red.node_count - 1 - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_moe_ffn_wmma(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (int n = ggml_cuda_try_fuse_moe_scale_reduce(cuda_ctx, cgraph, i)) {
         return n;
     }
