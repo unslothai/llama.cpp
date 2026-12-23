@@ -4501,7 +4501,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t rms_set_rows_block_size = 128;
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
-#define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
+    // AMD and NVIDIA report a limit that no tensor can reach (2^31 - 1 or more)
+    const bool rms_rows = device->properties.limits.maxComputeWorkGroupCount[0] < INT32_MAX;
+#define RMS_SHADER(name) \
+    (rms_rows ? (rms_subgroups ? name##_subgroup_rows_len  : name##_rows_len)  : (rms_subgroups ? name##_subgroup_len  : name##_len)), \
+    (rms_rows ? (rms_subgroups ? name##_subgroup_rows_data : name##_rows_data) : (rms_subgroups ? name##_subgroup_data : name##_data))
     // 128/256/512 block sizes, picked by row length
     for (uint32_t i = 0; i < 3; ++i) {
         const uint32_t block_size = 128u << i;
@@ -13577,6 +13581,7 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             elements = { (uint32_t)CEIL_DIV(ne00, 128), 1, 1 };
         } else {
             elements = { (uint32_t)ne01, (uint32_t)ne02, (uint32_t)ne03 };
+            elements[0] = std::min(elements[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
             elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
             elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
         }
@@ -15189,7 +15194,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                 ggml_vk_tensor_subbuffer(ctx, set_rows, true),
                 ggml_vk_tensor_subbuffer(ctx, indices),
             }, pc, {
-                (uint32_t)src0->ne[1],
+                std::min((uint32_t)src0->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
                 std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
                 std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
             });
@@ -15242,7 +15247,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                     ggml_vk_tensor_subbuffer(ctx, residual),
                     ggml_vk_tensor_subbuffer(ctx, post_scale),
                 }, pc, {
-                    (uint32_t)src0->ne[1],
+                    std::min((uint32_t)src0->ne[1], ctx->device->properties.limits.maxComputeWorkGroupCount[0]),
                     std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
                     std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
                 });
@@ -15342,6 +15347,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
 
         std::array<uint32_t, 3> elements;
         elements = { (uint32_t)rms->src[0]->ne[1], (uint32_t)rms->src[0]->ne[2], (uint32_t)rms->src[0]->ne[3] };
+        elements[0] = std::min(elements[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
         elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
         elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
 

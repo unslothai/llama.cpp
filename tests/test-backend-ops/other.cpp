@@ -4812,6 +4812,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 65536, 1}, false, 1e-6f, false));
     test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 1, 1, 65536}, false, 1e-6f, false));
     test_cases.emplace_back(new test_l2_norm     (GGML_TYPE_F32, {4, 1, 65536, 1}, 1e-12f, false, false));
+    // rows around the Vulkan maxComputeWorkGroupCount[0] limit of 65535, a long context re-pools this many blocks at once
+    for (int64_t rows : { 65535, 65536, 76957 }) {
+        test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {128, rows, 1, 1}, false, 1e-6f, false));
+    }
+    test_cases.emplace_back(new test_rms_norm    (GGML_TYPE_F32, {4, 65537, 2, 2}, true, 1e-6f, false));
 
     for (uint32_t n : {1, 127, 129, 511, 513, 2816, 4096, 16385}) {
         test_cases.emplace_back(new test_rms_norm(GGML_TYPE_F32, {n, 3, 2, 1}));
