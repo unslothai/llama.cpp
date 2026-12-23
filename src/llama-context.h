@@ -669,6 +669,7 @@ public:
     std::vector<int32_t>  cut_req;           // for the next decode
     llama_seq_id          cut_req_seq   = -1;
     llama_state_seq_flags cut_req_flags = 0;
+    int64_t               n_cuts_balanced = 0; // decodes whose batch cuts were balanced (LLAMA_BATCH_CUTS_BALANCE)
     llama_seq_id          cut_seq       = -1;
     llama_state_seq_flags cut_flags     = 0;
     std::vector<cut_snap> cut_snaps;         // of the current / last decode

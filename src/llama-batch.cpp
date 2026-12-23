@@ -703,6 +703,28 @@ uint32_t llama_batch_allocr::split_limit() const {
     return get_n_tokens();
 }
 
+uint32_t llama_batch_allocr::cuts_balance(uint32_t n_ubatch, uint32_t lim) const {
+    if (cuts.empty() || cuts_min_piece == 0 || n_ubatch < 2*cuts_min_piece || seq_set_map.size() != 1) {
+        return n_ubatch;
+    }
+    uint32_t first = 0;
+    while (first < used.size() && used[first]) {
+        ++first;
+    }
+    if (first >= lim) {
+        return n_ubatch;
+    }
+    const uint32_t rem = lim - first;
+    // the plain split gives n_ubatch, then rem - n_ubatch < cuts_min_piece: take the halves (each >= cuts_min_piece). Only
+    // with more than n_ubatch + cuts_min_piece tokens left in the batch: with fewer, no layer-major group starts at the
+    // first half (decode_layer_major leaves a rest of n_ubatch + 32 to the plain path), and two halves would copy the
+    // experts twice where the full ubatch and the short one copy them once
+    if (rem > n_ubatch && rem - n_ubatch < cuts_min_piece && get_n_tokens() - first > n_ubatch + cuts_min_piece) {
+        return (rem + 1)/2;
+    }
+    return n_ubatch;
+}
+
 void llama_batch_allocr::split_reset() {
     out_ids.clear();
 
@@ -725,6 +747,7 @@ llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     }
 
     const uint32_t lim = split_limit();
+    n_ubatch = cuts_balance(n_ubatch, lim);
 
     std::vector<int32_t> idxs;
 
@@ -764,6 +787,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
     llama_seq_id last_seq_id = -1;
 
     const uint32_t lim = split_limit();
+    n_ubatch = cuts_balance(n_ubatch, lim);
 
     // determine the non-overlapping sequence sets participating in this ubatch
     for (int32_t i = 0; i < batch.n_tokens; ++i) {
@@ -952,6 +976,7 @@ llama_ubatch llama_batch_allocr::split_seq(uint32_t n_ubatch) {
     }
 
     const uint32_t lim = split_limit();
+    n_ubatch = cuts_balance(n_ubatch, lim);
 
     // this is the starting sequence set
     // we allow adding tokens only if their sequence set is a subset of the current sequence set
