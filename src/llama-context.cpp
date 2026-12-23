@@ -169,6 +169,9 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// the routed prompt up staging of the MoE cache (struct llama_context::prompt_up)
+#include "llama-context-prompt-up.inc"
+
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -5012,6 +5015,7 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    up_dma.reset();
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -5221,6 +5225,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         st.ids = ids;
     }
+
+    // Route only this callback's batched copies through the optional prompt
+    // queue. The caller retains the original regions for cache accounting.
+    [[maybe_unused]] const auto ggml_backend_tensor_copy_regions_async =
+            [&](ggml_backend_t b, auto regions, size_t n) {
+        return prompt_up::submit(*lctx, b, src, regions, n, 0);
+    };
 
     // group consecutive experts and copy them together
     // batched (e.g. CUDA >= 12.8): every cached run is copied from the MoE cache in one call with the uploads
