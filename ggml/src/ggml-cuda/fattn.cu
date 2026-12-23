@@ -1383,9 +1383,65 @@ static bool ggml_cuda_fattn_kv_resident_gather_dispatch(
 }
 #endif
 
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Only reached after the normal MMA selection. Keep its allocation so fit,
+// graph reuse and other kernels see the original amount of workspace.
+static bool fattn_gemma_q8_decode(int device, const ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    if (q->ne[0] != 512 || q->ne[1] < 1 || q->ne[1] > 3 || q->ne[2] != 16 || q->ne[3] != 1) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_FA_Q8_INLINE");
+        return s && strcmp(s, "1") == 0;
+    }();
+    if (!enabled || dst->op != GGML_OP_FLASH_ATTN_EXT || q->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    if (info.device_count != 1 || info.physical_device_count != 1 || device != 0 ||
+            !turing_mma_available(info.devices[device].cc)) {
+        return false;
+    }
+    const int64_t nk = dst->src[1]->ne[1];
+    const auto * m = dst->src[3];
+    if (nk < 4096 || nk > 262144 || nk % FATTN_KQ_STRIDE || !m || m->type != GGML_TYPE_F16 ||
+            m->ne[0] != nk || m->ne[1] < q->ne[1] || m->ne[2] != 1 || m->ne[3] != 1 ||
+            ggml_get_op_params_i32(dst, 1) || ggml_get_op_params_i32(dst, 2) || ggml_get_op_params_i32(dst, 4)) {
+        return false;
+    }
+    for (int i = 4; i < GGML_MAX_SRC; ++i) {
+        if (dst->src[i]) {
+            return false;
+        }
+    }
+    for (const auto * t : {dst->src[1], dst->src[2]}) {
+        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 512 || t->ne[1] != nk || t->ne[2] != 2 || t->ne[3] != 1 ||
+                t->nb[0] != sizeof(block_q8_0) || t->nb[1] != 1088 || t->nb[2] != 544 ||
+                t->nb[3] % sizeof(block_q8_0) || (uintptr_t) t->data % 4) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if (ggml_cuda_fattn_kv_resident_gather_dispatch(ctx, dst, false)) {
+        return;
+    }
+#endif
+#if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (fattn_gemma_q8_decode(ctx.device, dst)) {
+        const int64_t n = dst->src[0]->ne[1];
+        if (n == 1) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else if (n == 2) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else {
+            ggml_cuda_flash_attn_ext_mma_f16_case<512, 512, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        }
         return;
     }
 #endif
