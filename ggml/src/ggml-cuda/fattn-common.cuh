@@ -1,10 +1,14 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
-#include "vecdotq.cuh"
+#include "qsa-topk-sparse.cuh"
 
 #include <cstdint>
 
@@ -26,14 +30,18 @@ struct fattn_bias_indexed {
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
+    uint3   gqa_ratio; // fastdiv values, the mma kernel wraps the padded Q heads of a K/V head with them
 
     __device__ fattn_bias_indexed for_head(int64_t first_query, int head) const {
-        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride};
+        return {bias + first_query*query_stride + head*n_bins, bias_idxs + first_query*n_keys, n_bins, n_keys, query_stride, gqa_ratio};
+    }
+
+    __device__ float add_bin(float mask, int query, int bin) const {
+        return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
     }
 
     __device__ float add(float mask, int query, int key) const {
-        const int bin = bias_idxs[query*n_keys + key];
-        return bin >= 0 && bin < n_bins ? mask + bias[query*query_stride + bin] : mask;
+        return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
 };
 
@@ -67,9 +75,6 @@ using fattn_kernel_t = void (*)(
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias);
 
-typedef float (*vec_dot_KQ_t)(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds);
-
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
     const T_src * __restrict__ KV, T_dst * __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -83,7 +88,7 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
 
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -115,588 +120,32 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     return data;
 }
 
-template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f16(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const half2 * K_h2 = (const half2 *) K_c;
-    GGML_UNUSED(Q_q8);
-    GGML_UNUSED(Q_ds_v);
-
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-    constexpr int cpy_ne = cpy_nb / 4;
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
-        __align__(16) half2 tmp[cpy_ne];
-        ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_h2 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
-#pragma unroll
-        for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-#ifdef V_DOT2_F32_F16_AVAILABLE
-            ggml_cuda_mad(sum,                tmp[k_KQ_1] , ((const half2  *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#else
-            ggml_cuda_mad(sum, __half22float2(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#endif // V_DOT2_F32_F16_AVAILABLE
-        }
-    }
-
-    return sum;
+// GGML_CUDA_FATTN_SPARSE_QKV=0 turns off the q4_0 rows converter and the Turing per-query gather for a q8_0 / q4_0 cache, leaving the upstream route
+static inline bool ggml_cuda_fattn_sparse_qkv_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_FATTN_SPARSE_QKV");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
 }
 
-template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_bf16(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8 , const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const nv_bfloat162 * K_bf16 = (const nv_bfloat162 *) K_c;
-    GGML_UNUSED(Q_q8);
-    GGML_UNUSED(Q_ds_v);
-
-    constexpr int cpy_nb = ggml_cuda_get_max_cpy_bytes();
-    constexpr int cpy_ne = cpy_nb / 4;
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < D/2; k_KQ_0 += nthreads*cpy_ne) {
-        __align__(16) nv_bfloat162 tmp[cpy_ne];
-        ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_bf16 + k_KQ_0 + (threadIdx.x % nthreads)*cpy_ne);
-#pragma unroll
-        for (int k_KQ_1 = 0; k_KQ_1 < cpy_ne; ++k_KQ_1) {
-#ifdef V_DOT2_F32_F16_AVAILABLE
-            // FIXME replace macros in vector FA kernel with templating and use FP32 for BF16
-            ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), __half22float2(((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]));
-#else
-            ggml_cuda_mad(sum, ggml_cuda_cast<float2>(tmp[k_KQ_1]), ((const float2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#endif // V_DOT2_F32_F16_AVAILABLE
-        }
-    }
-
-    return sum;
+// K/V laid out like the KV cache: one stream, each cell one contiguous row of ne[0]*ne[2] elements (all heads)
+static inline bool ggml_cuda_fattn_kv_is_cell_rows(const ggml_tensor * t) {
+    return t->ne[3] == 1 && ggml_is_contiguously_allocated(t) &&
+        t->nb[2]*ggml_blck_size(t->type) == t->ne[0]*ggml_type_size(t->type) && t->nb[1] == t->ne[2]*t->nb[2];
 }
 
-template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const uint8_t * K_f8 = (const uint8_t *) K_c;
-    GGML_UNUSED(Q_q8);
-    GGML_UNUSED(Q_ds_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
-        uint8_t tmp[4];
-        ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, K_f8 + k_KQ_0 + (threadIdx.x % nthreads)*4);
-#pragma unroll
-        for (int k_KQ_1 = 0; k_KQ_1 < 4; ++k_KQ_1) {
-            const float k = ggml_cuda_f8_e4m3_to_fp32(tmp[k_KQ_1]);
-#ifdef V_DOT2_F32_F16_AVAILABLE
-            sum += k * __half2float(((const half *) Q_v)[k_KQ_0/nthreads + k_KQ_1]);
-#else
-            sum += k * ((const float *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
-#endif // V_DOT2_F32_F16_AVAILABLE
-        }
-    }
-
-    return sum;
+// q8_0 / q4_0 K and V (any pairing), each in the KV cache layout
+static inline bool ggml_cuda_fattn_sparse_qkv_types(const ggml_tensor * dst) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    auto type_ok = [](const ggml_type type) { return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0; };
+    return type_ok(K->type) && type_ok(V->type) && ggml_cuda_fattn_kv_is_cell_rows(K) && ggml_cuda_fattn_kv_is_cell_rows(V);
 }
 
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q4_0 * K_q4_0 = (const block_q4_0 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI4_0;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q4_0[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-        sum += __half2float(K_q4_0[ib].d) * (sumi*Q_ds.x - (8/QI8_1)*Q_ds.y);
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_1(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q4_1 * K_q4_1 = (const block_q4_1 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI4_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int)>(&v, K_q4_1[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 K_dm = __half22float2(K_q4_1[ib].dm);
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += K_dm.x*Q_ds.x*sumi + K_dm.y*Q_ds.y/QI8_1;
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_0(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q5_0 * K_q5_0 = (const block_q5_0 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI5_0;
-        const int iqs8  = k_KQ %  QI8_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int), 2>(&v, K_q5_0[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-
-        {
-            int vh;
-            ggml_cuda_memcpy_1<sizeof(int), 2>(&vh, K_q5_0[ib].qh);
-            vh >>= iqs8 * QI5_0;
-
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
-        }
-
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += __half2float(K_q5_0[ib].d) * (sumi*Q_ds.x - (16/QI8_1)*Q_ds.y);
-    }
-
-    return sum;
-}
-
-template<int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q5_1(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q5_1 * K_q5_1 = (const block_q5_1 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib    = k_KQ /  QI8_1;
-        const int iqs4  = k_KQ %  QI5_1;
-        const int iqs8  = k_KQ %  QI8_1;
-        const int shift = k_KQ & (QI8_1/2);
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(int)>(&v, K_q5_1[ib].qs + sizeof(int)*iqs4);
-        v = (v >> shift) & 0x0F0F0F0F;
-
-        {
-            int vh;
-            ggml_cuda_memcpy_1<sizeof(int)>(&vh, K_q5_1[ib].qh);
-            vh >>= iqs8 * QI5_0;
-
-            v |= (vh <<  4) & 0x00000010; // 0 ->  4
-            v |= (vh << 11) & 0x00001000; // 1 -> 12
-            v |= (vh << 18) & 0x00100000; // 2 -> 20
-            v |= (vh << 25) & 0x10000000; // 3 -> 28
-        }
-
-        const int u = Q_q8[k_KQ_0/nthreads];
-
-        const int sumi = ggml_cuda_dp4a(v, u, 0);
-
-        const float2 K_dm = __half22float2(K_q5_1[ib].dm);
-        const float2 Q_ds = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads];
-
-        sum += K_dm.x*Q_ds.x*sumi + K_dm.y*Q_ds.y/QI8_1;
-    }
-
-    return sum;
-}
-
-template <int D, int nthreads>
-static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
-    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
-
-    const block_q8_0 * K_q8_0 = (const block_q8_0 *) K_c;
-    GGML_UNUSED(Q_v);
-
-    float sum = 0.0f;
-
-#pragma unroll
-    for (int k_KQ_0 = 0; k_KQ_0 < int(D/sizeof(int)); k_KQ_0 += nthreads) {
-        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
-
-        const int ib  = k_KQ / QI8_0;
-        const int iqs = k_KQ % QI8_0;
-
-        int v;
-        ggml_cuda_memcpy_1<sizeof(v), 2>(&v, K_q8_0[ib].qs + 4*iqs);
-
-        const float2 * Q_ds = (const float2 *) Q_ds_v;
-        const float Q_d = Q_ds[k_KQ_0/nthreads].x;
-
-        sum += vec_dot_q8_0_q8_1_impl<float, 1>(&v, &Q_q8[k_KQ_0/nthreads], K_q8_0[ib].d, Q_d);
-    }
-
-    return sum;
-}
-
-template <typename Tds, int ni>
-static __device__ __forceinline__ void quantize_q8_1_to_shared(
-    const float * GGML_CUDA_RESTRICT x, const float scale, int * GGML_CUDA_RESTRICT yq32, void * GGML_CUDA_RESTRICT yds) {
-
-    float vals[sizeof(int)] = {0.0f};
-#pragma unroll
-    for (int l = 0; l < int(sizeof(int)); ++l) {
-        vals[l] = (ni == WARP_SIZE || threadIdx.x < ni) ? scale * x[4*threadIdx.x + l] : 0.0f;
-    }
-
-    float amax = fabsf(vals[0]);
-    float sum  = vals[0];
-#pragma unroll
-    for (int l = 1; l < int(sizeof(int)); ++l) {
-        amax = fmaxf(amax, fabsf(vals[l]));
-        sum += vals[l];
-    }
-#pragma unroll
-    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
-        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
-        sum +=             ggml_cuda_shfl_xor(sum,  mask, 32);
-    }
-
-    const float d = amax / 127;
-    int q32 = 0;
-    int8_t * q8 = (int8_t *) &q32;
-
-    if (d != 0.0f) {
-#pragma unroll
-        for (int l = 0; l < int(sizeof(int)); ++l) {
-            q8[l] = roundf(vals[l] / d);
-        }
-    }
-
-    yq32[threadIdx.x] = q32;
-    if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
-        if (std::is_same<Tds, half2>::value) {
-            ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, sum);
-        } else {
-            ((float2 *) yds)[threadIdx.x/QI8_1] = make_float2(d, sum);
-        }
-    }
-}
-
-typedef void (*dequantize_V_t)(const void *, void *, const int64_t);
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_f16(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    if constexpr (std::is_same_v<T, half>) {
-        ggml_cuda_memcpy_1<ne*sizeof(half)>(dst, (const half *) vx + i0);
-    } else if constexpr (std::is_same_v<T, float>) {
-        static_assert(ne % 2 == 0, "bad ne");
-        __align__(16) half2 tmp[ne/2];
-        ggml_cuda_memcpy_1<ne*sizeof(half)>(tmp, (const half *) vx + i0);
-        float2 * dst_f2 = (float2 *) dst;
-#pragma unroll
-        for (int l = 0; l < ne/2; ++l) {
-            dst_f2[l] = __half22float2(tmp[l]);
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_bf16(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    static_assert(std::is_same_v<T, float>, "BF16 V dequantization only supports float output");
-    static_assert(ne % 2 == 0, "bad ne");
-    __align__(16) nv_bfloat162 tmp[ne/2];
-    ggml_cuda_memcpy_1<ne*sizeof(nv_bfloat16)>(tmp, (const nv_bfloat16 *) vx + i0);
-    float2 * dst_f2 = (float2 *) dst;
-#pragma unroll
-    for (int l = 0; l < ne/2; ++l) {
-        dst_f2[l] = ggml_cuda_cast<float2>(tmp[l]);
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    static_assert(std::is_same_v<T, half> || std::is_same_v<T, float>, "unsupported type");
-    ggml_fp8_e4m3_t tmp[ne];
-    ggml_cuda_memcpy_1<sizeof(tmp)>(tmp, (const ggml_fp8_e4m3_t *) vx + i0);
-
-#pragma unroll
-    for (int l = 0; l < ne; ++l) {
-        ((T *) dst)[l] = ggml_cuda_cast<T>(tmp[l]);
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q4_0 * x = (const block_q4_0 *) vx;
-
-    const int64_t ib    =  i0          /  QK4_0;
-    const int     iqs   =  i0          % (QK4_0/2);
-    const int     shift = (i0 % QK4_0) / (QK4_0/2);
-
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
-#if defined(GGML_USE_HIP)
-    // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
-    // increases VGPR pressure substantially in some FlashAttention vector kernels.
-    __builtin_amdgcn_sched_group_barrier(0x20, 1, 0);
-#endif // defined(GGML_USE_HIP)
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-    q = __vsub4(q, 0x08080808);
-
-    const int8_t * q8 = (const int8_t *) &q;
-
-    if constexpr (std::is_same_v<T, half>) {
-#ifdef FP16_AVAILABLE
-        const half2 d = __half2half2(x[ib].d);
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same_v<T, float>) {
-        const float d = x[ib].d;
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = d * q8[l];
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q4_1(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q4_1 * x = (const block_q4_1 *) vx;
-
-    const int64_t ib    =  i0          /  QK4_1;
-    const int     iqs   =  i0          % (QK4_1/2);
-    const int     shift = (i0 % QK4_1) / (QK4_1/2);
-
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-
-    const int8_t * q8 = (const int8_t *) &q;
-
-    if constexpr (std::is_same_v<T, half>) {
-#ifdef FP16_AVAILABLE
-        const half2 dm = x[ib].dm;
-        const half2 d  = __half2half2( __low2half(dm));
-        const half2 m  = __half2half2(__high2half(dm));
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]) + m;
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same_v<T, float>) {
-        const float2 dm = __half22float2(x[ib].dm);
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = dm.x * q8[l] + dm.y;
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q5_0 * x = (const block_q5_0 *) vx;
-
-    const int64_t ib    =  i0          /  QK5_0;
-    const int     idq   =  i0          %  QK5_0;
-    const int     iqs   =  i0          % (QK5_0/2);
-    const int     shift = (i0 % QK5_0) / (QK5_0/2);
-
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-
-    {
-        int qh;
-        ggml_cuda_memcpy_1<ne, 2>(&qh, x[ib].qh);
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
-
-    q = __vsub4(q, 0x10101010);
-
-    const int8_t * q8 = (const int8_t *) &q;
-
-    if constexpr (std::is_same_v<T, half>) {
-#ifdef FP16_AVAILABLE
-        const half2 d = __half2half2(x[ib].d);
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same_v<T, float>) {
-        const float d = x[ib].d;
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = d * q8[l];
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q5_1(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q5_1 * x = (const block_q5_1 *) vx;
-
-    const int64_t ib    =  i0          /  QK5_1;
-    const int     idq   =  i0          %  QK5_1;
-    const int     iqs   =  i0          % (QK5_1/2);
-    const int     shift = (i0 % QK5_1) / (QK5_1/2);
-
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-
-    {
-        int qh;
-        ggml_cuda_memcpy_1<ne>(&qh, x[ib].qh);
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            q |= ((qh >> (idq + l)) & 0x00000001) << (8*l + 4);
-        }
-    }
-
-    const int8_t * q8 = (const int8_t *) &q;
-
-    if constexpr (std::is_same_v<T, half>) {
-#ifdef FP16_AVAILABLE
-        const half2 dm = x[ib].dm;
-        const half2 d  = __half2half2( __low2half(dm));
-        const half2 m  = __half2half2(__high2half(dm));
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]) + m;
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same_v<T, float>) {
-        const float2 dm = __half22float2(x[ib].dm);
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = dm.x * q8[l] + dm.y;
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
-    }
-}
-
-template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q8_0 * x = (const block_q8_0 *) vx;
-
-    const int64_t ib  = i0 / QK8_0;
-    const int     iqs = i0 % QK8_0;
-
-    static_assert(ne % 2 == 0, "bad ne");
-    int8_t qs[ne];
-    ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
-
-    if constexpr (std::is_same<T, half>::value) {
-#ifdef FP16_AVAILABLE
-        const half2 d = __half2half2(x[ib].d);
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same<T, float>::value) {
-        const float d = x[ib].d;
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = d * qs[l];
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "unsupported type");
-    }
+// with GGML_CUDA_FATTN_SPARSE_QKV=0 a q4_0 cache has no rows converter: vec decode and the full f16 conversion, as upstream
+static inline to_fp16_rows_cuda_t ggml_cuda_fattn_get_to_fp16_rows(const ggml_type type) {
+    return type == GGML_TYPE_Q4_0 && !ggml_cuda_fattn_sparse_qkv_enabled() ? nullptr : ggml_get_to_fp16_rows_cuda(type);
 }
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
@@ -820,8 +269,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*cpy_ne : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*cpy_ne;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
@@ -895,8 +344,8 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 
                     const half2 * src;
                     if constexpr (use_sparse) {
-                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                        src = index >= 0 ? KV + int64_t(index)*stride_KV + k*h2_per_chunk : zero;
+                        const int64_t i_KV = max(indices[k_VKQ_0 + min(i, i_sup - 1)], 0);
+                        src = KV + i_KV*stride_KV + k*h2_per_chunk;
                     } else if (!oob_check || i < i_sup) {
                         if constexpr (KV_indirection) {
                             if (indices) {
@@ -928,6 +377,171 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+typedef void (*dequantize_V_t)(const void *, void *, const int64_t);
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_q4_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_q4_0 * x = (const block_q4_0 *) vx;
+
+    const int64_t ib    =  i0          /  QK4_0;
+    const int     iqs   =  i0          % (QK4_0/2);
+    const int     shift = (i0 % QK4_0) / (QK4_0/2);
+
+    int q;
+    static_assert(ne == 2 || ne == 4, "bad ne");
+    ggml_cuda_memcpy_1<ne, 2>(&q, x[ib].qs + iqs);
+#if defined(GGML_USE_HIP)
+    // Keep this VMEM read close to its packed-byte dequantization. Hoisting it too far
+    // increases VGPR pressure substantially in some FlashAttention vector kernels.
+    __builtin_amdgcn_sched_group_barrier(0x20, 1, 0);
+#endif // defined(GGML_USE_HIP)
+    q >>= 4*shift;
+    q &= 0x0F0F0F0F;
+    q = __vsub4(q, 0x08080808);
+
+    const int8_t * q8 = (const int8_t *) &q;
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+        const half2 d = __half2half2(x[ib].d);
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]);
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+        const float d = x[ib].d;
+
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * q8[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
+    }
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_q8_0 * x = (const block_q8_0 *) vx;
+
+    const int64_t ib  = i0 / QK8_0;
+    const int     iqs = i0 % QK8_0;
+
+    static_assert(ne % 2 == 0, "bad ne");
+    int8_t qs[ne];
+    ggml_cuda_memcpy_1<ne, 2>(qs, x[ib].qs + iqs);
+
+    if constexpr (std::is_same<T, half>::value) {
+#ifdef FP16_AVAILABLE
+        const half2 d = __half2half2(x[ib].d);
+
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((half2 *) dst)[l0/2] = d * make_half2(qs[l0 + 0], qs[l0 + 1]);
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same<T, float>::value) {
+        const float d = x[ib].d;
+
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = d * qs[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "unsupported type");
+    }
+}
+
+// Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
+// KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
+// dequantize_KV writes ne values per call.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection,
+          typename T_src, typename T_dst, int ne, dequantize_V_t dequantize_KV>
+struct flash_attn_load_tile_dequant {
+    static __device__ __forceinline__ void load(
+            const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0 = 0) {
+        constexpr int cpy_nb = 16;
+        constexpr int cpy_ne = cpy_nb / 4;
+        constexpr int cpy_nv = std::is_same_v<T_dst, half2> ? 2*cpy_ne : cpy_ne; // values per copy
+
+        static_assert(J % 8 == 0, "bad J");
+        static_assert(cpy_nv % ne == 0, "bad ne");
+        GGML_UNUSED(indices);
+
+        // K/V data is loaded with decreasing granularity for D for better memory bandwidth.
+        const int chunks_per_row = 2*D2 / cpy_nv;
+
+        auto load_step = [&] __device__ (const int n) {
+            const int stride_k = warp_size >> n;
+            if (stride_k == 0) {
+                return;
+            }
+
+            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+            const int stride_i = warp_size / stride_k;
+
+            if (k0_start == k0_stop) {
+                return;
+            }
+
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+
+                if (i0 + nwarps*stride_i > I && i >= I) {
+                    break;
+                }
+
+                int64_t i_KV = k_VKQ_0 + i;
+                if constexpr (KV_indirection) {
+                    if ((!oob_check || i < i_sup) && indices) {
+                        i_KV = max(indices[k_VKQ_0 + i], 0);
+                    }
+                }
+
+#pragma unroll
+                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    __align__(16) T_dst tmp[cpy_ne] = {};
+                    if (!oob_check || i < i_sup) {
+#pragma unroll
+                        for (int l = 0; l < cpy_nv; l += ne) {
+                            dequantize_KV(KV + i_KV*stride_KV, tmp + l*cpy_ne/cpy_nv, j_0 + k*cpy_nv + l);
+                        }
+                    }
+                    ggml_cuda_memcpy_1<cpy_nb>(tile_KV + i*stride_tile + k*cpy_ne, tmp);
+                }
+            }
+        };
+        ggml_cuda_unroll<7>{}(load_step);
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, half2, 4, dequantize_V_q4_0<half, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
         const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
@@ -936,77 +550,45 @@ static __device__ __forceinline__ void flash_attn_load_tile(
         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices);
 }
 
+// Quantized data is addressed in blocks, so the first value to load is passed as j_0 instead of with the pointer.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
+static __device__ __forceinline__ void flash_attn_load_tile(
+        const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
+        const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0) {
+    flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, T_src, T_dst>::load(
+        KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, j_0);
+}
+
 // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
 template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
     }
 }
 
-template <ggml_type type_K, int D, int nthreads>
-constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
-    if constexpr (type_K == GGML_TYPE_F16) {
-        return vec_dot_fattn_vec_KQ_f16<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_0) {
-        return vec_dot_fattn_vec_KQ_q4_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q4_1) {
-        return vec_dot_fattn_vec_KQ_q4_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_0) {
-        return vec_dot_fattn_vec_KQ_q5_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q5_1) {
-        return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
-        return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_BF16) {
-        return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
-    } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
-        return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
-    } else {
-        static_assert(type_K == -1, "bad type");
-        return nullptr;
-    }
-}
-
-template <ggml_type type_V, typename T, int ne>
-constexpr __device__ dequantize_V_t get_dequantize_V() {
-    if constexpr (type_V == GGML_TYPE_F16) {
-        return dequantize_V_f16<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q4_0) {
-        return dequantize_V_q4_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q4_1) {
-        return dequantize_V_q4_1<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q5_0) {
-        return dequantize_V_q5_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q5_1) {
-        return dequantize_V_q5_1<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_Q8_0) {
-        return dequantize_V_q8_0<T, ne>;
-    } else if constexpr (type_V == GGML_TYPE_BF16) {
-        return dequantize_V_bf16<float, ne>;
-    } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
-        return dequantize_V_f8_e4m3<T, ne>;
-    } else {
-        static_assert(type_V == -1, "bad type");
-        return nullptr;
-    }
-}
-
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
-static __global__ void flash_attn_mask_to_KV_max(
-        const half2 * mask_ptr, int * KV_max_ptr, const int ne30, const int64_t s31, const int64_t s33) {
-    const half2 * GGML_CUDA_RESTRICT mask   = mask_ptr;
-    int         * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
+static __global__ void flash_attn_pos_mask_to_KV_max(
+        const int32_t * __restrict__ mask_pos, int * __restrict__ KV_max,
+        const int iter_k, const int n_kv, const int n_q) {
+    const int tid = threadIdx.x;
+    const int jt  = blockIdx.x;
 
-    const int ne31     = gridDim.x;
-    const int tid      = threadIdx.x;
-    const int sequence = blockIdx.y;
-    const int jt       = blockIdx.x;
-
-    mask += sequence*s33 + jt*ncols1*s31;
+    const int q0 = jt * ncols1;
+    int32_t q_max = INT32_MIN;
+#pragma unroll
+    for (int j = 0; j < ncols1; ++j) {
+        const int qi = q0 + j;
+        const int qv = qi < n_q ? qi : (qi % n_q);
+        q_max = max(q_max, mask_pos[n_kv + qv]);
+    }
 
     __shared__ int buf_iw[WARP_SIZE];
     if (tid < WARP_SIZE) {
@@ -1015,44 +597,40 @@ static __global__ void flash_attn_mask_to_KV_max(
     ggml_cuda_pdl_sync();
     __syncthreads();
 
-    int KV_max_sj = (ne30 - 1) * FATTN_KQ_STRIDE;
+    int KV_max_sj = (iter_k - 1) * FATTN_KQ_STRIDE;
     for (; KV_max_sj >= 0; KV_max_sj -= FATTN_KQ_STRIDE) {
-        int all_inf = 1;
+        const int32_t kp0 = mask_pos[KV_max_sj + 2*tid + 0];
+        const int32_t kp1 = mask_pos[KV_max_sj + 2*tid + 1];
+        int all_masked = int(!(kp0 >= 0 && kp0 <= q_max)) && int(!(kp1 >= 0 && kp1 <= q_max));
 
-#pragma unroll
-        for (int j = 0; j < ncols1; ++j) {
-            const float2 tmp = __half22float2(mask[j*s31 + KV_max_sj/2 + tid]);
-            all_inf = all_inf && int(isinf(tmp.x)) && int(isinf(tmp.y));
-        }
-
-        all_inf = warp_reduce_all(all_inf);
+        all_masked = warp_reduce_all(all_masked);
         if (tid % WARP_SIZE == 0) {
-            buf_iw[tid / WARP_SIZE] = all_inf;
+            buf_iw[tid / WARP_SIZE] = all_masked;
         }
         __syncthreads();
-        all_inf = buf_iw[tid % WARP_SIZE];
+        all_masked = buf_iw[tid % WARP_SIZE];
         __syncthreads();
-        all_inf = warp_reduce_all(all_inf);
+        all_masked = warp_reduce_all(all_masked);
 
-        if (!all_inf) {
+        if (!all_masked) {
             break;
         }
     }
 
-    // If the break in the loop was not triggered, KV_max_sj is now -FATTN_KQ_STRIDE.
-    // If the break was triggered it's the lower edge of the tile with the first non-masked values.
-    // In either case, walk back the decrementation by FATTN_KQ_STRIDE.
     KV_max_sj += FATTN_KQ_STRIDE;
-
-    if (threadIdx.x != 0) {
-        return;
+    if (tid == 0) {
+        KV_max[jt] = KV_max_sj;
     }
-
-    KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// the multi-block compaction: masks of at least FATTN_COMPACT_MASK_MIN_NE cells in up to FATTN_COMPACT_MASK_MAX_CHUNKS chunks per list,
+// chunk_counts holds FATTN_COMPACT_MASK_MAX_CHUNKS ints per list (null: the single-block kernel)
+static constexpr int FATTN_COMPACT_MASK_MAX_CHUNKS = 256;
+static constexpr int FATTN_COMPACT_MASK_MIN_NE     = 4096;
+bool ggml_cuda_fattn_compact_chunks_enabled();
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
+        int32_t * chunk_counts = nullptr);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1236,7 +814,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
         max_val = max_val_new;
 
         // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < tile_kbc0) {
+        if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < uint32_t(tile_kbc0)) {
             break;
         }
         bidx--;
@@ -1247,63 +825,11 @@ static __global__ void flash_attn_stream_k_fixup_general(
     *dst = fattn_normalize(dst_val, rowsum);
 }
 
-template<int D> // D == head size
-__launch_bounds__(D, 1)
-static __global__ void flash_attn_combine_results(
-        const float  * VKQ_parts_ptr,
-        const float2 * VKQ_meta_ptr,
-        float * dst_ptr,
-        const int parallel_blocks) {
-    ggml_cuda_pdl_lc();
-    const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
-    const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
-    float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
-    // Dimension 0: threadIdx.x
-    // Dimension 1: blockIdx.x
-    // Dimension 2: blockIdx.y
-    // Dimension 3: blockIdx.z
-    // Memory layout is permuted with [0, 2, 1, 3]
+template <int ncols1>
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
-    const int ne01 = gridDim.x;
-    const int ne02 = gridDim.y;
-
-    const int col      = blockIdx.x;
-    const int head     = blockIdx.y;
-    const int sequence = blockIdx.z;
-
-    const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
-
-    VKQ_parts += j_dst_unrolled * parallel_blocks*D;
-    VKQ_meta  += j_dst_unrolled * parallel_blocks;
-    dst       += j_dst_unrolled *                 D;
-
-    const int tid = threadIdx.x;
-    __builtin_assume(tid < D);
-
-    extern __shared__ float2 meta[];
-    ggml_cuda_pdl_sync();
-    for (int i = tid; i < 2*parallel_blocks; i += D) {
-        ((float *) meta)[i] = ((const float *)VKQ_meta) [i];
-    }
-
-    __syncthreads();
-
-    float kqmax = meta[0].x;
-    for (int l = 1; l < parallel_blocks; ++l) {
-        kqmax = max(kqmax, meta[l].x);
-    }
-
-    float VKQ_numerator   = 0.0f;
-    float VKQ_denominator = 0.0f;
-    for (int l = 0; l < parallel_blocks; ++l) {
-        const float KQ_max_scale = expf(meta[l].x - kqmax);
-
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
-        VKQ_denominator += KQ_max_scale * meta[l].y;
-    }
-
-    dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
-}
+template <int DV>
+void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -1314,6 +840,8 @@ void launch_fattn(
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
+    ggml_cuda_qsa_topk_sparse_prepare(ctx, dst, use_sparse && ncols1 == 1);
+
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -1321,7 +849,8 @@ void launch_fattn(
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
 
     const ggml_tensor * mask    = dst->src[3];
-    const ggml_tensor * sinks   = dst->src[4];
+    const ggml_tensor * rel     = dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED ? dst->src[6] : nullptr;
+    const ggml_tensor * sinks   = rel ? rel : dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
 
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
@@ -1341,7 +870,8 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || pos_mask);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1377,8 +907,11 @@ void launch_fattn(
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        const size_t n_chunk_scratch = mask->ne[0] >= FATTN_COMPACT_MASK_MIN_NE && ggml_cuda_fattn_compact_chunks_enabled() ?
+            size_t(FATTN_COMPACT_MASK_MAX_CHUNKS)*n_lists : 0;
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_chunk_scratch);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
+            n_chunk_scratch ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr);
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
@@ -1394,7 +927,7 @@ void launch_fattn(
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
             const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
-                ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+                ggml_cuda_fattn_get_to_fp16_rows(K->type) : nullptr;
             if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
             } else {
@@ -1434,7 +967,7 @@ void launch_fattn(
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
-                    ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                    ggml_cuda_fattn_get_to_fp16_rows(V->type) : nullptr;
                 if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
                 } else {
@@ -1479,7 +1012,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !pos_mask && !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1493,8 +1026,22 @@ void launch_fattn(
 
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
+        launch_fattn_mask_to_KV_max<ncols1>(launch_params,
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const bool scan_mask_pos = pos_mask && !bias_indexed && !use_sparse && !kv_rows &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && Q->ne[1] >= 256;
+    if (scan_mask_pos) {
+        const dim3 blocks_num_KV_max(ntiles_x, 1, 1);
+        const dim3 block_dim_KV_max(FATTN_KQ_STRIDE/2, 1, 1);
+        const int iter_k = n_kv_cols / FATTN_KQ_STRIDE;
+
+        KV_max.alloc(ntiles_x);
+        ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
+        ggml_cuda_kernel_launch(flash_attn_pos_mask_to_KV_max<ncols1>, launch_params,
+            (const int32_t *) mask->data, KV_max.ptr, iter_k, int(n_kv_cols), int(Q->ne[1]));
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1604,20 +1151,57 @@ void launch_fattn(
     memcpy(&max_bias,      (const float *) KQV->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
+    if (rel) {
+        GGML_ASSERT(rel->type == GGML_TYPE_F32 && ggml_is_contiguous(rel));
+        GGML_ASSERT(rel->ne[0] <= (1 << 20)); // exactly representable in float
+    }
+
     if (logit_softcap != 0.0f) {
         scale /= logit_softcap;
     }
 
     const uint32_t n_head      = Q->ne[2];
-    const uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
+    uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
 
-    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
-    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+    // banded op reuses the MMA ABI: negative m0 tags the branch, sinks_ptr carries rel_logits, -m0 is E
+    // an ordinary m0 is a power of 2 and never negative, whatever max_bias is
+    const float m0 = rel ? -float(rel->ne[0]) : powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = rel ? 1.0f : powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
 
     // TODO other tensor dimensions after removal of WMMA kernel:
     const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
 
+    // m1 is only read for ALiBi: without it a negative m1 turns off the masked KV skip of the vector kernel
+    static const bool vec_skip_masked = !getenv("GGML_CUDA_FA_VEC_SKIP_MASKED") || atoi(getenv("GGML_CUDA_FA_VEC_SKIP_MASKED")) != 0;
+    const float m1_arg = max_bias <= 0.0f && !vec_skip_masked ? -1.0f : m1;
+
     GGML_ASSERT(block_dim.x % warp_size == 0);
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Inkling-2-Mini indexed bias: the 1024-cell sliding window can be anywhere in a much larger
+    // shared SWA ring (4 slots x 1024 + ubatch cells), so most K/V tiles are fully masked.
+    // n_head_log2 == 0 tells the vec/tile kernels to skip tiles whose mask is all -inf.
+    // It is set after m0/m1 and only with max_bias == 0, where get_alibi_slope never reads it;
+    // a positive head count never yields 0, so the kernel argument list stays unchanged.
+    // GGML_CUDA_INKLING_MASK_TILES=0 disables the skip.
+    if constexpr (DV == 128 && ncols2 == 1 && ncols1 <= 4) {
+        static const bool skip = [] {
+            const char * e = getenv("GGML_CUDA_INKLING_MASK_TILES");
+            return !e || atoi(e) != 0;
+        }();
+        if (skip && bias_indexed && !kv_rows && !stream_k && !use_sparse && mask && mask->ne[2] == 1 &&
+                max_bias == 0.0f && logit_softcap == 0.0f && Q->ne[0] == 128 && Q->ne[1] <= 4 &&
+                n_head == 24 && K->ne[2] == 8 && K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+                K->ne[1] >= 2048 && K->ne[1] <= 8192 && ggml_cuda_info().device_count == 1) {
+            n_head_log2 = 0;
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: Inkling indexed FA empty-tile skip active (n_kv = %d, n_q = %d)\n", __func__, int(K->ne[1]), int(Q->ne[1]));
+            }
+        }
+    }
+#endif
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
@@ -1629,21 +1213,22 @@ void launch_fattn(
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+        scale, max_bias, m0, m1_arg, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
         K->ne[0], n_kv, K->ne[2], K->ne[3],
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask ? (pos_mask ? -int32_t(n_kv_cols) : int32_t(mask->nb[1] / sizeof(half))) : 0,
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
                            bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0}
+                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
+                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
     );
     CUDA_CHECK(cudaGetLastError());
 
@@ -1689,7 +1274,7 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+        launch_fattn_combine_results<DV>(launch_params,
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
     CUDA_CHECK(cudaGetLastError());
