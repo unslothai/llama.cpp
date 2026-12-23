@@ -192,6 +192,8 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
+
 llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
