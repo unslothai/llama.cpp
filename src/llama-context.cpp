@@ -6727,6 +6727,35 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     };
 
     bool done = false;
+    // a later visit of a looped layer reads its weight through a view, which get_experts does not find: the same two ways for it
+    if (!batch && !split && lctx->moe_cache && lctx->moe_cache->has_loop_copies(src) && ggml_backend_tensor_copy_regions_async(backend, nullptr, 0)) {
+        plan(true);
+        std::vector<ggml_backend_copy_region> uploads;
+        for (const auto & [offset, size] : st.uploads) {
+            uploads.push_back({ src, offset, dst, offset, size });
+        }
+        if (!lctx->moe_cache->direct_io()) {
+            std::vector<ggml_backend_copy_region> all = st.regions;
+            all.insert(all.end(), uploads.begin(), uploads.end());
+            // fails (nothing copied) e.g. when the host weights are not pinned
+            if (ggml_backend_tensor_copy_regions_async(backend, all.data(), all.size())) {
+                lctx->moe_cache->count_loop_copies(src, all, true);
+                done = true;
+            }
+        }
+        if (!done && split_enabled && (st.regions.empty() || ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size()))) {
+            for (const auto & r : uploads) {
+                if (!lctx->moe_cache->upload_experts(src, dst, r.src_offset, r.size)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + r.src_offset, r.dst_offset, r.size);
+                }
+            }
+            if (!st.regions.empty()) {
+                lctx->moe_cache->count_loop_copies(src, st.regions, true);
+            }
+            lctx->moe_cache->count_loop_copies(src, uploads, false);
+            done = true;
+        }
+    }
     if (batch) {
         plan(true);
         for (const auto & [offset, size] : st.uploads) {
