@@ -146,8 +146,11 @@ llama_build(test-kv-lend.cpp)
 llama_build_and_test(test-kv-lend-share.cpp)
 
 # KV lending keeps the host experts page-locked while it makes the MoE cache again (on the mock GPU of test-moe-cache-loop-logits)
-if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test-moe-cache-loop-logits.cpp)
+# the mock GPU calls the CPU backend directly: not buildable with dynamic loading
+if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test-moe-cache-loop-logits.cpp)
     llama_build_and_test(test-kv-lend-locks.cpp)
+    # a KV growth that keeps the MoE cache (LLAMA_KV_LEND_KEEP)
+    llama_build_and_test(test-kv-lend-keep.cpp)
 endif()
 
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)

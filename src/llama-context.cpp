@@ -1062,9 +1062,11 @@ llama_context::llama_context(
                     lm_floor_adaptive ? "adaptive up to" : "fixed", lm_grow_floor >> 20);
                 if (r.reserve > 0) {
                     // the cache cannot give memory back: make it again, smaller (a target context, so the default context type)
+                    const bool can_resize = moe_cache->resizable();
                     moe_cache.reset();
                     cparams.moe_cache_size -= r.reserve;
-                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+                    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
+                        LLAMA_CONTEXT_TYPE_DEFAULT, can_resize);
                     sched_need_reserve = true;
                     sched_reserve();
                     moe_cache->warm();
@@ -3996,7 +3998,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (kv_lend.broken && kv_lend_rebuild(kv_lend.cache_want) && moe_cache) {
         moe_cache->warm();
     }
-    if (!kv_lend.broken) {
+    if (kv_lend.active || kv_lend_src != nullptr) {
+        try {
+            if (!kv_lend.broken) {
+                sched_reserve();
+            }
+        } catch (const std::exception & err) { // another program took the memory
+            LLAMA_LOG_ERROR("%s: KV lend: no device memory for the compute buffers: %s\n", __func__, err.what());
+            sched_need_reserve = true;
+            return -2;
+        }
+    } else {
         sched_reserve();
     }
 
@@ -4006,10 +4018,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     memory_update(false);
 
     // KV lend: make the KV larger before the batch goes past the allocated cells
+    if (kv_lend.active && kv_lend.n_phys >= kv_lend.n_logical) {
+        kv_lend.reach = std::max(kv_lend.reach, kv_lend_extent() + n_tokens_all);
+    }
     if (kv_lend.active && kv_lend.n_phys < kv_lend.n_logical) {
         // the cells of the batch must come from the same cell indices as in an unlent cache: grow before the slot
         // search would wrap around the allocated cells, not only when they run out
         const uint32_t ext = kv_lend_extent();
+        kv_lend.reach = std::max(kv_lend.reach, ext + n_tokens_all);
         if (ext + n_tokens_all > kv_lend.n_phys) {
             kv_lend_grow(std::max(kv_lend_used(), ext) + n_tokens_all, "decode");
         }
@@ -8717,6 +8733,13 @@ static bool llama_kv_lend_carry() {
     return on;
 }
 
+// LLAMA_KV_LEND_KEEP=1 (default off): a growth keeps the MoE cache (kv_lend_grow_keep); its use counts start again, as in a cache made
+// again. 2: they stay
+static bool llama_kv_lend_keep() {
+    const char * env = getenv("LLAMA_KV_LEND_KEEP");
+    return env != nullptr && atoi(env) != 0;
+}
+
 uint32_t llama_context::kv_lend_used() const {
     llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
     if (kv == nullptr) {
@@ -8837,6 +8860,7 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
     kv_lend.active     = true;
     kv_lend.n_logical  = n_logical;
     kv_lend.n_phys     = n_phys;
+    kv_lend.n_init     = n_phys;
     kv_lend.lent_kv    = b_log > b_phys ? b_log - b_phys : 0;
     kv_lend.mem_params = params_mem;
     kv_lend.mem_log    = std::move(mem_log);
@@ -8897,9 +8921,13 @@ void llama_context::kv_lend_measure_compute() {
 
         if (ok && c_log > c_phys + (16u << 20)) {
             kv_lend.lent_compute = (c_log - c_phys) & ~(size_t) ((1u << 20) - 1);
+        }
+        // LLAMA_KV_LEND_KEEP: the cache so far was only there for the measurement, in plain memory, which is allocated much faster than chunks are mapped
+        if (kv_lend.lent_compute > 0 || llama_kv_lend_keep()) {
             moe_cache.reset();
             cparams.moe_cache_size += kv_lend.lent_compute;
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type,
+                llama_kv_lend_keep());
             sched_need_reserve = true;
             sched_reserve();
         }
@@ -8974,7 +9002,8 @@ void llama_context::kv_lend_take_dep(size_t delta) {
     synchronize();
     moe_cache.reset();
     cparams.moe_cache_size += delta;
-    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type);
+    moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.ctx_type,
+        llama_kv_lend_keep());
     sched_need_reserve = true;
     sched_reserve();
     moe_cache->warm();
@@ -8990,6 +9019,7 @@ void llama_context::kv_lend_take_dep(size_t delta) {
     kv_lend.lent_deps   += delta;
     kv_lend.budget      += delta;
     kv_lend.compute_max += delta;
+    kv_lend.cache_made   = cparams.moe_cache_size;
     LLAMA_LOG_INFO("%s: KV lend: MoE cache %.2f MiB (+%.2f MiB from a draft context's compute buffers)\n", __func__,
         cparams.moe_cache_size/1048576.0, delta/1048576.0);
 }
@@ -9001,12 +9031,70 @@ void llama_context::kv_lend_set_budget() {
 
     kv_lend.budget      = cache + kv_dev + c_dev;
     kv_lend.compute_max = c_dev + kv_lend.lent_compute;
+    kv_lend.compute_init = c_dev;
+    kv_lend.kv_init     = kv_dev;
+    kv_lend.cache_made  = cache;
     kv_lend.compute_log = kv_lend.compute_max;
 
     LLAMA_LOG_INFO("%s: KV lend: device budget %.2f MiB = MoE cache %.2f + KV %.2f + compute %.2f MiB; "
         "the cache gives back %.2f MiB (KV) + %.2f MiB (compute) as the KV grows to %u cells\n", __func__,
         kv_lend.budget/1048576.0, cache/1048576.0, kv_dev/1048576.0, c_dev/1048576.0,
         kv_lend.lent_kv/1048576.0, kv_lend.lent_compute/1048576.0, kv_lend.n_logical);
+}
+
+// LLAMA_KV_LEND_STEP=N (default 0): the KV has a multiple of N cells after a growth, with room for N/8 more than the cells needed now;
+// 0: a growth doubles the cells
+static uint32_t llama_kv_lend_step_cells() {
+    const char * env = getenv("LLAMA_KV_LEND_STEP");
+    const long long n = env != nullptr ? atoll(env) : 0;
+    return n > 0 ? (uint32_t) GGML_PAD(std::min<long long>(n, 1 << 24), 256) : 0;
+}
+
+// the step of the KV that holds `need` cells
+uint32_t llama_context::kv_lend_step(uint64_t need) const {
+    const uint32_t step = llama_kv_lend_step_cells();
+    uint64_t n = kv_lend.n_init;
+    if (step > 0) {
+        if (n < need) {
+            n = std::max<uint64_t>(n, (need + step/8 + step - 1)/step*step);
+        }
+    } else {
+        while (n < need) {
+            n *= 2;
+        }
+    }
+    return (uint32_t) std::min<uint64_t>(n, kv_lend.n_logical);
+}
+
+// what the budget leaves the MoE cache next to a KV of n_cells cells (kv_bytes on the device): the compute buffers were measured at the
+// start and at the logical size, in between they count as at the logical size
+size_t llama_context::kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const {
+    const size_t c = n_cells <= kv_lend.n_init ? kv_lend.compute_init : std::max(kv_lend.compute_max, kv_lend_dev_compute());
+    return kv_lend.budget > kv_bytes + c ? kv_lend.budget - kv_bytes - c : 0;
+}
+
+// LLAMA_KV_LEND_GROW_ONCE=1 (default off): a prompt that would grow the KV two or more times grows it once, before it is read. One growth
+// is left to decode(): it comes later there, and the MoE cache is larger until then
+void llama_context::kv_lend_prepare(uint32_t n_tokens) {
+    if (!kv_lend.active || kv_lend.broken || kv_lend.stuck || kv_lend.n_phys >= kv_lend.n_logical) {
+        return;
+    }
+    const uint32_t step = llama_kv_lend_step_cells();
+    const char * env = getenv("LLAMA_KV_LEND_GROW_ONCE");
+    if (step == 0 && (env == nullptr || atoi(env) == 0)) {
+        return;
+    }
+    const uint64_t end = (uint64_t) std::max(kv_lend_used(), kv_lend_extent()) + n_tokens;
+    if (end <= (step > 0 ? 1ull : 2ull)*kv_lend.n_phys) {
+        return;
+    }
+    uint64_t n_new = step > 0 ? end : kv_lend.n_phys;
+    while (n_new < end && n_new < kv_lend.n_logical) {
+        n_new *= 2;
+    }
+    if (!kv_lend_grow((uint32_t) std::min<uint64_t>(n_new, kv_lend.n_logical), "prompt")) {
+        kv_lend.stuck = false; // decode() may still make a smaller step
+    }
 }
 
 bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
@@ -9016,6 +9104,9 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
 
     const uint32_t n_old = kv_lend.n_phys;
     uint32_t       n_new = (uint32_t) std::min<uint64_t>(kv_lend.n_logical, GGML_PAD(std::max<uint64_t>(2ull*n_old, need), 256));
+    if (const uint32_t step = llama_kv_lend_step_cells(); step > 0) {
+        n_new = kv_lend_step(std::max<uint64_t>(need, (uint64_t) n_old + 1));
+    }
     if (n_new <= n_old) {
         return false;
     }
@@ -9045,20 +9136,30 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
 
     // the backend allocates too (CUDA graphs, streams) and cannot go on without it: a rebuilt cache leaves this much free
     if (kv_lend.cache_want == 0) {
+        kv_lend.mem_total = kv_lend_dev_total();
         const size_t free_old = kv_lend_dev_free();
         kv_lend.free_keep = free_old == SIZE_MAX ? 0 : std::min<size_t>(256u << 20, free_old/2);
     }
 
-    // 1. the MoE cache makes room
-    moe_cache.reset();
-
-    // 2. the memory again, larger, with twice the cells or, if they do not fit, only the cells that are needed
-    const uint32_t n_min = (uint32_t) std::min<uint64_t>(n_new, GGML_PAD(std::max<uint64_t>((uint64_t) n_old + 1, need), 256));
     const bool   compact     = llama_kv_lend_compact();
     bool         copied      = false;
     size_t       state_bytes = 0;
-    bool         grown       = kv_lend_remake(n_new, compact, copied, state_bytes);
-    if (!grown && n_min < n_new) {
+    size_t       cache_kept  = 0;
+
+    // LLAMA_KV_LEND_KEEP: the MoE cache gives back only what the larger KV needs and keeps its other experts
+    // 4: no memory, the cache has to be made again, 3: no memory, the KV and the cache go on as they are, 2: done, 1: the memory is made again, the MoE cache is not usable, 0: nothing has changed
+    const int kept = llama_kv_lend_keep() && moe_cache && !compact ? kv_lend_grow_keep(n_new, kv_old, cache_old, copied, cache_kept) : 0;
+    const bool cache_ok = kept == 2 || kept == 3;
+
+    // 1. the MoE cache makes room
+    if (!cache_ok) {
+        moe_cache.reset();
+    }
+
+    // 2. the memory again, larger, with twice the cells or, if they do not fit, only the cells that are needed
+    const uint32_t n_min = (uint32_t) std::min<uint64_t>(n_new, GGML_PAD(std::max<uint64_t>((uint64_t) n_old + 1, need), 256));
+    bool         grown       = kept == 1 || kept == 2 || (kept == 0 && kv_lend_remake(n_new, compact, copied, state_bytes));
+    if (!grown && kept == 0 && n_min < n_new) {
         n_new = n_min;
         grown = kv_lend_remake(n_new, compact, copied, state_bytes);
     }
@@ -9066,7 +9167,9 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     // 3. the MoE cache gets what is left of the budget; the compute buffers keep their size at the logical context
     const size_t kv_new = kv_lend_dev_bytes(memory.get());
     size_t cache_new = 0;
-    if (had_cache) {
+    if (cache_ok) {
+        cache_new = cache_kept;
+    } else if (had_cache) {
         cache_new = cache_old;
         if (grown) {
             const size_t c_keep = std::max(kv_lend.compute_max, kv_lend_dev_compute());
@@ -9074,14 +9177,14 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
             cache_new = std::min(cache_new, cache_old);
         }
     }
-    const bool usable = kv_lend_rebuild(cache_new);
+    const bool usable = cache_ok || kv_lend_rebuild(cache_new);
     cache_new = moe_cache ? cparams.moe_cache_size : 0;
 
     // after the reserve: it makes the group that borrows the compute buffer, which needs the cache still empty
-    if (moe_cache) {
+    if (moe_cache && !cache_ok) {
         moe_cache->warm();
     }
-    if (moe_cache && !carry.groups.empty()) {
+    if (moe_cache && !cache_ok && !carry.groups.empty()) {
         const int64_t t_carry_us = ggml_time_us();
         size_t n_carried = 0;
         size_t n_dropped = 0;
@@ -9091,15 +9194,7 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
         carry = {};
     }
 
-    lm_buf_normal = 0;
-    lm_buf_normal_dev.clear();
-    for (auto & b : backend_ptrs) {
-        if (llama_lm_buf_is_host(b)) {
-            continue;
-        }
-        lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
-        lm_buf_normal_dev.emplace_back(b, ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
-    }
+    kv_lend_note_buffers();
 
     const size_t c_new = kv_lend_dev_compute();
     const double t_ms  = (ggml_time_us() - t_start_us)/1000.0;
@@ -9113,6 +9208,10 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     }
     kv_lend.n_grow++;
     kv_lend.t_grow_ms += t_ms;
+    if (kv_lend.n_req_first > 0 && kv_lend.n_req - kv_lend.n_req_first <= 1) {
+        kv_lend.n_wait = 8;
+    }
+    kv_lend.n_req_first = 0;
 
     LLAMA_LOG_INFO("%s: KV lend: growth %d (%s, need %u): %u -> %u of %u cells, device KV %.2f -> %.2f MiB, "
         "MoE cache %.2f -> %.2f MiB, compute %.2f MiB, %s %.2f MiB, %.1f ms\n", __func__,
@@ -9125,6 +9224,463 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     }
 
     return usable;
+}
+
+// the compute buffers of the draft contexts that view this KV, after it was made again: with the ones of this context, while the MoE cache
+// can still give them memory (the budget counts them, see kv_lend_take_dep). Throws as sched_reserve does; the next call tries again
+void llama_context::kv_lend_reserve_deps() {
+    for (llama_context * d : kv_lend.deps) {
+        if (!d->sched || !d->memory || !d->sched_need_reserve) {
+            continue;
+        }
+        try {
+            d->sched_reserve();
+        } catch (...) {
+            d->sched_need_reserve = true;
+            throw;
+        }
+    }
+}
+
+// frees the compute buffers: the next sched_reserve allocates them again, at the size that the KV of then needs
+void llama_context::kv_lend_release_compute() {
+    if (!sched || sched_child || std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; })) {
+        return; // another context allocates in them
+    }
+    ggml_backend_sched_release_buffers(sched.get());
+    gf_res_prev_active = nullptr;
+    if (moe_cache) {
+        moe_cache->borrow_invalidate();
+    }
+    sched_need_reserve = true;
+}
+
+// the device memory that this context can use: what it has now and what is free
+size_t llama_context::kv_lend_dev_total() const {
+    const size_t free = kv_lend_dev_free();
+    return free == SIZE_MAX ? SIZE_MAX :
+        free + kv_lend_dev_bytes(memory.get()) + kv_lend_dev_compute() + (moe_cache ? moe_cache->device_size() : 0);
+}
+
+// whether another program took a part of it since the start of this growth or way back (or since the MoE cache had its size). A small part
+// does not count: the cache makes room for that
+bool llama_context::kv_lend_short() const {
+    return kv_lend_dev_total() < kv_lend.mem_total - kv_lend.mem_total/128;
+}
+
+// the compute buffers again after kv_lend_release_compute(), need bytes on the device. Another program may have taken their memory by now:
+// then the MoE cache, which still holds some, gives up slots for them where it is. false: no room, or a cache that has to be made again
+bool llama_context::kv_lend_compute_back(size_t need) {
+    for (int i = 0; ; ++i) {
+        try {
+            sched_need_reserve = true;
+            sched_reserve();
+            kv_lend_reserve_deps();
+            return !moe_cache->resize_lost();
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("%s: KV lend: no memory for the compute buffers next to the kept MoE cache: %s\n", __func__, err.what());
+            kv_lend_release_compute(); // the part of them that was allocated
+            sched_need_reserve = true;
+        }
+        if (!kv_lend_short()) {
+            return false; // nobody took it: a cache that is made again leaves room for them
+        }
+        const size_t dev  = moe_cache->device_size();
+        const size_t free = kv_lend_dev_free();
+        const size_t want = need + need/16 + kv_lend.free_keep;
+        const size_t give = std::max(want > free ? want - free : 0, need << i); // more each time: what comes free may be taken again
+        size_t n = 0;
+        if (i == 4 || moe_cache->resize_lost() || dev <= give || !moe_cache->resize(dev - give, n, n)) {
+            return false;
+        }
+        cparams.moe_cache_size = dev - give;
+    }
+}
+
+// the usual size of the compute buffers, for the layer-major prompts
+void llama_context::kv_lend_note_buffers() {
+    lm_buf_normal = 0;
+    lm_buf_normal_dev.clear();
+    for (auto & b : backend_ptrs) {
+        if (llama_lm_buf_is_host(b)) {
+            continue;
+        }
+        lm_buf_normal += ggml_backend_sched_get_buffer_size(sched.get(), b);
+        lm_buf_normal_dev.emplace_back(b, ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
+    }
+}
+
+// LLAMA_KV_LEND_SHRINK=N (default 0: off; with LLAMA_KV_LEND_KEEP=1): the way back. Between two requests the KV goes back to the step that
+// the next prompt needs, and the MoE cache gets the memory. The N requests before must have ended within that step too, so that a long chat
+// and a short one that take turns do not pay for a growth each time. The cells in use keep their index: if one of them is behind the new
+// end, the KV stays as it is until the next request.
+// LLAMA_KV_LEND_SHRINK_FIRST=1 (default off): a request that fits in half of the cells does not wait for the ones before it. If the KV has
+// to grow again before the second request after it, the following eight wait: a long chat and a short one that take turns pay for this once.
+void llama_context::kv_lend_trim(uint32_t n_tokens) {
+    if (!kv_lend.active) {
+        return;
+    }
+    const uint64_t need = (uint64_t) std::max(kv_lend_used(), kv_lend_extent()) + n_tokens;
+    const char * env = getenv("LLAMA_KV_LEND_SHRINK");
+    const size_t n_hold = env != nullptr ? std::clamp(atoi(env), 0, 64) : 0;
+    const char * env_first = getenv("LLAMA_KV_LEND_SHRINK_FIRST");
+    kv_lend.n_req++;
+    const bool wait = kv_lend.n_wait > 0;
+    kv_lend.n_wait -= wait;
+    auto & before = kv_lend.reach_before;
+    before.push_back(kv_lend.reach);
+    before.erase(before.begin(), before.end() - std::min(n_hold, before.size()));
+    kv_lend.reach = (uint32_t) std::min<uint64_t>(need, UINT32_MAX);
+    if (n_hold == 0 || kv_lend.n_phys <= kv_lend.n_init || (!moe_cache && kv_lend.cache_want == 0)) {
+        return;
+    }
+    const uint32_t hold = *std::max_element(before.begin(), before.end());
+    uint32_t n_new = kv_lend_step(std::max<uint64_t>(need, hold));
+    const uint32_t n_need = kv_lend_step(need);
+    const bool     first  = env_first != nullptr && atoi(env_first) != 0 && !wait && n_need < n_new && 2ull*n_need <= kv_lend.n_phys;
+    if (first) {
+        n_new = n_need;
+    }
+    if (n_new >= kv_lend.n_phys || (n_new > kv_lend.n_init && (uint64_t) n_new + 2ull*llama_kv_lend_step_cells() > kv_lend.n_phys)) {
+        return;
+    }
+    if (kv_lend_shrink(n_new, (uint32_t) need) && first) {
+        kv_lend.n_req_first = kv_lend.n_req;
+    }
+}
+
+// the time after a try that got less memory than it asked for
+static int64_t llama_kv_lend_wait_us() {
+    const char * env = getenv("LLAMA_KV_LEND_CACHE_RETRY_S");
+    return 1000000ll*(env != nullptr ? std::max(0, atoi(env)) : 30);
+}
+
+// After a growth that failed for want of memory the MoE cache is as small as the free memory was then, and only the next growth made it
+// larger again. Between two requests it gets back its size, or what fits of it once that is a real gain (LLAMA_KV_LEND_CACHE_RETRY=0: off;
+// LLAMA_KV_LEND_CACHE_RETRY_S: seconds after a try that got less than it asked for, default 30)
+void llama_context::kv_lend_cache_retry() {
+    const char * env = getenv("LLAMA_KV_LEND_CACHE_RETRY");
+    if (!kv_lend.active || kv_lend.cache_want == 0 || kv_lend.broken || (env != nullptr && atoi(env) == 0)) {
+        return;
+    }
+    const size_t want      = kv_lend.cache_want;
+    const size_t cache_old = moe_cache ? cparams.moe_cache_size : 0;
+    const size_t free_old  = kv_lend_dev_free();
+    size_t size = want;
+    if (free_old != SIZE_MAX) {
+        size = std::min(want, cache_old + free_old - std::min(cache_old + free_old, kv_lend.free_keep));
+    }
+    if (size < want && (size < want/4 || size < 2*cache_old)) {
+        return;
+    }
+    // a try that did not get what the free memory promised is not made again at once: each one empties the cache
+    const int64_t t_start_us = ggml_time_us();
+    if (kv_lend.t_retry_us != 0 && t_start_us - kv_lend.t_retry_us < llama_kv_lend_wait_us()) {
+        return;
+    }
+
+    synchronize();
+    {
+        const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
+        kv_lend_rebuild(size);
+    }
+    if (moe_cache) {
+        moe_cache->warm();
+    }
+    kv_lend_note_buffers();
+
+    const size_t cache_new = moe_cache ? cparams.moe_cache_size : 0;
+    kv_lend.t_retry_us = cache_new < size ? ggml_time_us() : 0;
+    kv_lend.cache_want = cache_new < want ? want : 0;
+    kv_lend.stuck      = kv_lend.stuck && cache_new < want;
+    LLAMA_LOG_INFO("%s: KV lend: there is device memory again, MoE cache %.2f -> %.2f of %.2f MiB, %.1f ms\n", __func__,
+        cache_old/1048576.0, cache_new/1048576.0, want/1048576.0, (ggml_time_us() - t_start_us)/1000.0);
+}
+
+bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
+    static bool logged = false;
+    // a cache that a growth made again has no room for more slots than it was made with: it is made again too
+    const size_t kv_now  = kv_lend_dev_bytes(memory.get());
+    const size_t kv_step = (size_t) ((double) (kv_now - std::min(kv_now, kv_lend.kv_init))*(n_new - kv_lend.n_init)/(kv_lend.n_phys - kv_lend.n_init));
+    const size_t want    = kv_lend_cache_size(n_new, kv_lend.kv_init + kv_step);
+    const bool   lost    = !moe_cache || kv_lend.broken || kv_lend.cache_want > kv_lend.cache_made || want > kv_lend.cache_made + kv_lend.cache_made/32 ||
+        (kv_lend.cache_want != 0 && !kv_lend_short()); // a cache that gave slots away for another program, which is gone
+    if (!llama_kv_lend_keep() || (!lost && !moe_cache->resizable())) {
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("%s: KV lend: LLAMA_KV_LEND_SHRINK has no effect: %s\n", __func__,
+                llama_kv_lend_keep() ? "the device does not map its memory in chunks" : "it needs LLAMA_KV_LEND_KEEP=1");
+        }
+        return false;
+    }
+    const int64_t t_start_us = ggml_time_us();
+    if (!lost && kv_lend.cache_want != 0 && kv_lend.t_retry_us != 0 && t_start_us - kv_lend.t_retry_us < llama_kv_lend_wait_us()) {
+        return false; // another program had the memory a moment ago: each try costs a part of the cache
+    }
+
+    synchronize();
+    memory_update(false);
+    if (kv_lend_extent() > n_new) {
+        return false;
+    }
+
+    if (kv_lend.cache_want == 0) {
+        kv_lend.mem_total = kv_lend_dev_total();
+    }
+    const uint32_t n_old     = kv_lend.n_phys;
+    const size_t   kv_old    = kv_now;
+    const size_t   cache_old = moe_cache ? cparams.moe_cache_size : 0;
+    bool   copied    = false;
+    size_t cache_new = 0;
+
+    // a draft context that views this KV: its next graph allocates its compute buffers again, for the smaller KV
+    for (llama_context * d : kv_lend.deps) {
+        d->synchronize();
+        d->kv_lend_release_compute();
+    }
+
+    int res = 0;
+    llama_moe_cache_carry carry; // both as in kv_lend_grow
+    const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
+    if (lost) {
+        if (moe_cache && llama_kv_lend_carry()) {
+            carry = moe_cache->carry_export();
+        }
+        moe_cache.reset();
+        size_t state_bytes = 0;
+        // as before if the KV did not shrink: the cache gets the size that it had
+        res = 1;
+        if (!kv_lend_remake(n_new, false, copied, state_bytes)) {
+            LLAMA_LOG_WARN("%s: KV lend: the KV keeps its %u cells\n", __func__, n_old);
+        }
+        // the smaller KV needs less, but not while another program takes what comes free: then they could not be allocated again
+        if (!kv_lend_short()) {
+            kv_lend_release_compute();
+        }
+    } else {
+        res = kv_lend_grow_keep(n_new, kv_old, std::max(cache_old, kv_lend.cache_want), copied, cache_new);
+    }
+    if (res == 3) {
+        kv_lend.t_retry_us = kv_lend.cache_want != 0 ? ggml_time_us() : kv_lend.t_retry_us;
+        kv_lend_note_buffers();
+        return false;
+    }
+    if (res == 0) {
+        try {
+            sched_reserve(); // the compute buffers are free
+            kv_lend_reserve_deps();
+            return false;
+        } catch (const std::exception & err) { // another program took their memory: a smaller cache makes room for them
+            LLAMA_LOG_WARN("%s: KV lend: no memory for the compute buffers: %s\n", __func__, err.what());
+            res = 1;
+        }
+    }
+    if (res == 1) {
+        // the cache next to the smaller KV has to be made again
+        cache_new = kv_lend_cache_size(kv_lend.n_phys, kv_lend_dev_bytes(memory.get()));
+        moe_cache.reset();
+        if (kv_lend_rebuild(cache_new) && moe_cache) {
+            moe_cache->warm();
+            if (!carry.groups.empty()) {
+                size_t n_carried = 0;
+                size_t n_dropped = 0;
+                moe_cache->carry_import(carry, n_carried, n_dropped);
+            }
+        }
+    }
+    kv_lend_note_buffers();
+    kv_lend.stuck = false;
+    kv_lend.n_shrink++;
+
+    LLAMA_LOG_INFO("%s: KV lend: shrink %d (need %u): %u -> %u of %u cells, device KV %.2f -> %.2f MiB, MoE cache %.2f -> %.2f MiB, compute %.2f MiB, "
+        "%s%.1f ms\n", __func__, kv_lend.n_shrink, need, n_old, kv_lend.n_phys, kv_lend.n_logical,
+        kv_old/1048576.0, kv_lend_dev_bytes(memory.get())/1048576.0, cache_old/1048576.0, cparams.moe_cache_size/1048576.0, kv_lend_dev_compute()/1048576.0,
+        res == 1 ? "the cache is made again, " : "", (ggml_time_us() - t_start_us)/1000.0);
+    return true;
+}
+
+// LLAMA_KV_LEND_KEEP=1: a growth that keeps the MoE cache. The cache unmaps the ends of its banks (llama_moe_cache::resize), the KV
+// is made again in the memory that comes free, and the compute buffers are reserved again; no expert goes over the bus. The old KV
+// stays until its cells are copied: what the free memory does not cover of the new one beside it comes from the cache for that
+// moment and goes back to it after (empty slots). The sizes at the end are those of a growth that makes the cache again.
+// kv_lend_shrink() goes the other way through the same steps: n_new is less than the cells now, and the cache is larger at the end.
+// Another program can take what comes free: if the KV cannot be made, the cache goes on with the slots that it still has (its size comes back
+// in kv_lend_cache_retry), and gives up some of them for the compute buffers if it must.
+// returns 4: no memory, the KV has its old size, the cache has to be made again; 3: no memory, the KV has its old size, the cache may be
+// smaller; 2: done; 1: the KV has its new size, the cache has to be made again; 0: nothing has changed, the caller grows by making the cache
+// again (a device without chunk-mapped memory, a cache that would get too few slots)
+int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new) {
+    if (!moe_cache->resizable() || kv_lend.broken || kv_lend.cache_want > kv_lend.cache_made) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_WARN("%s: KV lend: LLAMA_KV_LEND_KEEP has no effect on this growth: %s, the MoE cache is made again\n", __func__,
+                moe_cache->resizable() ? "the MoE cache is not at its size" : "the device does not map its memory in chunks");
+        }
+        return 0;
+    }
+    if (moe_cache->prompt_loaned() && !moe_cache->prompt_return()) {
+        return 0;
+    }
+
+    const int64_t t0       = ggml_time_us();
+    const size_t  free_old = kv_lend_dev_free();
+
+    // the device bytes of the new memory, measured without allocating it, and the part of them that is not allocated a second time
+    size_t kv_new = 0;
+    size_t kv_swa = 0;
+    {
+        llama_memory_params pm = kv_lend.mem_params;
+        pm.no_alloc = true;
+        llama_cparams cp = cparams;
+        cp.n_ctx     = n_new;
+        cp.n_ctx_seq = n_new;
+        ggml_log_callback cb = nullptr;
+        void * cb_data = nullptr;
+        llama_log_get(&cb, &cb_data);
+        llama_log_set(llama_kv_lend_log_drop, nullptr);
+        try {
+            std::unique_ptr<llama_memory_i> mem(model.create_memory(pm, cp));
+            kv_new = kv_lend_dev_bytes(mem.get());
+            if (llama_kv_cache_iswa * iswa = llama_kv_lend_iswa(mem.get())) {
+                kv_swa = kv_lend_dev_bytes(iswa->get_swa());
+            }
+        } catch (const std::exception &) {
+            kv_new = 0;
+        }
+        llama_log_set(cb, cb_data);
+    }
+
+    // the cache at the end: as in kv_lend_grow
+    const bool shrink = n_new < kv_lend.n_phys;
+    cache_new = kv_lend_cache_size(n_new, kv_new);
+    if (!shrink) {
+        cache_new = std::min(cache_old, cache_new);
+    }
+    if (kv_new == 0 || cache_new == 0) {
+        return 0;
+    }
+
+    // the cache while both memories are allocated: the compute buffers make room for that, they are allocated again for the new size below.
+    // On the way back the KV is small, and nothing has to be risked for it: they stay until it is there
+    const size_t c_old     = kv_lend_dev_compute();
+    const size_t cache_now = cparams.moe_cache_size;
+    if (!shrink) {
+        kv_lend_release_compute();
+    }
+    const size_t kv_add = kv_new - std::min(kv_new, kv_swa);
+    const size_t margin = kv_add/32; // the allocations are rounded up
+    const size_t free0  = kv_lend_dev_free();
+    const size_t spare  = free0 == SIZE_MAX || free0 <= kv_lend.free_keep ? 0 : free0 - kv_lend.free_keep;
+    const size_t give   = kv_add + margin > spare ? kv_add + margin - spare : 0;
+    const size_t cache_dev = moe_cache->device_size(); // less than cache_old if the cache holds every expert
+    size_t cache_tmp = std::min(shrink ? cache_dev : cache_new, cache_dev > give ? cache_dev - give : 0);
+
+    size_t n_moved   = 0;
+    size_t n_dropped = 0;
+    const size_t n_cached = moe_cache->n_cached();
+    if (cache_tmp == 0 || (!(shrink && give == 0) && !moe_cache->resize(cache_tmp, n_moved, n_dropped))) {
+        LLAMA_LOG_WARN("%s: KV lend: a MoE cache of %.2f MiB cannot be kept, it is made again\n", __func__, cache_tmp/1048576.0);
+        // another program is there: the compute buffers first, the memory of the cache comes free next
+        return !kv_lend_short() || kv_lend_compute_back(c_old) ? 0 : shrink ? 1 : 4;
+    }
+    if (moe_cache->resize_lost()) {
+        const bool safe = !kv_lend_short() || kv_lend_compute_back(c_old) || kv_lend_dev_compute() > 0;
+        return shrink ? 1 : safe ? 0 : 4; // a growth goes on without the cache, the way back makes it again
+    }
+    const int64_t t1 = ggml_time_us();
+
+    size_t state_bytes = 0;
+    cparams.moe_cache_size = cache_tmp;
+    bool made = kv_lend_remake(n_new, false, copied, state_bytes);
+    if (!made && !shrink && !kv_lend_short()) {
+        return 0;
+    }
+    if (!made && !shrink) {
+        // another program has a part of the memory: once more, with what is missing now
+        const size_t free = kv_lend_dev_free();
+        const size_t dev  = moe_cache->device_size();
+        const size_t want = kv_add + margin + kv_lend.free_keep;
+        const size_t miss = want > free ? want - free : 0;
+        size_t n = 0;
+        if (miss == 0 || (dev > miss && moe_cache->resize(dev - miss, n, n) && !moe_cache->resize_lost())) {
+            cache_tmp = miss == 0 ? cache_tmp : dev - miss;
+            cparams.moe_cache_size = cache_tmp;
+            made = kv_lend_remake(n_new, false, copied, state_bytes);
+        }
+    }
+    if (!made) {
+        if (!kv_lend_compute_back(c_old)) {
+            return shrink ? 1 : 4;
+        }
+        const size_t dev  = moe_cache->device_size();
+        const size_t free = kv_lend_dev_free();
+        size_t n = 0;
+        if (dev >= cache_dev) {
+            cparams.moe_cache_size = cache_now;
+        } else if (free >= cache_dev - dev + kv_lend.free_keep && moe_cache->resize(cache_now, n, n)) {
+            cparams.moe_cache_size = cache_now;
+            if (!kv_lend_compute_back(c_old)) {
+                return shrink ? 1 : 4;
+            }
+        }
+        cache_new = cparams.moe_cache_size;
+        kv_lend.cache_want = cache_new < cache_old ? cache_old : 0;
+        return 3;
+    }
+    const int64_t t2 = ggml_time_us();
+
+    // the old KV is free now
+    if (shrink) {
+        kv_lend_release_compute();
+    }
+    size_t cache_full = cache_new;
+    if (cache_tmp < cache_new) {
+        size_t n = 0;
+        if (!moe_cache->resize(cache_new, n, n)) {
+            cache_new = cache_tmp;
+        }
+    }
+    cparams.moe_cache_size = cache_new;
+
+    if (!kv_lend_compute_back(std::max(c_old, n_new <= kv_lend.n_init ? kv_lend.compute_init : kv_lend.compute_max))) {
+        return 1;
+    }
+    cache_new = cparams.moe_cache_size;
+    try {
+        // a draft context that allocates in the compute buffers keeps them at the larger size
+        const size_t c_now = kv_lend_dev_compute();
+        if (shrink && cache_new + kv_new + c_now > kv_lend.budget + (1u << 20) && kv_lend.budget > kv_new + c_now) {
+            size_t n = 0;
+            const size_t less = kv_lend.budget - kv_new - c_now;
+            if (moe_cache->resize(std::min(less, moe_cache->device_size()), n, n)) {
+                cparams.moe_cache_size = cache_new = cache_full = less;
+                sched_need_reserve = true;
+                sched_reserve();
+            }
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: KV lend: no memory for the compute buffers next to the kept MoE cache: %s\n", __func__, err.what());
+        return 1;
+    }
+    if (moe_cache->resize_lost()) {
+        return 1;
+    }
+    const size_t free1 = kv_lend_dev_free();
+    if (free1 < kv_lend.free_keep) {
+        LLAMA_LOG_WARN("%s: KV lend: the kept MoE cache leaves only %.2f MiB of device memory free, %.2f MiB are kept: it is made again\n", __func__,
+            free1/1048576.0, kv_lend.free_keep/1048576.0);
+        return 1;
+    }
+
+    LLAMA_LOG_INFO("%s: KV lend: MoE cache kept (LLAMA_KV_LEND_KEEP): %zu of %zu experts stay, %zu moved on the device, %.2f MiB lent back for a moment, "
+        "%.2f -> %.2f MiB free, %.1f ms cache + %.1f ms KV + %.1f ms reserve\n", __func__, moe_cache->n_cached(), n_cached, n_moved,
+        (cache_new - std::min(cache_new, cache_tmp))/1048576.0, free_old == SIZE_MAX ? 0 : free_old/1048576.0, free1 == SIZE_MAX ? 0 : free1/1048576.0,
+        (t1 - t0)/1000.0, (t2 - t1)/1000.0, (ggml_time_us() - t2)/1000.0);
+    GGML_UNUSED(kv_old);
+    kv_lend.cache_want = cache_new < cache_full ? cache_full : 0;
+
+    return 2;
 }
 
 // makes the memory again with n_new cells and moves everything over; false if there is no memory for it: then nothing has changed
@@ -9155,7 +9711,9 @@ bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, 
 
     try {
         // the old memory stays until the new one is complete
-        mem_new.reset(model.create_memory(kv_lend.mem_params, cp));
+        llama_memory_params pm_new = kv_lend.mem_params;
+        pm_new.swa_moves = llama_kv_lend_keep(); // llama_kv_lend_transplant
+        mem_new.reset(model.create_memory(pm_new, cp));
 
         const auto kv_src = llama_kv_lend_grown(memory.get());
         const auto kv_dst = llama_kv_lend_grown(mem_new.get());
@@ -9252,16 +9810,34 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
     kv_lend.broken     = false;
     kv_lend.cache_want = 0;
 
+    // the compute buffers are gone and another program takes memory: they go first, before a new cache that may lose the race for what is free
+    moe_cache.reset();
+    if (!required && kv_lend_dev_compute() == 0 && kv_lend_short()) {
+        const bool lm = lm_enabled;
+        lm_enabled             = false;
+        cparams.moe_cache_size = 0;
+        try {
+            sched_need_reserve = true;
+            sched_reserve();
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("%s: KV lend: no memory for the compute buffers without a MoE cache: %s\n", __func__, err.what());
+            sched_need_reserve = true;
+        }
+        lm_enabled = lm;
+    }
+
     for (size_t size = cache_size; ; ) {
         moe_cache.reset();
         const char * what = "the MoE cache";
         try {
             if (size > 0) {
-                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share, cparams.ctx_type);
+                moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share, cparams.ctx_type,
+                    llama_kv_lend_keep());
             } else if (required) {
                 throw std::runtime_error("the experts that are not in host memory need it");
             }
             cparams.moe_cache_size = size;
+            kv_lend.cache_made     = size;
             if (cache_size > 0 && !moe_cache && lm_enabled) {
                 lm_enabled     = false;
                 kv_lend.lm_off = true;
@@ -9272,6 +9848,8 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
             what = "the compute buffers";
             sched_need_reserve = true;
             sched_reserve();
+            what = "the compute buffers of a draft context";
+            kv_lend_reserve_deps();
             const size_t free_now  = kv_lend_dev_free();
             const size_t free_keep = size < cache_size ? std::max<size_t>(kv_lend.free_keep, 128u << 20) : kv_lend.free_keep;
             if (size == 0 || free_now >= free_keep) {
@@ -9853,6 +10431,15 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+void llama_kv_lend_prepare(llama_context * ctx, uint32_t n_tokens) {
+    ctx->kv_lend_prepare(n_tokens);
+}
+
+void llama_kv_lend_trim(llama_context * ctx, uint32_t n_tokens) {
+    ctx->kv_lend_trim(n_tokens);
+    ctx->kv_lend_cache_retry();
 }
 
 void llama_set_ubatch_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos pos) {
