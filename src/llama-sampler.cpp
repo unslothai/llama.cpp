@@ -1,4 +1,5 @@
 #include "llama-sampler.h"
+#include "llama-ext.h"
 
 #include "llama-impl.h"
 #include "llama-vocab.h"
@@ -1621,6 +1622,267 @@ static struct llama_sampler_i llama_sampler_dist_i = {
     /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_dist>,
 };
 
+#ifdef LLAMA_SAMPLER_EXPF4
+// Use the very same probed expf implementation as dist, loading contiguous logits.
+__attribute__((target("avx2,fma")))
+static void llama_raw_weights4(const float * x, int n, float hi, float * p) {
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        const __m128 delta = _mm_sub_ps(_mm_loadu_ps(x + i), _mm_set1_ps(hi));
+        int special;
+        _mm_storeu_ps(p + i, llama_expf4(delta, special));
+        if (special) {
+            for (int j = 0; j < 4; ++j) {
+                if (special & (1 << j)) {
+                    p[i + j] = expf(x[i + j] - hi);
+                }
+            }
+        }
+    }
+    for (; i < n; ++i) {
+        p[i] = expf(x[i] - hi);
+    }
+}
+#endif
+
+// The caller needs only a token. Match dist's double cumulative sums in vocabulary
+// order, keeping one endpoint per block. Recompute just the block containing the draw.
+llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || !logits || n < 65536 || n > 262144) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return LLAMA_TOKEN_NULL;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+    float maxima[8] = {};
+    std::fill_n(maxima, 8, -INFINITY);
+    int32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        for (int j = 0; j < 8; ++j) {
+            maxima[j] = std::max(maxima[j], logits[i + j]);
+        }
+    }
+    float hi = *std::max_element(maxima, maxima + 8);
+    for (; i < n; ++i) {
+        hi = std::max(hi, logits[i]);
+    }
+    if (!std::isfinite(hi)) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    constexpr int block = 64;
+    const int nb = (n + block - 1)/block;
+    double ends[262144/block];
+    float p[block];
+#ifdef LLAMA_SAMPLER_EXPF4
+    const bool use_expf4 = llama_sampler_expf4_ok();
+#endif
+    auto weights = [&](int begin, int count) {
+#ifdef LLAMA_SAMPLER_EXPF4
+        if (use_expf4) {
+            llama_raw_weights4(logits + begin, count, hi, p);
+            return;
+        }
+#endif
+        for (int j = 0; j < count; ++j) {
+            p[j] = expf(logits[begin + j] - hi);
+        }
+    };
+
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const int count = std::min(block, n - b*block);
+        weights(b*block, count);
+        for (int j = 0; j < count; ++j) {
+            sum += p[j];
+        }
+        ends[b] = sum;
+    }
+    // No decline after advancing the real distribution sampler's RNG.
+    if (!(sum > 0.0) || !std::isfinite(sum)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * dist = (llama_sampler_dist *) chain->samplers.back().ptr->ctx;
+    const double target = sum * std::uniform_real_distribution<double>(0.0, 1.0)(dist->rng);
+    const int b = int(std::lower_bound(ends, ends + nb, target) - ends);
+    double acc = b == 0 ? 0.0 : ends[b - 1];
+    const int count = std::min(block, n - b*block);
+    weights(b*block, count);
+    for (int j = 0; j < count; ++j) {
+        acc += p[j];
+        if (acc >= target) {
+            return b*block + j;
+        }
+    }
+    return n - 1;
+}
+
+bool llama_sampler_chain_draw_raw_ok(const llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return false;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// LLAMA_LOGITS_BSUM: see llama-ext.h. The weights are draw_raw's (the same expf), the sums draw_raw's (double, in vocabulary
+// order); only the decision may come from the device block sums, and only when no rounding they carry can change it.
+llama_token llama_sampler_chain_draw_raw_bsum(llama_sampler * smpl, int32_t n, float hi, const float * bsum, int32_t nb,
+        double rel_err, llama_logits_part_fn get_part, llama_logits_row_fn get_row, void * ud, int32_t * path) {
+    constexpr int block = 64;
+    if (path) {
+        *path = 0;
+    }
+    if (!smpl || smpl->iface != &llama_sampler_chain_i || !bsum || !get_part || !get_row || n < 65536 || n > 262144 ||
+            nb != (n + block - 1)/block || !(rel_err > 0.0) || !(rel_err <= 0x1p-8) || !std::isfinite(hi)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init || chain->samplers.empty() || chain->samplers.back().ptr->iface != &llama_sampler_dist_i) {
+        return LLAMA_TOKEN_NULL;
+    }
+    for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+        if (chain->samplers[i].ptr->iface != &llama_sampler_empty_i) {
+            return LLAMA_TOKEN_NULL;
+        }
+    }
+
+    // running sums of the device blocks; a non-finite or negative block means a NaN / inf logit (or a bad max): decline,
+    // the caller's draw_raw then declines or draws exactly as before
+    double ends[262144/block];
+    double total = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        const float s = bsum[b];
+        if (!std::isfinite(s) || s < 0.0f) {
+            return LLAMA_TOKEN_NULL;
+        }
+        total += s;
+        ends[b] = total;
+    }
+    // the max contributes expf(0) = 1, so the host total is at least 1
+    if (!(total >= 0.5) || !std::isfinite(total)) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+    float p[block];
+#ifdef LLAMA_SAMPLER_EXPF4
+    const bool use_expf4 = llama_sampler_expf4_ok();
+#endif
+    auto weights = [&](const float * x, int count) {
+#ifdef LLAMA_SAMPLER_EXPF4
+        if (use_expf4) {
+            llama_raw_weights4(x, count, hi, p);
+            return;
+        }
+#endif
+        for (int j = 0; j < count; ++j) {
+            p[j] = expf(x[j] - hi);
+        }
+    };
+
+    // the logits are all finite here (finite block sums and max), so draw_raw would draw too: draw exactly as it does
+    auto * dist = (llama_sampler_dist *) chain->samplers.back().ptr->ctx;
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(dist->rng);
+
+    // eps bounds |device running sum - host running sum| at every index and |device target - host target|: the device
+    // error (rel_err of the total), the host's own sequential rounding (< 2^-34 of the total for n <= 2^18) and slack
+    const double eps    = (rel_err + 0x1p-30)*total*1.001 + 1e-30;
+    const double target = total*u;
+
+    int b = int(std::lower_bound(ends, ends + nb, target) - ends);
+    if (b < nb) {
+        float x[block];
+        const int count = std::min(block, n - b*block);
+        if (get_part(ud, b*block, count, x)) {
+            weights(x, count);
+            double acc = b == 0 ? 0.0 : ends[b - 1];
+            for (int j = 0; j < count; ++j) {
+                if (!(p[j] <= 1.0f)) {
+                    break; // a logit above hi: the max was not the row max
+                }
+                const double prev = acc;
+                acc += p[j];
+                if (acc >= target) {
+                    if (acc - target > 2.0*eps && target - prev > 2.0*eps) {
+                        if (path) {
+                            *path = 1;
+                        }
+                        return b*block + j;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // too close to call: draw_raw's sums on the whole row, with the uniform already drawn
+    const float * logits = get_row(ud);
+    if (path) {
+        *path = 2;
+    }
+    if (!logits) {
+        return b < nb ? b*block : n - 1;
+    }
+    float hi_row = -INFINITY;
+    {
+        float maxima[8];
+        std::fill_n(maxima, 8, -INFINITY);
+        int32_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            for (int j = 0; j < 8; ++j) {
+                maxima[j] = std::max(maxima[j], logits[i + j]);
+            }
+        }
+        hi_row = *std::max_element(maxima, maxima + 8);
+        for (; i < n; ++i) {
+            hi_row = std::max(hi_row, logits[i]);
+        }
+    }
+    hi = hi_row;
+    double sum = 0.0;
+    for (int bb = 0; bb < nb; ++bb) {
+        const int count = std::min(block, n - bb*block);
+        weights(logits + bb*block, count);
+        for (int j = 0; j < count; ++j) {
+            sum += p[j];
+        }
+        ends[bb] = sum;
+    }
+    const double target_row = sum*u;
+    b = int(std::lower_bound(ends, ends + nb, target_row) - ends);
+    if (b >= nb) {
+        return n - 1;
+    }
+    double acc = b == 0 ? 0.0 : ends[b - 1];
+    const int count = std::min(block, n - b*block);
+    weights(logits + b*block, count);
+    for (int j = 0; j < count; ++j) {
+        acc += p[j];
+        if (acc >= target_row) {
+            return b*block + j;
+        }
+    }
+    return n - 1;
+}
+
 struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
     auto seed_cur = get_rng_seed(seed);
     return llama_sampler_init(
@@ -2890,6 +3152,75 @@ struct llama_sampler_grammar {
     std::string grammar_root;
 
     struct llama_grammar * grammar;
+
+    // Opt-in (LLAMA_GRAMMAR_STATE_MASK=1): reuse the last four full masks by exact stack state.
+    // A miss costs an extra clean pass, so it stays off by default.
+    // Stack pointers are valid only for this grammar. Clones start empty.
+    struct mask_entry {
+        llama_grammar_stacks stacks;
+        std::vector<uint64_t> rejected;
+    };
+    std::vector<mask_entry> masks = {};
+    size_t next_mask = 0;
+
+    bool apply_mask(llama_token_data_array * row) {
+        static const bool enabled = [] {
+            const char * v = std::getenv("LLAMA_GRAMMAR_STATE_MASK");
+            return v && v[0] == '1' && v[1] == '\0';
+        }();
+        if (!enabled || grammar->awaiting_trigger || grammar->partial_utf8.n_remain != 0 ||
+                row->size != size_t(llama_vocab_n_tokens(vocab)) || grammar->stacks.size() > 32) {
+            return false;
+        }
+        for (const auto & stack : grammar->stacks) {
+            if (stack.size() > 32) {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if (row->data[i].id != llama_token(i)) {
+                return false;
+            }
+        }
+
+        const mask_entry * mask = nullptr;
+        for (const auto & entry : masks) {
+            if (entry.stacks == grammar->stacks) {
+                mask = &entry;
+                break;
+            }
+        }
+        if (!mask) {
+            // Incoming logits can already be suppressed. Build a grammar-only
+            // mask, independent of all earlier filters and of the model scores.
+            std::vector<llama_token_data> clean(row->size);
+            for (size_t i = 0; i < row->size; ++i) {
+                clean[i].id = llama_token(i);
+            }
+            llama_token_data_array tmp = { clean.data(), clean.size(), -1, false };
+            llama_grammar_apply_impl(*grammar, &tmp);
+            mask_entry entry = { grammar->stacks, std::vector<uint64_t>((row->size + 63) / 64) };
+            for (size_t i = 0; i < row->size; ++i) {
+                if (clean[i].logit == -INFINITY) {
+                    entry.rejected[i / 64] |= uint64_t(1) << (i % 64);
+                }
+            }
+            if (masks.size() < 4) {
+                masks.push_back(std::move(entry));
+                mask = &masks.back();
+            } else {
+                masks[next_mask] = std::move(entry);
+                mask = &masks[next_mask];
+                next_mask = (next_mask + 1) % masks.size();
+            }
+        }
+        for (size_t i = 0; i < row->size; ++i) {
+            if ((mask->rejected[i / 64] >> (i % 64)) & 1) {
+                row->data[i].logit = -INFINITY;
+            }
+        }
+        return true;
+    }
 };
 
 static const char * llama_sampler_grammar_name(const struct llama_sampler * /*smpl*/) {
@@ -2906,6 +3237,9 @@ static void llama_sampler_grammar_accept_impl(struct llama_sampler * smpl, llama
 static void llama_sampler_grammar_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (ctx->grammar) {
+        if (cur_p->size >= 1024 && ctx->apply_mask(cur_p)) {
+            return;
+        }
         llama_grammar_apply_impl(*ctx->grammar, cur_p);
     }
 }
@@ -2937,6 +3271,8 @@ static void llama_sampler_grammar_reset(struct llama_sampler * smpl) {
                                                  ctx->grammar->lazy, trigger_patterns_c.data(), trigger_patterns_c.size(),
                                                  ctx->grammar->trigger_tokens.data(), ctx->grammar->trigger_tokens.size());
 
+    ctx->masks.clear();
+    ctx->next_mask = 0;
     llama_grammar_free_impl(ctx->grammar);
     ctx->grammar = grammar_new;
 }
@@ -3146,26 +3482,52 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    auto penalize = [ctx](llama_token_data & cand, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (cand.logit <= 0) {
+            cand.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            cand.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        cand.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // token_count holds at most penalty_last_n entries, so walking it is much cheaper than probing it once per candidate.
+    // This needs cur_p to still be the untouched candidate array, where a token id is its own index and appears once.
+    // The check is a compare per candidate, against a map probe per candidate, and it stops at the first mismatch.
+    bool by_index = cur_p->size == (size_t) ctx->n_vocab;
+
+    if (by_index) {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            if (cur_p->data[i].id != (llama_token) i) {
+                by_index = false;
+                break;
+            }
+        }
+    }
+
+    // Apply frequency and presence penalties to the cur_p
+    if (by_index) {
+        for (const auto & it : ctx->token_count) {
+            // the history can hold ids outside the candidates (e.g. a truncated list or LLAMA_TOKEN_NULL)
+            if (it.first < 0 || (size_t) it.first >= cur_p->size) {
+                continue;
+            }
+            penalize(cur_p->data[it.first], it.second);
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter == ctx->token_count.end()) {
+                continue;
+            }
+
+            penalize(cur_p->data[i], token_iter->second);
+        }
     }
 
     cur_p->sorted = false;
