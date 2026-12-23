@@ -427,6 +427,10 @@ extern "C" {
         uint32_t n_ubatch_stride;   // a one-sequence batch is split into ubatches as if submitted in pieces of this many tokens, 0 = off [EXPERIMENTAL]
         uint32_t kv_resident;       // KV cells per sequence of the sparse-attention layers kept in device memory, the rest in host memory, 0 = all in device memory [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
