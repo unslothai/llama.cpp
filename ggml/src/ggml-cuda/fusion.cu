@@ -11,6 +11,7 @@
 #include "elem-fuse.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
+#include "hc-upmix.h"
 #include "gate-mul-add.cuh"
 #include "gated_delta_net.cuh"
 #include "hc-mix.cuh"
@@ -2877,7 +2878,18 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
 
     ggml_cuda_op_scale(*cuda_ctx, m.sc_down);
     ggml_cuda_op_silu(*cuda_ctx, m.silu);
+#ifdef GGML_USE_HIP
+    // mm_up, g3 and hc_pre are the last three nodes of the match; the gate tensor is only skipped when nothing else reads it
+    const int  last  = i + m.n_nodes - 1;
+    const bool upmix = cgraph->nodes[last] == m.hc_pre && cgraph->nodes[last - 1] == m.g3 && cgraph->nodes[last - 2] == m.mm_up &&
+        ggml_node_get_use_count(cgraph, last - 1) == 1 && !(m.g3->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_has_n_uses(cgraph, last - 2, 1) &&
+        ggml_cuda_hc_upmix_try(*cuda_ctx, m.mm_up->src[0], m.silu, m.x_in, m.w_norm, hc_scales.get(), m.hc_pre);
+    if (!upmix) // two statements, so that the lines of the other backends stay as they are
+#endif // GGML_USE_HIP
     ggml_cuda_mul_mat_q(*cuda_ctx, m.mm_up->src[0], m.silu, nullptr, m.mm_up, nullptr);
+#ifdef GGML_USE_HIP
+    if (!upmix)
+#endif // GGML_USE_HIP
     ggml_cuda_op_dsv4_hc_pre_scaled(*cuda_ctx, m.x_in, m.g3, m.w_norm, hc_scales.get(), m.hc_pre);
 
     {
