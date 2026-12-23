@@ -3559,6 +3559,11 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // set here and not where a scheduler is made: a context can have several, and LLAMA_KV_LEND remakes the cache under a scheduler that stays
+    if (moe_cache && moe_cache->early_resident()) {
+        ggml_backend_sched_set_early_readback_callback(sched.get(), sched_early_readback, this);
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3621,6 +3626,13 @@ bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_t
     }
     // nearly every expert is used, copying all of them avoids waiting for the ids
     return ids->ne[1] >= prefetch_min_batch || ggml_nelements(ids) >= 8*src->ne[2];
+}
+
+bool llama_context::sched_early_readback(ggml_backend_t backend, const ggml_cgraph * split_graph, const ggml_cgraph * next_graph,
+        const ggml_tensor * next_weight, const ggml_tensor * next_weight_cpy, int * node_after, const ggml_tensor ** src, void ** dst,
+        ggml_backend_event_t * event, void * user_data) {
+    const auto * lctx = static_cast<const llama_context *>(user_data);
+    return lctx->moe_cache && lctx->moe_cache->early_readback(backend, split_graph, next_graph, next_weight, next_weight_cpy, node_after, src, dst, event);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

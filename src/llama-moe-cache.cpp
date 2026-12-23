@@ -1664,7 +1664,6 @@ struct llama_moe_cache::impl {
         size_t              armed_ids_slot = 0;
         int64_t             armed_n_elem   = 0;
 
-        ggml_backend_sched_t bound_sched = nullptr;
         ggml_backend_sched_t copy_sched  = nullptr; // set by llama_moe_cache::copy for the copy in progress
         std::vector<int32_t> prev_key_of;
         std::vector<uint8_t> hit_slot_next;
@@ -1711,11 +1710,11 @@ struct llama_moe_cache::impl {
     }
 
     struct early_input : public llm_graph_input_i {
-        early_input(impl * cache, int32_t ig, ggml_backend_sched_t sched, bool exports) : cache(cache), ig(ig), sched(sched), exports(exports) {}
+        early_input(impl * cache, int32_t ig, bool exports) : cache(cache), ig(ig), exports(exports) {}
 
         void set_input(const llama_ubatch * ubatch) override {
             GGML_UNUSED(ubatch);
-            cache->prepare_early_graph(ig, sched);
+            cache->prepare_early_graph(ig);
         }
 
         // a graph built before a drafter enabled the layer input export must not be reused under the safe scope
@@ -1725,7 +1724,6 @@ struct llama_moe_cache::impl {
 
         impl * cache;
         int32_t ig;
-        ggml_backend_sched_t sched;
         bool exports;
     };
 
@@ -4543,30 +4541,11 @@ struct llama_moe_cache::impl {
         g.early.sync_gen = g.gen;
     }
 
-    void prepare_early_graph(int32_t ig, ggml_backend_sched_t sched) {
+    void prepare_early_graph(int32_t ig) {
         if (ig < 0 || ig >= (int32_t) groups.size() || !groups[ig].early.ok) {
             return;
         }
-        if (sched != nullptr && early.ev_ids && early.bound_sched != sched) {
-            ggml_backend_sched_set_early_readback_callback(sched, &impl::early_readback_trampoline, this);
-            early.bound_sched = sched;
-        }
         sync_early_group(groups[ig]);
-    }
-
-    static bool early_readback_trampoline(
-            ggml_backend_t backend,
-            const ggml_cgraph * split_graph,
-            const ggml_cgraph * next_graph,
-            const ggml_tensor * next_weight,
-            const ggml_tensor * next_weight_cpy,
-            int * node_after,
-            const ggml_tensor ** out_src,
-            void ** out_dst,
-            ggml_backend_event_t * out_event,
-            void * user_data) {
-        return static_cast<impl *>(user_data)->early_readback(
-            backend, split_graph, next_graph, next_weight, next_weight_cpy, node_after, out_src, out_dst, out_event);
     }
 
     static bool is_early_view_op(ggml_op op) {
@@ -5406,7 +5385,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             ggml_tensor * slots_miss = ggml_get_rows(ctx0, slot_map,     ids_1d);
             if (ggml_backend_supports_op(pimpl->backend(il), slots_hit) &&
                     ggml_backend_supports_op(pimpl->backend(il), slots_miss)) {
-                g.res->add_input(std::make_unique<impl::early_input>(pimpl.get(), ig, g.sched, early_exports));
+                g.res->add_input(std::make_unique<impl::early_input>(pimpl.get(), ig, early_exports));
                 ggml_backend_sched_set_tensor_backend(g.sched, slots_hit,  pimpl->backend(il));
                 ggml_backend_sched_set_tensor_backend(g.sched, slots_miss, pimpl->backend(il));
                 g.cb(slots_hit,  "ffn_moe_slots",      il);
@@ -5518,6 +5497,16 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
 ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, int32_t il) const {
     return pimpl->get_scales(w, kind, il);
+}
+
+bool llama_moe_cache::early_resident() const {
+    return pimpl->early.enabled && pimpl->early.ev_ids != nullptr;
+}
+
+bool llama_moe_cache::early_readback(ggml_backend_t backend, const ggml_cgraph * split_graph, const ggml_cgraph * next_graph,
+        const ggml_tensor * next_weight, const ggml_tensor * next_weight_cpy, int * node_after, const ggml_tensor ** src, void ** dst,
+        ggml_backend_event_t * event) {
+    return pimpl->early_readback(backend, split_graph, next_graph, next_weight, next_weight_cpy, node_after, src, dst, event);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, ggml_backend_sched_t sched) {

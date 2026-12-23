@@ -627,7 +627,7 @@ static void fill_deterministic_tensor(ggml_tensor * t, void *) {
     }
 }
 
-static gguf_context_ptr make_gemma4_scaled_meta(ggml_context_ptr & out_stub_ctx, bool add_scale_stubs = true) {
+static gguf_context_ptr make_gemma4_scaled_meta(ggml_context_ptr & out_stub_ctx, bool add_scale_stubs = true, bool only_down = false) {
     constexpr uint32_t n_layer  = 4;
     constexpr uint32_t n_expert = 16;
     ggml_init_params ip = { 64 * ggml_tensor_overhead(), nullptr, true };
@@ -660,9 +660,11 @@ static gguf_context_ptr make_gemma4_scaled_meta(ggml_context_ptr & out_stub_ctx,
     // Attach per-expert F32 .scale tensors to every MoE layer (mirroring real Gemma-4-26B GGUFs!)
     if (add_scale_stubs) {
         for (uint32_t il = 0; il < n_layer; ++il) {
-            add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_gate_up_exps.scale", n_expert);
-            add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_gate_exps.scale",    n_expert);
-            add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_up_exps.scale",      n_expert);
+            if (!only_down) {
+                add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_gate_up_exps.scale", n_expert);
+                add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_gate_exps.scale",    n_expert);
+                add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_up_exps.scale",      n_expert);
+            }
             add_scale_stub(meta.get(), out_stub_ctx.get(), "blk." + std::to_string(il) + ".ffn_down_exps.scale",    n_expert);
         }
     }
@@ -799,6 +801,8 @@ static uint32_t max_ulp_diff(const std::vector<float> & a, const std::vector<flo
 }
 
 static void (*g_ctx_hook)(llama_context *) = nullptr;
+static uint32_t g_n_ctx = 256;
+static bool g_swa_full = true; // KV lending needs the small SWA cache
 
 static RunSummary run_sequence(
         llama_model * model,
@@ -806,7 +810,8 @@ static RunSummary run_sequence(
         const std::vector<std::vector<llama_token>> & steps,
         std::vector<uint64_t> * per_step_mmid = nullptr) {
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx           = 256;
+    cp.n_ctx           = g_n_ctx;
+    cp.swa_full        = g_swa_full;
     cp.n_batch         = 64;
     cp.n_ubatch        = 64;
     cp.n_threads       = 2;
@@ -1247,6 +1252,8 @@ early_counts parse_counts(const std::string & log) {
 struct arm_result {
     RunSummary   run;
     early_counts counts;
+    int          n_grow = 0; // LLAMA_KV_LEND: how often the KV grew, each time the cache is freed and made again
+    bool         lending = false; // the build knows LLAMA_KV_LEND
 };
 
 arm_result run_arm(llama_model * model, size_t cache_bytes, const std::vector<std::vector<llama_token>> & steps, const char * early) {
@@ -1255,6 +1262,10 @@ arm_result run_arm(llama_model * model, size_t cache_bytes, const std::vector<st
     arm_result r;
     r.run    = run_sequence(model, cache_bytes, steps);
     r.counts = parse_counts(g_log);
+    r.lending = g_log.find("KV lend") != std::string::npos;
+    for (size_t p = g_log.find("KV lend: growth "); p != std::string::npos; p = g_log.find("KV lend: growth ", p + 1)) {
+        r.n_grow += g_log.compare(p, 22, "KV lend: growth failed") != 0;
+    }
     return r;
 }
 
@@ -1365,6 +1376,39 @@ int main(int argc, char ** argv) {
         print_counts("Inkling-loop export ON", exp_on.counts);
         check(same_bits(exp_off.run, exp_on.run), "safe: layer-input export ON == OFF");
         check(exp_on.counts.lookups <= 0 && exp_on.counts.declined > 0, "safe: layer-input export context declines every early lookup");
+        // LLAMA_KV_LEND: a growth frees the cache, the scheduler stays, and the first graph after it is a large ubatch without an early lookup
+        // scales only on the down experts, as in the Gemma-4-26B files: the scheduler asks for an early readback only before a split that
+        // copies one host weight, and with a scale beside every expert weight a large ubatch has no such split
+        ggml_context_ptr real_stubs;
+        gguf_context_ptr real_meta = make_gemma4_scaled_meta(real_stubs, true, true);
+        llama_model_ptr  real(llama_model_init_from_user(real_meta.get(), fill_deterministic_tensor, nullptr, mp));
+        GGML_ASSERT(real != nullptr);
+        auto lend_steps = workload;
+        for (int r = 0; r < 2; ++r) {
+            for (int k = 0; k < 4; ++k) {
+                std::vector<llama_token> chunk(64);
+                for (int i = 0; i < 64; ++i) {
+                    chunk[i] = (i * 5 + k * 11 + r * 17 + 1) % 60;
+                }
+                lend_steps.push_back(chunk);
+            }
+            for (int i = 0; i < 6; ++i) {
+                lend_steps.push_back({ (llama_token) ((i * 13 + r) % 60) });
+            }
+        }
+        setenv("LLAMA_KV_LEND", "256", 1);
+        g_n_ctx = 1024;
+        g_swa_full = false;
+        const arm_result lend_off = run_arm(real.get(), gem_cache, lend_steps, "0");
+        const arm_result lend_on  = run_arm(real.get(), gem_cache, lend_steps, "1");
+        unsetenv("LLAMA_KV_LEND");
+        g_n_ctx = 256;
+        g_swa_full = true;
+        print_counts("Gemma-4 KV lend ON", lend_on.counts);
+        printf("  KV lend growths: OFF %d, ON %d%s\n", lend_off.n_grow, lend_on.n_grow, lend_off.lending ? "" : " (this build has no KV lending)");
+        check(lend_on.n_grow == lend_off.n_grow && (lend_off.n_grow > 1) == lend_off.lending, "safe: a lent KV grows more than once, equally often in both arms");
+        check(same_bits(lend_off.run, lend_on.run), "safe: Gemma-4 with a lent KV ON == OFF");
+        check(lend_on.counts.lookups > 0 && lend_on.counts.async_ids > 0, "safe: the early lookup is back after the growth");
     } else if (mode == "verify") {
         check(o.scope_all && o.verify == 2, "env: scope=all verify=2");
         check(ink_on.counts.declined == 0, "all: no lookup declined");
