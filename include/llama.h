@@ -159,6 +159,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_Q1_0          = 40, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q2_0          = 41, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -449,6 +450,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -475,6 +482,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -600,8 +608,11 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_n_layer_swa  (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_head_kv    (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_swa        (const struct llama_model * model);
@@ -1156,6 +1167,17 @@ extern "C" {
     // returns NULL for invalid ids.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
+    // Device top-k of small decodes: a decode whose outputs fit in one ubatch (at most 16 rows) keeps its logits rows on
+    // the device and copies only the k largest logits of each row, their token ids and whether the row is finite.
+    // A row is copied in full on the first llama_get_logits_ith / llama_get_logits that reads it.
+    // k = 0 turns it off. Returns false (and leaves it off) when the output device cannot run top-k on the logits.
+    // By default it is used only on CUDA devices; LLAMA_LOGITS_TOPK=1 allows any GPU backend, LLAMA_LOGITS_TOPK=0 keeps it off.
+    LLAMA_API bool llama_set_logits_topk(struct llama_context * ctx, int32_t k);
+
+    // the k largest logits of output i (unordered) and their token ids, when the last decode kept its rows on the device
+    // and row i is finite; returns k, or 0 when they are not available (read the row with llama_get_logits_ith)
+    LLAMA_API int32_t llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** vals);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously
@@ -1213,7 +1235,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -1472,6 +1494,17 @@ extern "C" {
     // attach a sampler to the context
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
+
+    // [EXPERIMENTAL]
+    // park (or unpark) the sampler attached to seq_id: it stays in the graph, so the scheduler keeps its reserve and the
+    // graphs their topology, but the raw logits of the sequence's outputs are copied to the host as if no sampler were
+    // attached, and its sampled outputs are not returned; attaching or detaching a sampler unparks the sequence
+    // returns false if seq_id has no sampler
+    LLAMA_API bool llama_set_sampler_parked(struct llama_context * ctx, llama_seq_id seq_id, bool parked);
+
+    // [EXPERIMENTAL]
+    // run now the scheduler reserve that attaching samplers asked for, instead of at the next decode (no-op if none is pending)
+    LLAMA_API void llama_sampler_reserve(struct llama_context * ctx);
 
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
