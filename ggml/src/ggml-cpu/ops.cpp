@@ -9126,7 +9126,15 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
         const ggml_fp16_t * mp = (mask && !pos_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
         const int32_t * pos_data = pos_mask ? (const int32_t *) mask->data : NULL;
-        const int32_t q_pos = pos_mask ? pos_data[nek1 + iq1] : 0;
+        // with kv_rows each slice has its own block of row keys followed by its query keys
+        if (pos_mask && kv_rows) {
+            pos_data = (const int32_t *) ((const char *) mask->data + (iq3%mask->ne[3])*mask->nb[3]);
+        }
+        const auto query_key = [&](const int64_t nek1) { // nek1: number of row keys before the query keys
+            const int32_t q_pos = pos_mask ? pos_data[nek1 + iq1] : 0;
+            return q_pos;
+        };
+        const int32_t q_pos = query_key(kv_rows ? kv_rows->ne[0] : nek1);
 
         // k indices
         const int ik3 = iq3 / rk3;
@@ -9486,11 +9494,18 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             if (mask) {
                 const bool pos_mask = mask->type == GGML_TYPE_I32;
                 const int32_t * pos_data = pos_mask ? (const int32_t *) mask->data : nullptr;
+                if (pos_mask && mask->ne[3] > 1) { // over kv_rows: the block of keys of this slice
+                    pos_data = (const int32_t *) ((const char *) mask->data + (iq3%mask->ne[3])*mask->nb[3]);
+                }
+                const auto query_key = [&](const int64_t nek1, const int tq) { // nek1: number of row keys before the query keys
+                    const int32_t q_pos = pos_mask ? pos_data[nek1 + iq1 + tq] : 0;
+                    return q_pos;
+                };
                 bool can_skip = true;
                 has_neg_inf = (kv_tile < KV_TILE_SZ);
                 for (int tq = 0; tq < tile_rows; tq++) {
                     const ggml_fp16_t * mp_row = pos_mask ? nullptr : (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
-                    const int32_t q_pos = pos_mask ? pos_data[nek1 + iq1 + tq] : 0;
+                    const int32_t q_pos = query_key(n_kv_cols, tq);
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
                     for (int tk = 0; tk < kv_tile; tk++) {
