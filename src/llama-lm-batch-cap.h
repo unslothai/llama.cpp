@@ -22,3 +22,10 @@ static inline uint32_t llama_lm_batch_cap_rows(uint32_t n_batch, uint32_t n_ubat
     capped -= capped % n_ubatch;
     return std::max(capped, std::min(window, n_batch));
 }
+
+// bytes per batch row of the MTP h_nextn buffer. The width is n_embd_nextn, not n_embd_out: with hyper-connections (Qwen4, DeepSeek-V4) a
+// row holds every stream, dsv4_hc_mult times n_embd_out floats. The cap and the buffer both use this
+template <typename hparams_t>
+static inline size_t llama_lm_h_nextn_row_bytes(const hparams_t & hparams) {
+    return (size_t) hparams.n_embd_nextn()*sizeof(float);
+}
