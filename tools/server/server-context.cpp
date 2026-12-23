@@ -1446,10 +1446,30 @@ struct server_slot {
         return res;
     }
 
+    // [TAG_SPEC_FAMILY] the per-sequence state of the speculative decoder goes with the cells: the MTP head pairs the first
+    // token of the next batch with the last target row of this sequence (pending_h), so a member that does not get it drafts
+    // its first step from a zero or stale row, writes that into its draft cache, and drafts and accepts other tokens than the
+    // parent and the same prompt alone. LLAMA_SPEC_FAMILY_STATE=0: not copied
+    void copy_spec_state_to(const server_slot & other) const {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_SPEC_FAMILY_STATE");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || spec == nullptr || other.spec != spec) {
+            return;
+        }
+        common_speculative_sync(spec);
+        std::vector<uint8_t> data;
+        if (common_speculative_get_state(spec, id, data)) {
+            common_speculative_set_state(spec, other.id, data);
+        }
+    }
+
     // the other slot continues from the tokens processed so far
     void copy_prompt_to(server_slot & other) const {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_state_to(other);
 
         other.prompt = prompt.clone();
     }
@@ -1479,6 +1499,7 @@ struct server_slot {
 
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_state_to(other);
 
         other.i_batch = i_batch;
 
