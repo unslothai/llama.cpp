@@ -1436,6 +1436,27 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// lists as a cache makes them: runs of cells in order, some of them broken up
+struct test_flash_attn_ext_kv_rows_runs : public test_flash_attn_ext_kv_rows {
+    using test_flash_attn_ext_kv_rows::test_flash_attn_ext_kv_rows;
+
+    std::string vars() override {
+        return test_flash_attn_ext_kv_rows::vars() + ",runs=1";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext_kv_rows::initialize_tensors(ctx);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            for (int64_t i = 0; i < kv; ++i) {
+                int32_t & row = rows[s*kv + i];
+                row = row < 0 ? -1 : int32_t((i + i/300*5 + s*70) % n_cells);
+            }
+            std::swap(rows[s*kv + 20], rows[s*kv + 21]);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "r"), rows.data(), 0, rows.size()*sizeof(int32_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with the sparse hint (n_kv_max) and a top-k like mask, sized for the chunked mask compaction of the
 // CUDA backend (mask->ne[0] >= 4096 cells, 256 cells per chunk up to 64k cells). The compaction lists per query tile (ncols1 =
 // 1 for up to 4 queries, else 8) the cells any query of the tile sees; the list holds min(kv, ncols1*n_kv_max) cells. Every
@@ -2851,6 +2872,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0 }) {
+        for (int64_t hs : { 64, 128, 256, 512 }) {
+            for (int64_t nb : { 1, 3 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(hs, 2, 6, 3000, 1280, nb, 2, type_KV));
+            }
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));
     // later queries need K/V blocks that the first ones mask out
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(40, 2, 2, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
@@ -3601,6 +3629,18 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 2048));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, false, 0));
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
+    }
+
+    // Decode with a quantized KV cache: one token and three (a draft), short to long context.
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0 }) {
+        for (int64_t hs : { 128, 256 }) {
+            for (int64_t kv : { 2048, 32768, 102400 }) {
+                for (int64_t nb : { 1, 3 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {hs == 256 ? 6 : 8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+                    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(hs, 4, hs == 256 ? 6 : 8, kv + kv/32, kv, nb, 1, type_KV)); // a cache of several chats
+                }
+            }
+        }
     }
 
     for (int kv : { 4096, 32768 }) {

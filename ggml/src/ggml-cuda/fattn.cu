@@ -1574,6 +1574,11 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
+    if (ggml_cuda_fattn_vec_q_supported(dst)) {
+        ggml_cuda_fattn_vec_q(ctx, dst);
+        return;
+    }
+
     fattn_vec_case_t vec_case = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type);
     if (vec_case == nullptr) {
         static bool warned = false;
@@ -1913,6 +1918,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
+    // a few visible cells per query out of many: the sparse kernels gather them
+    if (ggml_cuda_fattn_vec_q_supported(dst) && !(gqa_opt_applies && gqa_ratio > 4 &&
+            ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8))) {
+        return BEST_FATTN_KERNEL_VEC;
+    }
+
 #ifdef GGML_USE_HIP
     // only the WMMA kernel with grouped Q heads and the RDNA4 prompt kernel read a bit mask. Over long caches the first is slower than
     // the row list kernel of the fp16 mask: there the bit mask needs the second.
@@ -2227,7 +2239,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = true;
             break;
         case BEST_FATTN_KERNEL_VEC: {
-            const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
+            const bool f16_fallback = !ggml_cuda_fattn_vec_q_supported(dst) && ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
