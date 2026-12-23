@@ -106,8 +106,17 @@
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 
+#define N_R0_ID_Q4_K   4
+#define N_R0_ID_Q5_K   4
+#define N_R0_ID_Q6_K   4
+#define N_R0_ID_IQ4_XS 4
+#define N_R0_ID_SHORT_MAX 1024
+
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
+
+#define N_R0_TQ1_0 4
+#define N_SG_TQ1_0 2
 
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
@@ -438,6 +447,8 @@ typedef struct {
     uint64_t nb31;
     uint64_t nb32;
     uint64_t nb33;
+    uint64_t nbk_row; // bytes of one K row; nb11 can be larger for an interleaved cache
+    uint64_t nbv_row;
 } ggml_metal_kargs_flash_attn_ext_pad;
 
 typedef struct {
@@ -484,6 +495,13 @@ typedef struct {
     float    m1;
     int32_t  n_head_log2;
     float    logit_softcap;
+    int32_t  ne_r0;
+    int32_t  q_off;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_r3;
+    uint64_t nb_s1;
+    uint64_t nb_s2;
 } ggml_metal_kargs_flash_attn_ext;
 
 typedef struct {
@@ -520,6 +538,13 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  ne_r0;   // banded: rel extent, 0 for plain attention
+    int32_t  q_off;   // banded: ne11 - ne01
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_r3;
+    uint64_t nb_s1;   // per-query sinks, 0 for one sink per head
+    uint64_t nb_s2;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

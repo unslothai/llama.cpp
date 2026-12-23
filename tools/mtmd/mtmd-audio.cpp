@@ -457,7 +457,10 @@ static bool log_mel_spectrogram(
 
     const int64_t effective_n_len = n_samples_in / frame_step;
     if (params.norm_per_feature) {
-        GGML_ASSERT(effective_n_len > 1);
+        if (effective_n_len <= 1) {
+            LOG_ERR("%s: audio too short for per-feature normalization (n=%lld)\n", __func__, (long long) effective_n_len);
+            return false;
+        }
         for (int64_t i = 0; i < out.n_mel; i++) {
             double mean = 0;
             for (int64_t j = 0; j < effective_n_len; ++j) {
@@ -514,6 +517,75 @@ static bool log_mel_spectrogram(
         outFile.close();
     }
 
+    return true;
+}
+
+void mtmd_audio_preprocessor_inkling::initialize() {
+    GGML_ASSERT(hparams.n_mel_bins == 80);
+    GGML_ASSERT(hparams.audio_n_fft == 1600);
+    cache.fill_sin_cos_table(hparams.audio_n_fft);
+    cache.fill_hann_window(hparams.audio_window_len, true);
+    cache.fill_mel_filterbank_matrix(
+        hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate,
+        0.0f, -1.0f, true, 1.0f, false);
+
+    mel_config.n_mel            = hparams.n_mel_bins;
+    mel_config.n_fft_bins       = 1 + hparams.audio_n_fft / 2;
+    mel_config.hann_window_size = hparams.audio_window_len;
+    mel_config.hop_length       = hparams.audio_hop_len;
+    mel_config.sample_rate      = hparams.audio_sample_rate;
+    mel_config.no_padding       = true; // padding applied in process()
+    mel_config.use_natural_log  = false;
+    mel_config.use_magnitude    = true;
+    mel_config.mel_floor        = 1e-10f;
+    mel_config.power_floor      = 1e-10f; // reference clamps |X|^2 before sqrt
+    mel_config.cache            = &cache;
+}
+
+bool mtmd_audio_preprocessor_inkling::process(const float *                 samples,
+                                              size_t                        n_samples,
+                                              std::vector<mtmd_audio_mel> & output,
+                                              bool                          shape_only) const {
+    if (n_samples == 0) {
+        return false;
+    }
+    GGML_ASSERT(hparams.audio_hop_len == 800);
+    GGML_ASSERT(hparams.audio_window_len == 1600);
+    GGML_ASSERT(!cache.filters.data.empty());
+
+    // Reference behavior: left pad by n_fft-hop, then right pad to a whole hop.
+    const size_t left_pad = static_cast<size_t>(hparams.audio_n_fft - hparams.audio_hop_len);
+    const size_t right_pad =
+        (static_cast<size_t>(hparams.audio_hop_len) - n_samples % hparams.audio_hop_len)
+        % hparams.audio_hop_len;
+    std::vector<float> padded(left_pad + n_samples + right_pad, 0.0f);
+    std::copy(samples, samples + n_samples, padded.begin() + left_pad);
+
+    mtmd_audio_mel dmel;
+    if (!log_mel_spectrogram(padded.data(), static_cast<int>(padded.size()), mel_config, shape_only, dmel)) {
+        return false;
+    }
+    dmel.n_len_org = static_cast<int64_t>(n_samples);
+
+    if (!shape_only) {
+        // nearest of 16 float64 centers over [-7,2]; strict '<' keeps the lower bin on midpoints (torch.argmin)
+        for (float & value_f32 : dmel.data) {
+            const double value = std::max(-7.0, std::min(2.0, static_cast<double>(value_f32)));
+            int best = 0;
+            double best_dist = INFINITY;
+            for (int bin = 0; bin < 16; ++bin) {
+                const double center = -7.0 + 9.0 * static_cast<double>(bin) / 15.0;
+                const double dist = std::abs(value - center);
+                if (dist < best_dist) {
+                    best = bin;
+                    best_dist = dist;
+                }
+            }
+            value_f32 = static_cast<float>(best);
+        }
+    }
+
+    output.push_back(std::move(dmel));
     return true;
 }
 
@@ -700,6 +772,40 @@ bool mtmd_audio_preprocessor_qwen3a::process(const float *                 sampl
         }
         output.push_back(std::move(out));
     }
+    return true;
+}
+
+//
+// mtmd_audio_preprocessor_fish_rt
+//
+// Matches LogMelSpectrogram of audio_mel.py (fishaudio/realtime1-mini-atd), used by the thinker:
+//   - the waveform is zero-padded to a multiple of 640 samples
+//   - center=False STFT, log10 mel, clamped to a fixed floor, then (x + 4) / 4
+//
+
+bool mtmd_audio_preprocessor_fish_rt::process(const float *                 samples,
+                                               size_t                        n_samples,
+                                               std::vector<mtmd_audio_mel> & output,
+                                               bool                          shape_only) const {
+    using g = mtmd_graph_fish_rt_a;
+
+    if (n_samples == 0) {
+        return false;
+    }
+
+    std::vector<float> padded((n_samples + g::pad_multiple - 1) / g::pad_multiple * g::pad_multiple, 0.0f);
+    std::copy(samples, samples + n_samples, padded.begin());
+
+    mtmd_audio_mel mel;
+    if (!log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, mel)) {
+        return false;
+    }
+    if (!shape_only) {
+        for (float & v : mel.data) {
+            v = (std::max(v, g::log_floor) + 4.0f) / 4.0f;
+        }
+    }
+    output.push_back(std::move(mel));
     return true;
 }
 
@@ -954,6 +1060,12 @@ bool mtmd_audio_preprocessor_qwen3tts_spk::process(const float *                
     mtmd_audio_mel out;
     bool ok = log_mel_spectrogram(padded.data(), (int) padded.size(), mel_config, shape_only, out);
     if (!ok) {
+        return false;
+    }
+
+    // the dilated convs of the encoder reflect pad up to 4 frames, the clip must be longer than that
+    if (out.n_len <= 4) {
+        LOG_ERR("%s: audio too short (%d frames, need at least 5)\n", __func__, (int) out.n_len);
         return false;
     }
 
@@ -1926,6 +2038,110 @@ bool mtmd_audio_preprocessor_nemotron_transcribe::process(const float *         
     mel.data.resize(mel.n_mel * n_frames);
     output.push_back(std::move(mel));
     return true;
+}
+
+//
+// mtmd_audio_preprocessor_cohere_asr_v2 implementation
+//
+
+// ref: CohereAsrFeatureExtractor._split_audio_chunks_energy
+static std::vector<std::pair<size_t, size_t>> cohere_asr_v2_split(const float * samples, size_t n_samples, size_t chunk_size, size_t search_size, size_t win) {
+    std::vector<std::pair<size_t, size_t>> chunks;
+    size_t idx = 0;
+    while (idx < n_samples) {
+        if (idx + chunk_size >= n_samples) {
+            chunks.push_back({idx, n_samples});
+            break;
+        }
+
+        // cut at the quietest window in the last search_size samples of the chunk
+        const size_t s0 = idx + chunk_size - search_size;
+        const size_t s1 = idx + chunk_size;
+        size_t split = (s0 + s1) / 2;
+        if (s1 - s0 > win) {
+            double min_energy = INFINITY;
+            for (size_t i = s0; i + win < s1; i += win) {
+                double energy = 0.0;
+                for (size_t j = 0; j < win; j++) {
+                    energy += (double) samples[i + j] * samples[i + j];
+                }
+                if (energy < min_energy) {
+                    min_energy = energy;
+                    split = i;
+                }
+            }
+        }
+
+        split = std::max(idx + 1, std::min(split, n_samples));
+        chunks.push_back({idx, split});
+        idx = split;
+    }
+    return chunks;
+}
+
+bool mtmd_audio_preprocessor_cohere_asr_v2::process(const float *                 samples,
+                                                    size_t                        n_samples,
+                                                    std::vector<mtmd_audio_mel> & output,
+                                                    bool                          shape_only) const {
+    const size_t sr          = hparams.audio_sample_rate;
+    const size_t chunk_size  = (size_t) hparams.audio_chunk_len * sr;
+    const size_t search_size = 5 * sr;
+    const size_t win         = sr / 10;
+
+    // audio up to chunk_size - search_size is never cut
+    std::vector<std::pair<size_t, size_t>> chunks;
+    if (n_samples <= chunk_size - search_size) {
+        chunks.push_back({0, n_samples});
+    } else {
+        chunks = cohere_asr_v2_split(samples, n_samples, chunk_size, search_size, win);
+    }
+
+    // note: no dither here, the reference adds 1e-5 seeded noise
+    for (const auto & [start, end] : chunks) {
+        const size_t  n_cur    = end - start;
+        const int64_t n_frames = n_cur / hparams.audio_hop_len;
+        if (n_frames < 2) {
+            // too short to normalize, only a tail of a few ms can be this short
+            continue;
+        }
+
+        mtmd_audio_mel mel;
+        if (!log_mel(samples + start, n_cur, mel, shape_only)) {
+            return false;
+        }
+        GGML_ASSERT(mel.n_len >= n_frames);
+
+        // keep the valid frames only, normalize each mel bin over them
+        if (!shape_only) {
+            for (int64_t j = 0; j < mel.n_mel; j++) {
+                const float * src = mel.data.data() + j * mel.n_len;
+                float       * dst = mel.data.data() + j * n_frames;
+
+                double sum = 0.0;
+                for (int64_t i = 0; i < n_frames; i++) {
+                    sum += src[i];
+                }
+                const double mean = sum / n_frames;
+
+                double sq_sum = 0.0;
+                for (int64_t i = 0; i < n_frames; i++) {
+                    const double d = src[i] - mean;
+                    sq_sum += d * d;
+                }
+                const double denom = std::sqrt(sq_sum / (n_frames - 1)) + 1e-5;
+
+                // dst never runs ahead of src, so the rows can be packed in place
+                for (int64_t i = 0; i < n_frames; i++) {
+                    dst[i] = (float) ((src[i] - mean) / denom);
+                }
+            }
+        }
+        mel.n_len     = n_frames;
+        mel.n_len_org = n_frames;
+        mel.data.resize(mel.n_mel * n_frames);
+        output.push_back(std::move(mel));
+    }
+    return !output.empty();
 }
 
 
