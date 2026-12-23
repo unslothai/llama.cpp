@@ -65,6 +65,11 @@ public:
 
     bool get_can_shift() const override;
 
+    // [TAG_PREEMPT] the base cache holds the pool; the SWA cache is a window per sequence's
+    bool shares_cells() const override { return kv_base->shares_cells(); }
+
+    int32_t n_cells_used(const llama_seq_id * seq_free, size_t n_seq_free, int32_t * n_reclaimable) const override { return kv_base->n_cells_used(seq_free, n_seq_free, n_reclaimable); }
+
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
@@ -89,6 +94,9 @@ public:
 
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
+
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over the SWA cache, whose size does not change
+    void lend_swap_swa(llama_kv_cache_iswa & other) { std::swap(kv_swa, other.kv_swa); }
 
 private:
     const bool unified;
