@@ -351,6 +351,21 @@ jobs:
         # Extract the tarball
         tar -xzf rocm.tar.gz -C C:\opt\rocm --strip-components=1
 
+    - name: Ensure unzip for the ccache action
+      # Some Windows images ship Git without unzip; same step as in .github/actions/unsloth-cuda-windows-setup.
+      shell: pwsh
+      continue-on-error: true
+      run: |
+        if (Get-Command unzip -ErrorAction SilentlyContinue) { exit 0 }
+        if (Test-Path (Join-Path $env:ProgramFiles 'Git\usr\bin\unzip.exe')) { exit 0 }
+        foreach ($i in 1..3) {
+          choco install unzip -y --no-progress
+          if ($LASTEXITCODE -eq 0) { break }
+          Write-Output "::warning::choco install unzip failed ($LASTEXITCODE), attempt $i of 3"
+          if ($i -lt 3) { Start-Sleep -Seconds (20 * $i) }
+        }
+        exit 0
+
     # Keyed per gfx target and OS: the seven targets compile different device
     # code from the same host sources, so a shared cache would mostly miss.
     # save: false -- the explicit actions/cache/save step at the end of the job
@@ -1289,8 +1304,8 @@ jobs:
       run: |
         sudo apt-get -o Acquire::Retries=5 install -y patchelf
         cd llama.cpp/build/bin
-        # Set RPATH to $ORIGIN so all libraries (including the comgr stub loader) find deps locally
-        for file in *.so* llama-*; do
+        # Every file, not a list of names: `llama` and `ggml-rpc-server` were missed that way.
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] && patchelf --set-rpath '$ORIGIN' "$file" 2>/dev/null || true
         done
 
@@ -1322,8 +1337,11 @@ jobs:
         bundle="$(pwd -P)"
         system='^((libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$'
         bad=""
-        for file in *.so* llama-*; do
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] || continue
+          rpath="$(patchelf --print-rpath "$file" 2>/dev/null)" || continue
+          # ldd cannot see this here: the linker's own RUNPATH is this very directory.
+          [ "$rpath" = '$ORIGIN' ] || bad+="$file: RUNPATH is '$rpath', not \$ORIGIN"$'\n'
           while read -r name arrow path _; do
             # vdso (and on some hosts the dynamic loader) is listed without "=>".
             [ "$arrow" = "=>" ] || continue
