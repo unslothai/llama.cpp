@@ -3253,6 +3253,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache->prepare(ubatch.n_tokens);
     }
 
+    if (cut_arm_snap >= 0) {
+        // the memory state of this ubatch is applied and its inputs are set: the metadata of the snapshot is final
+        cut_record(cut_snaps[cut_arm_snap]);
+        if (cut_arm((size_t) cut_arm_snap, res->get_gf())) {
+            ggml_backend_sched_set_eval_callback(sched.get(), cut_eval_cb, this);
+        } else {
+            cut_snaps[cut_arm_snap].data.clear();
+            cut_snaps[cut_arm_snap].regions.clear();
+        }
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -3604,7 +3615,51 @@ uint32_t llama_context::logits_topk_for(const llama_ubatch & ubatch) const {
     return needs_raw_logits(ubatch, sampling.samplers, sampling.parked) ? cparams.logits_topk : 0;
 }
 
+// in-call checkpoints: true if node writes into the bytes [offset, offset + size) of t (a node that is a view of the tensor
+// it writes, as ggml_cpy, ggml_set_rows and the inplace ops are)
+static bool cut_writes(const ggml_tensor * node, const ggml_tensor * t, size_t offset, size_t size) {
+    if (node->view_src == nullptr) {
+        return false;
+    }
+    switch (node->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return false;
+        default:
+            break;
+    }
+    const ggml_tensor * root_t = t->view_src ? t->view_src : t;
+    const size_t        offs_t = (t->view_src ? t->view_offs : 0) + offset;
+    const ggml_tensor * root_n = node->view_src;
+    const size_t        offs_n = node->view_offs;
+    if (root_n->view_src != nullptr) {
+        return false; // ggml keeps view_src at the root, see ggml_new_tensor_impl
+    }
+    if (root_n != root_t) {
+        return false;
+    }
+    return offs_n < offs_t + size && offs_t < offs_n + ggml_nbytes(node);
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // in-call checkpoints apply to this decode only (llama_set_batch_cuts)
+    std::vector<int32_t> cuts;
+    cuts.swap(cut_req);
+    if (!cut_snaps.empty() || !cuts.empty()) {
+        cut_seq      = cut_req_seq;
+        cut_flags    = cut_req_flags;
+        if (!cut_ask.empty() && sched) {
+            ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        }
+        cut_snaps.clear();
+        cut_ask.clear();
+        cut_next     = 0;
+        cut_arm_snap = -1;
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3727,6 +3782,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    if (!cuts.empty()) {
+        // one sequence only: the cuts are its call boundaries
+        bool ok = true;
+        for (size_t i = 0; ok && i < cuts.size(); ++i) {
+            ok = cuts[i] > 0 && (uint32_t) cuts[i] < n_tokens_all && (i == 0 || cuts[i] > cuts[i - 1]);
+        }
+        const llama_batch & b = balloc->get_batch();
+        for (int32_t i = 0; ok && i < b.n_tokens; ++i) {
+            ok = b.n_seq_id[i] == 1 && b.seq_id[i][0] == cut_seq;
+        }
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: batch cuts need strictly increasing indices in (0, %u) and a batch of seq_id %d only\n", __func__, n_tokens_all, cut_seq);
+            return -1;
+        }
+        balloc->set_cuts(cuts);
+        cut_snaps.resize(cuts.size());
+        for (size_t i = 0; i < cuts.size(); ++i) {
+            cut_snaps[i].idx = cuts[i];
+        }
+    }
 
     const bool sampled_ids = model.dspark_fuse && batch_inp.tokens.front().has_state;
     const bool sampled_probs = sampled_ids && batch_inp.state[batch_inp.tokens.front().state_off + hparams.n_embd] > 0;
@@ -3969,6 +4045,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
+        // LLAMA_CKPT_INCALL_GRAPH=1: the ubatch that ends at a cut saves the state from its graph, as a layer-major group does
+        cut_arm_snap = -1;
+        if (cut_next < cut_snaps.size() && n_tokens_prev + ubatch.n_tokens == cut_snaps[cut_next].idx) {
+            static const bool cut_graph = getenv("LLAMA_CKPT_INCALL_GRAPH") != nullptr && atoi(getenv("LLAMA_CKPT_INCALL_GRAPH")) != 0;
+            if (cut_graph) {
+                cut_arm_snap = (int32_t) cut_next;
+            }
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (moe_cache) {
@@ -4183,6 +4268,24 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
+
+        if (cut_next < cut_snaps.size() && n_tokens_prev >= cut_snaps[cut_next].idx) {
+            auto & cs = cut_snaps[cut_next++];
+            GGML_ASSERT(n_tokens_prev == cs.idx && "a ubatch crosses a batch cut");
+            if (cut_arm_snap >= 0) {
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                cut_ask.clear();
+                cs.ok = !cs.data.empty() && cut_filled(cs);
+                cut_arm_snap = -1;
+                if (cs.ok) {
+                    LLAMA_LOG_DEBUG("%s: the state at batch cut %d was copied from the graph\n", __func__, cs.idx);
+                }
+            }
+            if (!cs.ok) {
+                ggml_backend_sched_synchronize(sched.get());
+                cut_take(cs);
+            }
+        }
         }
         more = mctx->next();
     }
@@ -4708,6 +4811,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     int64_t n_outputs_group = 0;
     int64_t n_tokens_group  = 0;
     int64_t t_build_us = 0, t_set_us = 0;
+    // in-call checkpoints: the snapshots armed on members of this group (snapshot, member), and one taken after the group
+    std::vector<std::pair<size_t, size_t>> cut_armed;
+    int64_t cut_after = -1;
     more = true;
     // ub_max <= lm_ub_max: the group size chosen above for the free memory
     while ((int) group.size() < lm_ub_max) {
@@ -4881,12 +4987,33 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         n_outputs_group += n_out;
         moe_cache->count_large_ubatch();
 
+        // a batch cut after this member: its memory state is applied and its inputs are set, so the metadata of the snapshot is
+        // final; the tensor bytes are copied right after this member's graph writes them, before a later member overwrites them
+        bool cut_stop = false;
+        if (cut_next < cut_snaps.size() && n_tokens_prev + n_tokens_group >= cut_snaps[cut_next].idx) {
+            GGML_ASSERT(n_tokens_prev + n_tokens_group == cut_snaps[cut_next].idx && "a ubatch crosses a batch cut");
+            cut_record(cut_snaps[cut_next]);
+            if (cut_arm(cut_next, gf)) {
+                cut_armed.emplace_back(cut_next, group.size() - 1);
+            } else {
+                // a region this member does not write: the group ends here and the state is saved after it
+                cut_snaps[cut_next].data.clear();
+                cut_snaps[cut_next].regions.clear();
+                cut_after = (int64_t) cut_next;
+                cut_stop  = true;
+            }
+            cut_next++;
+        }
+
         if (!mctx->next()) {
             more = false;
             break;
         }
         // its narrowed last layer takes the MoE cache lookup, whose host slot maps every graph shares
         if (n_out > 0) {
+            break;
+        }
+        if (cut_stop) {
             break;
         }
     }
@@ -5083,6 +5210,54 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return g;
     };
     ggml_cgraph * gm = aligned && group.size() > 1 ? build_merged(0, group.size()) : nullptr;
+
+    // a snapshot is copied after the last write of its member: a later member must not write its bytes before that in the
+    // merged order (the pieces of one layer run member by member, so it does not when the graphs cut alike)
+    if (gm != nullptr && !cut_armed.empty()) {
+        std::unordered_map<const ggml_tensor *, int> index;
+        for (int i = 0; i < ggml_graph_n_nodes(gm); ++i) {
+            index.emplace(ggml_graph_node(gm, i), i);
+        }
+        bool ok = true;
+        for (const auto & [ask, refs] : cut_ask) {
+            const auto ia = index.find(ask);
+            if (ia == index.end()) {
+                ok = false;
+                break;
+            }
+            for (const auto & [si, ri] : refs) {
+                size_t member = SIZE_MAX;
+                for (const auto & [sj, m] : cut_armed) {
+                    if (sj == si) {
+                        member = m;
+                    }
+                }
+                GGML_ASSERT(member != SIZE_MAX);
+                const auto & r = cut_snaps[si].regions[ri];
+                for (size_t j = member + 1; j < group.size() && ok; ++j) {
+                    ggml_cgraph * gj = group[j].gf;
+                    for (int i = 0; i < ggml_graph_n_nodes(gj); ++i) {
+                        const ggml_tensor * node = ggml_graph_node(gj, i);
+                        if (!cut_writes(node, r.t, r.offset, r.size)) {
+                            continue;
+                        }
+                        const auto in = index.find(node);
+                        if (in == index.end() || in->second <= ia->second) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ok) {
+                break;
+            }
+        }
+        if (!ok) {
+            LLAMA_LOG_WARN("%s: a later ubatch of the group writes the state saved at a batch cut first, computed one after the other\n", __func__);
+            gm = nullptr;
+        }
+    }
 
     // the last large ubatch seeds the MoE cache as in the ubatch-by-ubatch order; its routing exists only mid-graph, so lm_eval_cb seeds
     lm_ask.clear();
@@ -5561,6 +5736,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return run_range(mid, b);
     };
 
+    if (!cut_ask.empty()) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cut_eval_cb, this);
+    }
+
     if (gm != nullptr) {
         status = run_range(0, group.size());
         lm_n_graphs += n_sub;
@@ -5572,6 +5751,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             lm_seed_active = false;
             moe_cache_seed_prev = false;
             ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+            if (!cut_ask.empty()) {
+                ggml_backend_sched_set_eval_callback(sched.get(), cut_eval_cb, this);
+            }
             gm = nullptr;
             for (size_t k = n_done; k < group.size(); ++k) {
                 ggml_backend_sched_reset(sched.get());
@@ -5681,6 +5863,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     lm_seeded.clear();
     ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
+    for (const auto & [si, member] : cut_armed) {
+        auto & cs = cut_snaps[si];
+        cs.ok = status == GGML_STATUS_SUCCESS && cut_filled(cs);
+        if (!cs.ok && status == GGML_STATUS_SUCCESS) {
+            LLAMA_LOG_WARN("%s: the state at batch cut %d (ubatch %zu of the group) was not copied\n", __func__, cs.idx, member);
+        } else if (cs.ok) {
+            LLAMA_LOG_DEBUG("%s: the state at batch cut %d (ubatch %zu of the group) was copied from the graph\n", __func__, cs.idx, member);
+        }
+    }
+    cut_ask.clear();
+
     // the state moe_cache_seed_end leaves after the last member
     moe_cache_ids.clear();
     {
@@ -5712,6 +5905,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
 
     extract_upto(group.size());
+
+    if (cut_after >= 0) {
+        // the group ended at the cut: the memory holds the state at the cut
+        ggml_backend_sched_synchronize(sched.get());
+        cut_take(cut_snaps[cut_after]);
+    }
 
     gf_res_prev_active = nullptr;
 
@@ -7762,6 +7961,136 @@ size_t llama_context::state_seq_set_data_once(llama_seq_id seq_id, const uint8_t
     }
 }
 
+// records the bytes state_write produces, with the tensor bytes left as regions to copy later (in-call checkpoints)
+class llama_io_write_record : public llama_io_write_i {
+public:
+    llama_io_write_record(std::vector<uint8_t> & data, std::vector<llama_context::cut_region> & regions) : data(data), regions(regions) {}
+
+    void write(const void * src, size_t size) override {
+        const size_t n = data.size();
+        data.resize(n + size);
+        if (size > 0) {
+            memcpy(data.data() + n, src, size);
+        }
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        regions.push_back({ tensor, offset, size, data.size(), false });
+        data.resize(data.size() + size);
+    }
+
+    size_t n_bytes() override {
+        return data.size();
+    }
+
+private:
+    std::vector<uint8_t> & data;
+    std::vector<llama_context::cut_region> & regions;
+};
+
+void llama_context::cut_take(cut_snap & cs) {
+    cs.ok = false;
+    cs.data.clear();
+    cs.regions.clear();
+    cs.pos_min = memory->seq_pos_min(cut_seq);
+    cs.pos_max = memory->seq_pos_max(cut_seq);
+    // as llama_state_seq_get_size_ext + llama_state_seq_get_data_ext (the caller synchronized)
+    const size_t size = state_seq_get_size(cut_seq, cut_flags);
+    cs.data.resize(size);
+    if (size == 0 || state_seq_get_data(cut_seq, cs.data.data(), size, cut_flags) != size) {
+        LLAMA_LOG_ERROR("%s: failed to save the state at batch cut %d\n", __func__, cs.idx);
+        cs.data.clear();
+        return;
+    }
+    cs.ok = true;
+}
+
+void llama_context::cut_record(cut_snap & cs) {
+    cs.ok = false;
+    cs.data.clear();
+    cs.regions.clear();
+    cs.pos_min = memory->seq_pos_min(cut_seq);
+    cs.pos_max = memory->seq_pos_max(cut_seq);
+    llama_io_write_record io(cs.data, cs.regions);
+    try {
+        // as state_seq_get_data
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&cut_seq, sizeof(cut_seq));
+        state_seq_write_data(io, cut_seq, cut_flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error recording the state at batch cut %d: %s\n", __func__, cs.idx, err.what());
+        cs.data.clear();
+        cs.regions.clear();
+    }
+}
+
+bool llama_context::cut_arm(size_t si, ggml_cgraph * gf) {
+    auto & cs = cut_snaps[si];
+    if (cs.data.empty()) {
+        return false;
+    }
+    std::vector<const ggml_tensor *> ask(cs.regions.size(), nullptr);
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        if (node->view_src == nullptr) {
+            continue;
+        }
+        for (size_t ri = 0; ri < cs.regions.size(); ++ri) {
+            const auto & r = cs.regions[ri];
+            if (cut_writes(node, r.t, r.offset, r.size)) {
+                ask[ri] = node; // the last writer in graph order
+            }
+        }
+    }
+    for (const ggml_tensor * a : ask) {
+        if (a == nullptr) {
+            return false;
+        }
+    }
+    for (size_t ri = 0; ri < ask.size(); ++ri) {
+        cut_ask[ask[ri]].emplace_back(si, ri);
+    }
+    return true;
+}
+
+bool llama_context::cut_filled(const cut_snap & cs) {
+    for (const auto & r : cs.regions) {
+        if (!r.done) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_context::cut_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    const auto it = lctx->cut_ask.find(t);
+    const bool mine = it != lctx->cut_ask.end();
+    if (ask) {
+        const bool other = lctx->lm_seed_active ? lm_eval_cb(t, true, user_data) :
+            (lctx->cparams.cb_eval && lctx->cparams.cb_eval(t, true, lctx->cparams.cb_eval_user_data));
+        return mine || other;
+    }
+    if (mine) {
+        // the scheduler synchronized after t: the bytes are those the member left, before a later member writes them
+        for (const auto & [si, ri] : it->second) {
+            auto & cs = lctx->cut_snaps[si];
+            auto & r  = cs.regions[ri];
+            if (!r.done) {
+                ggml_backend_tensor_get(r.t, cs.data.data() + r.dst, r.offset, r.size);
+                r.done = true;
+            }
+        }
+    }
+    if (lctx->lm_seed_active) {
+        return lm_eval_cb(t, false, user_data);
+    }
+    if (lctx->cparams.cb_eval && lctx->cparams.cb_eval(t, true, lctx->cparams.cb_eval_user_data)) {
+        return lctx->cparams.cb_eval(t, false, lctx->cparams.cb_eval_user_data);
+    }
+    return true;
+}
+
 bool llama_context::state_load_file_once(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
 
@@ -9804,6 +10133,57 @@ size_t llama_state_seq_get_data(llama_context * ctx, uint8_t * dst, size_t size,
 
 size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
     return llama_state_seq_set_data_ext(ctx, src, size, seq_id, 0);
+}
+
+bool llama_set_batch_cuts(llama_context * ctx, const int32_t * cuts, int32_t n_cuts, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->cut_req.clear();
+    if (n_cuts <= 0) {
+        return true;
+    }
+    if (cuts == nullptr || seq_id < 0 || seq_id >= LLAMA_MAX_SEQ || (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) ||
+            ctx->get_memory() == nullptr) {
+        return false;
+    }
+    if (!llama_supports_batch_cuts(ctx)) {
+        LLAMA_LOG_DEBUG("%s: the model's graph depends on where the call ends, no batch cuts\n", __func__);
+        return false;
+    }
+    for (int32_t i = 0; i < n_cuts; ++i) {
+        if (cuts[i] <= 0 || (i > 0 && cuts[i] <= cuts[i - 1])) {
+            return false;
+        }
+    }
+    ctx->cut_req.assign(cuts, cuts + n_cuts);
+    ctx->cut_req_seq   = seq_id;
+    ctx->cut_req_flags = flags;
+    return true;
+}
+
+bool llama_supports_batch_cuts(const llama_context * ctx) {
+    // LLAMA_BATCH_CUTS_FORCE=1: cuts on any model, only to show what the check guards against (test-ckpt-incall)
+    const char * e = getenv("LLAMA_BATCH_CUTS_FORCE");
+    const bool force = e != nullptr && atoi(e) != 0;
+    return force || ctx->get_model().batch_cuts_exact(ctx->get_cparams());
+}
+
+bool llama_get_batch_cut_state(llama_context * ctx, int32_t i, const uint8_t ** data, size_t * size, llama_pos * pos_min, llama_pos * pos_max) {
+    if (i < 0 || (size_t) i >= ctx->cut_snaps.size() || !ctx->cut_snaps[i].ok) {
+        return false;
+    }
+    const auto & cs = ctx->cut_snaps[i];
+    if (data) {
+        *data = cs.data.data();
+    }
+    if (size) {
+        *size = cs.data.size();
+    }
+    if (pos_min) {
+        *pos_min = cs.pos_min;
+    }
+    if (pos_max) {
+        *pos_max = cs.pos_max;
+    }
+    return true;
 }
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
