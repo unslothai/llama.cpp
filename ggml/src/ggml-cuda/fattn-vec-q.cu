@@ -13,10 +13,10 @@ bool ggml_cuda_fattn_vec_q_supported(const ggml_tensor * dst) {
     GGML_UNUSED(dst);
     return false;
 #else
-    // GGML_CUDA_FA_VEC_Q=N: for up to N query tokens per call, at most 4, 1 means all 4 and 0 (default) none
+    // GGML_CUDA_FA_VEC_Q=0 turns it off, N = 2 to 4 limits it to N query tokens per call
     static const int max_rows = [] {
         const char * e = getenv("GGML_CUDA_FA_VEC_Q");
-        const int    n = e != nullptr ? atoi(e) : 0;
+        const int    n = e != nullptr ? atoi(e) : 4;
         return n == 1 || n > 4 ? 4 : n;
     }();
     if (max_rows <= 0 || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[8]) {

@@ -1,7 +1,7 @@
 #pragma once
 
 // Decode kernel for a q8_0 or q4_0 K/V cache: up to 4 query tokens, one per block, NH Q heads per block that share one K/V head.
-// Same block layout and partial results as flash_attn_ext_vec. GGML_CUDA_FA_VEC_Q=1 turns it on.
+// Same block layout and partial results as flash_attn_ext_vec. GGML_CUDA_FA_VEC_Q=0 turns it off.
 //  - Q has 16 bits as two bytes, so that its rounding is far below the one of K and V
 //  - a lane reads a whole block of 32 values of K: integer sums only, one conversion and one scale per block of 32
 //  - the sums of a row are combined with halving exchanges, a lane ends up with the score of its own row

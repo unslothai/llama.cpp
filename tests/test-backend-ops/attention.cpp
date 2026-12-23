@@ -2226,6 +2226,18 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {12, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 1, 2, 3}, true, false, 0));
     }
 
+    // Decode with a quantized KV cache: one token and three (a draft), short to long context.
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0 }) {
+        for (int64_t hs : { 128, 256 }) {
+            for (int64_t kv : { 2048, 32768, 102400 }) {
+                for (int64_t nb : { 1, 3 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {hs == 256 ? 6 : 8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+                    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_runs(hs, 4, hs == 256 ? 6 : 8, kv + kv/32, kv, nb, 1, type_KV)); // a cache of several chats
+                }
+            }
+        }
+    }
+
     // qwen4exp QSA flash attention over K/V row lists. A token's list holds 512 pools of 4 cells and a 3-cell tail,
     // padded to 2304 rows. A prompt shares one list per 8 tokens, 8 times as long.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 1));   // 32k decode
