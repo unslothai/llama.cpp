@@ -136,6 +136,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_prompt_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    /*.name             =*/ "Flash Attention over K/V rows for prompts",
+    /*.n_tokens_per_seq =*/ 16,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -369,6 +375,7 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.fused_kv_rows_prompt = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -715,6 +722,9 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        // a backend can take the lists of single queries (decode) and not the longer ones
+        cparams.fused_kv_rows_prompt = cparams.fused_kv_rows;
+        resolve(llm_fused_op_flash_attn_kv_rows_prompt_probe, cparams.fused_kv_rows_prompt);
         cparams.auto_fkvr = false;
     }
 

@@ -767,6 +767,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
+        // AMD: the vec kernel for one query per row list (decode), prompts fail their probe and keep the dense mask
+        if (GGML_CUDA_CC_IS_AMD(cc) && mask) {
+            float logit_softcap = 0.0f;
+            memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
+            if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
+                    ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            return BEST_FATTN_KERNEL_NONE;
+        }
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
