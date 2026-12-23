@@ -2,6 +2,36 @@
 
 #include "llama-impl.h"
 
+#include <cstdlib>
+#include <cstring>
+
+static bool dflash2_conv_fuse_enabled() {
+    static const bool enabled = []() {
+        const char * v = std::getenv("LLAMA_DFLASH2_CONV_FUSE");
+        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool dflash2_conv_backend_supported(const ggml_tensor * base) {
+    if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) {
+        return false;
+    }
+    if (!base->buffer) {
+        return true;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(base->buffer);
+    if (!buft || ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        return false;
+    }
+    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+    return reg != nullptr && (std::strcmp(reg, "CUDA") == 0 || std::strcmp(reg, "ROCm") == 0 || std::strcmp(reg, "MUSA") == 0);
+}
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -19,6 +49,9 @@ void llama_model_dflash::load_tensors_dflash2() {
     dflash_selector_hidden = create_tensor(tn(LLM_TENSOR_DFLASH_SELECTOR_HIDDEN, "weight"), { n_embd, rank }, 0);
 
     load_tensors_dflash2_conv();
+    if (dflash2_conv_fuse_enabled()) {
+        LLAMA_LOG_INFO("%s: DFlash2 conv uses the fused ggml_internal_dflash2_conv op on CPU/CUDA (LLAMA_DFLASH2_CONV_FUSE=1)\n", __func__);
+    }
 
     LLAMA_LOG_INFO("%s: DFlash2 conv kernel = %u, group = %u, selector rank = %u, top-k = %u\n", __func__,
             hparams.dflash_conv_kernel_size, hparams.dflash_conv_group_size,
@@ -75,6 +108,27 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
+
+    if (dflash2_conv_fuse_enabled() &&
+            hidden->type == GGML_TYPE_F32 &&
+            dynamic->type == GGML_TYPE_F32 &&
+            dynamic->ne[0] == 2 * kernel_size * n_groups &&
+            base->ne[0] == hidden_size && base->ne[1] == kernel_size && base->ne[2] == 2 &&
+            dflash2_conv_backend_supported(base)) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
+                args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t op_p[4] = {
+            (int32_t) n_blocks,
+            (int32_t) kernel_size,
+            (int32_t) group_size,
+            (int32_t) side,
+        };
+        static_assert((GGML_INTERNAL_OP_PARAMS + 4) * sizeof(int32_t) <= GGML_MAX_OP_PARAMS,
+                "ggml_internal_dflash2_conv op_params overflow");
+        std::memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], op_p, sizeof(op_p));
+        return res;
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
