@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-tile.cuh"
 
 template <ggml_type type_K, ggml_type type_V>
@@ -79,16 +79,8 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // otherwise they are converted to FP16 on the host.
 // Quantized data is read in whole blocks. Sparse attention is only implemented for FP16 data.
 bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst) {
-    const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-
-    // Default: RDNA4 only (measured on gfx1200 and gfx1201). GGML_CUDA_FA_TILE_QUANT=0 always converts quantized K/V to FP16,
-    // GGML_CUDA_FA_TILE_QUANT=1 also reads them directly on other GPUs.
-    static const int mode = [] { const char * e = getenv("GGML_CUDA_FA_TILE_QUANT"); return e ? atoi(e) : -1; }();
-    if (mode == 0 || (mode < 0 && !GGML_CUDA_CC_IS_RDNA4(cc))) {
-        return false;
-    }
 
     const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
                           (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
@@ -96,16 +88,11 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
         return false;
     }
 
-    // With many Q columns per KV head, dequantizing K/V in each tile can be slower than converting them to FP16 once.
-    if (Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) {
-        return false;
-    }
-
 #ifdef GGML_USE_HIP
     return !ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, K->ne[0], V->ne[0]);
 #else
-    GGML_UNUSED(cc);
-    return true;
+    // with Turing tensor cores the kernel is compiled for quantized K/V only with an indexed bias, see flash_attn_tile
+    return !turing_mma_available(cc) || ggml_flash_attn_ext_bias_is_indexed(dst);
 #endif // GGML_USE_HIP
 }
 
@@ -121,6 +108,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_quant(const int cc, const ggml_tens
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
 
     if (!ggml_cuda_flash_attn_ext_tile_can_use_quant(cc, dst) || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    // With many Q columns per KV head, dequantizing K/V in each tile can be slower than converting them to FP16 once.
+    if (Q->ne[1]*(Q->ne[2]/K->ne[2]) > 64) {
         return false;
     }
 

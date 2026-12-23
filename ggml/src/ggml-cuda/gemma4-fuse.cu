@@ -3,6 +3,9 @@
 
 #include "convert.cuh"
 #include "graph.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-arch.cuh"
 
 #include <cstdlib>
 #include <cstring>
