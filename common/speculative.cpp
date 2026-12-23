@@ -1167,6 +1167,9 @@ protected:
                 if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
                     throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
                 }
+            } else if (tap[0] != '\0') {
+                // a draft that declares nothing keeps the default of the target (see llama_context)
+                llama_set_embeddings_layer_inp_attn(ctx_tgt, false);
             }
         }
 
