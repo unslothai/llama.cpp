@@ -1,17 +1,25 @@
 #include "common-context.cuh"
+#include "common-launch.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
 template <typename T>
-static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
-                                              const float * __restrict__ expert_scale,
-                                              const float * __restrict__ weights,
-                                              T *           __restrict__ dst,
+static __global__ void moe_weighted_reduction(const T *     experts_ptr,
+                                              const float * expert_scale_ptr,
+                                              const float * weights_ptr,
+                                              T *           dst_ptr,
                                               const int64_t n_embd,
                                               const int     n_expert_used) {
+    ggml_cuda_pdl_lc();
+    const T     * GGML_CUDA_RESTRICT experts      = experts_ptr;
+    const float * GGML_CUDA_RESTRICT expert_scale = expert_scale_ptr;
+    const float * GGML_CUDA_RESTRICT weights      = weights_ptr;
+    T           * GGML_CUDA_RESTRICT dst          = dst_ptr;
+
     const int64_t token = blockIdx.x;
     const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
     if (col >= n_embd) {
         return;
     }
@@ -39,8 +47,8 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction<T>
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, stream);
+    ggml_cuda_kernel_launch(moe_weighted_reduction<T>, launch_params, experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
