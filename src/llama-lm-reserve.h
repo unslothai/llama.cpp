@@ -59,6 +59,14 @@ static inline size_t llama_lm_group_need(size_t want, size_t buf_now, size_t gro
     return growth + pool_reserve;
 }
 
+// KV lending (LLAMA_KV_LEND): the usual graphs of a lent context hold smaller compute buffers than those of an unlent one, but a group
+// with staging slots grows them to about the same size. Counted from the small buffers such a group seemed to fit, and its graph
+// allocation failed with the slots allocated (NemoChonk on 24 GB after a growth: 1632 MiB of slots, 1278 -> 1725 MiB of compute
+// buffers). It counts from the size at the logical context, so the guard decides as without lending
+static inline size_t llama_lm_lent_base(size_t base, size_t compute_log, bool staging) {
+    return staging && compute_log > base ? compute_log : base;
+}
+
 // the headroom a group's allocations keep free while it runs (ggml_backend_sched_set_alloc_headroom): a fixed floor as is,
 // an adaptive one is what stays free after the planned growth, between lm_pool_reserve and the floor
 static inline size_t llama_lm_grow_headroom(size_t free_dev, size_t growth, size_t grow_floor, size_t pool_reserve, bool floor_adaptive) {
