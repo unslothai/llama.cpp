@@ -4063,9 +4063,10 @@ struct llama_moe_cache::impl {
             return;
         }
         warmup_done = true;
+        // off unless LLAMA_MOE_CACHE_WARMUP is set to a non-zero value: warm() fills the cache where --fit found that it pays
+        // (LLAMA_MOE_CACHE_WARM), and a cache that is made again after the reserve would be filled twice
         const char * env_warmup = getenv("LLAMA_MOE_CACHE_WARMUP");
-        if (env_warmup != nullptr && *env_warmup != '\0' && atoi(env_warmup) == 0) {
-            LLAMA_LOG_INFO("%s: disabled by LLAMA_MOE_CACHE_WARMUP=0\n", __func__);
+        if (env_warmup == nullptr || atoi(env_warmup) == 0) {
             return;
         }
         if (groups.empty()) {
