@@ -437,7 +437,7 @@ static_assert(sizeof(hc_mmq_i8x4) == 4);
 } // namespace
 
 // the q8_1 layout MMQ reads for a weight type: a copy of mmq_get_q8_1_ds_layout in quantize.cu (static there since #34513)
-static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x, const int cc) {
+static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
@@ -458,9 +458,7 @@ static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x, const i
         case GGML_TYPE_NVFP4:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q2_K:
-            return (amd_mfma_available(cc) || amd_wmma_available(cc) || turing_mma_available(cc))
-                ? MMQ_Q8_1_DS_LAYOUT_D4
-                : MMQ_Q8_1_DS_LAYOUT_D2S6;
+            return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q3_K:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q4_K:
@@ -563,8 +561,8 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
     const int64_t k_blocks_per_hc = n_embd / QK8_1_MMQ;
 
-    constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
-    constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
+    constexpr int vals_per_scale = 32;
+    constexpr int vals_per_sum   = 32;
 
 #pragma unroll
     for (int k = 0; k < vpt; ++k) {
@@ -612,14 +610,7 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
 
             ggml_cuda_memcpy_1<4>(y[ib].qs + iqs, &q);
 
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
-                if (iqs % 16 == 0 && iqs < 96) {
-                    y[ib].d2s6[2 + iqs / 16] = sum;
-                    if (iqs % 64 == 0) {
-                        y[ib].d2s6[iqs / 64] = d;
-                    }
-                }
-            } else if (iqs % 32 == 0) {
+            if (iqs % 32 == 0) {
                 if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
                     y[ib].ds4[iqs / 32] = make_half2(d, sum);
                 } else {
@@ -696,11 +687,6 @@ static void dsv4_hc_post_rms_q8_1_launch_ds(
                     launch_params, vpt, x_in, block_out, residual, post, w_norm, res_hc, vy, hc_scales,
                     n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, eps);
             break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6:
-            dsv4_hc_post_rms_q8_1_launch_vpt<has_post, gated, MMQ_Q8_1_DS_LAYOUT_D2S6>(
-                    launch_params, vpt, x_in, block_out, residual, post, w_norm, res_hc, vy, hc_scales,
-                    n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, eps);
-            break;
         default:
             GGML_ABORT("unsupported mmq_q8_1_ds_layout");
     }
@@ -771,7 +757,7 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
     const dim3 grid_dims((unsigned int) n_tokens, (unsigned int) hc, 1);
     const dim3 block_dims((unsigned int) block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
-    const mmq_q8_1_ds_layout ds_layout = dsv4_hc_q8_1_ds_layout(type_w_down, ggml_cuda_info().devices[ctx.device].cc);
+    const mmq_q8_1_ds_layout ds_layout = dsv4_hc_q8_1_ds_layout(type_w_down);
 
     if (has_post) {
         if (gated) {
