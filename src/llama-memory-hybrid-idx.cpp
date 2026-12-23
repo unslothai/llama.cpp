@@ -194,6 +194,16 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    // in place the blocks after a removed cell cannot be pooled again, so only the end of a sequence can go. The server never
+    // asks for more on M-RoPE models (no context shift, no cache reuse), other callers get the usual "cannot remove this part"
+    if (mem_idx && get_kpool_inplace() && p1 >= 0) {
+        for (llama_seq_id s = std::max(seq_id, 0); s < (seq_id < 0 ? (llama_seq_id) mem_idx->get_n_seq_max() : seq_id + 1); ++s) {
+            if (p1 <= mem_idx->seq_pos_max(s) && p1 > std::max(p0, mem_idx->seq_pos_min(s))) {
+                return false;
+            }
+        }
+    }
+
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -533,6 +543,34 @@ uint32_t llama_memory_hybrid_idx::kpool_n_max() const {
     return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : mem_idx->get_n_stream()));
 }
 
+uint32_t llama_memory_hybrid_idx::kpool_n_free() const {
+    uint32_t n_free = 0;
+    for (uint32_t s = 0; s < mem_idx->get_n_stream(); ++s) {
+        const auto & cells = mem_idx->get_cells((llama_seq_id) s);
+        n_free += mem_idx->get_size() - cells.get_used();
+    }
+
+    return n_free;
+}
+
+void llama_memory_hybrid_idx::kpool_inplace_raw(size_t cell) {
+    if (cell < kpool_done.size()) {
+        kpool_done[cell] = 0;
+    }
+}
+
+void llama_memory_hybrid_idx::kpool_inplace_pool(const std::array<size_t, 8> & members, uint32_t kpool) {
+    kpool_done.resize((size_t) mem_idx->get_size()*mem_idx->get_n_stream(), 0);
+    for (uint32_t k = 0; k < kpool; ++k) {
+        if (kpool_done[members[k]] && !kpool_warned) {
+            kpool_warned = true;
+            LLAMA_LOG_WARN("%s: a complete QSA block was regrouped, its indexer key is approximate "
+                    "(LLAMA_QSA_POOL_INPLACE=0 keeps every raw key)\n", __func__);
+        }
+    }
+    kpool_done[members[kpool - 1]] = 1;
+}
+
 bool llama_memory_hybrid_idx::kpool_shared_update(const std::vector<llama_ubatch> & ubatches) {
     // only a unified cache shares cells between sequences
     if (!mem_idx || get_kpool() == 0 || kpool_shared || mem_idx->get_n_stream() != 1) {
@@ -726,14 +764,15 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
 
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
+    // in place (n_tok == 0) both are the whole row, see llama_memory_hybrid_idx::get_kpool_inplace
     const int64_t n_tok = k->ne[0] - n_embd;
-    GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+    GGML_ASSERT(n_tok >= 0 && n_tok % n_embd == 0);
 
     const int64_t n_cells = k->ne[1]*k->ne[2];
 
     // Pool indices can refer to other streams. Revisit these full-storage views if that changes:
     // https://github.com/ggml-org/llama.cpp/pull/27773#discussion_r4130905603
-    key_gate = ggml_view_2d(ctx, k, n_tok,  n_cells, k->nb[1], 0);
+    key_gate = ggml_view_2d(ctx, k, n_tok > 0 ? n_tok : n_embd, n_cells, k->nb[1], 0);
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
     k_src         = k;
     n_embd_pooled = n_embd;
@@ -827,6 +866,12 @@ llama_memory_hybrid_idx_context::kpool_state llama_memory_hybrid_idx_context::kp
 // A seq_* edit regroups the pools from the edited position on, so it stales them and the first ubatch of the next batch
 // rebuilds them from the still-valid key | gate rows, rewriting the (possibly different) rep rows.
 // Orphaned pooled slots are never cleared, a slot is only ever read through pool_cells, which follows the current grouping.
+//
+// In place (get_kpool_inplace) step 3 overwrites the raw key of the last member, so step 2 marks only pools that the ubatch
+// completes. That is enough: pools are kpool consecutive cells from the start of the sequence, seq_rm refuses to remove
+// anything but the end of a sequence in this mode, and the M-RoPE positions refuse a shift, so no complete pool is regrouped.
+// - the end is cut inside a pool: its last member goes with it, the raw keys of the members that stay were never overwritten
+// - seq_cp and a restored state bring the rows along, pooled keys included
 void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & ubatch) {
     const auto & lay = mem->kpool_layout_get();
     auto & st = *kpool_st;
@@ -834,6 +879,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const auto *   idx     = mem->get_mem_idx();
     const uint32_t kv_size = idx->get_size();
     const uint32_t kpool   = mem->get_kpool();
+    const bool     inplace = mem->get_kpool_inplace();
 
     st.n_pool_real = lay.n_pool_real;
     st.n_new       = 0;
@@ -856,6 +902,13 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
             st.rep_gen[rep] = st.generation;
             st.is_new[pool_start[s] + k] = st.generation;
             ++st.n_new;
+            if (inplace) {
+                std::array<size_t, 8> members = {};
+                for (uint32_t m = 0; m < kpool; ++m) {
+                    members[m] = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + m].second;
+                }
+                mem->kpool_inplace_pool(members, kpool);
+            }
         }
     };
 
@@ -866,7 +919,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
         ip += (uint32_t) sq.pools.size();
 
         // A sequence edit invalidates only pools ending after the edited position.
-        const llama_pos stale_from = i_cur == 0 ?
+        const llama_pos stale_from = i_cur == 0 && !inplace ?
             mem_idx_stale_batch[s] : llama_memory_hybrid_idx::POS_CLEAN;
         if (stale_from == llama_memory_hybrid_idx::POS_CLEAN) {
             continue;
@@ -893,6 +946,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const bool by_order = mem->get_kpool_by_order();
     const auto *   sinfo = by_order ? &sinfos_kpool[i_cur] : nullptr;
     const uint32_t n_tps = by_order ? (uint32_t) sinfo->size() : 0;
+
+    for (uint32_t i = 0; inplace && i < ubatch.n_tokens; ++i) {
+        mem->kpool_inplace_raw((size_t) lay.seqs[ubatch.seq_id[i][0]].strm*kv_size + sinfo->idxs[i / n_tps][i % n_tps]);
+    }
 
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         const llama_pos p = ubatch.pos[i];
@@ -924,6 +981,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const uint32_t n_pool_max = mem->kpool_n_max();
     const uint32_t bound = ubatch.n_tokens/kpool + ubatch.n_seqs_unq;
     st.n_new_g = std::max({st.n_new, 1u, std::min({bound, kpool_pad(st.n_pool_real) - 1, n_pool_max})});
+    if (inplace) {
+        // a padded entry overwrites the row it takes, so there are at most as many as cells without a token
+        st.n_new_g = std::min(st.n_new_g, st.n_new + mem->kpool_n_free());
+    }
 }
 
 const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_context::kpool_cur() const {
@@ -963,9 +1024,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
     const uint32_t n_new    = st.n_new;
     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
-    const uint32_t n_new_g  = st.n_new_g;
+    const uint32_t n_new_g  = std::max(st.n_new_g, 1u); // 0 in the in-place mode with no free cell: the graph then pools nothing
 
     const bool by_order = mem->get_kpool_by_order();
+    const bool inplace  = mem->get_kpool_inplace();
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
@@ -1114,8 +1176,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
+            // in place the entry overwrites the whole row, so the cell must hold no token: its raw key can still be needed
+            while (pad_cell < n_cells && (is_rep[pad_cell] ||
+                        (inplace && !mem->get_mem_idx()->get_cells((llama_seq_id) (pad_cell/kv_size)).is_empty(pad_cell%kv_size)))) {
                 ++pad_cell;
+            }
+            if (inplace && pad_cell == n_cells && st.n_new_g == 0) {
+                pad_cell = 0; // not read, see n_new_g
             }
             GGML_ASSERT(pad_cell < n_cells);
             for (uint32_t k = 0; k < kpool; ++k) {
