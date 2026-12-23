@@ -15,7 +15,6 @@
 #include <mutex>
 
 #include <array>
-#include <atomic>
 #include <map>
 #include <unordered_set>
 #include <unordered_map>
@@ -68,6 +67,8 @@ struct llama_context {
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
+
+    bool uses_kv_rows() const { return kv_rows_active; }
 
     ggml_backend_sched_t get_sched() const;
 
@@ -136,6 +137,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     void set_dflash2_head_full(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -230,6 +232,13 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
+    llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // whether this context allows sched_shared_parent, as the parent or as the child
+    bool sched_shareable() const;
 
     //
     // training
@@ -327,25 +336,27 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
 
-    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_share_buffers
+    static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
+            ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
+
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
     llama_context * sched_shared_parent() const;
 
     // wait until the parent and the other children, which share the compute buffers, are done with them
     void sched_sync_family();
 
-    static bool sched_copy_experts_impl(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst,
-            ggml_cgraph * graph, void * user_data, ggml_backend_t queue);
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
     static ggml_backend_sched_prefetch_mode sched_prefetch_mode(const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -357,7 +368,8 @@ private:
 
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
-    void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+    // returns true if auto flash attention was resolved to disabled
+    bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -373,6 +385,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -380,6 +393,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
@@ -404,7 +418,19 @@ private:
 
     void logits_dev_fetch(int64_t row0, int64_t n_rows);
     void logits_dev_preserve();
+    // ... of the other contexts that share the compute buffers of this one
     void logits_dev_preserve_family();
+
+    // what a later call still reads from the compute buffers is saved: the unfetched logits rows (to_host: copied to the host,
+    // else logits_dev_preserve_family gives them a device buffer of their own) and the routing of the last large ubatch (moe_cache_ids)
+    void compute_bufs_park(bool to_host);
+
+    // before this context computes in, grows or frees the compute buffers: the contexts that share them park what they need.
+    // self: the caller is not a decode, which replaces the outputs of this context, so its own rows are parked too
+    void compute_bufs_claim(bool self);
+
+    // whether each graph kind (sched_slots) keeps compute buffers of its own
+    bool sched_slots_own_bufs() const;
 
     // the k of the device top-k for a graph of this ubatch (0: none), see logits_topk_for() in llama-context.cpp
     uint32_t logits_topk_for(const llama_ubatch & ubatch) const;
@@ -560,6 +586,9 @@ private:
 
     // routing of the last large ubatch (expert tensor, ids), valid until the next graph build
     std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> moe_cache_ids;
+
+    // the counts of the entries of moe_cache_ids that compute_bufs_park read (their ids are nullptr)
+    std::map<const ggml_tensor *, std::vector<int32_t>> moe_cache_ids_counts;
 
     llama_seq_id moe_cache_seq     = -1;
     llama_pos    moe_cache_pos_next = -1;
@@ -747,7 +776,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
 
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
     // placeholders for the target tensors of a shared MTP head measured without a target, see cparams.tok_embd_tgt
@@ -797,7 +826,4 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
-
-    llama_moe_cache_stats moe_stats_base; // MoE cache stats at the last perf reset
-    std::atomic<bool> in_compute{false}; // encode / decode running: perf reads must not touch the device
 };

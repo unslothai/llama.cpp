@@ -55,7 +55,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                                 iq4nl((w0 >> (sh + 8)) & 0xF),
                                 iq4nl((w1 >> sh) & 0xF),
                                 iq4nl((w1 >> (sh + 8)) & 0xF));
-            sum[j] += dot(vec4(data_b_v4[b4]), q);
+            sum[j] += dot(load_b_vec4(b4), q);
 
             if (TPB == 4) {
                 // Same invocation also owns the high nibbles, 16 elements further on.
@@ -63,7 +63,7 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
                                      iq4nl((w0 >> (sh + 12)) & 0xF),
                                      iq4nl((w1 >> (sh + 4)) & 0xF),
                                      iq4nl((w1 >> (sh + 12)) & 0xF));
-                sum[j] += dot(vec4(data_b_v4[b4 + 4]), qh);
+                sum[j] += dot(load_b_vec4(b4 + 4), qh);
             }
         }
 

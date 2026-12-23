@@ -164,6 +164,7 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_IQ1_XXS       = 65, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_IQ1_XXXS      = 66, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_F8_E4M3       = 42, // except 1d tensors
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };
@@ -425,6 +426,10 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         uint32_t kv_resident;       // KV cells per sequence of the sparse-attention layers kept in device memory, the rest in host memory, 0 = all in device memory [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution
@@ -465,6 +470,12 @@ extern "C" {
         size_t size;
     };
 
+    struct llama_model_probe_data {
+        const char *   name;
+        enum ggml_type type;
+        double         dkl;
+    };
+
     // model quantization parameters
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
@@ -491,6 +502,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const struct llama_model_probe_data * dkl_probes;           // pointer to delta-KL
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
@@ -665,6 +677,8 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd       (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_inp   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
+    // row width of the NextN/MTP hidden state, see llama_get_embeddings_nextn()
+    LLAMA_API int32_t llama_model_n_embd_nextn (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer_nextn(const struct llama_model * model);
     // repeating layers that hold weights, the unit of n_gpu_layers (excludes nextn layers)
@@ -918,6 +932,28 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // [TAG_PREEMPT] true when the sequences draw on one pool of cells, so one sequence's growth takes room from the others
+    // false for a recurrent state, a cache with a stream per sequence, or one that keeps its own streams per sequence whatever the unified flag says
+    LLAMA_API bool llama_memory_shares_cells(llama_memory_t mem);
+
+    // [TAG_PREEMPT] cells held by at least one sequence, read from the cells themselves: a cell several sequences share counts once
+    // n_reclaimable, if not NULL, receives how many of them are held only by sequences in seq_free (freed if those sequences were removed)
+    // returns -1 when the memory cannot tell (a recurrent state, or a cache that keeps per-sequence streams of its own)
+    LLAMA_API int32_t llama_memory_n_cells_used(
+            llama_memory_t   mem,
+      const llama_seq_id   * seq_free,
+                    size_t   n_seq_free,
+                   int32_t * n_reclaimable);
+
+    // [TAG_PREEMPT] bytes of every buffer the memory holds for all its sequences (KV, recurrent state, indexer), on any device;
+    // an upper bound on the state of one sequence that fills the whole cache. Weights and caches of weights are not included.
+    LLAMA_API size_t llama_memory_size_bytes(llama_memory_t mem);
+
+    // [TAG_PREEMPT] run the in-place update a seq_add() recorded, which llama_decode() would otherwise run at the start of the next batch
+    // takes the context because the update is a graph; returns 1 when one was run, 0 when none was due, and -1 when one is still due
+    // after the call (the update failed): the shifted positions do not match their K yet, so the cells must not be saved or dropped
+    LLAMA_API int32_t llama_memory_update(struct llama_context * ctx);
 
     //
     // State / sessions
@@ -1296,7 +1332,7 @@ extern "C" {
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
-    // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
+    // [n_embd_nextn, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
     LLAMA_API bool llama_set_embeddings_nextn_dev(struct llama_context * ctx, bool value);
@@ -1831,11 +1867,6 @@ extern "C" {
         int32_t n_reused;   // number of times a ggml compute graph had been reused
         int32_t n_reallocs_same; // number of graph reallocations during inference with an unchanged graph size
         int32_t n_reallocs_diff; // number of graph reallocations during inference with a changed graph size
-
-        // MoE cache lookups (--moe-cache-mib), 0 if the cache is not used
-        uint64_t n_moe_cache_hits;
-        uint64_t n_moe_cache_misses;
-        uint64_t moe_cache_bytes;    // uploaded on misses
     };
 
     struct llama_perf_sampler_data {

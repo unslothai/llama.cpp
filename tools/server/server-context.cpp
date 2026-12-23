@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-park-pool.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -26,7 +27,9 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <set>
 #include <cstddef>
+#include <cstring>
 #include <cinttypes>
 #include <cmath>
 #include <deque>
@@ -185,12 +188,49 @@ static bool server_spec_stop_trim() {
 // state diagram: https://github.com/ggml-org/llama.cpp/pull/9283
 enum slot_state {
     SLOT_STATE_IDLE,
-    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for parent slot to process prompt
+    SLOT_STATE_WAIT_OTHER, // after assigning a task, but waiting for the parent or donor slot to process prompt
     SLOT_STATE_STARTED,    // after assigning a task and about to process prompt
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+    SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
+    SLOT_STATE_PARKED,  // [TAG_PREEMPT] cells released, everything needed to resume is in host RAM (or re-prefilled)
 };
+
+// [TAG_PREEMPT] Server-side preemption: under KV pressure a slot's sequence is parked in host RAM and restored later instead of failing the request.
+constexpr int32_t PREEMPT_N_MARGIN   = 8;  // cells left spare on top of the reservation
+constexpr int64_t PREEMPT_KEEPALIVE_MS = 2000;  // SSE keepalive period while a streaming slot is parked.
+
+static std::string preempt_notice_comment(const server_task_result_preempt_notice & notice) {
+    const std::string suffix = (notice.batched ? " " + std::to_string(notice.index) : "") + "\n\n";
+
+    std::string res = (notice.parked ? ": preempted" : ": resumed") + suffix;
+
+    // [TAG_PREEMPT] The resume re-prefilled from tokens, so the output is not bit-identical to an uninterrupted run.
+    if (!notice.parked && notice.recomputed) {
+        res += ": recomputed" + suffix;
+    }
+
+    return res;
+}
+constexpr int32_t PREEMPT_N_FAIL_MAX = 8;  // Failed restores before the slot is given up.
+constexpr int64_t PREEMPT_FAIL_US    = 60ll * 1000 * 1000;  // Only applies after the slot was parked this long.
+constexpr int64_t PREEMPT_ROTATE_US  =  2ll * 1000 * 1000;  // A parked head waiting this long gets a resident rotated out for it, and new prompts wait.
+constexpr int64_t PREEMPT_ROTATE_RECOMPUTE_US = 30ll * 1000 * 1000;  // After this long the head may also rotate a resident that would need a re-prefill.
+constexpr int32_t PREEMPT_ROTATE_MIN_GEN = 32;  // Tokens a resumed slot decodes before it can be rotated out again.
+constexpr int64_t PREEMPT_ROTATE_BOUNDED_US = 30ll * 1000 * 1000;  // A resident that will end by itself is rotated only for a head parked this long, and only if it would run longer than this again.
+
+// [TAG_PREEMPT] Test knob: LLAMA_SERVER_PREEMPT_FAIL_SAVE=N fails the Nth park's host allocation to exercise the recompute fallback.
+static bool preempt_fail_save() {
+    static int32_t n_left = []() {
+        const char * val = getenv("LLAMA_SERVER_PREEMPT_FAIL_SAVE");
+
+        return val ? std::max(0, atoi(val)) : 0;
+    }();
+
+    return n_left > 0 && --n_left == 0;
+}
+
 
 struct server_slot; // forward declaration
 
@@ -276,6 +316,14 @@ struct server_batch {
         tokens.resize(n);
     }
 
+    // remove the entries of a slot from index `from` on, only for slots that feed tokens, not embeddings
+    void remove_slot(int32_t id_slot, int32_t from) {
+        tokens.erase(std::remove_if(tokens.begin() + from, tokens.end(), [&](const auto & t) {
+            GGML_ASSERT(t.id_slot != id_slot || t.i_embd < 0);
+            return t.id_slot == id_slot;
+        }), tokens.end());
+    }
+
     void set_output(int32_t idx, bool output) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
         tokens[idx].output = output;
@@ -311,6 +359,36 @@ struct server_batch {
         }
     }
 };
+
+// whether the prompt of a task may be split over several ubatches
+static bool task_can_split(const server_task & task, llama_context * ctx) {
+    // a decision over a non-causal context reads the whole prompt in one batch
+    if (task.type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx)) {
+        return false;
+    }
+    // MTP supports splitting - uses task.need_embd() not the slot's need_embd()
+    if (!task.need_embd()) {
+        return true;
+    }
+    // if the context does not have a memory module then all embeddings have to be computed within a single ubatch
+    if (!llama_get_memory(ctx)) {
+        return false;
+    }
+    // context can be chunked/split if the pooling type is LAST
+    const auto pooling = llama_pooling_type(ctx);
+    if (pooling == LLAMA_POOLING_TYPE_LAST) {
+        return true;
+    }
+    // causal rerankers read the last token and have a KV cache, so they can also be chunked/split.
+    if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx)) {
+        return true;
+    }
+    // a decision task reads its outputs from the last batch
+    if (task.type == SERVER_TASK_TYPE_DECISION) {
+        return true;
+    }
+    return false;
+}
 
 struct server_slot {
     int id;
@@ -399,6 +477,24 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // the slot waits for the task of another slot to process the start of the prompt, then copies it
+    int     id_slot_donor  = -1;
+    int     id_task_donor  = -1;
+    int32_t n_tokens_donor = 0;
+
+    // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
+    int32_t n_tokens_split = -1;
+
+    // some cells of the sequence may belong to another slot too, they must not be shifted
+    // set on both slots by copy_prefix_to(), stays until the sequence is removed
+    bool shares_cells = false;
+    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
+    // the checkpoints stay valid, the recompute makes the same tokens
+    llama_tokens preempt_tokens;
+    decltype(server_prompt::checkpoints) preempt_checkpoints;
+    slot_state   preempt_state = SLOT_STATE_IDLE;
+    uint64_t     preempt_epoch = 0;
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -433,7 +529,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -447,6 +543,305 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+
+        shares_cells = false;
+    }
+
+    slot_state           state_before_preempt = SLOT_STATE_IDLE;
+    std::vector<uint8_t> preempt_state_tgt;
+    std::vector<uint8_t> preempt_state_dft;
+
+    bool preempt_is_out() const {
+        return state == SLOT_STATE_PARKED;
+    }
+    int32_t              n_preempt      = 0;   // times the CURRENT task has been preempted
+    int32_t              n_recompute    = 0;  // of which recompute parks
+    int32_t              n_ctx_shift    = 0;  // a slot cycling through shifts is at the pool's limit
+    int32_t              n_preempt_fail = 0;   // consecutive failed restores
+    int64_t              t_preempt_us   = 0;
+    bool                 preempt_rotation_refused = false;
+    bool                 preempt_hold_logged      = false;
+    int64_t              preempt_rank             = -1;     // fcfs resume order once rotated out, -1 = by arrival
+
+    // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
+    int32_t              preempt_task_id   = -1;
+    llama_pos            preempt_pos_end   = -1;
+    bool                 preempt_bad_state = false;  // the restore did not match the park: the request is failed, not retried
+
+    // [TAG_PREEMPT] Last budget refusal: tokens, held capacity and RAM in use then; -1 when none.
+    mutable int32_t      preempt_refused_n    = -1;
+    mutable size_t       preempt_refused_held = 0;
+    mutable size_t       preempt_refused_used = 0;
+
+    // [TAG_PREEMPT] Service since the last resume, so two slots rotating for each other both make progress.
+    int64_t              t_preempt_resume_us = 0;
+    int32_t              n_gen_resume        = 0;
+
+    void preempt_mark_resumed() {
+        t_preempt_resume_us = ggml_time_us();
+        n_gen_resume        = (int32_t) stats.n_gen;
+    }
+
+    // [TAG_PREEMPT] With --preempt-ram exhausted, a park drops the cells and the resume re-prefills the tokens.
+    bool                 preempt_recompute = false;
+    bool                 preempt_reprefill = false;
+    bool                 backend_sampler   = false;  // see the re-prefill's last token in update_slots
+    server_tokens        park_tokens;  // prompt plus generated tokens, for the re-prefill
+
+    size_t preempt_state_size() const {
+        return preempt_state_tgt.size() + preempt_state_dft.size();
+    }
+
+    void preempt_state_free() {
+        // LLAMA_PREEMPT_PARK_KEEP_MIB: the buffers stay warm for the next park (unset: freed as before)
+        server_park_pool::instance().give(preempt_state_tgt);
+        server_park_pool::instance().give(preempt_state_dft);
+    }
+
+    size_t preempt_state_required() const {
+        return llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) +
+               (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0);
+    }
+
+    // [TAG_PREEMPT] RAM a park adds beyond what it holds, per buffer: spare target capacity cannot take the draft's state.
+    size_t preempt_state_extra() const {
+        const size_t need_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t need_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        const size_t held_tgt = preempt_state_tgt.size();
+        const size_t held_dft = preempt_state_dft.size();
+
+        return (need_tgt > held_tgt ? need_tgt - held_tgt : 0) + (need_dft > held_dft ? need_dft - held_dft : 0);
+    }
+
+    // Take the slot out of the next step; the draft is a prediction, so it is dropped with the cells.
+    void preempt_detach() {
+        // [TAG_PREEMPT] Accepted tokens waiting for a replay after a checkpoint restore are output already decided: keep them, the cells are at the checkpoint.
+        if (!spec_is_replay) {
+            spec_draft.clear();
+            spec_ckpt.clear();
+        }
+        spec_i_batch.clear();
+
+        i_batch = -1;
+    }
+
+    bool preempt_resumed() {
+        n_preempt_fail = 0;
+
+        state = state_before_preempt;
+
+        preempt_mark_resumed();
+
+        // the per-sequence speculative state stayed live while parked; begin() would reset the draft sampler's random stream
+
+        return true;
+    }
+
+    const server_tokens & preempt_input() const {
+        return park_tokens.empty() ? task->tokens : park_tokens;
+    }
+
+    int32_t preempt_n_input() const {
+        return park_tokens.empty() ? (task ? task->n_tokens() : 0) : (int32_t) park_tokens.size();
+    }
+
+    // [TAG_PREEMPT] Recompute park: drop the cells, keep the tokens, re-prefill on resume. Sampler and counters are kept, so the stream continues; it is bit-exact only if prefill and decode numerics match.
+    bool preempt_save_recompute() {
+        preempt_state_free();
+        preempt_detach();
+
+        if (state == SLOT_STATE_GENERATING) {
+            park_tokens = std::move(prompt.tokens);
+            prompt.tokens  = server_tokens();
+
+            prompt.tokens.has_mtmd = park_tokens.has_mtmd;  // the re-prefill pushes the chunk's placeholder back
+        }
+
+        prompt_clear();
+
+        state_before_preempt     = state;
+        state                    = SLOT_STATE_PARKED;
+        t_preempt_us             = ggml_time_us();
+        preempt_recompute        = true;
+        preempt_rotation_refused = false;
+
+        n_preempt++;
+        n_recompute++;
+
+        return true;
+    }
+
+    bool preempt_restore_recompute() {
+        preempt_recompute = false;
+        n_preempt_fail    = 0;
+
+        if (park_tokens.empty()) {
+            state = state_before_preempt;  // its prompt was not processed yet, so restart it
+
+            preempt_mark_resumed();
+
+            // The restart skips SLOT_STATE_STARTED, so reset these here or the dropped prefix is counted twice.
+            stats.n_prompt_cached    = 0;
+            stats.n_prompt_processed = 0;
+
+            return true;
+        }
+
+        preempt_reprefill = true;
+        state             = SLOT_STATE_PROCESSING_PROMPT;
+
+        return true;
+    }
+
+    void preempt_reprefill_done() {
+        preempt_reprefill = false;
+        park_tokens.clear();
+
+        i_batch = -1;
+        state   = SLOT_STATE_GENERATING;
+
+        preempt_mark_resumed();  // a re-prefill is not service
+
+        if (can_speculate()) {
+            common_speculative_begin(spec, id, prompt.tokens.get_text_tokens());
+        }
+    }
+
+    // [TAG_PREEMPT] Copy the target and draft states of the sequence to host RAM, then release its cells.
+    bool preempt_save() {
+        if (preempt_fail_save()) {
+            SLT_ERR(*this, "%s", "failed to allocate the host memory for the preemption state (test knob)\n");
+            preempt_state_free();
+            return false;
+        }
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        // a state always has its header, so 0 is the size query's error return: nothing can be saved, so the cells stay
+        if (size_tgt == 0 || (ctx_dft && size_dft == 0)) {
+            SLT_ERR(*this, "%s", "could not size the sequence state, so it is not parked to host memory\n");
+            preempt_state_free();
+            return false;
+        }
+
+        try {
+            server_park_pool::instance().take(preempt_state_tgt, size_tgt);
+            server_park_pool::instance().take(preempt_state_dft, size_dft);
+        } catch (const std::bad_alloc & e) {
+            SLT_ERR(*this, "failed to allocate %.3f MiB for the preemption state: %s\n",
+                    (size_tgt + size_dft) / (1024.0 * 1024.0), e.what());
+            preempt_state_free();
+            return false;
+        }
+
+        if (llama_state_seq_get_data_ext(ctx_tgt, preempt_state_tgt.data(), size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt) {
+            SLT_ERR(*this, "%s", "failed to copy the target sequence out of the KV cache\n");
+            preempt_state_free();
+            return false;
+        }
+
+        if (size_dft > 0 &&
+            llama_state_seq_get_data_ext(ctx_dft, preempt_state_dft.data(), size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft) {
+            SLT_ERR(*this, "%s", "failed to copy the draft sequence out of the KV cache\n");
+            preempt_state_free();
+            return false;
+        }
+
+        preempt_detach();
+
+        if (server_park_pool::instance().enabled()) {
+            const auto & pool = server_park_pool::instance();
+            SLT_INF(*this, "park buffers: %zu warm / %zu new so far, pool holds %.1f of %.1f MiB (LLAMA_PREEMPT_PARK_KEEP_MIB)\n",
+                    pool.n_reused, pool.n_fresh, pool.held_bytes() / (1024.0 * 1024.0), pool.keep_bytes() / (1024.0 * 1024.0));
+        }
+
+        preempt_task_id = task ? task->id : -1;
+        preempt_pos_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1;
+
+        // prompt.tokens is kept: the resume sizes its request from it.
+        mem.seq_rm(id, -1, -1);
+
+        state_before_preempt = state;
+        state                = SLOT_STATE_PARKED;
+        t_preempt_us         = ggml_time_us();
+        preempt_rotation_refused = false;
+
+        n_preempt++;
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] Write the parked states back into fresh cells, or start the re-prefill of a recompute park.
+    bool preempt_restore() {
+        if (preempt_recompute) {
+            return preempt_restore_recompute();
+        }
+
+        const size_t size_tgt = preempt_state_tgt.size();
+        const size_t size_dft = preempt_state_dft.size();
+
+        // the saved bytes belong to the task that was parked; a slot is not handed out while parked, so this is a guard
+        if (!task || task->id != preempt_task_id) {
+            SLT_ERR(*this, "parked state of task %d does not belong to task %d, not restored\n", preempt_task_id, task ? task->id : -1);
+            preempt_bad_state = true;
+            return false;
+        }
+
+        // target and draft go back together or not at all
+        if (llama_state_seq_set_data_ext(ctx_tgt, preempt_state_tgt.data(), size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt ||
+            (size_dft > 0 &&
+             llama_state_seq_set_data_ext(ctx_dft, preempt_state_dft.data(), size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
+            mem.seq_rm(id, -1, -1);
+            n_preempt_fail++;
+            return false;
+        }
+
+        // the restored cells must end where the parked ones did
+        if (const llama_pos pos_end = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1; pos_end != preempt_pos_end) {
+            SLT_ERR(*this, "restored sequence ends at position %d, parked at %d, not restored\n", pos_end, preempt_pos_end);
+            mem.seq_rm(id, -1, -1);
+            preempt_bad_state = true;
+            return false;
+        }
+
+        preempt_state_free();
+
+        return preempt_resumed();
+    }
+
+    // [TAG_PREEMPT] Rewind prompt.tokens to what the cache holds after a built batch is given up; `sampled` is kept.
+    void rewind_to_cache() {
+        // With M-RoPE media a position is not a token, so convert before truncating.
+        const llama_pos pos_cached = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id) + 1;
+
+        size_t n_cached = pos_cached > 0 ? prompt.tokens.size_up_to_pos(pos_cached) : 0;
+
+        // A cut inside a media chunk drops the whole chunk.
+        bool split_chunk = false;
+
+        while (n_cached > 0 && prompt.tokens.pos_next(n_cached) > pos_cached) {
+            n_cached--;
+            split_chunk = true;
+        }
+
+        if (n_cached < (size_t) prompt.n_tokens()) {
+            prompt.tokens.keep_first(n_cached);
+        }
+
+        if (split_chunk) {
+            mem.seq_rm(id, prompt.tokens.pos_next(), -1);
+        }
+
+        GGML_ASSERT(prompt.tokens.pos_next() <= pos_cached);
+
+        // The last chunk was marked done when built but never ran.
+        if (state == SLOT_STATE_DONE_PROMPT && task && prompt.n_tokens() < preempt_n_input()) {
+            state = SLOT_STATE_PROCESSING_PROMPT;
+        }
+
+        preempt_detach();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -511,26 +906,12 @@ struct server_slot {
 
     server_slot_stats stats;
 
-    llama_perf_context_data perf_start = {};
-    bool perf_shared = false; // another slot decoded in the same batch, so the context counters are not ours alone
-
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
-
-    // with_moe: reading the counters waits for the device, so prompt progress updates (no sync yet) skip them
-    server_slot_stats get_stats(bool with_moe = true) const {
-        server_slot_stats res = stats;
-        if (with_moe && res.is_set() && !perf_shared) {
-            const auto perf = llama_perf_context(ctx_tgt);
-            res.n_moe_cache_hits   = perf.n_moe_cache_hits   - perf_start.n_moe_cache_hits;
-            res.n_moe_cache_misses = perf.n_moe_cache_misses - perf_start.n_moe_cache_misses;
-        }
-        return res;
-    }
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
@@ -549,6 +930,11 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
+        id_slot_donor  = -1;
+        id_task_donor  = -1;
+        n_tokens_donor = 0;
+        n_tokens_split = -1;
+
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
@@ -557,6 +943,9 @@ struct server_slot {
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
+
+        preempt_tokens.clear();
+        preempt_checkpoints.clear();
 
         task_prev = std::move(task);
         task.reset();
@@ -567,7 +956,27 @@ struct server_slot {
 
         n_predict_max = -1;
 
+        preempt_state_free();
+        park_tokens.clear();
+        preempt_recompute    = false;
+        preempt_reprefill    = false;
+        state_before_preempt = SLOT_STATE_IDLE;
+        n_preempt            = 0;
+        n_recompute          = 0;
+        n_preempt_fail       = 0;
+        n_ctx_shift          = 0;
+        t_preempt_us         = 0;
+        t_preempt_resume_us  = 0;
+        n_gen_resume         = 0;
+        preempt_hold_logged  = false;
+        preempt_rank         = -1;
+        preempt_refused_n    = -1;
+        preempt_task_id      = -1;
+        preempt_pos_end      = -1;
+        preempt_bad_state    = false;
+
         sampler_park_or_detach();
+        backend_sampler = false;
 
         // clear alora start
         alora_invocation_start = -1;
@@ -792,6 +1201,14 @@ struct server_slot {
 
             t_last_used = ggml_time_us();
 
+            // [TAG_PREEMPT] A parked slot has no cells, so drop the mirror or the next task prefix-matches an empty cache.
+            if (preempt_is_out()) {
+                SLT_INF(*this, "released while parked: %.3f MiB of host RAM returned%s\n", preempt_state_size() / (1024.0 * 1024.0),
+                        preempt_recompute ? " (a recompute park, its tokens dropped)" : "");
+                preempt_state_free();
+                prompt_clear();
+            }
+
             state = SLOT_STATE_IDLE;
 
             // do not keep context of the child slots - the parent's context is enough
@@ -944,10 +1361,13 @@ struct server_slot {
         json res;
 
         res = {
-            {"id",            id},
-            {"n_ctx",         n_ctx},
-            {"speculative",   can_speculate()},
-            {"is_processing", is_processing()},
+            {"id",              id},
+            {"n_ctx",           n_ctx},
+            {"speculative",     can_speculate()},
+            {"is_processing",   is_processing()},
+            {"is_preempted",    state == SLOT_STATE_PARKED},
+            {"n_preempt",       n_preempt},
+            {"n_recompute",     n_recompute},
         };
 
         const auto & ptask = task ? task : task_prev;
@@ -982,6 +1402,26 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+    }
+
+    // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
+    // only for a unified KV cache, see can_share_prompt
+    void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+        mem.seq_rm(other.id, -1, -1);
+
+        other.prompt.tokens = prompt.tokens.clone();
+        other.prompt.checkpoints = prompt.checkpoints;
+
+        if (exact || n_tokens == prompt.n_tokens()) {
+            // the receiving slot restores the checkpoint before trimming the KV
+            mem.seq_cp(id, other.id, -1, -1);
+        } else {
+            other.prompt.tokens.keep_first(n_tokens);
+            mem.seq_cp(id, other.id, 0, other.prompt.tokens.pos_next());
+        }
+
+        shares_cells       = true;
+        other.shares_cells = true;
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1197,6 +1637,9 @@ public:
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
+    // its cross attention state is not part of the cached prompt, and it is shared by the slots
+    bool is_enc_dec = false;
+
     bool has_cap_tts() const {
         return mtmd_cap.audio_gen;
     }
@@ -1235,6 +1678,35 @@ public:
         metrics.reset_bucket();
     }
 
+    // [TAG_PREEMPT] The first prompt of a request that cannot be served, with its error; false if all pass.
+    // Checked up front because a park notice opens the stream with 200, after which a rejection could only be sent in-stream.
+    bool tasks_prompt_rejected(const std::vector<server_task> & tasks, json & error) const {
+        // only a server that can park opens a stream before the first token; elsewhere the batch builder rejects as before
+        if (!preempt_last_resort_possible()) {
+            return false;
+        }
+
+        std::string msg;
+        error_type  type = ERROR_TYPE_SERVER;
+
+        for (const auto & task : tasks) {
+            if (!task_prompt_rejected(task, msg, type, /* with_sampler */ true)) {
+                continue;
+            }
+
+            error = format_error_response(msg, type);
+
+            if (type == ERROR_TYPE_EXCEED_CONTEXT_SIZE) {
+                error["n_prompt_tokens"] = task.n_tokens();
+                error["n_ctx"]           = n_ctx_slot();
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1254,7 +1726,14 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
+    // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
+    bool can_share_prompt = false;
+
+    // the memory has no partial copy: the donor splits its prompt at the end of the shared tokens, see n_tokens_split
+    bool share_prompt_exact = false;
 
     common_speculative_ptr spec;
 
@@ -1284,6 +1763,9 @@ private:
 
     int n_empty_consecutive = 0;
 
+    // KV preemption: number of released slots, a paused request retries only after this changes
+    uint64_t n_slot_release = 0;
+
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     // --cache-ram auto: the --cache-idle-slots setting asked for, the limit can change on each reload
@@ -1309,7 +1791,26 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    // keeps the prompts for the next start, the idle slots included
+    void flush_prompt_cache() {
+        if (!prompt_cache || !prompt_cache->disk) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_save(*prompt_cache);
+            }
+        }
+
+        prompt_cache->flush_to_disk();
+    }
+
     void destroy() {
+        flush_prompt_cache();
+
+        preempt_recompute_logged = false;
+
         spec.reset();
         spec_init.reset();
 
@@ -1333,9 +1834,6 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
-            moe_carry.n_moe_cache_hits   = metrics.n_moe_cache_hits;
-            moe_carry.n_moe_cache_misses = metrics.n_moe_cache_misses;
-            moe_carry.moe_cache_bytes    = metrics.moe_cache_bytes;
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1447,9 +1945,9 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1479,6 +1977,8 @@ private:
         }
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
+        // it is created with the target context as its ctx_other below (common_speculative_init_from_params)
+        params_base.speculative.draft.ctx_paired = true;
 
         // attach a progress callback
         {
@@ -1503,8 +2003,15 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+        if (is_enc_dec && params_base.n_parallel != 1) {
+            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
+            return false;
+        }
+
         try {
             decision.init(model_tgt);
+            decision.n_spans_max = llama_n_spans_max(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -1738,6 +2245,51 @@ private:
             return false;
         }
 
+        // the copy shares the KV cells between 2 slots, and shifting a shared cell would move it for both
+        {
+            // a part of a sequence can be copied only if all of its cells are kept
+            const auto is_exact = [](common_context_seq_rm_type type) {
+                return type != COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+            };
+            share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
+
+            // TODO: test the memory with a bounded rollback (RS), then enable it
+            const auto is_supported = [](common_context_seq_rm_type type) {
+                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+            };
+
+            const char * reason = nullptr;
+            if (params_base.n_parallel < 2) {
+                reason = "single slot";
+            } else if (!params_base.kv_unified) {
+                reason = "it needs --kv-unified";
+            } else if (params_base.ctx_shift) {
+                reason = "not compatible with --context-shift";
+            } else if (params_base.n_cache_reuse > 0) {
+                reason = "not compatible with --cache-reuse";
+            } else if (n_swa > 0) {
+                // TODO: the SWA cache reuses a cell only if it has 1 sequence, so the shared cells fill it up
+                reason = "not supported with a sliding window, it needs --swa-full";
+            } else if (!is_supported(ctx_tgt_seq_rm_type)) {
+                reason = "not supported by the memory of this model";
+            } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
+                reason = "not supported by the memory of the draft model";
+            } else if (!llama_uses_kv_rows(ctx_tgt)) {
+                reason = "the model does not use KV rows";
+            } else if (ctx_dft && !llama_uses_kv_rows(ctx_dft)) {
+                reason = "the draft model does not use KV rows";
+            }
+
+            can_share_prompt = reason == nullptr;
+            slot_sched.donor_exact = share_prompt_exact;
+
+            if (can_share_prompt) {
+                SRV_INF("prompt sharing between slots is enabled%s\n", share_prompt_exact ? " (copy at the end of the shared tokens only)" : "");
+            } else {
+                SRV_INF("prompt sharing between slots is disabled: %s\n", reason);
+            }
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
@@ -1762,7 +2314,8 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+                n_slot_release++;
+                queue_tasks.pop_deferred_tasks(id_slot);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -1814,6 +2367,72 @@ private:
 
             if (slots_debug) {
                 SRV_WRN("LLAMA_SERVER_SLOTS_DEBUG = %d\n", slots_debug);
+            }
+        }
+
+        {
+            const char * LLAMA_SERVER_PREEMPT_EVERY = getenv("LLAMA_SERVER_PREEMPT_EVERY");
+            preempt_test_every = LLAMA_SERVER_PREEMPT_EVERY ? atoi(LLAMA_SERVER_PREEMPT_EVERY) : 0;
+
+            if (preempt_test_every > 0) {
+                SRV_WRN("LLAMA_SERVER_PREEMPT_EVERY = %d (test knob: preempting every slot every %d tokens)\n",
+                        preempt_test_every, preempt_test_every);
+            }
+
+            const char * LLAMA_SERVER_PREEMPT_PLANNER = getenv("LLAMA_SERVER_PREEMPT_PLANNER");
+            preempt_planner_off = LLAMA_SERVER_PREEMPT_PLANNER && strcmp(LLAMA_SERVER_PREEMPT_PLANNER, "off") == 0;
+
+            if (preempt_planner_off) {
+                SRV_WRN("%s", "LLAMA_SERVER_PREEMPT_PLANNER = off (test knob: nothing is parked ahead of the decode, only as a last resort)\n");
+            }
+
+            // assigned, not only set: a reload with an attention model after a recurrent one re-enables preemption
+            preempt_recurrent = llama_model_is_recurrent(model_tgt);
+
+            if (preempt_recurrent && params_base.preempt_ram_mib != 0) {
+                SRV_WRN("%s", "preemption: off, the recurrent cache holds one state per sequence whatever its length, so there is no cell pool to run out of\n");
+            }
+
+            // [TAG_PREEMPT] A cache with its own cells per sequence (DeepSeek V4, even when unified): parking one frees nothing another sequence could use.
+            preempt_unshared = !preempt_recurrent && llama_get_memory(ctx_tgt) && !llama_memory_shares_cells(llama_get_memory(ctx_tgt));
+
+            if (preempt_unshared && params_base.kv_unified && params_base.preempt_ram_mib != 0) {
+                SRV_WRN("%s", "preemption: off, this cache keeps its own cells per sequence even when unified, so parking one frees no room for another\n");
+            }
+
+            // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
+            // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context
+            // (its memory buffers only: the breakdown's context column also carries a MoE expert cache, which is never parked).
+            preempt_full_state = 0;
+            for (llama_context * c : { ctx_tgt, ctx_dft }) {
+                if (c != nullptr) {
+                    preempt_full_state += llama_memory_size_bytes(llama_get_memory(c));
+                }
+            }
+
+            if (params_base.preempt_ram_mib > 0 && !params_base.preempt_recompute && preempt_full_state > 0) {
+                SRV_INF("preemption: swap parks only (--preempt-recompute is off); one full-size state is %.1f MiB, so up to %d requests run at once\n",
+                        preempt_full_state / (1024.0 * 1024.0), preempt_max_active());
+            }
+
+            // [TAG_PREEMPT] With --preempt-ram the planner parks ahead of the decode and its last resort handles a full cache, so the
+            // decode-time pause of --kv-unified-preempt is turned off: both would pick victims among the same slots. Without --preempt-ram
+            // (the default) the pause and recompute of --kv-unified-preempt is unchanged.
+            if (params_base.kv_unified_preempt && preempt_last_resort_possible()) {
+                SRV_INF("%s", "preemption: --preempt-ram parks slots, so the pause and recompute of --kv-unified-preempt is off\n");
+                params_base.kv_unified_preempt = false;
+            }
+
+            // A paused request resumes when enough of the others end, and no request starts before that. With context shift a request
+            // without a limit never ends, so the server would wait for good: there a full cache ends one request, as without the pause.
+            // An explicit --kv-unified-preempt is kept.
+            if (params_base.kv_unified_preempt && params_base.kv_unified && params_base.ctx_shift && slots.size() >= 2) {
+                if (params_base.kv_unified_preempt_set) {
+                    SRV_WRN("%s", "--kv-unified-preempt with context shift: a paused request and all new ones can wait forever\n");
+                } else {
+                    SRV_INF("%s", "context shift is on, so a full KV cache does not pause requests (--kv-unified-preempt turns the pause on)\n");
+                    params_base.kv_unified_preempt = false;
+                }
             }
         }
 
@@ -1893,8 +2512,25 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+
+            if (!params_base.cache_disk_path.empty()) {
+                const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
+
+                SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
+
+                const auto id_tgt = llama_state_seq_compat_id(ctx_tgt);
+                const auto id_dft = ctx_dft ? std::optional<uint64_t>(llama_state_seq_compat_id(ctx_dft)) : std::nullopt;
+                prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
+                        params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
+                prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->lora       = params_base.lora_adapters;
+            }
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
+
+            if (!params_base.cache_disk_path.empty()) {
+                SRV_WRN("%s", "--cache-disk needs the prompt cache, it is ignored\n");
+            }
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
@@ -2025,7 +2661,8 @@ private:
                 /* media_path            */ params_base.media_path,
                 /* media_allow_private   */ params_base.media_allow_private_urls,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* json_schema           */ params_base.sampling.json_schema
+                /* json_schema           */ params_base.sampling.json_schema,
+                /* prompt_hints          */ params_base.prompt_hints,
             };
 
             {
@@ -2086,9 +2723,108 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt });
+            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
+
+            info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
+            info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
+            info.is_alora = lora_all_alora(slot.lora);
+            info.is_text_only = slot.prompt.tokens.n_media() == 0;
+            info.audio_wait = slot.audio_wait;
+            info.preempt_epoch = slot.preempt_epoch;
+            info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+
+            res.push_back(info);
         }
         return res;
+    }
+
+    // the tasks that can give or take the start of a prompt
+    static bool can_share_task(const server_task & task) {
+        return (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL)
+            && !task.is_parent()
+            && !task.is_child()
+            && !task.is_stateless()
+            && task.params.cache_prompt
+            && task.n_tokens_shared == 0;
+    }
+
+    // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
+    server_slot_donor find_donor(const server_slot & slot, const server_task & task) {
+        if (!can_share_prompt || !can_share_task(task)) {
+            return {};
+        }
+
+        // the state is only valid for the same adapters, see launch_slot_with_task()
+        const auto task_loras = get_task_lora(task);
+        if (lora_all_alora(task_loras)) {
+            return {};
+        }
+
+        auto infos = get_slot_infos();
+        for (size_t i = 0; i < infos.size(); i++) {
+            const server_slot & other = slots[i];
+            infos[i].can_donate = other.is_processing()
+                && other.task->type == task.type
+                && can_share_task(*other.task)
+                && are_lora_equal(other.lora, task_loras);
+
+            const bool is_started = other.state != SLOT_STATE_IDLE && other.state != SLOT_STATE_WAIT_OTHER && other.state != SLOT_STATE_STARTED;
+            infos[i].n_task_done = is_started ? other.prompt.n_tokens() : -1;
+        }
+
+        // the cached tokens are kept only if the adapters do not change
+        const int32_t n_have = are_lora_equal(slot.lora, task_loras) ? slot.prompt.get_shareable_prefix(task.tokens, share_prompt_exact) : 0;
+
+        return slot_sched.select_donor(infos, task, slot.id, n_have);
+    }
+
+    // start the slots that wait for a donor, with the start of the prompt copied from it if possible
+    // call only when no token is pending in the batch: the copy takes the cells that exist now
+    void start_waiting_slots() {
+        for (auto & slot : slots) {
+            slot.n_tokens_split = -1;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_WAIT_OTHER || slot.id_slot_donor == -1) {
+                continue;
+            }
+
+            server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
+
+            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
+            const bool is_pending = same_task &&
+                (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
+
+            const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+                ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+
+            const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
+            if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
+                // the nearest split first, the donor goes on to the next one after the copy
+                if (share_prompt_exact && (donor.n_tokens_split == -1 || donor.n_tokens_split > slot.n_tokens_donor)) {
+                    donor.n_tokens_split = slot.n_tokens_donor;
+                }
+                continue;
+            }
+
+            const int32_t n_have = slot.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact);
+
+            if (n_donor > n_have) {
+                SLT_INF(slot, "copying the first %d tokens of the prompt from slot %d (n_have = %d, n_wait = %d)\n", n_donor, donor.id, n_have, slot.n_tokens_donor);
+                SLT_DBG(slot, "%s", "__TEST_TAG_SHARE_PROMPT__\n");
+
+                donor.copy_prefix_to(slot, n_donor, share_prompt_exact);
+            } else {
+                SLT_WRN(slot, "nothing to copy from slot %d (n_donor = %d, n_have = %d, n_wait = %d)\n", donor.id, n_donor, n_have, slot.n_tokens_donor);
+            }
+
+            slot.id_slot_donor  = -1;
+            slot.id_task_donor  = -1;
+            slot.n_tokens_donor = 0;
+
+            slot.state = SLOT_STATE_STARTED;
+        }
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
@@ -2323,6 +3059,15 @@ private:
 
         slot.prompt.lora = slot.lora;
 
+        slot.prompt.n_system = -1;
+        slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        for (const auto & span : task.params.message_spans.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                slot.prompt.n_system = (int32_t) span.pos;
+                break;
+            }
+        }
+
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
             return false;
@@ -2391,7 +3136,7 @@ private:
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 slot.gpu_argmax_on = false;
-                llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                slot.backend_sampler = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else if (!need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
                     common_sampler_gpu_argmax_eligible(slot.smpl.get()) && slot.gpu_argmax_attach()) {
                 // a greedy chain: take the argmax on the device, and copy one token per output instead of its logits row
@@ -2399,6 +3144,7 @@ private:
             } else if (task.type == SERVER_TASK_TYPE_TTS) {
                 slot.gpu_argmax_on = false;
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.backend_sampler = false;
             }
             // any other chain reads the logits on the host, with the device argmax parked
 
@@ -2510,7 +3256,7 @@ private:
         // if context shifting is disabled, make sure that we don't run out of context
         if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
@@ -2519,11 +3265,13 @@ private:
 
         // check the limits
         if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
         }
+
+        const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
@@ -2540,13 +3288,15 @@ private:
                     }
 
                     if (pos < slot.generated.text.size() && n_indent < slot.task->params.n_indent) {
-                        slot.stop           = STOP_TYPE_LIMIT;
+                        // Still trim the line if the token or context limit stopped generation.
+                        if (!hit_token_or_context_limit) {
+                            slot.stop = STOP_TYPE_LIMIT_INDENTATION;
+                            SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
+                        }
                         slot.has_next_token = false;
 
                         // cut the last line
                         slot.generated.truncate(pos);
-
-                        SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
                     }
                 }
 
@@ -2566,8 +3316,8 @@ private:
             slot.has_new_line = true;
 
             // if we have seen a new line, we stop after a certain time limit, but only upon another new line
-            if (slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
-                slot.stop           = STOP_TYPE_LIMIT;
+            if (slot.stop == STOP_TYPE_NONE && slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
+                slot.stop           = STOP_TYPE_LIMIT_TIME;
                 slot.has_next_token = false;
 
                 SLT_DBG(slot, "stopped by time limit, n_gen = %d, t_max_predict_ms = %d ms\n", (int) slot.stats.n_gen, (int) slot.task->params.t_max_predict_ms);
@@ -2679,6 +3429,24 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void send_preempt_notice(server_slot & slot, bool parked, bool recomputed = false) {
+        if (!slot.task || !slot.task->params.stream) {
+            return;
+        }
+
+        auto res = std::make_unique<server_task_result_preempt_notice>();
+
+        res->id         = slot.task->id;
+        res->index      = slot.task->index;
+        res->id_slot    = slot.id;
+        res->parked     = parked;
+        res->recomputed = recomputed;
+        res->n_preempt  = slot.n_preempt;
+        res->batched    = slot.task->batched;
+
+        queue_results.send(std::move(res));
+    }
+
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
@@ -2716,7 +3484,7 @@ private:
 
         // populate timings if this is final response or timings_per_token is enabled
         if (slot.stop != STOP_TYPE_NONE || slot.task->params.timings_per_token) {
-            res->stats = slot.get_stats(!is_progress);
+            res->stats = slot.stats;
         }
 
         queue_results.send(std::move(res));
@@ -2755,7 +3523,7 @@ private:
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
         }
-        res->stats           = slot.get_stats();
+        res->stats           = slot.stats;
         res->prompt          = slot.task->tokens.detokenize(ctx_tgt, true);
         res->response_fields = std::move(slot.task->params.response_fields);
 
@@ -2768,6 +3536,9 @@ private:
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
         res->post_sampling_probs   = slot.task->params.post_sampling_probs;
+        res->n_preempt             = slot.n_preempt;
+        res->n_recompute           = slot.n_recompute;
+        res->preempt_report        = preempt_last_resort_possible();
 
         res->verbose           = slot.task->params.verbose;
         res->stream            = slot.task->params.stream;
@@ -3024,6 +3795,11 @@ private:
             // keep the state that the child task is about to overwrite
             if (prompt_cache && slot->prompt_save(*prompt_cache)) {
                 prompt_cache->update();
+            }
+
+            // [TAG_PREEMPT] copy_prompt_to() replaces it once the parent's prompt is in; until then those cells could neither be used nor parked
+            if (preempt_last_resort_possible()) {
+                slot->prompt_clear();
             }
 
             int id_child = parent_task.child_tasks[idx].id;
@@ -3479,6 +4255,8 @@ private:
                         update_prompt_cache(*slot, task);
                     }
 
+                    const auto donor = find_donor(*slot, task);
+
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
                             SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
@@ -3487,6 +4265,19 @@ private:
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
+                    }
+
+                    if (donor.id_slot != -1) {
+                        const server_slot & slot_donor = *get_slot_by_id(donor.id_slot);
+
+                        SLT_INF(*slot, "waiting for slot %d to process the first %d tokens of the prompt\n", donor.id_slot, donor.n_tokens);
+                        SLT_DBG(*slot, "%s", "__TEST_TAG_WAIT_DONOR_SLOT__\n");
+
+                        slot->id_slot_donor  = donor.id_slot;
+                        slot->id_task_donor  = slot_donor.task->id;
+                        slot->n_tokens_donor = donor.n_tokens;
+
+                        slot->state = SLOT_STATE_WAIT_OTHER;
                     }
 
                     cache_idle_slots();
@@ -3575,10 +4366,14 @@ private:
             case SERVER_TASK_TYPE_METRICS:
                 {
                     int n_processing_slots = 0;
+                    int n_preempted_slots  = 0;
 
                     for (server_slot & slot : slots) {
                         if (slot.is_processing()) {
                             n_processing_slots++;
+                        }
+                        if (slot.preempt_is_out()) {
+                            n_preempted_slots++;
                         }
                     }
                     SRV_DBG("n_processing_slots = %d\n", n_processing_slots);
@@ -3587,7 +4382,13 @@ private:
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    res->n_preempted_slots   = n_preempted_slots;
+                    res->preempt_ram_bytes   = preempt_ram_used();
                     res->metrics             = metrics;
+
+                    if (prompt_cache && prompt_cache->disk) {
+                        res->cache_disk = prompt_cache->disk->get_stats();
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -3853,7 +4654,8 @@ private:
         // slot before it is released (LLAMA_SERVER_ABORT_KEEP_PROMPT=1 keeps it, the previous behaviour)
         static const bool keep_prompt = getenv("LLAMA_SERVER_ABORT_KEEP_PROMPT") != nullptr && atoi(getenv("LLAMA_SERVER_ABORT_KEEP_PROMPT")) != 0;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            // [TAG_PREEMPT] Parked or copying slots took no part in the failure.
+            if (slot.is_processing() && !slot.preempt_is_out()) {
                 send_error(slot, reason, ERROR_TYPE_SERVER);
                 if (!keep_prompt) {
                     slot.prompt_clear();
@@ -3864,22 +4666,6 @@ private:
                 slot.prompt_clear();
             }
         }
-    }
-
-    // MoE cache totals of the contexts destroyed by sleep
-    server_metrics moe_carry;
-    bool moe_metrics_stale = false;
-
-    // /metrics can run on the queue worker during a decode, so it reads this copy, not the live counters
-    void update_moe_metrics() {
-        if (!params_base.endpoint_metrics) {
-            return;
-        }
-        moe_metrics_stale = false;
-        const auto perf = llama_perf_context(ctx_tgt);
-        metrics.n_moe_cache_hits   = moe_carry.n_moe_cache_hits   + perf.n_moe_cache_hits;
-        metrics.n_moe_cache_misses = moe_carry.n_moe_cache_misses + perf.n_moe_cache_misses;
-        metrics.moe_cache_bytes    = moe_carry.moe_cache_bytes    + perf.moe_cache_bytes;
     }
 
     // @ngxson : for debugging only
@@ -3911,6 +4697,1328 @@ private:
         ~scoped_timer() {}
     };
 #endif
+
+
+    // LLAMA_SERVER_PREEMPT_EVERY=N: preempt every generating slot every N tokens, for the determinism test.
+    int32_t preempt_test_every = 0;
+
+    // [TAG_PREEMPT] --preempt-policy fcfs (the only policy in this version): park the newest arrival, resume and reserve in arrival order.
+
+    // LLAMA_SERVER_PREEMPT_PLANNER=off (test knob): only the KV-full retry ladder.
+    bool preempt_planner_off = false;
+
+    bool preempt_recurrent = false;
+
+    bool preempt_unshared = false;  // the sequences do not draw on one pool of cells
+
+    bool preempt_batch_abandoned = false;
+
+    // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
+    bool preempt_rewound = false;
+
+    // [TAG_PREEMPT] Bytes of the whole cache (target + draft contexts): an upper bound on one parked sequence's state.
+    size_t preempt_full_state = 0;
+
+    // [TAG_PREEMPT] A context shift is pending; llama_decode() would apply it in place, a park must not save it unapplied.
+    bool preempt_shift_pending = false;
+
+    int32_t preempt_n_spec_max() const {
+        return spec ? std::max(0, common_speculative_n_max(&params_base.speculative)) : 0;
+    }
+
+    bool preempt_recompute_logged = false;
+
+    int32_t preempt_n_spec(const server_slot & slot) const {
+        int32_t res = preempt_n_spec_max();
+
+        if (res == 0 || !slot.task || !slot.can_speculate()) {
+            return 0;
+        }
+
+        // A recompute park emptied the prompt, so bound the draft by park_tokens; reading the empty prompt once failed a fitting sequence as impossible.
+        // A generating slot reads its own prompt: a context shift made it shorter than the task's, and the task's would undercharge the draft.
+        const bool    generating   = slot.state == SLOT_STATE_GENERATING || (slot.preempt_is_out() && slot.state_before_preempt == SLOT_STATE_GENERATING);
+        const bool    n_from_input = slot.preempt_recompute || slot.preempt_reprefill || !generating;
+        const int32_t n_tokens     = n_from_input ? std::max(slot.prompt.n_tokens(), slot.preempt_n_input()) : slot.prompt.n_tokens();
+
+        res = std::min(res, slot.n_ctx - n_tokens - 2);
+
+        if (slot.n_remaining() > 0) {
+            res = std::min(res, slot.n_remaining() - 1);
+        }
+
+        return std::max(0, res);
+    }
+
+    size_t preempt_ram_used() const {
+        size_t res = 0;
+
+        for (const auto & slot : slots) {
+            res += slot.preempt_state_size();
+        }
+
+        return res;
+    }
+
+    size_t preempt_ram_budget() const {
+        if (params_base.preempt_ram_mib < 0) {
+            return SIZE_MAX;
+        }
+
+        // in 64 bits, saturated: a 32-bit size_t wraps 4096 MiB to 0
+        const uint64_t bytes = (uint64_t) params_base.preempt_ram_mib * 1024 * 1024;
+
+        return bytes > (uint64_t) SIZE_MAX ? SIZE_MAX : (size_t) bytes;
+    }
+
+    bool preempt_fits_budget(const server_slot & slot) {
+        const size_t budget = preempt_ram_budget();
+
+        if (budget == SIZE_MAX) {
+            return true;  // unlimited: no need to size the state
+        }
+
+        // Capacity this slot already holds is reused, so the park costs only the rest.
+        const size_t held = slot.preempt_state_size();
+
+        // [TAG_PREEMPT] Sizing walks the pool; a state that only grew cannot fit where it did not, unless RAM was freed.
+        if (slot.preempt_refused_n >= 0 && slot.prompt.n_tokens() >= slot.preempt_refused_n &&
+            held <= slot.preempt_refused_held && preempt_ram_used() >= slot.preempt_refused_used) {
+            return false;
+        }
+
+        const size_t extra = slot.preempt_state_extra();
+
+        const bool res = preempt_ram_used() + extra <= budget;
+
+        slot.preempt_refused_n    = res ? -1 : slot.prompt.n_tokens();
+        slot.preempt_refused_held = held;
+        slot.preempt_refused_used = preempt_ram_used();
+
+        return res;
+    }
+
+    void preempt_trim_ram(server_slot & slot) {
+        if (preempt_ram_used() > preempt_ram_budget() && slot.preempt_state_size() > 0) {
+            SLT_INF(slot, "%.1f MiB of parked RAM returned: the pool is over its budget\n", slot.preempt_state_size() / (1024.0 * 1024.0));
+            slot.preempt_state_free();
+        }
+    }
+
+    // The batch builder reuses a cached prefix only for a stateful task.
+    static bool slot_reuses_prefix(const server_task & task) {
+        return task.params.cache_prompt && !task.is_stateless();
+    }
+
+    size_t preempt_n_keep(const server_slot & slot) const {
+        if (!slot_reuses_prefix(*slot.task)) {
+            return 0;
+        }
+
+        // [TAG_PREEMPT] Cache reuse shifts chunks from beyond the common prefix back in, so the whole cached prompt is kept for it to search.
+        if (slot.task->params.n_cache_reuse > 0 && llama_memory_can_shift(llama_get_memory(ctx_tgt)) && !slot.prompt.tokens.has_mtmd) {
+            return slot.prompt.tokens.size();
+        }
+
+        size_t n_keep = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+
+        // the bounds the batch builder applies to n_past: a decision group's children start from the shared prefix, and a decision's first position is evaluated
+        if (slot.task->n_tokens_shared > 0) {
+            n_keep = std::min(n_keep, (size_t) slot.task->n_tokens_shared);
+        }
+
+        if (const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1; n_decision_first >= 0) {
+            n_keep = std::min(n_keep, (size_t) n_decision_first);
+        }
+
+        if (slot.alora_invocation_start > 0) {
+            n_keep = std::min(n_keep, (size_t) (slot.alora_invocation_start - 1));
+        }
+
+        return n_keep;
+    }
+
+    // A freshly assigned slot still mirrors the previous prompt, so count from preempt_n_keep().
+    int32_t preempt_n_retained(const server_slot & slot) const {
+        if (slot.preempt_recompute) {
+            return slot.preempt_n_input();  // a recompute park needs all its cells back at once; a prompt dropped in its prefill restarts, so it waits for room for all of it
+        }
+
+        if (slot.state == SLOT_STATE_STARTED && slot.task) {
+            return (int32_t) preempt_n_keep(slot);
+        }
+
+        return slot.prompt.n_tokens();
+    }
+
+    // [TAG_PREEMPT] Cells for media chunks pending at n_have: pre_decode() runs them outside any kv-full retry, so reserve them up front.
+    int32_t preempt_n_mtmd_pending(const server_slot & slot, int32_t n_have) const {
+        if (!slot.task || !slot.task->tokens.has_mtmd) {
+            return 0;
+        }
+
+        const auto & tokens = slot.task->tokens;
+
+        int32_t res = 0;
+
+        for (int32_t i = n_have; i >= 0 && i < (int32_t) tokens.size(); ) {
+            const int32_t n = (int32_t) tokens.chunk_n_tokens_at(i);
+
+            if (n <= 0) {
+                break;
+            }
+
+            res += n;
+            i   += n;
+        }
+
+        return res;
+    }
+
+    int32_t preempt_n_need(const server_slot & slot) const {
+        int32_t res = preempt_n_retained(slot);
+
+        if (slot.state_before_preempt == SLOT_STATE_GENERATING) {
+            res += 1 + preempt_n_spec(slot);
+        } else {
+            const int32_t n_mtmd = preempt_n_mtmd_pending(slot, res);
+            const int32_t n_left = slot.preempt_n_input() - res;
+
+            // a prompt held in full needs no further cell: a non-causal one may be exactly n_ctx long, as admission allows
+            res += n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left));
+        }
+
+        return res;
+    }
+
+    // [TAG_PREEMPT] Prompt tokens a family member shares with the one charged first: n_cmpl > 1 clones share all of it, a decision group only its parent's first n_tokens_shared.
+    static int32_t preempt_family_n_shared(const server_task & task) {
+        return task.family_n_shared > 0 ? task.family_n_shared : task.n_tokens();
+    }
+
+    // [TAG_PREEMPT] Occupancy read from the KV cells themselves: a cell several sequences share counts once, whoever's task tree it came from.
+    // With n_idle, also the cells only idle slots hold, which purging them would free. -1 when the memory cannot tell; the estimates below are the fallback.
+    // The memory whose cells the planner reads, or null.
+    llama_memory_t preempt_kv_mem() const {
+        return ctx_tgt ? llama_get_memory(ctx_tgt) : nullptr;
+    }
+
+    // [TAG_PREEMPT] Cells freed if these sequences all went: a prefix one of them shares with a sequence that stays is not counted. -1 if unknown.
+    int32_t preempt_kv_reclaim(const std::vector<llama_seq_id> & seqs) const {
+        llama_memory_t mem = preempt_kv_mem();
+        int32_t        res = -1;
+
+        if (!mem || llama_memory_n_cells_used(mem, seqs.data(), seqs.size(), &res) < 0) {
+            return -1;
+        }
+
+        return res;
+    }
+
+    int32_t preempt_kv_cells(int32_t * n_idle) const {
+        llama_memory_t mem = preempt_kv_mem();
+        if (!mem) {
+            return -1;
+        }
+
+        std::vector<llama_seq_id> idle;
+        if (n_idle) {
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    idle.push_back(slot.id);
+                }
+            }
+        }
+
+        return llama_memory_n_cells_used(mem, idle.data(), idle.size(), n_idle);
+    }
+
+    int32_t preempt_kv_used() const {
+        if (const int32_t n = preempt_kv_cells(nullptr); n >= 0) {
+            return n;
+        }
+
+        int32_t res = 0;
+
+        // n_cmpl > 1 siblings share the prompt's cells via seq_cp, so charge them once.
+        std::vector<int> charged;
+
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PARKED) {
+                continue;  // parked: its cells are in host RAM
+            }
+
+            if (slot.state == SLOT_STATE_WAIT_OTHER) {
+                res += slot.prompt.n_tokens();
+                continue;
+            }
+
+            // [TAG_PREEMPT] A finished member's cached prompt still shares the family's cells, so an idle slot counts as the member it last served.
+            const server_task * member = slot.task ? slot.task.get() : (!slot.is_processing() ? slot.task_prev.get() : nullptr);
+
+            if (member && (member->is_parent() || member->is_child())) {
+                const int family = member->is_parent() ? member->id : member->id_parent;
+
+                if (std::find(charged.begin(), charged.end(), family) != charged.end()) {
+                    res += (std::max(0, slot.prompt.n_tokens() - preempt_family_n_shared(*member)));
+                    continue;
+                }
+
+                charged.push_back(family);
+            }
+
+            res += slot.prompt.n_tokens();
+        }
+
+        return res;
+    }
+
+    // [TAG_PREEMPT] Cells a slot holds once its output limit is reached; -1 if it has no limit.
+    int32_t preempt_n_final(const server_slot & slot) const {
+        if (!slot.task || slot.n_remaining() < 0) {
+            return -1;
+        }
+
+        // a generating slot, also one parked in RAM, reads its own prompt: a context shift made it shorter than the task's
+        const bool    generating = slot.state == SLOT_STATE_GENERATING || (slot.preempt_is_out() && slot.state_before_preempt == SLOT_STATE_GENERATING);
+        const int32_t n_cur      = std::max(slot.prompt.n_tokens(), !generating || slot.preempt_recompute || slot.preempt_reprefill ? slot.preempt_n_input() : 0);
+
+        // n_predict may be INT32_MAX: sum in 64 bits before clamping
+        return ((int32_t) std::min<int64_t>(slot.n_ctx, int64_t(n_cur) + slot.n_remaining() + 1));
+    }
+
+    // Cells the residents hold once each reaches its output limit; -1 if one has no limit, or shares cells with a sibling. 64 bits: many slots of a large context overflow 32.
+    int64_t preempt_kv_projected() const {
+        int64_t res = 0;
+
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || slot.state == SLOT_STATE_PARKED) {
+                continue;
+            }
+
+            // [TAG_PREEMPT] A held prompt does not grow before the head has had its turn: charge only the cells it sits on, as preempt_kv_reserve() does.
+            if (preempt_held(slot)) {
+                res += slot.prompt.n_tokens();
+                continue;
+            }
+
+            const int32_t n = preempt_n_final(slot);
+
+            if (n < 0 || preempt_is_family(slot) || slot.state == SLOT_STATE_WAIT_OTHER) {
+                return -1;
+            }
+
+            res += n;
+        }
+
+        return res;
+    }
+
+    int32_t preempt_n_idle_cells() const {
+        if (int32_t n_idle = 0; preempt_kv_cells(&n_idle) >= 0) {
+            return n_idle;
+        }
+
+        int32_t res = 0;
+
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                res += slot.prompt.n_tokens();
+            }
+        }
+
+        return res;
+    }
+
+    // [TAG_PREEMPT] Cells kept spare on top of the reservation; a synchronous park frees its cells before the decode.
+    int32_t preempt_n_margin() const {
+        return PREEMPT_N_MARGIN;
+    }
+
+    int32_t preempt_kv_reserve() const {
+        const int32_t n_batch = llama_n_batch(ctx_tgt);
+
+        int32_t res     = 0;
+        int32_t res_pmt = 0;
+        int32_t res_mm  = 0;
+        int32_t n_pmt   = 0;
+
+        for (const auto & slot : slots) {
+            switch (slot.state) {
+                case SLOT_STATE_GENERATING:
+                case SLOT_STATE_DONE_PROMPT:
+                    {
+                        // [TAG_PREEMPT] A realtime transcription step decodes the audio rows it holds: its first step is the whole prefix at once.
+                        const int32_t n_audio = slot.audio_stream ? (int32_t) (slot.inp_embd.size() / batch.n_embd) : 0;
+
+                        res += (n_audio > 0 ? n_audio : 1 + preempt_n_spec(slot));
+                    } break;
+                case SLOT_STATE_STARTED:
+                case SLOT_STATE_PROCESSING_PROMPT:
+                    {
+                        // [TAG_PREEMPT] A prompt held for a parked head takes no step.
+                        if (preempt_held(slot)) {
+                            break;
+                        }
+
+                        const int32_t n_have = preempt_n_retained(slot);
+                        const int32_t n_mtmd = preempt_n_mtmd_pending(slot, n_have);
+
+                        // a media chunk is decoded whole, past the batch cap and the kv-full retry
+                        if (n_mtmd > 0) {
+                            res_mm += n_mtmd;
+                            break;
+                        }
+
+                        const int32_t n_left = slot.preempt_n_input() - n_have;
+
+                        // [TAG_PREEMPT] A re-prefill keeps the room it was resumed into, or later restores take it and park it again with no progress.
+                        if (slot.preempt_reprefill) {
+                            res += (std::max(0, n_left) + 1 + preempt_n_spec(slot));
+                            break;
+                        }
+
+                        // a prompt held in full needs no further cell: the builder re-evaluates its last token in the cell it frees, as preempt_n_need() counts
+                        res_pmt += (std::max(0, std::min(n_batch, n_left)));
+                        n_pmt++;
+                    } break;
+                default:
+                    break;
+            }
+        }
+
+        return res + res_mm + std::min(res_pmt, n_batch);
+    }
+
+    // [TAG_PREEMPT] Trim a just-started slot to its kept prefix first, or it is sized by the previous request's prompt.
+    bool preempt_normalize_started_all() {
+        bool res = false;
+
+        for (auto & slot : slots) {
+            const int32_t before = slot.prompt.n_tokens();
+
+            preempt_normalize_started(slot);
+
+            if (slot.prompt.n_tokens() < before) {
+                SLT_INF(slot, "trimmed to the %d cells its request keeps ahead of the batch builder, %d released\n",
+                        slot.prompt.n_tokens(), before - slot.prompt.n_tokens());
+                res = true;
+            }
+        }
+
+        return res;
+    }
+
+    void preempt_normalize_started(server_slot & slot) {
+        if (slot.state != SLOT_STATE_STARTED || !slot.task) {
+            return;
+        }
+
+        const size_t n_keep = preempt_n_keep(slot);
+
+        if (n_keep >= slot.prompt.tokens.size()) {
+            return;
+        }
+
+        // A memory without partial removal aborts on one, so drop the whole stale sequence.
+        const bool partial_ok = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                                (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+
+        if (!partial_ok) {
+            slot.prompt.tokens.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+            return;
+        }
+
+        slot.prompt.tokens.keep_first(n_keep);
+        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+        // [TAG_PREEMPT] A sliding window holds only the newest cells: cut below them, nothing of the prefix is left, and the reuse check aborts on an empty sequence that claims tokens.
+        if (n_keep > 0 && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) == -1) {
+            slot.prompt.tokens.clear();
+            slot.mem.seq_rm(slot.id, -1, -1);
+        }
+    }
+
+    // `recompute`: the victim does not fit the host budget, so its cells are dropped instead of copied.
+    server_slot * preempt_pick_victim(bool * recompute = nullptr) {
+        int32_t n_running = 0;
+
+        for (auto & slot : slots) {
+            preempt_normalize_started(slot);
+        }
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out()) {
+                n_running++;
+            }
+        }
+
+        if (n_running < 2) {
+            // a conversation that does not fit alone is a real overflow
+            return nullptr;
+        }
+
+        return preempt_pick_victim_fcfs(recompute);
+    }
+
+    // [TAG_PREEMPT] The most recently arrived resident, never the oldest, which always runs. Copied if the budget holds it, else dropped.
+    server_slot * preempt_pick_victim_fcfs(bool * recompute) {
+        // [TAG_PREEMPT] Beside held prompts the oldest can be the only eligible slot; parked, it is resumed first, so it would ping-pong at the window's end instead of finishing.
+        const server_slot * oldest = nullptr;
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && slot.task && (!oldest || slot.task->id < oldest->task->id)) {
+                oldest = &slot;
+            }
+        }
+
+        const auto pick = [&](const server_slot * exempt) {
+            server_slot * res = nullptr;
+
+            for (auto & slot : slots) {
+                if (&slot != exempt && preempt_victim_eligible(slot, nullptr, true) && (!res || slot.task->id > res->task->id)) {
+                    res = &slot;
+                }
+            }
+
+            return res;
+        };
+
+        server_slot * victim = pick(oldest);
+
+        // [TAG_PREEMPT] Beside slots that cannot be parked (n_cmpl > 1, TTS, realtime transcription) the oldest may be the only one that can; parking it lets them finish. A held one would not take the cells, so it does not count.
+        if (!victim && oldest) {
+            for (const auto & slot : slots) {
+                if (slot.is_processing() && !slot.preempt_is_out() && !preempt_parkable(slot) && !preempt_held(slot)) {
+                    victim = pick(nullptr);
+                    break;
+                }
+            }
+        }
+
+        if (victim && !preempt_fits_budget(*victim)) {
+            // [TAG_PREEMPT] Without --preempt-recompute a generating victim the budget cannot swap stays resident.
+            if (!recompute || !preempt_may_drop(*victim)) {
+                return nullptr;
+            }
+
+            *recompute = true;
+        }
+
+        return victim;
+    }
+
+    static bool preempt_is_family(const server_slot & slot) {
+        return slot.task && (slot.task->is_parent() || slot.task->is_child());
+    }
+
+    bool preempt_any_unparkable_running() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && !preempt_parkable(slot)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Cells a park of this slot releases; a prefix it shares with another sequence stays.
+    int32_t preempt_n_freed_cells(const server_slot & slot) const {
+        if (const int32_t n = preempt_kv_reclaim({ slot.id }); n >= 0) {
+            return n;
+        }
+
+        return slot.prompt.n_tokens();
+    }
+
+    int32_t preempt_n_freed(const server_slot & slot) const {
+        int32_t res = preempt_n_freed_cells(slot);
+
+        if (slot.state == SLOT_STATE_GENERATING) {
+            res += (1 + preempt_n_spec(slot));
+        } else if (!preempt_held(slot)) {
+            const int32_t n_have = preempt_n_retained(slot);
+            const int32_t n_mtmd = preempt_n_mtmd_pending(slot, n_have);
+            const int32_t n_left = slot.preempt_n_input() - n_have;
+
+            if (n_mtmd == 0 && slot.preempt_reprefill) {
+                res += (std::max(0, n_left) + 1 + preempt_n_spec(slot));  // as preempt_kv_reserve() charges it
+            } else {
+                res += (n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left)));
+            }
+        }
+
+        return res;
+    }
+
+    // [TAG_PREEMPT] The one check every victim and rotation selector applies, and preempt_park() enforces: see server_task::preempt_resumable().
+    static bool preempt_parkable(const server_slot & slot) {
+        return slot.task && slot.task->preempt_resumable();
+    }
+
+    // [TAG_PREEMPT] Dropping cells is token-exact only for a slot that has not generated yet: its prompt restarts and nothing was sent.
+    bool preempt_may_drop(const server_slot & slot) const {
+        return params_base.preempt_recompute || slot.state != SLOT_STATE_GENERATING;
+    }
+
+    // [TAG_PREEMPT] Requests in flight (resident or parked) when only swap parks are allowed: one resident plus as many full-size states as the budget holds.
+    int32_t preempt_max_active() const {
+        const size_t budget = preempt_ram_budget();
+
+        if (params_base.preempt_recompute || budget == SIZE_MAX || preempt_full_state == 0) {
+            return INT32_MAX;
+        }
+
+        return (int32_t) std::min<size_t>(INT32_MAX - 1, budget / preempt_full_state) + 1;
+    }
+
+    // [TAG_PREEMPT] A never-started parkable request waits while the older requests in flight already use every swap the budget can hold; released in arrival order.
+    bool preempt_concurrency_held(const server_slot & slot) const {
+        if (params_base.preempt_recompute || !slot.task || slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 ||
+            !preempt_parkable(slot) || !preempt_last_resort_possible()) {
+            return false;
+        }
+
+        const int32_t n_max = preempt_max_active();
+
+        if (n_max == INT32_MAX) {
+            return false;
+        }
+
+        std::vector<const server_slot *> older;
+
+        for (const auto & other : slots) {
+            if (&other != &slot && other.task && other.is_processing() && other.task->id < slot.task->id) {
+                older.push_back(&other);
+            }
+        }
+
+        std::sort(older.begin(), older.end(), [](const server_slot * a, const server_slot * b) { return a->task->id < b->task->id; });
+
+        int32_t n_active = 0;
+
+        for (const auto * other : older) {
+            const bool waiting = other->state == SLOT_STATE_STARTED && other->n_preempt == 0 && preempt_parkable(*other) && n_active >= n_max;
+
+            if (!waiting) {
+                n_active++;
+            }
+        }
+
+        return n_active >= n_max;
+    }
+
+    bool preempt_victim_eligible(server_slot & slot, const server_slot * exempt, bool recompute) {
+        // Before the batch is built every slot is at a token boundary; a slot holding no cells is still worth parking.
+        if (slot.state != SLOT_STATE_GENERATING &&
+            slot.state != SLOT_STATE_PROCESSING_PROMPT &&
+            slot.state != SLOT_STATE_STARTED) {
+            return false;
+        }
+
+        if (&slot == exempt) {
+            return false;
+        }
+
+        if (preempt_held(slot) && slot.prompt.n_tokens() == 0) {
+            return false;
+        }
+
+        if (!preempt_parkable(slot)) {
+            return false;
+        }
+
+        // A started slot about to be rejected gets its own 4xx; a park notice would turn it into 200 plus an in-stream error.
+        if (slot.state == SLOT_STATE_STARTED) {
+            std::string msg;
+            error_type  type = ERROR_TYPE_SERVER;
+
+            if (slot_prompt_rejected(slot, msg, type)) {
+                return false;
+            }
+        }
+
+        if (!recompute && !preempt_fits_budget(slot)) {
+            return false;
+        }
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] The oldest parked slot: no never-resident newer prompt may take its cells.
+    const server_slot * preempt_reserved_for = nullptr;
+
+    void preempt_update_reservation() {
+        const server_slot * head = nullptr;
+
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PARKED && (!head || preempt_resumes_before(slot, *head))) {
+                head = &slot;
+            }
+        }
+
+        // the oldest parked request holds its room against newer ones at once
+        preempt_reserved_for = head;
+    }
+
+    // [TAG_PREEMPT] Resume order: arrival.
+    bool preempt_resumes_before(const server_slot & a, const server_slot & b) const {
+        return preempt_rank(a) < preempt_rank(b);
+    }
+
+    // [TAG_PREEMPT] fcfs order: twice the task id, or just behind the head a slot was rotated out for, or it would resume at once ahead of it.
+    static int64_t preempt_rank(const server_slot & slot) {
+        return slot.preempt_rank >= 0 ? slot.preempt_rank : 2 * (int64_t) slot.task->id;
+    }
+
+    // [TAG_PREEMPT] A never-resident prompt waits while the head's reservation stands. Re-prefills, resumed prompts, and empty or rejected prompts go on.
+    bool preempt_held(const server_slot & slot) const {
+        if (preempt_concurrency_held(slot)) {
+            return true;
+        }
+
+        if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task) {
+            return false;
+        }
+
+        if (slot.n_preempt > 0 || slot.preempt_reprefill) {
+            return false;
+        }
+
+        // [TAG_PREEMPT] An n_cmpl > 1 prompt on cells cannot be parked or rotated, so holding it keeps the head from the cells it sits on.
+        if (preempt_is_family(slot) && slot.prompt.n_tokens() > 0) {
+            return false;
+        }
+
+        if (slot.task->id < preempt_reserved_for->task->id) {
+            return false;
+        }
+
+        if (slot.state == SLOT_STATE_STARTED) {
+            if (slot.preempt_input().empty()) {
+                return false;
+            }
+
+            std::string msg;
+            error_type  type = ERROR_TYPE_SERVER;
+
+            return !slot_prompt_rejected(slot, msg, type);
+        }
+
+        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+            return slot.task->id > preempt_reserved_for->task->id;
+        }
+
+        return false;
+    }
+
+    void preempt_log_held(server_slot & slot) {
+        if (slot.preempt_hold_logged) {
+            return;
+        }
+
+        slot.preempt_hold_logged = true;
+
+        if (preempt_concurrency_held(slot) || !preempt_reserved_for) {
+            SLT_INF(slot, "request waits: %d older requests in flight already use every swap --preempt-ram %d MiB can hold (--preempt-recompute is off)\n",
+                    preempt_max_active(), params_base.preempt_ram_mib);
+            return;
+        }
+
+        SLT_INF(slot, "prompt held: slot %d has been parked %.1f s and is owed the cells first\n",
+                preempt_reserved_for->id, (ggml_time_us() - preempt_reserved_for->t_preempt_us) / 1e6);
+    }
+
+    // [TAG_PREEMPT] A resumed slot is not rotated out before PREEMPT_ROTATE_MIN_GEN tokens (or one token and PREEMPT_ROTATE_US), so two slots cannot swap cells without progress.
+    bool preempt_served(const server_slot & slot) const {
+        const int32_t n_gen = (int32_t) slot.stats.n_gen - slot.n_gen_resume;
+
+        // a slot never parked counts from its first token, or a long prefill is rotated out after one token
+        const int64_t t_from = slot.n_preempt == 0 ? slot.stats.t_prompt_last : slot.t_preempt_resume_us;
+
+        return n_gen >= PREEMPT_ROTATE_MIN_GEN ||
+               (n_gen > 0 && ggml_time_us() - t_from >= PREEMPT_ROTATE_US);
+    }
+
+    // [TAG_PREEMPT] Time until a resident ends by itself, at its rate since it last resumed; -1 if it may never end (it context-shifts, or may shift with no output limit).
+    int64_t preempt_us_to_end(const server_slot & slot) const {
+        if (slot.n_ctx_shift > 0 || (params_base.ctx_shift && slot.n_remaining() < 0)) {
+            return -1;
+        }
+
+        int64_t n_left = slot.n_remaining() >= 0 ? slot.n_remaining() : INT32_MAX;
+
+        if (!params_base.ctx_shift) {
+            n_left = std::min<int64_t>(n_left, std::max(0, slot.n_ctx - slot.prompt.n_tokens()));
+        }
+
+        const int32_t n_gen  = (int32_t) slot.stats.n_gen - slot.n_gen_resume;
+        const int64_t t_from = slot.n_preempt == 0 ? slot.stats.t_prompt_last : slot.t_preempt_resume_us;
+
+        if (n_gen <= 0) {
+            return INT64_MAX;
+        }
+
+        return (int64_t) std::min<double>((double) n_left * (double) (ggml_time_us() - t_from) / n_gen, (double) INT64_MAX / 2);
+    }
+
+    // [TAG_PREEMPT] Set by every park and cleared by the first scan that finds nobody out, so an idle or disabled server skips the slot scans.
+    bool preempt_maybe_out = false;
+
+    bool preempt_any_out() {
+        if (!preempt_maybe_out) {
+            return false;
+        }
+
+        for (const auto & slot : slots) {
+            if (slot.preempt_is_out()) {
+                return true;
+            }
+        }
+
+        preempt_maybe_out = false;
+
+        return false;
+    }
+
+    // [TAG_PREEMPT] Sync parks finish here, async ones are counted by update_preempt_copies() when they land. The notice is sent with the save, since the slot is already detached and silent.
+    bool preempt_park(server_slot & slot, bool recompute = false) {
+        if (!preempt_parkable(slot)) {
+            SLT_WRN(slot, "%s", "not parked: this slot cannot be resumed by replaying its prompt\n");
+            return false;
+        }
+
+        preempt_maybe_out = true;
+
+        // [TAG_PREEMPT] What the pool holds and what only this slot holds, read before the park and checked after it: a memory that
+        // claims shared cells must give them back, or the scheduler would keep choosing victims that free nothing.
+        int32_t n_expect = -1;
+        const int32_t n_used_before = preempt_kv_mem() ? llama_memory_n_cells_used(preempt_kv_mem(), &slot.id, 1, &n_expect) : -1;
+
+        // [TAG_PREEMPT] Budget checks do not guarantee the allocation; preempt_save() unwinds on failure, so fall back to a recompute park.
+        if (!recompute && !slot.preempt_save()) {
+            SLT_WRN(slot, "%s", "the park could not take the host memory the budget allowed, so it drops its cells instead and the resume re-prefills its tokens\n");
+
+            recompute = true;
+        }
+
+        // [TAG_PREEMPT] A generating sequence is not dropped without --preempt-recompute: it stays resident and keeps its output exact.
+        if (recompute && !preempt_may_drop(slot)) {
+            SLT_DBG(slot, "%s", "not parked: the budget cannot swap it and --preempt-recompute is off\n");
+            return false;
+        }
+
+        if (recompute) {
+            if (!slot.preempt_save_recompute()) {
+                return false;
+            }
+
+            if (!preempt_recompute_logged) {
+                preempt_recompute_logged = true;
+
+                SRV_WRN("preemption: --preempt-ram %d MiB holds no further parked sequence, so a park drops its cells and the resume re-prefills its tokens\n",
+                        params_base.preempt_ram_mib);
+            }
+        }
+
+        if (slot.state == SLOT_STATE_PARKED) {
+            metrics.n_preempt++;
+        }
+
+        if (slot.preempt_recompute) {
+            metrics.n_preempt_recompute++;
+        }
+
+        if (n_used_before >= 0) {
+            const int32_t n_freed = n_used_before - llama_memory_n_cells_used(preempt_kv_mem(), nullptr, 0, nullptr);
+
+            SLT_INF(slot, "park freed %d of %d cells (%d held only by this slot)\n", n_freed, n_used_before, n_expect);
+
+            if (n_freed < n_expect) {
+                SLT_WRN(slot, "park freed fewer cells than it was chosen for: %d of %d\n", n_freed, n_expect);
+            }
+        }
+
+        send_preempt_notice(slot, true);
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] Run the pending shift now: a park before the next decode would save moved positions with unshifted K, and removing the sequence drops the pending deltas.
+    void preempt_apply_shift() {
+        if (!preempt_shift_pending) {
+            return;
+        }
+
+        // nothing can be parked: leave the shift to llama_decode(), which applies it together with any later one
+        if (!preempt_last_resort_possible()) {
+            preempt_shift_pending = false;
+            return;
+        }
+
+        preempt_shift_pending = false;
+
+        // a shift that did not complete stays recorded: a park now would save moved positions with unshifted K and drop the pending deltas
+        if (llama_memory_update(ctx_tgt) < 0 || (ctx_dft && llama_memory_update(ctx_dft) < 0)) {
+            throw std::runtime_error("the KV cache shift did not complete");
+        }
+    }
+
+    void update_preemption() {
+        preempt_reserved_for = nullptr;
+
+        if (!params_base.kv_unified || slots.size() < 2) {
+            return;  // a cache per slot: no slot can take another's cells
+        }
+
+        if (!llama_get_memory(ctx_tgt)) {
+            return;  // no cache (embedding model): nothing to park
+        }
+
+        const bool any_out = preempt_any_out();
+
+        if (params_base.preempt_ram_mib == 0 && !any_out) {
+            return;
+        }
+
+        if (params_base.preempt_ram_mib == 0 || preempt_recurrent || preempt_unshared) {
+            return;  // --preempt-ram 0, or no shared pool of cells: retry ladder only
+        }
+
+        const int32_t n_cells = n_ctx;
+
+        // nobody parked: nothing to resume
+        while (any_out) {
+            preempt_update_reservation();
+
+            std::vector<server_slot *> parked;
+
+            for (auto & slot : slots) {
+                if (slot.state == SLOT_STATE_PARKED) {
+                    parked.push_back(&slot);
+                }
+            }
+
+            if (parked.empty()) {
+                break;
+            }
+
+            // head of line: only the first parked request in arrival order may resume
+            std::sort(parked.begin(), parked.end(), [this](const server_slot * a, const server_slot * b) {
+                return preempt_resumes_before(*a, *b);
+            });
+
+            parked.resize(1);
+
+            server_slot * best = nullptr;
+
+            const auto impossible = std::find_if(parked.begin(), parked.end(),
+                    [this, n_cells](const server_slot * slot) { return preempt_n_need(*slot) > n_cells; });
+
+            if (impossible != parked.end()) {
+                SLT_WRN(**impossible, "parked sequence of %d tokens cannot fit the pool of %d cells even alone, failing it\n",
+                        preempt_n_need(**impossible), n_cells);
+                send_error(**impossible, "Context size has been exceeded.");
+                (*impossible)->release();
+                continue;
+            }
+
+            // Room for the sequence and everyone's next step, or the resume preempts somebody at once; with nobody resident an exact fit is allowed.
+            for (;;) {
+                const int32_t occupied = preempt_kv_used() + preempt_kv_reserve();
+                const int32_t margin   = occupied == 0 ? 0 : preempt_n_margin();
+
+                // [TAG_PREEMPT] With every resident bounded, also wait until all of them can reach their output limit beside it, or the growth parks someone again.
+                const int64_t projected = occupied == 0 ? 0 : preempt_kv_projected();
+
+                for (auto * slot : parked) {
+                    if (occupied + preempt_n_need(*slot) + margin <= n_cells &&
+                        (projected < 0 || preempt_n_final(*slot) < 0 || projected + preempt_n_final(*slot) + margin <= (int64_t) n_cells)) {
+                        best = slot;
+                        break;
+                    }
+                }
+
+                if (best) {
+                    break;
+                }
+
+                if (preempt_normalize_started_all()) {
+                    continue;
+                }
+
+                if (!try_clear_idle_slots()) {
+                    break;
+                }
+            }
+
+            // Nothing fits: once the head has waited its turn, park a resident, since one may hold the room indefinitely.
+            if (!best) {
+                server_slot * head = parked.front();
+
+                if (ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_US) {
+                    const int32_t occupied = preempt_kv_used() + preempt_kv_reserve();
+                    const int32_t need     = preempt_n_need(*head);
+                    const int32_t margin   = preempt_n_margin();
+
+                    // [TAG_PREEMPT] The margin is charged on what stays resident after the rotation; with nobody left an exact fit is allowed, as on restore.
+                    auto room_after = [&](int32_t n_freed) {
+                        const int32_t n_left = occupied - n_freed;
+
+                        return n_left + need + (n_left <= 0 ? 0 : margin) <= n_cells;
+                    };
+
+                    server_slot * pick           = nullptr;
+                    bool          pick_enough    = false;
+                    bool          budget_refused = false;
+                    bool          recompute      = false;
+                    int32_t       n_freed_all    = 0;
+
+                    auto rotate_pick = [&](bool with_recompute) {
+                        n_freed_all = 0;
+
+                        // [TAG_PREEMPT] A prefix two candidates share is freed only if both go, so all of them are read together.
+                        std::vector<llama_seq_id> seqs_all;
+                        int32_t                   n_steps_all = 0;
+                        int32_t                   n_pick      = 0;
+
+                        for (auto & slot : slots) {
+                            // [TAG_PREEMPT] Residents that have had their service since resuming, and held prompts sitting on cells.
+                            const bool held = preempt_held(slot) && slot.prompt.n_tokens() > 0;
+
+                            if (!held && (slot.state != SLOT_STATE_GENERATING || !preempt_served(slot))) {
+                                continue;
+                            }
+
+                            if (!preempt_parkable(slot)) {
+                                continue;
+                            }
+
+                            // [TAG_PREEMPT] Time-slicing residents that end by themselves only trades park copies for nothing; one that would still hold the head long yields once the head has waited long. Under fcfs a resident newer than the head always yields.
+                            if (!held && !(preempt_rank(slot) > preempt_rank(*head))) {
+                                const int64_t t_end = preempt_us_to_end(slot);
+
+                                if (t_end >= 0 && (ggml_time_us() - head->t_preempt_us < PREEMPT_ROTATE_BOUNDED_US || t_end < PREEMPT_ROTATE_BOUNDED_US)) {
+                                    continue;
+                                }
+                            }
+
+                            // The head's bytes are not credited: the resident is parked before the head is freed, so both states are held at once.
+                            if (!with_recompute && !preempt_fits_budget(slot)) {
+                                budget_refused = true;
+                                continue;
+                            }
+
+                            const int32_t n_freed = preempt_n_freed(slot);
+
+                            n_freed_all += n_freed;
+                            n_steps_all += n_freed - preempt_n_freed_cells(slot);
+                            seqs_all.push_back(slot.id);
+
+                            const bool enough = room_after(n_freed);
+
+                            if (!pick ||
+                                (enough && !pick_enough) ||
+                                (enough == pick_enough && (enough ? n_freed < n_pick : n_freed > n_pick))) {
+                                pick        = &slot;
+                                pick_enough = enough;
+                                n_pick      = n_freed;
+                            }
+                        }
+
+                        if (const int32_t n = seqs_all.empty() ? -1 : preempt_kv_reclaim(seqs_all); n >= 0) {
+                            n_freed_all = n + n_steps_all;
+                        }
+                    };
+
+                    // [TAG_PREEMPT] Short alone, a pick is only a first step: if every candidate together cannot make room, it would wait parked beside the head for nothing.
+                    auto drop_futile = [&]() {
+                        if (pick && !pick_enough && !room_after(n_freed_all)) {
+                            pick = nullptr;
+                        }
+                    };
+
+                    rotate_pick(false);
+                    drop_futile();
+
+                    // [TAG_PREEMPT] A resident the budget cannot swap is rotated by dropping its cells, since waiting has no bound. The head waits longer for this, as it costs the resident a full re-prefill.
+                    if (!pick && budget_refused && params_base.preempt_recompute && ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_RECOMPUTE_US) {
+                        rotate_pick(true);
+                        drop_futile();
+
+                        recompute = pick != nullptr;
+                    }
+
+                    const int32_t n_rotated = pick ? pick->prompt.n_tokens() : 0;
+
+                    if (!pick && budget_refused && !head->preempt_rotation_refused) {
+                        head->preempt_rotation_refused = true;
+
+                        SLT_WRN(*head, "no rotation: --preempt-ram %d MiB does not hold this parked state and a resident's at once, and the two are held together while the resident is parked and the head restored; the head waits for a resident to finish, or %.0f s for one to be rotated out by dropping its cells\n",
+                                params_base.preempt_ram_mib, PREEMPT_ROTATE_RECOMPUTE_US / 1e6);
+                    }
+
+                    if (pick && preempt_park(*pick, recompute)) {
+                        server_slot & slot = *pick;
+
+                        slot.preempt_rank = std::max(preempt_rank(slot), preempt_rank(*head) + 1);
+
+                        if (slot.preempt_recompute) {
+                            SLT_WRN(slot, "rotated out after %d context shifts: %d cells dropped, %d tokens to re-prefill on resume, a head parked %.1f s takes its turn%s, preemptions %d\n",
+                                    slot.n_ctx_shift, n_rotated,
+                                    slot.preempt_n_input(),
+                                    (ggml_time_us() - head->t_preempt_us) / 1e6,
+                                    pick_enough ? "" : " (not enough room by itself)",
+                                    slot.n_preempt);
+                        } else {
+                            SLT_WRN(slot, "rotated out after %d context shifts: %d cells released, %.1f MiB parked, a head parked %.1f s takes its turn%s, preemptions %d\n",
+                                    slot.n_ctx_shift, slot.prompt.n_tokens(),
+                                    slot.preempt_state_size() / (1024.0 * 1024.0),
+                                    (ggml_time_us() - head->t_preempt_us) / 1e6,
+                                    pick_enough ? "" : " (not enough room by itself)",
+                                    slot.n_preempt);
+                        }
+
+                        // [TAG_PREEMPT] The park freed its cells, so re-examine the head now.
+                        if (slot.state == SLOT_STATE_PARKED) {
+                            best = head;
+                        }
+                    }
+                }
+
+                if (best) {
+                    continue;
+                }
+
+                break;
+            }
+
+            const int64_t t_start = ggml_time_us();
+
+            const bool recompute = best->preempt_recompute;
+
+            if (!best->preempt_restore()) {
+                if (best->preempt_bad_state) {
+                    send_error(*best, "the preempted sequence could not be restored");
+                    best->release();
+                    continue;
+                }
+
+                if (best->n_preempt_fail % 64 == 1) {
+                    SLT_WRN(*best, "resume failed (%d in a row, parked %.1f s), staying preempted\n",
+                            best->n_preempt_fail, (ggml_time_us() - best->t_preempt_us) / 1e6);
+                }
+
+                if (best->n_preempt_fail >= PREEMPT_N_FAIL_MAX &&
+                    ggml_time_us() - best->t_preempt_us > PREEMPT_FAIL_US) {
+                    send_error(*best, "failed to restore the preempted sequence");
+                    best->release();
+                }
+
+                break;
+            }
+
+            metrics.n_resume++;
+
+            // [TAG_PREEMPT] A prompt restarted before its first token sent nothing, so without --preempt-recompute it is not announced as a recompute.
+            send_preempt_notice(*best, false, recompute && (params_base.preempt_recompute || !best->park_tokens.empty()));
+
+            if (recompute) {
+                SLT_WRN(*best, "resumed after %.2f s: %d tokens to re-prefill, kv %d/%d, preemptions %d\n",
+                        (ggml_time_us() - best->t_preempt_us) / 1e6,
+                        best->preempt_n_input(),
+                        preempt_kv_used(), n_cells,
+                        best->n_preempt);
+            } else {
+                SLT_WRN(*best, "resumed after %.2f s: %d tokens back in the cache in %.2f ms, kv %d/%d, preemptions %d\n",
+                        (ggml_time_us() - best->t_preempt_us) / 1e6,
+                        best->prompt.n_tokens(),
+                        (ggml_time_us() - t_start) / 1e3,
+                        preempt_kv_used(), n_cells,
+                        best->n_preempt);
+            }
+        }
+
+        preempt_update_reservation();
+
+        if (preempt_test_every > 0) {
+            for (auto & slot : slots) {
+                if (slot.state != SLOT_STATE_GENERATING || !preempt_parkable(slot) ||
+                    (int32_t) slot.stats.n_gen < (slot.n_preempt + 1) * preempt_test_every) {
+                    continue;
+                }
+
+                // the budget refusing is the recompute case, so the knob covers it
+                const bool recompute = !preempt_fits_budget(slot);
+
+                if (preempt_park(slot, recompute)) {
+                    SLT_WRN(slot, "preempted on request after %d generated tokens, %.1f MiB parked\n",
+                            (int32_t) slot.stats.n_gen, slot.preempt_state_size() / (1024.0 * 1024.0));
+                }
+            }
+        }
+
+        if (preempt_planner_off) {
+            return;  // test knob: leave the pool to the retry ladder
+        }
+
+        for (;;) {
+            const int32_t n_used = preempt_kv_used() + preempt_kv_reserve();
+
+            if (n_used + preempt_n_margin() <= n_cells) {
+                break;
+            }
+
+            // [TAG_PREEMPT] A started slot still holds its previous prompt: trim it before the shortfall is believed.
+            if (preempt_normalize_started_all()) {
+                continue;
+            }
+
+            // [TAG_PREEMPT] The step fits and purging idle slots would cover the margin: purging is instant, so keep their caches until the step needs the cells.
+            if (n_used <= n_cells && n_used - preempt_n_idle_cells() + preempt_n_margin() <= n_cells) {
+                break;
+            }
+
+            if (try_clear_idle_slots()) {
+                continue;
+            }
+
+            bool recompute = false;
+
+            server_slot * victim = preempt_pick_victim(&recompute);
+
+            if (!victim) {
+                SRV_DBG("the kv pool needs %d of %d cells and nothing can be preempted (parked %.1f MiB of the %d MiB --preempt-ram budget)\n",
+                        n_used, n_cells, preempt_ram_used() / (1024.0 * 1024.0), params_base.preempt_ram_mib);
+                break;
+            }
+
+            const int32_t n_tokens = victim->prompt.n_tokens();
+            const int64_t t_start  = ggml_time_us();
+
+            if (!preempt_park(*victim, recompute)) {
+                break;  // the retry ladder is still behind us
+            }
+
+            if (victim->preempt_recompute) {
+                SLT_WRN(*victim, "preempted: %d cells dropped in %.2f ms, %d tokens to re-prefill on resume, kv %d/%d (wanted %d), preemptions %d\n",
+                        n_tokens,
+                        (ggml_time_us() - t_start) / 1e3,
+                        victim->preempt_n_input(),
+                        preempt_kv_used(), n_cells, n_used,
+                        victim->n_preempt);
+            } else {
+                SLT_WRN(*victim, "preempted: %d cells released in %.2f ms, %.1f MiB parked, kv %d/%d (wanted %d), preemptions %d\n",
+                        n_tokens,
+                        (ggml_time_us() - t_start) / 1e3,
+                        victim->preempt_state_size() / (1024.0 * 1024.0),
+                        preempt_kv_used(), n_cells, n_used,
+                        victim->n_preempt);
+            }
+        }
+    }
+
+    // Checks a request must pass before its prompt is processed; true if rejected. An empty prompt is a final response, not an error.
+    // They run in the order a slot meets them, so a request failing several gets the error it got before they were moved up front:
+    // launch_slot_with_task() first (token ids, samplers), then the batch builder (empty prompt, logits, sizes).
+    // with_sampler: a task not launched yet, whose sampling parameters are tried when a batch-builder check would refuse it.
+    // [TAG_PREEMPT] This also runs on the HTTP thread (tasks_prompt_rejected()), so it reads only what the server loop never changes
+    // after loading: the vocabulary and model, the context's sizes and flags, and the task itself. The aLoRA-set check stays in
+    // launch_slot_with_task(): it reads params_base.lora_adapters, which POST /lora-adapters replaces on the server loop.
+    bool task_prompt_rejected(const server_task & task, std::string & msg, error_type & type, bool with_sampler = false) const {
+        // Mirrors launch_slot_with_task(), run earlier so a sibling is not rejected inside an already opened 200 stream.
+        if (!task.tokens.validate(ctx_tgt)) {
+            msg  = "Prompt contains invalid tokens";
+            type = ERROR_TYPE_INVALID_REQUEST;
+            return true;
+        }
+
+        // as the batch builder: an empty prompt is answered with an empty final response before any check below
+        if (task.tokens.empty()) {
+            return false;
+        }
+
+        if (!task_built_prompt_rejected(task, msg, type)) {
+            return false;
+        }
+
+        // the launch refuses sampling parameters the samplers cannot take before the batch builder gets to the checks above; tried
+        // only on this path, where the request is refused either way, so an accepted one builds its samplers once, at the launch
+        if (with_sampler && task.need_sampling()) {
+            try {
+                common_params_sampling sampling = task.params.sampling; // common_sampler_init() takes them by non-const reference
+                common_sampler_ptr     smpl(common_sampler_init(model_tgt, sampling));
+            } catch (const std::exception & e) {
+                msg  = std::string("Failed to initialize samplers: ") + e.what();
+                type = ERROR_TYPE_INVALID_REQUEST;
+            }
+        }
+
+        return true;
+    }
+
+    // The batch builder's checks of a non-empty prompt, in its order; true if rejected.
+    bool task_built_prompt_rejected(const server_task & task, std::string & msg, error_type & type) const {
+        // TODO: support memory-less logits computation
+        if (task.need_logits() && !llama_get_memory(ctx_tgt)) {
+            msg  = "the current context does not support logits computation. skipping";
+            type = ERROR_TYPE_SERVER;
+            return true;
+        }
+
+        if (!task_can_split(task, ctx_tgt)) {
+            const int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+
+            if (task.n_tokens() > n_ubatch) {
+                msg = string_format(
+                    "input (%d tokens) is too large to process. increase the physical batch "
+                    "size (current batch size: %d)",
+                    task.n_tokens(), n_ubatch);
+                type = ERROR_TYPE_SERVER;
+                return true;
+            }
+
+            if (task.n_tokens() > n_ctx_slot()) {
+                msg = string_format(
+                    "input (%d tokens) is larger than the max context size (%d tokens). skipping",
+                    task.n_tokens(), n_ctx_slot());
+                type = ERROR_TYPE_EXCEED_CONTEXT_SIZE;
+                return true;
+            }
+
+            return false;
+        }
+
+        if (task.n_tokens() >= n_ctx_slot()) {
+            msg = string_format(
+                "request (%d tokens) exceeds the available context size (%d tokens), try increasing it",
+                task.n_tokens(), n_ctx_slot());
+            type = ERROR_TYPE_EXCEED_CONTEXT_SIZE;
+            return true;
+        }
+
+        const int32_t n_batch          = llama_n_batch(ctx_tgt);
+        const int32_t n_decision_first = task.type == SERVER_TASK_TYPE_DECISION ? task.decision.pos_first() : -1;
+        if (n_decision_first >= 0 && task.n_tokens() - n_decision_first > n_batch) {
+            msg = string_format(
+                "the question and its options (%d tokens) are too large to process. "
+                "increase the batch size (current batch size: %d)",
+                task.n_tokens() - n_decision_first, n_batch);
+            type = ERROR_TYPE_INVALID_REQUEST;
+            return true;
+        }
+
+        return false;
+    }
+
+    bool slot_prompt_rejected(const server_slot & slot, std::string & msg, error_type & type) const {
+        if (!slot.task) {
+            return false;
+        }
+
+        return task_prompt_rejected(*slot.task, msg, type);
+    }
 
     // fill slot.inp_embd with the next rows of the audio stream
     // returns false if the slot has nothing to decode now
@@ -4017,6 +6125,25 @@ private:
         }
 
         try {
+            // [TAG_PREEMPT] Fit the pool to the next step, after any context shift; inside the guard since a shift or park can throw.
+            pre_decode_shift();
+
+            // [TAG_PREEMPT] Take the next audio rows of realtime transcriptions now, so the plan reserves their width; pre_decode() decodes the rows a slot holds.
+            // Only where a park can happen: otherwise the rows are taken in pre_decode() as before.
+            if (preempt_last_resort_possible()) {
+                iterate(slots, [&](server_slot & slot) {
+                    if (slot.state == SLOT_STATE_GENERATING && slot.audio_stream &&
+                        slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                        slot_audio_step(slot);
+                    }
+                });
+            }
+
+            // A slot must never be parked with a shift pending on its cells.
+            preempt_apply_shift();
+
+            update_preemption();
+
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
         } catch (const std::exception & e) {
@@ -4028,9 +6155,6 @@ private:
         }
 
         // note: TTS slots bypass the shared batch entirely
-        const bool has_aux_slots = std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
-            return slot.is_processing() && (slot.rt || slot.task->type == SERVER_TASK_TYPE_TTS);
-        });
         try {
             process_tts_slots();
         } catch (const std::exception & e) {
@@ -4044,10 +6168,6 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
-        }
-
-        if (has_aux_slots) {
-            update_moe_metrics();
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -4073,6 +6193,18 @@ private:
 
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
+
+        // [TAG_PREEMPT] A --cache-reuse shift is found inside pre_decode(); apply it to the draft too, or a KV-full park saves a draft state with the shift still pending.
+        try {
+            preempt_apply_shift();
+        } catch (const std::exception & e) {
+            SRV_ERR("preempt_apply_shift() failed: %s\n", e.what());
+            abort_all_slots("preempt_apply_shift() failed: " + std::string(e.what()));
+
+            // the batch holds positions the shift did not move, skip now to avoid UB
+            return;
+        }
+
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = spec_view_size(off, n_batch);
             try {
@@ -4084,6 +6216,11 @@ private:
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
+
+                if (preempt_batch_abandoned) {
+                    preempt_batch_abandoned = false;
+                    break;
+                }
 
                 if (ok) {
                     // move the head of the batch forward with the number of tokens we just processed
@@ -4202,7 +6339,25 @@ private:
         });
     }
 
-    void pre_decode() {
+    void pre_decode_shift() {
+        start_waiting_slots();
+        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
+                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                slot.state = slot.preempt_state;
+                slot.preempt_tokens.clear();
+                slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
+
+                if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
+                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+
+                // to prevent starvation, requests that waited while a request was paused can start again
+                queue_tasks.pop_deferred_tasks(slot.id);
+            }
+        });
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
@@ -4248,8 +6403,18 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                slot.n_ctx_shift++;
+                preempt_shift_pending = true;
+
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+
+                // [TAG_PREEMPT] the aLoRA invocation moves with its tokens, or a recompute park would replay the adapted tokens without the adapter
+                if (slot.alora_invocation_start > 0 && preempt_last_resort_possible()) {
+                    const int n_pre = slot.alora_invocation_start - 1;
+
+                    slot.alora_invocation_start = 1 + n_pre - std::clamp(n_pre - n_keep, 0, n_discard);
+                }
 
                 // add generated tokens to cache
                 // ref: https://github.com/ggml-org/llama.cpp/pull/16818#discussion_r2473269481
@@ -4270,7 +6435,9 @@ private:
                 slot.truncated = true;
             }
         });
+    }
 
+    void pre_decode() {
         // start populating the batch for this iteration
         batch.clear();
 
@@ -4444,15 +6611,22 @@ private:
                     return;
                 }
 
+                // [preempt] a parked slot holds no cells and takes no part in the batch
+                if (slot.preempt_is_out()) {
+                    return;
+                }
+
                 // check if we can batch this slot with the previous one
                 if (slot_batched && !slot_batched->can_batch_with(slot)) {
                     return;
                 }
 
-                // check if this is a child slot
+                // check if this is a child slot, or a slot that waits for a donor
                 if (slot.state == SLOT_STATE_WAIT_OTHER) {
-                    SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
-                    SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
+                    if (slot.id_slot_donor == -1) {
+                        SLT_DBG(slot, "%s", "waiting for parent slot to complete\n");
+                        SLT_DBG(slot, "%s", "__TEST_TAG_WAIT_PARENT_SLOT__\n");
+                    }
                     return;
                 }
 
@@ -4461,9 +6635,37 @@ private:
                     return;
                 }
 
+                // paused because the KV cache was full: recompute the tokens it had, then go on where it was
+                if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                        return;
+                    }
+
+                    // the recomputed tokens are not counted as prompt tokens again, they must not change the prompt timings and metrics
+                    while (slot.prompt.n_tokens() < (int32_t) slot.preempt_tokens.size() && batch.size() < n_batch) {
+                        const llama_token cur_tok = slot.preempt_tokens[slot.prompt.n_tokens()];
+                        add_ok &= batch.add(slot.id, cur_tok, slot.prompt.tokens.pos_next(), slot.need_embd(), /* is_prompt = */ false);
+                        slot.prompt.tokens.push_back(cur_tok);
+                    }
+
+                    if (!slot_batched) {
+                        slot_batched = &slot;
+                    }
+                    return;
+                }
+
+                // [TAG_PREEMPT] A never-resident prompt does not overtake a parked head that has waited its turn.
+                if (preempt_held(slot)) {
+                    preempt_log_held(slot);
+                    return;
+                }
+
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
-                    const auto & input_tokens = slot.task->tokens;
+                    const auto & input_tokens = slot.preempt_input();
+
+                    // [TAG_PREEMPT] The re-prefill list of a recompute park, else the request's prompt.
+                    const int32_t n_input_tokens = slot.preempt_n_input();
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
@@ -4471,13 +6673,6 @@ private:
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
-                        // another active slot makes the counts shared anyway, so skip the snapshot (it waits for the device)
-                        slot.perf_shared = std::any_of(slots.begin(), slots.end(), [&](const server_slot & o) {
-                            return &o != &slot && o.is_processing();
-                        });
-                        if (!slot.perf_shared) {
-                            slot.perf_start = llama_perf_context(ctx_tgt);
-                        }
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
                         slot.ckpt_restored = false;
@@ -4527,7 +6722,7 @@ private:
                                                "input (%d tokens) is too large to process. increase the physical batch "
                                                "size (current batch size: %d)",
                                                slot.task->n_tokens(), n_ubatch),
-                                           ERROR_TYPE_SERVER);
+                                           ERROR_TYPE_INVALID_REQUEST);
                                 slot.release();
                                 return;
                             }
@@ -4565,7 +6760,8 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -4587,12 +6783,15 @@ private:
 
                                 const auto n_cache_reuse = slot.task->params.n_cache_reuse;
 
+                                // a shared cell cannot be shifted, it would move for the other slot too
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
-                                    !slot.prompt.tokens.has_mtmd;
+                                    !slot.prompt.tokens.has_mtmd &&
+                                    !slot.shares_cells;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
-                                    SLT_WRN(slot, "cache reuse is not supported - ignoring n_cache_reuse = %d\n", n_cache_reuse);
+                                    SLT_WRN(slot, "cache reuse is not supported%s - ignoring n_cache_reuse = %d\n",
+                                            slot.shares_cells ? " for a prompt shared with another slot" : "", n_cache_reuse);
                                 }
 
                                 // reuse chunks from the cached prompt by shifting their KV cache in the new position
@@ -4629,6 +6828,8 @@ private:
 
                                             slot.mem.seq_rm (slot.id, head_p, head_c);
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
+
+                                            preempt_shift_pending = true;
 
                                             for (size_t i = 0; i < n_match; i++) {
                                                 slot.prompt.tokens.set_token(head_p + i, slot.prompt.tokens[head_c + i]);
@@ -4799,6 +7000,10 @@ private:
 
                     slot.mem.seq_rm(slot.id, p0, -1);
 
+                    if (p0 == 0) {
+                        slot.shares_cells = false;
+                    }
+
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
                     if (slot.task->n_tokens_shared > 0) {
@@ -4836,6 +7041,9 @@ private:
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
 
+                    // a re-prefill walks its own list, which the message spans do not index
+                    do_checkpoint = do_checkpoint && !slot.preempt_reprefill;
+
                     // make a checkpoint of the parts of the memory that cannot be rolled back.
                     // checkpoints are created only if:
                     // - the model does not support partial sequence removal
@@ -4859,8 +7067,9 @@ private:
                     while (true) {
                         auto cur_token_idx = slot.prompt.n_tokens();
                         if (
-                            cur_token_idx >= slot.task->n_tokens() ||
-                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL // encountered a text token
+                            cur_token_idx >= n_input_tokens ||
+                            input_tokens[cur_token_idx] != LLAMA_TOKEN_NULL || // encountered a text token
+                            cur_token_idx == slot.n_tokens_split
                         ) {
                             break;
                         }
@@ -4885,8 +7094,12 @@ private:
                         }
 
                         metrics_queue_prompt(n_tokens_out);
-                        slot.stats.n_prompt_processed += n_tokens_out;
-                        slot.stats.update_prompt_last();
+
+                        // [TAG_PREEMPT] A re-prefill is real compute but not the request's prompt.
+                        if (!slot.preempt_reprefill) {
+                            slot.stats.n_prompt_processed += n_tokens_out;
+                            slot.stats.update_prompt_last();
+                        }
 
                         // add the mtmd chunk to cache
                         {
@@ -4927,7 +7140,7 @@ private:
                     }
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < n_input_tokens && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4936,6 +7149,11 @@ private:
 
                         // stop at the end of the shared prefix, the children are started from this state
                         if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                            break;
+                        }
+
+                        // a waiting slot copies the state from here in the next iteration
+                        if (slot.prompt.n_tokens() == slot.n_tokens_split) {
                             break;
                         }
 
@@ -4984,7 +7202,7 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                if (n_input_tokens == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
                                     break;
                                 }
@@ -5000,29 +7218,35 @@ private:
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
-                    const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+                    const bool near_prompt_end = n_input_tokens < slot.prompt.n_tokens() + n_ubatch;
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
 
                     // entire prompt has been processed
-                    if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                    if (slot.prompt.n_tokens() == n_input_tokens) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
 
                         GGML_ASSERT(batch.size() > 0);
 
                         // extract the logits only for the last token
-                        batch.set_output(batch.size() - 1, true);
+                        // [TAG_PREEMPT] Except a re-prefill's last token under a backend sampler: it was sampled before the park, and sampling again would advance the stream's RNG by one draw.
+                        if (!(slot.preempt_reprefill && slot.backend_sampler && !slot.can_speculate())) {
+                            batch.set_output(batch.size() - 1, true);
+                        }
+
+                        slot.i_batch = batch.size() - 1;
 
                         // and at the answer of each packed question
                         for (const int32_t pos : slot.task->decision.label_pos) {
                             batch.set_output(batch.size() - slot.task->n_tokens() + pos, true);
                         }
 
-                        slot.stats.n_gen = 0;
-                        slot.i_batch     = batch.size() - 1;
+                        if (!slot.preempt_reprefill) {
+                            slot.stats.n_gen = 0;
 
-                        slot.init_sampler();
+                            slot.init_sampler();
+                        }
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
@@ -5105,6 +7329,7 @@ private:
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
             }
 
+            const int32_t n_batch_before = batch.size();
             if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
@@ -5113,11 +7338,335 @@ private:
                 slot.release();
                 return false;
             }
+            // lfm3-d1: a spoken question is in the attention scope of its question
+            if (!slot.task->decision.attn_scope.empty()) {
+                for (int32_t i = n_batch_before; i < batch.size(); i++) {
+                    batch.set_attn_scope(i, slot.task->decision.attn_scope[cur_token_idx + i - n_batch_before]);
+                }
+            }
 
             slot.prompt.tokens.push_back_placeholder(chunk.get());
         }
 
         return true;
+    }
+
+    // the KV cache is full: pause the request that the scheduler picks so that the others can go on
+    // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
+    // returns false when no request can be paused to make room
+    bool preempt_slot(int32_t off) {
+        GGML_ASSERT(off >= 0 && off < batch.size());
+
+        // tokens of each slot in the batch that are not decoded yet
+        std::vector<int32_t> n_undecoded;
+        for (const auto & slot : slots) {
+            n_undecoded.push_back((int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.end(), [&](const auto & t) { return t.id_slot == slot.id; }));
+        }
+
+        const int id_victim = slot_sched.select_preempt_victim(get_slot_infos(), batch.tokens[off].id_slot, n_undecoded);
+        if (id_victim < 0) {
+            return false;
+        }
+
+        server_slot * victim = get_slot_by_id(id_victim);
+
+        // the entries of the victim that are not decoded yet and sit before batch index i
+        const auto n_removed_before = [&](int32_t i) {
+            return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
+                    [&](const auto & t) { return t.id_slot == victim->id; });
+        };
+
+        // fix the batch index of the other slots, then drop the entries of the victim
+        victim->i_batch = -1;
+
+        for (auto & slot : slots) {
+            if (slot.i_batch >= 0) {
+                slot.i_batch -= n_removed_before(slot.i_batch);
+            }
+            for (auto & i : slot.spec_i_batch) {
+                i -= n_removed_before(i);
+            }
+        }
+
+        const int32_t n_removed = n_removed_before(batch.size());
+        batch.remove_slot(victim->id, off);
+
+        victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+
+        // the drafts were in the entries removed above, they are made again after resuming
+        if (victim->can_speculate()) {
+            victim->spec_draft.clear();
+            victim->spec_draft_q.clear();
+            victim->spec_i_batch.clear();
+            victim->spec_ckpt.clear();
+            victim->spec_is_replay = false;
+        }
+
+        if (victim->state != SLOT_STATE_PREEMPTED) {
+            victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
+            victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
+            victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+        }
+
+        metrics.n_kv_preempted++;
+        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+
+        // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
+        // prompt_clear() ends the sharing, the recompute fills cells of its own
+        victim->prompt_clear();
+        victim->state         = SLOT_STATE_PREEMPTED;
+        victim->preempt_epoch = n_slot_release;
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] For clients deciding whether to rely on parking; notices is the in-stream notice protocol version.
+    json preempt_props() const {
+        return json {
+            { "enabled",     params_base.kv_unified && slots.size() >= 2 && params_base.preempt_ram_mib != 0 &&
+                             !preempt_recurrent && !preempt_unshared && ctx_tgt && llama_get_memory(ctx_tgt) },
+            { "ram_mib",     params_base.preempt_ram_mib },
+            { "async",       false },
+            { "notices",     2 },
+            { "recurrent",   preempt_recurrent },
+            { "granularity", 1 },
+            { "policy",      "fcfs" },
+            { "recompute",   params_base.preempt_recompute },
+        };
+    }
+
+    bool preempt_last_resort_possible() const {
+        return params_base.kv_unified && params_base.preempt_ram_mib != 0 && !preempt_recurrent && !preempt_unshared && slots.size() >= 2 && llama_get_memory(ctx_tgt);
+    }
+
+    // [TAG_PREEMPT] Retry ladder exhausted: give up the batch, rewind residents to the cache's token boundary and park the smallest. A media chunk mid-prompt keeps the old path.
+    bool preempt_last_resort(int32_t off) {
+        preempt_rewound = false;
+
+        if (!preempt_last_resort_possible()) {
+            return false;
+        }
+
+        // [TAG_PREEMPT] A realtime transcription slot's audio rows are consumed when the batch is built and its stream does not produce them again, so the batch cannot be given up and rebuilt: keep the old path.
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && slot.audio_stream) {
+                return false;
+            }
+        }
+
+        int32_t n_running = 0;
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || slot.state == SLOT_STATE_PARKED) {
+                continue;
+            }
+
+            // A resident mid-prompt on a media chunk cannot be rewound to a token boundary; a generating one can.
+            if (slot.prompt.tokens.has_mtmd && slot.state != SLOT_STATE_GENERATING) {
+                return false;
+            }
+
+            n_running++;
+        }
+
+        if (n_running < 2) {
+            return false;  // a conversation that does not fit alone is a real overflow
+        }
+
+        for (auto & slot : slots) {
+            if (slot.is_processing() && slot.state != SLOT_STATE_PARKED && slot.state != SLOT_STATE_WAIT_OTHER) {
+                slot.rewind_to_cache();
+            }
+        }
+
+        preempt_rewound = true;
+
+        const int32_t n_cells  = n_ctx;
+        int32_t       n_parked = 0;
+
+        for (;;) {
+            const int32_t n_used = preempt_kv_used() + preempt_kv_reserve();
+
+            if (n_parked > 0 && n_used + preempt_n_margin() <= n_cells) {
+                break;
+            }
+
+            bool recompute = false;
+
+            server_slot * victim = preempt_pick_victim(&recompute);
+
+            if (!victim) {
+                break;
+            }
+
+            const int32_t n_tokens = victim->prompt.n_tokens();
+            const int64_t t_start  = ggml_time_us();
+
+            if (!preempt_park(*victim, recompute)) {
+                break;
+            }
+
+            n_parked++;
+
+            SLT_WRN(*victim, "preempted as a last resort%s: %d cells released in %.2f ms, %.1f MiB parked, kv %d/%d (wanted %d), preemptions %d\n",
+                    victim->preempt_recompute ? " by dropping its cells" : "",
+                    n_tokens,
+                    (ggml_time_us() - t_start) / 1e3,
+                    victim->preempt_state_size() / (1024.0 * 1024.0),
+                    preempt_kv_used(), n_cells, n_used,
+                    victim->n_preempt);
+        }
+
+        if (n_parked == 0) {
+            return preempt_fail_largest_family();  // nothing parked: the error path cleans up the rewind
+        }
+
+        SRV_WRN("last resort: batch given up at off = %d, %d slot(s) parked, kv %d/%d resident\n",
+                off, n_parked, preempt_kv_used(), n_cells);
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] n_cmpl > 1 slots cannot be parked: when nothing else can be, end only the family holding the most cells, not every slot.
+    bool preempt_fail_largest_family() {
+        auto family_of = [](const server_slot & slot) {
+            return slot.task->is_parent() ? slot.task->id : slot.task->id_parent;
+        };
+
+        auto running = [](const server_slot & slot) {
+            return slot.is_processing() && !slot.preempt_is_out();
+        };
+
+        int     family  = -1;
+        int32_t n_cells = 0;
+
+        for (const auto & slot : slots) {
+            if (!running(slot) || !preempt_is_family(slot)) {
+                continue;
+            }
+
+            int32_t n = 0;
+
+            std::vector<llama_seq_id> seqs;
+
+            for (const auto & other : slots) {
+                if (running(other) && preempt_is_family(other) && family_of(other) == family_of(slot)) {
+                    n += other.prompt.n_tokens();
+                    seqs.push_back(other.id);
+                }
+            }
+
+            // [TAG_PREEMPT] The members share their prompt's cells, so the sum of their prompts counts it once per member; read what ending them frees.
+            if (const int32_t n_freed = preempt_kv_reclaim(seqs); n_freed >= 0) {
+                n = n_freed;
+            }
+
+            if (family < 0 || n > n_cells) {
+                family  = family_of(slot);
+                n_cells = n;
+            }
+        }
+
+        bool others = false;
+
+        for (const auto & slot : slots) {
+            others |= running(slot) && (!preempt_is_family(slot) || family_of(slot) != family);
+        }
+
+        if (family < 0 || !others) {
+            return false;
+        }
+
+        for (auto & slot : slots) {
+            if (running(slot) && preempt_is_family(slot) && family_of(slot) == family) {
+                SLT_WRN(slot, "%s", "the n_cmpl > 1 request holding the most cells cannot be parked, ending it alone\n");
+                send_error(slot, "Context size has been exceeded.");
+                slot.release();
+                slot.prompt_clear();
+            }
+        }
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] terminate_one_slot() for a server that parks: a parked slot holds no cells, so only residents are candidates,
+    // sized by the cells ending them frees. After the last resort rewound the residents the batch is given up; otherwise the
+    // victim's undecoded entries are removed and the rest continue. Returns false when fewer than two residents run.
+    bool preempt_terminate_one_resident(int32_t off, const std::string & reason) {
+        server_slot * victim   = nullptr;
+        int32_t       n_victim = -1;
+        int           n_res    = 0;
+
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || slot.preempt_is_out()) {
+                continue;
+            }
+
+            n_res++;
+
+            int32_t n = preempt_kv_reclaim({ slot.id });
+            if (n < 0) {
+                n = slot.prompt.n_tokens();
+            }
+
+            if (!victim || n > n_victim) {
+                victim   = &slot;
+                n_victim = n;
+            }
+        }
+
+        if (n_res < 2) {
+            return false;
+        }
+
+        SRV_WRN("terminating resident slot %d (%d cells) to free space, %d parked slot(s) kept, %d other resident(s) continue\n",
+                victim->id, n_victim, (int) std::count_if(slots.begin(), slots.end(), [](const server_slot & s) { return s.preempt_is_out(); }), n_res - 1);
+
+        send_error(*victim, reason);
+        victim->release();
+        victim->prompt_clear();
+        victim->i_batch = -1;
+        victim->spec_draft.clear();
+        victim->spec_i_batch.clear();
+
+        if (preempt_rewound) {
+            preempt_rewound = false;
+            return true;  // the caller gives the batch up
+        }
+
+        std::vector<int32_t> remap(batch.tokens.size(), -1);
+        std::vector<server_batch::token> kept;
+        kept.reserve(batch.tokens.size());
+        for (int32_t i = 0; i < (int32_t) batch.tokens.size(); i++) {
+            if (i >= off && batch.tokens[i].id_slot == victim->id) {
+                continue;
+            }
+            remap[i] = (int32_t) kept.size();
+            kept.push_back(batch.tokens[i]);
+        }
+        batch.tokens = std::move(kept);
+
+        auto remap_idx = [&](int32_t & i) {
+            i = i >= 0 && i < (int32_t) remap.size() ? remap[i] : -1;
+        };
+        for (auto & slot : slots) {
+            remap_idx(slot.i_batch);
+            for (auto & i : slot.spec_i_batch) {
+                remap_idx(i);
+            }
+        }
+
+        return true;
+    }
+
+    bool batch_has_spec_groups() const {
+        for (const auto & slot : slots) {
+            if (!slot.spec_i_batch.empty()) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -5153,18 +7702,6 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
-        {
-            int n_active = 0;
-            for (const auto & slot : slots) {
-                n_active += slot.is_processing();
-            }
-            if (n_active > 1) {
-                for (auto & slot : slots) {
-                    slot.perf_shared |= slot.is_processing();
-                }
-            }
-        }
-
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         // the speculative context processes the batch in the same yield; its outputs are read at the end of
@@ -5194,18 +7731,38 @@ private:
             }
         });
 
-        // the device counters are read only after a sync, an unsynced batch is caught up at the next one or at idle
-        if (has_output) {
-            update_moe_metrics();
-        } else {
-            moe_metrics_stale = true;
-        }
-
         if (ret != 0) {
+            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+            // get a cell and no smaller batch can fit: make room by pausing a request.
+            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // a request is paused at the first failure
+            // TODO: should a request be paused before n_batch is halved down to 1?
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+                // idle slots keep their cells until the next task, free them before pausing a running request
+                if (try_clear_idle_slots() || preempt_slot(off)) {
+                    return false; // retry, cells were freed
+                }
+            }
+
             {
                 std::string err;
 
+                // [TAG_PREEMPT] Halving would split a slot's sampled token from its draft and make the verify step throw.
+                if (ret == 1 && n_batch > 1 && preempt_last_resort_possible() && batch_has_spec_groups()) {
+                    if (try_clear_idle_slots()) {
+                        SRV_WRN("%s", "failed to find free space in the KV cache, retrying after purging an idle slot\n");
+                        return false;  // retry at the same width
+                    }
+
+                    n_batch = 1;
+                }
+
                 if (n_batch == 1 && ret == 1) {
+                    if (preempt_last_resort(off)) {
+                        preempt_batch_abandoned = true;
+                        return true;
+                    }
+
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5225,13 +7782,28 @@ private:
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
 
+                    // [TAG_PREEMPT] A parked slot holds no cells but keeps its tokens, so it could be taken for the largest; end the residents only, below.
+                    if (ret == 1 && preempt_any_out()) {
+                        const bool rewound = preempt_rewound;
+
+                        if (!kv_full_abort_all() && preempt_terminate_one_resident(off, err)) {
+                            n_batch = llama_n_batch(ctx_tgt);
+                            if (rewound) {
+                                preempt_batch_abandoned = true;
+                                return true;
+                            }
+                            return false;
+                        }
+
+                        SRV_WRN("%s", "parked slots hold no cells: ending the resident slots only\n");
+                    } else
                     if (ret == 1 && !kv_full_abort_all() && terminate_one_slot(off, err)) {
                         n_batch = llama_n_batch(ctx_tgt);
                         return false;
                     }
 
                     for (auto & slot : slots) {
-                        if (slot.is_processing()) {
+                        if (slot.is_processing() && slot.state != SLOT_STATE_PARKED) {
                             send_error(slot, err);
                             slot.release();
 
@@ -5379,7 +7951,7 @@ private:
         iterate(slots, [&](server_slot & slot) {
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
-                if (slot.task->params.stream && slot.task->params.return_progress) {
+                if (slot.task->params.stream && slot.task->params.return_progress && !slot.preempt_reprefill) {
                     send_partial_response(slot, {}, true);
                 }
             }
@@ -5390,6 +7962,12 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                // [TAG_PREEMPT] The re-prefill is back; the already sampled token is decoded next, so do not sample.
+                if (slot.preempt_reprefill) {
+                    slot.preempt_reprefill_done();
+                    return;
+                }
+
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch.view);
@@ -5755,7 +8333,7 @@ private:
     void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
         metrics.n_decode++;
         for (const auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.is_processing() && !slot.preempt_is_out()) {
                 metrics.n_busy_slots++;
             }
             metrics.n_tokens_max = std::max(metrics.n_tokens_max, (uint64_t) slot.prompt.n_tokens());
@@ -5776,7 +8354,8 @@ private:
             n_prompt_tokens++;
 
             auto & slot = slots[t.id_slot];
-            if (slot.stats.is_set()) {
+            // [TAG_PREEMPT] Replayed tokens were already counted as prompt.
+            if (slot.stats.is_set() && !slot.preempt_reprefill) {
                 slot.stats.n_prompt_processed++;
             }
         }
@@ -5794,7 +8373,8 @@ private:
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
             auto & slot = slots[t.id_slot];
-            if (t.is_prompt && slot.stats.is_set()) {
+            // [TAG_PREEMPT] A re-prefill must not move the prompt/generation boundary, since n_gen carries across the park.
+            if (t.is_prompt && slot.stats.is_set() && !slot.preempt_reprefill) {
                 slot.stats.set_prompt_last(t_now);
             }
         }
@@ -5802,13 +8382,12 @@ private:
 
     // flush any queued prompt metrics if all slots are now idle
     void metrics_flush_idle() {
-        if (n_prompt_queued == 0 && !moe_metrics_stale) {
+        if (n_prompt_queued == 0) {
             return;
         }
 
         llama_synchronize(ctx_tgt);
         metrics_flush_prompt();
-        update_moe_metrics();
     }
 
     void metrics_on_prediction(const server_slot & slot) {
@@ -5896,6 +8475,7 @@ server_context_meta server_context::get_meta() const {
         /* tts_voices              */ std::move(tts_voices),
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
+        /* n_ubatch                */ (int) llama_n_ubatch(impl->ctx_tgt),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
 
         /* chat_params             */ impl->chat_params,
@@ -5919,6 +8499,7 @@ server_context_meta server_context::get_meta() const {
         /* model_n_params          */ llama_model_n_params(impl->model_tgt),
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
+        /* preempt                 */ impl->preempt_props(),
     };
 }
 
@@ -6006,9 +8587,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
-            // chat path, only the media markers from the chat template are replaced by files
-            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
+        if (chat_session.has_template()) {
+            // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
@@ -6020,6 +8601,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
+            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+            // TODO: one task per media chunk, then join the transcripts
+            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
+            }
+
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();
@@ -6050,6 +8637,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
 
             tasks.push_back(std::move(task));
+        }
+
+        // [TAG_PREEMPT] Validate all prompts before queueing: a parked member's notice opens the stream before another could be rejected.
+        {
+            json error;
+
+            if (ctx_server.tasks_prompt_rejected(tasks, error)) {
+                res->error(error);
+                return res;
+            }
         }
 
         rd.post_tasks(std::move(tasks), chat_session);
@@ -6094,6 +8691,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 usage["completion_tokens"] = n_completion_tokens;
                 usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
 
+                if (arr[0].contains("preempt")) {
+                    int64_t n_parks      = 0;
+                    int64_t n_recomputes = 0;
+                    for (const auto & r : arr) {
+                        if (r.contains("preempt")) {
+                            n_parks      += json_value(r.at("preempt"), "parks",      (int64_t) 0);
+                            n_recomputes += json_value(r.at("preempt"), "recomputes", (int64_t) 0);
+                        }
+                    }
+                    arr[0]["preempt"] = json {
+                        {"parks",      n_parks},
+                        {"recomputes", n_recomputes},
+                    };
+                }
                 res->ok(arr[0]);
             } else {
                 // multi-results, non-OAI compat
@@ -6104,37 +8715,51 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // in streaming mode, the first error must be treated as non-stream response
         // this is to match the OAI API behavior
         // ref: https://github.com/ggml-org/llama.cpp/pull/16486#discussion_r2419657309
+        // [TAG_PREEMPT] A slot can be parked before any token exists, so its notices are sent before the first result.
+        std::string preempt_prefix;
+        std::set<size_t> parked_idx;
         auto first_result = rd.next(req.should_stop);
-        if (first_result == nullptr) {
-            GGML_ASSERT(req.should_stop());
-            return res; // connection is closed
-        }
-
-        if (first_result->is_error()) {
-            res->error(first_result->to_json());
-            return res;
-        }
-
-        GGML_ASSERT(
-            dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
-            dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
-        );
-
-        // next responses are streamed
-        // to be sent immediately
-        json first_result_json = first_result->to_json();
-        if (first_result_json == nullptr) {
-            res->data = ""; // simply send HTTP headers and status code
-        } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
-            res->data = format_anthropic_sse(first_result_json);
-        } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
-            res->data = format_oai_resp_sse(first_result_json);
+        if (first_result != nullptr && dynamic_cast<server_task_result_preempt_notice*>(first_result.get()) != nullptr) {
+            const auto * notice = static_cast<server_task_result_preempt_notice*>(first_result.get());
+            preempt_prefix = preempt_notice_comment(*notice);
+            if (notice->parked) {
+                parked_idx.insert(notice->index);
+            } else {
+                parked_idx.erase(notice->index);
+            }
+            first_result.reset();
         } else {
-            res->data = format_oai_sse(first_result_json);
+            if (first_result == nullptr) {
+                GGML_ASSERT(req.should_stop());
+                return res; // connection is closed
+            }
+
+            if (first_result->is_error()) {
+                res->error(first_result->to_json());
+                return res;
+            }
+
+            GGML_ASSERT(
+                dynamic_cast<server_task_result_cmpl_partial*>(first_result.get()) != nullptr ||
+                dynamic_cast<server_task_result_cmpl_final*>  (first_result.get()) != nullptr
+            );
+        }
+
+        json first_result_json = first_result ? first_result->to_json() : json(nullptr);
+        if (first_result_json == nullptr) {
+            res->data = preempt_prefix; // simply send HTTP headers and status code
+        } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
+            res->data = preempt_prefix + format_anthropic_sse(first_result_json);
+        } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
+            res->data = preempt_prefix + format_oai_resp_sse(first_result_json);
+        } else {
+            res->data = preempt_prefix + format_oai_sse(first_result_json);
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, parked_idx](std::string & output) mutable -> bool {
+            const bool parked = !parked_idx.empty();
+
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -6185,10 +8810,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 // receive subsequent results
                 bool timeout = false;
                 int64_t start_time = ggml_time_ms();
-                auto result = rd.next([&timeout, &start_time, sse_ping_interval, &effective_should_stop]() {
+                // [TAG_PREEMPT] A parked slot is silent, so ping at least every 2 s regardless of --sse-ping; a shorter requested interval is kept.
+                const int64_t ping_cfg = sse_ping_interval > 0 ? (int64_t) sse_ping_interval * 1000 : -1;
+                const int64_t ping_ms  = parked ? (ping_cfg > 0 ? std::min(ping_cfg, PREEMPT_KEEPALIVE_MS) : PREEMPT_KEEPALIVE_MS) : ping_cfg;
+                auto result = rd.next([&timeout, &start_time, ping_ms, &effective_should_stop]() {
                     if (effective_should_stop()) {
                         return true; // should_stop condition met
-                    } else if (sse_ping_interval > 0 && ggml_time_ms() - start_time > (int64_t)sse_ping_interval * 1000) {
+                    } else if (ping_ms > 0 && ggml_time_ms() - start_time > ping_ms) {
                         timeout = true;
                         return true; // timeout
                     }
@@ -6198,7 +8826,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (timeout) {
                     // some clients may time out (e.g. undici) will time out if no data is received for a while, so we need to send a ping to keep the connection alive
                     SRV_DBG("%s", "sending SSE ping\n");
-                    output = ":\n\n";
+                    output = parked ? ": preempt-keepalive\n\n" : ":\n\n";
                     return true;
                 }
 
@@ -6214,12 +8842,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     output = format_error(res_type, res_json);
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
                     return false; // terminate on error
+                } else if (const auto * notice = dynamic_cast<server_task_result_preempt_notice*>(result.get())) {
+                    if (notice->parked) {
+                        parked_idx.insert(notice->index);
+                    } else {
+                        parked_idx.erase(notice->index);
+                    }
+                    output = preempt_notice_comment(*notice);
                 } else {
                     GGML_ASSERT(
                         dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
                     json res_json = result->to_json();
+                    if (res_json.is_null()) {
+                        // [TAG_PREEMPT] Skip the pre-token empty signal once a notice opened the stream.
+                        return true;
+                    }
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
@@ -6352,6 +8991,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
+        { "preempt",                     meta.preempt },
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
@@ -6781,7 +9421,8 @@ void server_routes::init_routes() {
             json::parse(req.body),
             meta->chat_params.tmpls.get(),
             req.files,
-            files);
+            files,
+            meta->chat_params.force_pure_content);
         SRV_DBG("%s\n", "Request converted: OpenAI Transcriptions -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;
@@ -7184,7 +9825,8 @@ void server_routes::init_routes() {
 
         const json body = json::parse(req.body);
         const auto questions = decision.parse_questions(body, meta->has_inp_audio);
-        const size_t set_size = decision.set_size(questions);
+        const auto dparams = decision.parse_params(body);
+        auto set_ends = decision.split_sets(questions, dparams);
 
         std::vector<raw_buffer> files;
         const json state = decision.prepare_state(decision.parse_state(body, files));
@@ -7194,7 +9836,7 @@ void server_routes::init_routes() {
         }
 
         // one task per variant of each question, or one task for all the questions, or per packed set
-        const bool is_packed = decision.is_joint() || set_size > 0;
+        const bool is_packed = decision.is_joint() || !set_ends.empty();
         auto & rd = res->rd;
         {
             std::vector<server_task> tasks;
@@ -7203,13 +9845,23 @@ void server_routes::init_routes() {
                 task.id = rd.get_new_id();
                 decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
                 tasks.push_back(std::move(task));
-            } else if (set_size > 0) {
-                for (size_t i = 0; i < questions.size(); i += set_size) {
-                    const std::vector<server_decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
-                    server_task task = server_task(SERVER_TASK_TYPE_DECISION);
-                    task.id = rd.get_new_id();
-                    decision.fill_task_set(state, set, files, ctx_server.mctx, ctx_server.init_opt, task);
-                    tasks.push_back(std::move(task));
+            } else if (!set_ends.empty()) {
+                auto fill_sets = [&]() {
+                    tasks.clear();
+                    for (size_t i = 0; i < set_ends.size(); i++) {
+                        const std::vector<server_decision_question> set(questions.begin() + (i == 0 ? 0 : set_ends[i - 1]), questions.begin() + set_ends[i]);
+                        server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                        task.id = rd.get_new_id();
+                        decision.fill_task_set(state, set, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        tasks.push_back(std::move(task));
+                    }
+                };
+                fill_sets();
+                // the sizes are only known once tokenized, use smaller sets if one does not fit in a ubatch
+                const auto set_ends_fit = decision.split_sets(questions, dparams, server_decision_set_tokens(tasks), meta->n_ubatch);
+                if (set_ends_fit != set_ends) {
+                    set_ends = set_ends_fit;
+                    fill_sets();
                 }
             } else {
                 for (const auto & question : questions) {
@@ -7244,12 +9896,13 @@ void server_routes::init_routes() {
             std::vector<std::vector<float>> scores;
             if (is_packed) {
                 auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result].get());
-                GGML_ASSERT(result != nullptr && i_score + question.options.size() <= result->scores.size());
-                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + question.options.size());
+                const size_t n_scores = decision.n_outputs(question);
+                GGML_ASSERT(result != nullptr && i_score + n_scores <= result->scores.size());
+                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + n_scores);
                 if (i_score == 0) {
                     n_tokens += result->n_tokens;
                 }
-                i_score += question.options.size();
+                i_score += n_scores;
                 if (i_score == result->scores.size()) {
                     i_result++;
                     i_score = 0;
@@ -7261,7 +9914,7 @@ void server_routes::init_routes() {
                 scores.push_back(result->scores);
                 n_tokens += result->n_tokens;
             }
-            answers[question.id] = decision.format_answer(question, scores, !files.empty());
+            answers[question.id] = decision.format_answer(question, scores, !files.empty(), dparams);
         }
 
         res->ok(json{
@@ -7447,6 +10100,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 
     if (res_type != TASK_RESPONSE_TYPE_NONE && meta->pooling_type == LLAMA_POOLING_TYPE_NONE) {
         res->error(format_error_response("Pooling type 'none' is not OAI compatible. Please use a different pooling type", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
+
+    // RANK pooling yields n_cls_out scores per sequence, not an n_embd_out embedding
+    if (meta->pooling_type == LLAMA_POOLING_TYPE_RANK) {
+        res->error(format_error_response("Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead", ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
 
@@ -7928,22 +10587,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session;
-    json body_parsed = oaicompat_chat_params_parse(
+    oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
             session);
-    json prompt = body_parsed.at("prompt");
-    // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
-    // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
-    size_t n_tokens;
-    if (ctx_server.mctx != nullptr) {
-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
-    } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
-    }
+    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {
