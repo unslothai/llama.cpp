@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama.h"
+#include "llama-cpp.h"
 
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ common_params_fit_status common_fit_params(
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                               bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // print estimated memory to stdout
@@ -104,7 +106,16 @@ struct common_device_memory_data {
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+// the model and the context of a measurement, loaded with no_alloc
+// for a caller that measures a second context which is created with this one as its ctx_other:
+// the context of some draft models (e.g. DFlash) cannot be created without the context of its target
+struct common_fit_loaded {
+    llama_model_ptr   model;
+    llama_context_ptr ctx; // declared last, so it is freed before the model
+};
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
+// loaded: if not null, it receives the model and the context, which are freed otherwise
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -114,4 +125,5 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_ngl_skip,
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
-                     ggml_log_level   log_level);
+                  common_fit_loaded * loaded,
+                     ggml_log_level   log_level); // log_level goes last
