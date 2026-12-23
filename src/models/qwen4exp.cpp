@@ -26,6 +26,20 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
     }
 }
 
+// LLAMA_QSA_POOL_INPLACE=1: the indexer cache holds one key per cell instead of two (default off, 0 or unset keeps the
+// raw | pooled rows). Only the last member of a block of compress_ratio cells ever has a pooled key, so half of every
+// row was unused; now that member's row turns from the raw into the pooled key when its block is complete. Same keys and
+// arithmetic, half the memory. A saved state is only readable with the same setting (the row size is checked on load).
+// The idea of keeping only what the scorer reads is from PolyStrata (MIT), engine/src/poly/qwen4.cu q4_idx_store_pool.
+// Read once per process: the cache, the graph and a draft context of the same file must agree.
+static bool qsa_pool_inplace_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("LLAMA_QSA_POOL_INPLACE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
@@ -81,7 +95,10 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
                                         hparams.indexer_kpool, hparams.indexer_top_k));
     }
     // the reference groups the visible tokens in cache order and always keeps the tail
-    hparams.indexer_kpool_row         = 2; // raw key | pooled key
+    hparams.indexer_kpool_row         = hparams.indexer_kpool <= 8 && qsa_pool_inplace_enabled() ? 1 : 2; // raw key | pooled key, or one row for both
+    if (hparams.indexer_kpool_row == 1) { // on every load: the server's first, silent look at the file would swallow a single message
+        LLAMA_LOG_WARN("qwen4exp: the indexer cache keeps one key per cell (LLAMA_QSA_POOL_INPLACE=1)\n");
+    }
     hparams.indexer_kpool_by_order    = true;
     hparams.indexer_kpool_select_tail = true;
 
@@ -1246,15 +1263,21 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
 
-    inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+    const uint32_t n_new_t = std::max(inp->n_new, 1u);
+    inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_new_t);
     ggml_set_input(inp->new_pool_idxs);
     // one view for all layers: each view of a host input is a separate upload
-    inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
+    inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*n_new_t);
     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
-    inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
+    inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_new_t);
     ggml_set_input(inp->new_pool_rep);
-    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+    inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*n_new_t);
     ggml_set_input(inp->new_pool_pos);
+    if (inp->n_new == 0) {
+        for (ggml_tensor * t : { inp->new_pool_idxs, inp->new_pool_rep, inp->new_pool_pos }) {
+            ggml_build_forward_expand(gf, ggml_view_1d(ctx0, t, ggml_nelements(t), 0));
+        }
+    }
 
     if (compact_idx) {
         const int64_t n_new_i64 = (int64_t) inp->n_new;
@@ -1416,8 +1439,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
 
-    ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+    // in place there is no second slot: the pooled key replaces the raw key of the block's last member below
+    const bool inplace = hparams.indexer_kpool_row == 1;
+
+    ggml_tensor * packed = nullptr;
+    if (inplace) {
+        packed = ggml_reshape_3d(ctx0, k_raw, idx_dim, 1, n_tokens);
+    } else {
+        ggml_tensor * pzero = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
+        packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, k_raw, pzero, 0), 2*idx_dim, 1, n_tokens);
+    }
     ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, packed, inp_kpool->k_idxs, il));
 
     // the raw keys and the persistent pooled slots, see llama_memory_hybrid_idx::mem_idx_stale
@@ -1446,7 +1477,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, rep_idxs));
     };
 
-    if (!inp_kpool->new_flat_chunks.empty()) {
+    if (n_new == 0) {
+        // in place with a full cache and no block to complete: nothing to pool, build_inp_kpool keeps the inputs allocated
+        GGML_ASSERT(inplace);
+    } else if (!inp_kpool->new_flat_chunks.empty()) {
         for (size_t ic = 0; ic < inp_kpool->new_flat_chunks.size(); ++ic) {
             build_repool_chunk(inp_kpool->new_flat_chunks[ic], inp_kpool->new_rep_chunks[ic],
                     inp_kpool->new_pos_chunks[ic], inp_kpool->new_rep_chunks[ic]->ne[0]);

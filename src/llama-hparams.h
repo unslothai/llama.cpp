@@ -377,6 +377,8 @@ struct llama_hparams {
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key
+    // 1 (qwen4exp with LLAMA_QSA_POOL_INPLACE=1): a row is the raw key until its block is complete, then the row of the
+    // block's last member holds the pooled key
     uint32_t indexer_kpool_row = 3;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;

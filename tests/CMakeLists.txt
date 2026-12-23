@@ -530,6 +530,8 @@ endif() # test-draft-head-view
 llama_build_and_test(test-draft-head-extra.cpp LABEL "main") # test-draft-head-extra: host-only slot bookkeeping
 # needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
 llama_build(test-qsa-kpool-reuse.cpp)
+# needs a qwen4exp model, see tests/test-qsa-pool-inplace.sh
+llama_build(test-qsa-pool-inplace.cpp)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 # the llama internals (KV cache, graph inputs) are not exported from a Windows DLL
