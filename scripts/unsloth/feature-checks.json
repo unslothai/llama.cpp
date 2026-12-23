@@ -900,6 +900,8 @@
     "unslothai#767": "DeepSeek-V4.1 prompt prune keeps the rows before in-call checkpoint cuts; covered by test-ckpt-incall, no op or arch surface",
     "unslothai#545": "qwen4exp pooled indexer keys scored in place during decode (CUDA graph fusion, same results); GPU only, so the nightly CPU probe has nothing to run",
     "unslothai#780": "MTP draft head read in place: the default for the dense Qwen3.5 family (LLAMA_MTP_DRAFT_HEAD_VIEW=0 = copy), opt-in for NemoChonk (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK=1); covered by test-draft-head-view",
+    "unslothai#866": "CUDA and ROCm: a MUL_MAT that runs early no longer shares memory with the scratch of a norm; covered by test-convert-scratch-alloc on a card",
+    "unslothai#867": "CUDA: groups of mat-vecs on one input run only with GGML_CUDA_MMVQ_GROUP=1; text GGML_CUDA_MMVQ_GROUP in libggml-cuda, covered by test-backend-ops MUL_MAT_GROUP on a card and by the speed gate",
     "unslothai#805": "opt-in LLAMA_MOE_CACHE_EARLY_RESIDENT=1: experts already in the cache are computed right after the router; covered by test-moe-early-resident",
     "unslothai#847": "opt-in LLAMA_LAZY_LOOKAHEAD=1 and LLAMA_LAZY_READ_ONCE=1: background reads of a lazily mapped lookup table; no op or arch surface, no test in the tree",
     "unslothai#848": "opt-in LLAMA_QSA_POOL_INPLACE=1: one indexer key per KV cell for Qwen4; off by default, logits compared by hand",
