@@ -1009,6 +1009,29 @@ jobs:
           [ "$fail" = 0 ] || { echo "ERROR: refusing to publish unbranded binaries" >&2; exit 1; }
           echo "fingerprint verified in $checked bundles"
 
+      # The number comes from the base tag, see the resolve job. A bundle that reports
+      # build 0 or 1 counts as an old build for the programs that read --version.
+      # PROGRAMS are in every bundle of the releases on b13171. The diffusion programs are
+      # built as "best effort", so without this list a build error would only leave them out.
+      # Studio finds two fixes by their text: the MTP draft of NemoChonk and the looped layers of Inkling 2.
+      - name: Verify the build number and the programs in every bundle
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.commit }}
+          PROGRAMS: >-
+            ggml-rpc-server llama llama-batched-bench llama-bench llama-cli llama-completion
+            llama-diffusion-cli llama-diffusion-gemma-visual-server llama-fit-params llama-gemma3-cli
+            llama-gguf-split llama-imatrix llama-llava-cli llama-minicpmv-cli llama-mtmd-cli
+            llama-mtmd-debug llama-perplexity llama-quantize llama-qwen2vl-cli llama-results
+            llama-server llama-tokenize llama-tts
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          number="${TAG#b}"
+          python3 tooling/scripts/unsloth/check_build_number.py --number "${number%%-*}" --commit "${SHA:0:7}" --programs "$PROGRAMS" \
+            --text "NemoChonk MTP draft context keeps its indexer cache" --text LLAMA_MOE_CACHE_LOOP_COPY \
+            dist/app-*.tar.gz dist/app-*.zip dist/llama-*-bin-macos-*.tar.gz
+
       # Ship the stamped source tree as release assets so the installer's
       # source-build fallback reproduces the same fingerprinted binary. The resolve
       # job's app-source-* artifact lands the tag-named tarball in dist/ (via the
