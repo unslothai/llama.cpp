@@ -193,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --swa-batch              Check chats that share a sliding-window cache against each chat alone (CPU only)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2417,6 +2418,250 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// chats that share a sliding-window cache: each must get the logits it gets alone
+struct swa_batch_chat {
+    std::vector<llama_token> tokens;
+    uint32_t n_prompt;
+    uint32_t n_out;     // logits are compared from this token on
+    uint32_t n_turn;    // the part of the prompt that was there before the user went away and came back
+};
+
+static const uint32_t SWA_BATCH_N_UBATCH = 64;
+
+struct swa_batch_result {
+    std::vector<std::vector<float>> logits;  // per chat
+    uint64_t hash = 14695981039346656037ULL; // of all logits, in chat order
+};
+
+// runs the chats on n_seq slots: per batch one token for each generating chat, then prompts while there is room, as llama-server does
+// restore: after its first n_turn tokens a chat is saved, another one runs in its slot, and it is put back, as the prompt cache does when the user returns to it
+static swa_batch_result get_logits_swa_batch(llama_model * model, const std::vector<swa_batch_chat> & chats, uint32_t n_seq, bool unified, size_t seed,
+        uint32_t n_batch = 4*SWA_BATCH_N_UBATCH, bool restore = false) {
+    const uint32_t n_ubatch = SWA_BATCH_N_UBATCH;
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 1280*n_seq;
+    ctx_params.n_batch         = n_batch;
+    ctx_params.n_ubatch        = n_ubatch;
+    ctx_params.n_seq_max       = n_seq;
+    ctx_params.kv_unified      = unified;
+    ctx_params.swa_full        = false;  // a window cache, as llama-server uses by default
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+
+    struct slot { int chat = -1; uint32_t n_past = 0; uint32_t delay = 0; };
+    std::vector<slot> slots(n_seq);
+
+    std::mt19937 gen(seed);
+    swa_batch_result res;
+    res.logits.resize(chats.size());
+
+    size_t i_next = 0;
+    size_t n_done = 0;
+
+    while (n_done < chats.size()) {
+        common_batch batch(lctx.get());
+        std::vector<std::pair<int, int32_t>> out;  // chat and batch index of each output
+        uint32_t n = 0;
+
+        for (uint32_t s = 0; s < n_seq; s++) {
+            slot & sl = slots[s];
+            if (sl.chat < 0 && i_next < chats.size()) {
+                sl = { (int) i_next++, 0, n_seq > 1 ? (uint32_t) (gen() % 4) : 0 };
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+            }
+        }
+        for (const bool prompts : {false, true}) {
+            for (uint32_t s = 0; s < n_seq; s++) {
+                slot & sl = slots[s];
+                if (sl.chat < 0 || (sl.n_past < chats[sl.chat].n_prompt) != prompts) {
+                    continue;
+                }
+                if (sl.delay > 0) {
+                    sl.delay--;
+                    continue;
+                }
+                const swa_batch_chat & c = chats[sl.chat];
+                const uint32_t n_end = restore && sl.n_past < c.n_turn ? c.n_turn : c.n_prompt;
+                const uint32_t n_add = prompts ? std::min(n_end - sl.n_past, n_batch - n) : 1;
+                for (uint32_t i = 0; i < n_add; i++) {
+                    const bool output = sl.n_past + 1 >= c.n_out;
+                    batch.add(c.tokens[sl.n_past], sl.n_past, s, output);
+                    if (output) {
+                        out.push_back({ sl.chat, (int32_t) n });
+                    }
+                    sl.n_past++;
+                    n++;
+                }
+            }
+        }
+        if (n == 0) {
+            continue;
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        for (const auto & [chat, idx] : out) {
+            const float * logits = llama_get_logits_ith(lctx.get(), idx);
+            res.logits[chat].insert(res.logits[chat].end(), logits, logits + n_vocab);
+        }
+        for (uint32_t s = 0; s < n_seq; s++) {
+            slot & sl = slots[s];
+            if (sl.chat < 0) {
+                continue;
+            }
+            if (restore && sl.n_past == chats[sl.chat].n_turn) {
+                const auto save = [&]() {
+                    std::vector<uint8_t> state(llama_state_seq_get_size(lctx.get(), s));
+                    if (llama_state_seq_get_data(lctx.get(), state.data(), state.size(), s) != state.size()) {
+                        throw std::runtime_error("failed to save a sequence");
+                    }
+                    return state;
+                };
+                const std::vector<uint8_t> state = save();
+                // another chat in between, saved as well before this one comes back
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+                common_batch other(lctx.get());
+                for (uint32_t i = 0; i < 20; i++) {
+                    other.add(chats[sl.chat].tokens[i], i, s, false);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, other.get())) {
+                    throw std::runtime_error("failed to decode the other chat");
+                }
+                save();
+                llama_memory_seq_rm(llama_get_memory(lctx.get()), s, -1, -1);
+                if (llama_state_seq_set_data(lctx.get(), state.data(), state.size(), s) == 0) {
+                    throw std::runtime_error("failed to restore a sequence");
+                }
+            }
+            if (sl.n_past == chats[sl.chat].tokens.size()) {
+                sl.chat = -1;
+                n_done++;
+            }
+        }
+    }
+
+    for (const auto & l : res.logits) {
+        const uint8_t * data = (const uint8_t *) l.data();
+        for (size_t i = 0; i < l.size()*sizeof(float); i++) {
+            res.hash = (res.hash ^ data[i])*1099511628211ULL;
+        }
+    }
+
+    return res;
+}
+
+static int test_swa_batch(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        if (common_log_get_verbosity(level) <= *(const int *) user_data) {
+            fputs(text, stderr);
+        }
+    }, (void *) &verbosity);
+
+    ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+
+    // long prompts beside short replies: several ubatches of one chat per batch while the others move on
+    std::mt19937 gen(seed);
+    std::vector<swa_batch_chat> chats(48);
+    for (swa_batch_chat & c : chats) {
+        c.n_prompt = 20 + gen() % 1000;
+        c.n_out    = c.n_prompt;
+        c.n_turn   = 0;
+        c.tokens   = get_tokens(c.n_prompt + 1 + gen() % 6, 128, gen());
+    }
+
+    // one chat that comes back after its window had wrapped around the 256 cells: the window is put back in cell order, so its last
+    // positions come first. The turn is a full ubatch and a part of one, which takes some of those cells
+    std::vector<swa_batch_chat> chats_back(48);
+    for (swa_batch_chat & c : chats_back) {
+        c.n_turn   = 386 + gen() % 60;
+        c.n_prompt = c.n_turn + SWA_BATCH_N_UBATCH + 1 + gen() % (SWA_BATCH_N_UBATCH - 1);
+        c.n_out    = c.n_turn + 1;
+        c.tokens   = get_tokens(c.n_prompt + 1 + gen() % 6, 128, gen());
+    }
+
+    size_t n_tests = 0;
+    size_t n_fail  = 0;
+
+    common_log_flush(common_log_main());
+    LOG("1 chat: saved and restored inside its prompt, \"Split\" with one ubatch per batch; more chats: beside each other, \"Split\" with one stream per chat\n");
+    LOG("|%20s|%6s|%5s|%16s|%16s|%13s|%28s|%s\n", "Model arch.", "Config", "Chats", "Alone (hash)", "Split (hash)", "Split, error", "Unified, error", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT ||
+                strcmp(llama_arch_name(arch), "diffusion-gemma") == 0) {
+            continue; // drafters and block diffusion
+        }
+        for (bool moe : {false, true}) {
+            if ((moe && !moe_implemented(arch)) || (!moe && moe_mandatory(arch))) {
+                continue;
+            }
+            for (const uint32_t n_seq : {1, 3, 4}) {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+                const std::string key = std::string(llama_arch_name(arch)) + ".attention.sliding_window";
+                if (gguf_find_key(gguf_ctx.get(), key.c_str()) < 0) {
+                    continue;
+                }
+                // the windows of n_seq chats and a ubatch fill the window cache exactly (it is padded to 256 cells), as with the
+                // windows of real models
+                gguf_set_val_u32(gguf_ctx.get(), key.c_str(), (256 - SWA_BATCH_N_UBATCH)/n_seq);
+
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {cpu});
+                if (llama_model_n_swa(model.get()) == 0 || !llama_model_has_decoder(model.get()) || llama_model_has_encoder(model.get())) {
+                    continue;
+                }
+
+                const std::vector<swa_batch_chat> & cs = n_seq == 1 ? chats_back : chats;
+
+                const swa_batch_result ref   = get_logits_swa_batch(model.get(), cs, 1, true, seed);
+                const swa_batch_result split = n_seq == 1 ? get_logits_swa_batch(model.get(), cs, 1, true, seed, SWA_BATCH_N_UBATCH, true)
+                                                          : get_logits_swa_batch(model.get(), cs, n_seq, false, seed);
+                const swa_batch_result uni   = n_seq == 1 ? get_logits_swa_batch(model.get(), cs, 1, true, seed, 4*SWA_BATCH_N_UBATCH, true)
+                                                          : get_logits_swa_batch(model.get(), cs, n_seq, true, seed);
+
+                // neither a stream of its own nor a batch of one ubatch can lose cells here: this error is what the order of the additions changes
+                double err_split = 0.0;
+                double err_uni   = 0.0;
+                for (size_t c = 0; c < cs.size(); c++) {
+                    err_split = std::max(err_split, nmse(ref.logits[c], split.logits[c]));
+                }
+                const double max_err = std::max(1e-9, 20.0*err_split);
+
+                size_t n_bad = 0;
+                for (size_t c = 0; c < cs.size(); c++) {
+                    const double err = nmse(ref.logits[c], uni.logits[c]);
+                    err_uni = std::max(err_uni, err);
+                    n_bad  += err > max_err ? 1 : 0;
+                }
+
+                char result[64];
+                snprintf(result, sizeof(result), "%.1e, %2zu/%zu wrong", err_uni, n_bad, cs.size());
+
+                n_tests++;
+                n_fail += n_bad > 0 ? 1 : 0;
+
+                LOG("|%20s|%6s|%5u|%016llx|%016llx|%13.1e|%28s|%s\n", llama_arch_name(arch), moe ? "MoE" : "Dense", n_seq,
+                        (unsigned long long) ref.hash, (unsigned long long) split.hash, err_split, result, n_bad == 0 ? "OK" : "FAIL");
+            }
+        }
+    }
+
+    LOG("%zu runs of models with a sliding window, %zu failed\n", n_tests, n_fail);
+
+    // no run at all would prove nothing
+    return n_fail == 0 && n_tests > 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2431,6 +2676,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool swa_batch = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2510,6 +2756,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--swa-batch") == 0) {
+            swa_batch = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2527,6 +2775,9 @@ int main(int argc, char ** argv) {
     try {
         if (!out.empty()) {
             return save_models(arch_filter, seed, stdev, verbosity, out);
+        }
+        if (swa_batch) {
+            return test_swa_batch(arch_filter, seed, stdev, verbosity);
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
