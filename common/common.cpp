@@ -1995,6 +1995,11 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    // common_fit_one_less_pass calls it without `loaded`, and compiles to nothing for a function it cannot call that way
+    const auto common_get_device_memory_data = [](const std::vector<std::string> & paths, const llama_model_params * mp, const llama_context_params * cp,
+            std::vector<ggml_backend_dev_t> & devs, uint32_t & ngl, uint32_t & ngl_skip, uint32_t & n_ctx_train, uint32_t & n_expert, ggml_log_level log_level) {
+        return ::common_get_device_memory_data(paths, mp, cp, devs, ngl, ngl_skip, n_ctx_train, n_expert, nullptr, log_level);
+    };
     common_fit_one_less_pass(params, model, mparams, cparams, common_get_device_memory_data);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
