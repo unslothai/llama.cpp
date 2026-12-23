@@ -23,6 +23,30 @@ def fixture_create_server():
     return create_server()
 
 
+def test_accepted_draft_at_context_limit():
+    # The fixture already has the 128-context Stories draft. Use it on both sides
+    # so the two positions right at the boundary are accepted without synthetic ids.
+    server.model_file = server.model_draft
+    server.model_hf_repo = server.model_hf_file = None
+    server.n_ctx = 256
+    server.n_slots = 1
+    server.spec_draft_n_min = 1
+    server.spec_draft_n_max = 2
+    server.enable_ctx_shift = False
+    server.start()
+    seed = server.make_request("POST", "/tokenize", data={
+        "content": "Once upon a time there was a little girl", "add_special": True,
+    }).body["tokens"]
+    prompt = seed[:1] + (seed[1:] * 124)[:123]
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "temperature": 0.0, "n_predict": 12, "return_tokens": True,
+    })
+    assert res.status_code == 200
+    assert res.body["timings"]["draft_n_accepted"] == 2
+    assert res.body["truncated"]
+    assert len(res.body["tokens"]) == 128 - len(prompt)
+
+
 def test_with_and_without_draft():
     global server
     request = {
@@ -176,6 +200,31 @@ def test_draft_n_ubatch_smaller_than_target():
     assert res_small.status_code == 200
     assert res_small.body["timings"]["draft_n"] > 0
     assert res_small.body["tokens"] == res_default.body["tokens"]
+
+
+def test_stop_on_last_context_token():
+    # Use the 128-token Stories fixture as the only model. No draft is needed.
+    server.model_file = server.model_draft
+    server.model_hf_repo = server.model_hf_file = None
+    server.model_draft = server.spec_type = None
+    server.n_slots = 1
+    server.n_ctx = 256
+    server.enable_ctx_shift = False
+    server.start()
+    seed = server.make_request("POST", "/tokenize", data={
+        "content": "Once upon a time there was a little girl", "add_special": True,
+    }).body["tokens"]
+    prompt = seed[:1] + (seed[1:] * 128)[:123]
+    req = {"prompt": prompt, "temperature": 0.0, "n_predict": 8, "cache_prompt": False}
+    ref = server.make_request("POST", "/completion", data=req).body
+    assert ref["tokens_predicted"] == 4 and ref["content"]
+    assert ref["stop_type"] == "limit" and ref["truncated"]
+    req["stop"] = [ref["content"]]
+    res = server.make_request("POST", "/completion", data=req).body
+    assert res["content"] == "" and res["stopping_word"] == ref["content"]
+    assert res["stop_type"] == "word" and not res["truncated"]
+    chunks = list(server.make_stream_request("POST", "/v1/completions", data={**req, "stream": True}))
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
 
 
 def test_slot_ctx_not_exceeded():
