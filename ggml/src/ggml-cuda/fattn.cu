@@ -1816,7 +1816,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
 
+#ifdef GGML_USE_HIP
+    const bool bit_mask = !kv_rows && ggml_flash_attn_ext_mask_is_bits(mask, K);
+    const bool pos_mask = mask && mask->type == GGML_TYPE_I32 && !bit_mask;
+#else
     const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
+#endif // GGML_USE_HIP
     if (pos_mask && kv_rows) {
         // over kv_rows: one block of row keys then query keys per slice
         if (mask->ne[3] != Q->ne[3] || mask->ne[0] < n_kv + Q->ne[1] || ggml_flash_attn_ext_has_bias(dst) ||
@@ -1907,6 +1912,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
         return BEST_FATTN_KERNEL_NONE;
     }
+
+#ifdef GGML_USE_HIP
+    // only the WMMA kernel with grouped Q heads and the RDNA4 prompt kernel read a bit mask. Over long caches the first is slower than
+    // the row list kernel of the fp16 mask: there the bit mask needs the second.
+    if (bit_mask) {
+        const bool ok = amd_wmma_available(cc) && gqa_opt_applies && Q->ne[3] == 1 && K->ne[3] == 1 && Q->ne[0] <= 256 && Q->ne[0] != 40 &&
+            Q->ne[0] != 72 && !ggml_flash_attn_ext_has_bias(dst) && ggml_is_contiguous(mask) && mask->ne[1] >= Q->ne[1] &&
+            Q->ne[1]*ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) > 16 &&
+            (K->ne[1] <= 8192 || ggml_cuda_flash_attn_ext_rdna4_256_applies(device, dst));
+        return ok ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
+    }
+#endif // GGML_USE_HIP
 
     const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
     if (bias_indexed) {
@@ -2272,6 +2289,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_flash_attn_ext_rdna4_256(ctx, dst)) {
+                break;
+            }
+#endif // GGML_USE_HIP
             // by default head 512 never reaches the MMA kernel on AMD WMMA: every such launch is the opt-in
             if (dst->src[0]->ne[0] == 512 && amd_wmma_available(ggml_cuda_info().devices[ctx.device].cc)) {
                 ggml_cuda_fattn_wmma512_note_launch(dst);

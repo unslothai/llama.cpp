@@ -438,6 +438,31 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
         const int32_t * const __restrict__ indices) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+#ifdef GGML_USE_HIP
+    if constexpr (!use_sparse && !use_cp_async && nbatch_fa % 32 == 0) {
+        if (stride_mask >= FATTN_BIT_MASK_FLAG) {
+            const uint32_t * const __restrict__ bits = (const uint32_t *) mask_h;
+            const int n_words = stride_mask & ~FATTN_BIT_MASK_FLAG;
+#pragma unroll
+            for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
+                const int j_sram = j1 + threadIdx.y;
+                const int j_vram = fastmodulo(j0 + j_sram, ne01);
+                if (j1 + nwarps > ncols1 && j_sram >= ncols1) {
+                    break;
+                }
+#pragma unroll
+                for (int i0 = 0; i0 < nbatch_fa; i0 += warp_size) {
+                    const int i = i0 + threadIdx.x;
+                    if (i < nbatch_fa) {
+                        const uint32_t w = bits[int64_t(j_vram)*n_words + (k_VKQ_0 + i)/32];
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = (w >> (i % 32)) & 1u ? half(0.0f) : half(-INFINITY);
+                    }
+                }
+            }
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
     if constexpr (!use_sparse) {
         if (stride_mask < 0) {
             const int32_t * const __restrict__ k_pos = (const int32_t *) mask_h;
@@ -1642,7 +1667,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     } else {
         constexpr bool oob_check = false;
+#ifdef GGML_USE_HIP
+        const int32_t * const __restrict__ batch_bits = stride_mask >= FATTN_BIT_MASK_FLAG ? indices : nullptr;
+#endif // GGML_USE_HIP
         for (; kb0 < kb0_stop-1; ++kb0) {
+#ifdef GGML_USE_HIP
+            // a batch of cells that all queries of the tile mask out adds nothing to the maximum, the row sum or the output
+            if (batch_bits && !((batch_bits[kb0/32] >> (kb0 % 32)) & 1)) {
+                continue;
+            }
+#endif // GGML_USE_HIP
             constexpr bool last_iter = false;
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
@@ -2257,8 +2291,14 @@ static __global__ void flash_attn_ext_f16(
         }
         const float * rel_f = banded_bias ?
             sinks + int64_t(sequence)*ne01.z*ne02*rel_extent : nullptr;
+#ifdef GGML_USE_HIP
+        const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                                  s31 >= FATTN_BIT_MASK_FLAG ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) :
+                                  KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+#else
         const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                                   KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+#endif // GGML_USE_HIP
 
         const float slope = banded_bias ? 1.0f :
             (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f);
@@ -2319,8 +2359,14 @@ static __global__ void flash_attn_ext_f16(
     }
     const float * rel_f = banded_bias ?
         sinks + int64_t(sequence)*ne01.z*ne02*rel_extent : nullptr;
+#ifdef GGML_USE_HIP
+    const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
+                              s31 >= FATTN_BIT_MASK_FLAG ? KV_rows_ptr + jt*fattn_bit_mask_n_occ(ne11, nbatch_fa) :
+                              KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+#else
     const int32_t * indices = use_sparse ? sparse_indices + (int64_t(sequence % ne33)*iter_j + jt)*ne11 :
                               KV_rows_ptr ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+#endif // GGML_USE_HIP
 
     const float slope = banded_bias ? 1.0f :
         (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f);

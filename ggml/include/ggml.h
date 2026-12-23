@@ -2704,6 +2704,19 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // the same selection over an all-zero mask, one bit per cell: I32 [n_kv/32, top_k->ne[1..3]], bit c%32 of word c/32 is set when
+    // cell c is kept. Only for the mask argument of ggml_flash_attn_ext (see there), ROCm backend only
+    GGML_API struct ggml_tensor * ggml_top_k_mask_bits(
+            struct ggml_context * ctx,
+            int64_t               n_kv,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    // true if mask is a bit mask over the cells of k (as opposed to the I32 position mask)
+    GGML_API bool ggml_flash_attn_ext_mask_is_bits(const struct ggml_tensor * mask, const struct ggml_tensor * k);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

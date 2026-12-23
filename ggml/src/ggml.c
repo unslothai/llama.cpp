@@ -5692,6 +5692,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
                 mask->ne[0] >= kv_rows->ne[0] + q->ne[1]);
         } else {
             GGML_ASSERT(mask->type == GGML_TYPE_F16 ||
+                (ggml_flash_attn_ext_mask_is_bits(mask, k) && max_bias == 0.0f && mask->ne[1] >= q->ne[1] && mask->ne[2] == 1) ||
                 (is_pos_mask && !kv_rows && max_bias == 0.0f && q->ne[3] == 1 &&
                  mask->ne[1] == 1 && mask->ne[2] == 1 && mask->ne[3] == 1 &&
                  mask->ne[0] >= k->ne[1] + q->ne[1]));
@@ -7121,6 +7122,34 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[4] = extra;
 
     return result;
+}
+
+struct ggml_tensor * ggml_top_k_mask_bits(
+        struct ggml_context * ctx,
+        int64_t               n_kv,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra) {
+    GGML_ASSERT(n_kv > 0 && n_kv % 32 == 0);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(score && score->type == GGML_TYPE_F32 && score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    GGML_ASSERT(blocks && blocks->type == GGML_TYPE_I32 && blocks->ne[2] == 1 && blocks->ne[3] == 1 && blocks->ne[1] == score->ne[0]);
+    GGML_ASSERT(extra && extra->type == GGML_TYPE_I32 && extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, n_kv/32, top_k->ne[1], top_k->ne[2], top_k->ne[3]);
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
+
+    return result;
+}
+
+bool ggml_flash_attn_ext_mask_is_bits(const struct ggml_tensor * mask, const struct ggml_tensor * k) {
+    return mask && mask->type == GGML_TYPE_I32 && 32*mask->ne[0] == k->ne[1];
 }
 
 ////////////////////////////////////////////////////////////////////////////////

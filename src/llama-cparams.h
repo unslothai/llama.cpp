@@ -48,6 +48,7 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool qsa_bit_mask;       // QSA prompts: the selection mask with one bit per cell (LLAMA_QSA_BIT_MASK=1, ROCm)
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_out_prod;     // weighted sums as an outer product instead of a transposed copy and mul_mat
