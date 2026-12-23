@@ -26,6 +26,20 @@ struct mtmd_image_preproc_out {
     }
 };
 
+// Inkling hMLP preprocessing; pixel_values_bthwc is row-major BTHWC [n_patches, 2, 40, 40, 3].
+struct mtmd_inkling_image_preproc_out {
+    mtmd_image_size source_size;
+    mtmd_image_size resized_size;
+    int patch_rows = 0;
+    int patch_cols = 0;
+    std::vector<uint8_t> resized_rgb;
+    std::vector<float> pixel_values_bthwc;
+};
+
+mtmd_inkling_image_preproc_out mtmd_image_preprocess_inkling(
+        const mtmd_image_u8 & img,
+        resize_algo algo = RESIZE_ALGO_LANCZOS);
+
 // base class, models must inherit from this class
 struct mtmd_image_preprocessor {
     const mtmd_hparams & hparams;
@@ -39,6 +53,8 @@ struct mtmd_image_preprocessor {
     virtual mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const { return preprocess(img); }
     // frame size of a video with n_frames sampled frames, as the reference video processor; false if none
     virtual bool get_video_frame_size(int /*n_frames*/, int /*width*/, int /*height*/, mtmd_image_size & /*out*/) const { return false; }
+    // model-specific max sampled video frames (0 = use template default)
+    virtual int get_video_max_frames() const { return 0; }
 };
 
 /**
@@ -132,6 +148,12 @@ struct mtmd_image_preprocessor_fixed_size : mtmd_image_preprocessor {
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
 };
 
+// Inkling: split an image into 40x40 hMLP patches, each duplicated across a fixed temporal dimension of two.
+struct mtmd_image_preprocessor_inkling : mtmd_image_preprocessor {
+    mtmd_image_preprocessor_inkling(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+};
+
 // resize image to multiple of patch_size*n_merge, while preserving aspect ratio
 // if image_resize_pad is true, the resized image will be padded, otherwise it will be either stretched or center-cropped depending on image_resize_pad
 // this is used by models with native support for dynamic image size, for example: Qwen-VL, Pixtral, Kimi-VL, etc
@@ -163,8 +185,10 @@ struct mtmd_image_preprocessor_qwen3vl : mtmd_image_preprocessor_dyn_size {
 };
 
 // LFM3-VL, same as qwen3vl but images are sized exactly as the transformers Qwen2-VL smart_resize
+// an image above image_input_max_pixels is first downscaled to it, as Pillow does (d1 media.py cap_pixels)
 struct mtmd_image_preprocessor_lfm3vl : mtmd_image_preprocessor_qwen3vl {
     using mtmd_image_preprocessor_qwen3vl::mtmd_image_preprocessor_qwen3vl;
+    mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
     mtmd_image_size target_size(const mtmd_image_size & original_size) const override;
 };
 
@@ -351,6 +375,8 @@ struct mtmd_image_preprocessor_granite : mtmd_image_preprocessor_llava_uhd {
 struct mtmd_image_preprocessor_muse_glimmer : mtmd_image_preprocessor {
     mtmd_image_preprocessor_muse_glimmer(const mtmd_model * model) : mtmd_image_preprocessor(model) {}
     mtmd_image_preproc_out preprocess(const mtmd_image_u8 & img) const override;
+    mtmd_image_preproc_out preprocess_video_frame(const mtmd_image_u8 & img) const override;
+    int get_video_max_frames() const override;
 };
 
 // pad bottom-right to a multiple of patch_size*n_merge; resize only if the image is above image_max_pixels

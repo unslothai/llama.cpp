@@ -1,7 +1,7 @@
 #pragma once
 
 #ifdef GGML_SHARED
-#    if defined(_WIN32) && !defined(__MINGW32__)
+#    if defined(_WIN32) && !defined(__MINGW32__) && !defined(GGML_IS_DEVICE_COMPILE)
 #        ifdef GGML_BUILD
 #            define GGML_API __declspec(dllexport) extern
 #        else
@@ -260,7 +260,8 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
+        GGML_TYPE_COUNT   = 144,
     };
 
     // [TAG_GGML_PREC]
@@ -272,6 +273,8 @@ extern "C" {
     // the precision parameters are stored as ggml_tensor.op_params to the respective ops
     enum ggml_prec {
         GGML_PREC_UNDEFINED = 0,
+        // true IEEE F32, no TF32/reassociation; ranks below GGML_PREC_F32 so "at least F32" checks accept it
+        GGML_PREC_F32_PEDANTIC = 5,
         GGML_PREC_F32       = 10,
         GGML_PREC_BF16      = 15,
         GGML_PREC_F16       = 20,
@@ -317,6 +320,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
     };
 
     // available tensor operations:
@@ -398,6 +402,7 @@ extern "C" {
         GGML_OP_FILL,
 
         GGML_OP_FLASH_ATTN_EXT,
+        GGML_OP_FLASH_ATTN_EXT_BANDED,
         GGML_OP_FLASH_ATTN_BACK,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
@@ -666,6 +671,22 @@ extern "C" {
     GGML_API size_t  ggml_get_mem_size       (const struct ggml_context * ctx);
     GGML_API size_t  ggml_get_max_tensor_size(const struct ggml_context * ctx);
 
+    // type of the results of the ops that compute new activations, for now only MUL_MAT and MUL_MAT_ID
+    // ggml_conv_1d, ggml_conv_2d, ggml_conv_3d and their _dw variants are built on MUL_MAT, so their results follow it too
+    // GGML_TYPE_F32 (default) or GGML_TYPE_BF16; to keep one op in F32, set F32 before it and set the type back after it
+    // not every backend supports a BF16 result or every op that reads one: check with ggml_backend_dev_supports_op before using BF16
+    GGML_API void           ggml_set_compute_type(struct ggml_context * ctx, enum ggml_type type);
+    GGML_API enum ggml_type ggml_get_compute_type(const struct ggml_context * ctx);
+
+    // change the result type of one MUL_MAT or MUL_MAT_ID op to GGML_TYPE_F32 or GGML_TYPE_BF16, for example to keep the logits in F32 in a context whose compute type is BF16:
+    //
+    //   struct ggml_tensor * logits = ggml_mul_mat(ctx, output, cur); // BF16 result
+    //   ggml_set_type(logits, GGML_TYPE_F32);                         // F32 result
+    //
+    // call it right after creating the op, before the result is used as an input: later ops take their types when they are created
+    // the result must not have memory yet (no_alloc context) and must not be a view
+    GGML_API void ggml_set_type(struct ggml_tensor * tensor, enum ggml_type type);
+
     GGML_API struct ggml_tensor * ggml_new_tensor(
             struct ggml_context * ctx,
             enum   ggml_type type,
@@ -892,6 +913,7 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // argmax along rows
+    // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
@@ -2284,6 +2306,19 @@ extern "C" {
             float                 max_bias,
             float                 logit_softcap);
 
+    // flash attention with an additive banded relative-position bias, applied after scale, no dense bias tensor:
+    //   rel_logits: [rel_extent, n_head, n_batch, ne3]; rel_dist = q_idx + (n_kv - n_batch) - kv_idx
+    //   score += rel_logits[rel_dist, head, q_idx, batch] iff 0 <= rel_dist < rel_extent
+    GGML_API struct ggml_tensor * ggml_flash_attn_ext_banded(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * rel_logits,
+            float                 scale,
+            int64_t               rel_extent);
+
     // same as ggml_flash_attn_ext, but each q slice attends to its own list of K/V rows
     // q:       [n_embd_k, n_batch, n_head,    ne3]
     // k:       [n_embd_k, n_rows,  n_head_kv, 1  ] shared by all q slices
@@ -2347,6 +2382,7 @@ extern "C" {
             struct ggml_tensor  * d,
             bool                  masked);
 
+    // sx is F32, F16 or BF16, the result has the type of sx
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
@@ -2471,6 +2507,8 @@ extern "C" {
     //   g     : [1, H_v, n_tokens, n_seqs] (scalar gate) or [S_v, H_v, n_tokens, n_seqs] (KDA)
     //   beta  : [1, H_v, n_tokens, n_seqs]
     //   state : [S_v, S_v, H_v, n_seqs] -- initial recurrent state s0
+    //
+    // q, k and v are F32 or BF16 (one type for the three), the other inputs and the output are F32
     //
     // the output packs the attention scores [S_v, H_v, n_tokens, n_seqs] followed by the final state [S_v, S_v, H_v, n_seqs]
     //
