@@ -351,16 +351,8 @@ jobs:
         # Extract the tarball
         tar -xzf rocm.tar.gz -C C:\opt\rocm --strip-components=1
 
-    # Keyed per gfx target and OS: the seven targets compile different device
-    # code from the same host sources, so a shared cache would mostly miss.
-    # save: false -- the explicit actions/cache/save step at the end of the job
-    # runs after packaging, so a failed package step does not persist a cache
-    # for a bundle that never shipped (same pattern as the CPU/CUDA children).
-    #
-    # The ROCm version is in the key, and in the restore prefix, because ccache hashes the compiler into every entry: a cache from another nightly can never hit.
     - name: Ensure unzip for the ccache action
-      # The Windows images dropped Git Bash's unzip; without it the ccache action fails and the leg builds uncached.
-      # Same step as in .github/actions/unsloth-cuda-windows-setup.
+      # Some Windows images ship Git without unzip; same step as in .github/actions/unsloth-cuda-windows-setup.
       shell: pwsh
       continue-on-error: true
       run: |
@@ -374,6 +366,13 @@ jobs:
         }
         exit 0
 
+    # Keyed per gfx target and OS: the seven targets compile different device
+    # code from the same host sources, so a shared cache would mostly miss.
+    # save: false -- the explicit actions/cache/save step at the end of the job
+    # runs after packaging, so a failed package step does not persist a cache
+    # for a bundle that never shipped (same pattern as the CPU/CUDA children).
+    #
+    # The ROCm version is in the key, and in the restore prefix, because ccache hashes the compiler into every entry: a cache from another nightly can never hit.
     - name: ccache
       # Best-effort; see the verification in Configure ccache below.
       continue-on-error: true
@@ -1305,8 +1304,8 @@ jobs:
       run: |
         sudo apt-get -o Acquire::Retries=5 install -y patchelf
         cd llama.cpp/build/bin
-        # Set RPATH to $ORIGIN so all libraries (including the comgr stub loader) find deps locally
-        for file in *.so* llama llama-* ggml-rpc-server; do
+        # Every file, not a list of names: `llama` and `ggml-rpc-server` were missed that way.
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] && patchelf --set-rpath '$ORIGIN' "$file" 2>/dev/null || true
         done
 
@@ -1338,8 +1337,11 @@ jobs:
         bundle="$(pwd -P)"
         system='^((libc|libm|libdl|libpthread|librt|libstdc\+\+|libgcc_s)\.so\.[0-9]+|ld-linux-x86-64\.so\.2)$'
         bad=""
-        for file in *.so* llama llama-* ggml-rpc-server; do
+        for file in *; do
           [ -f "$file" ] && [ ! -L "$file" ] || continue
+          rpath="$(patchelf --print-rpath "$file" 2>/dev/null)" || continue
+          # ldd cannot see this here: the linker's own RUNPATH is this very directory.
+          [ "$rpath" = '$ORIGIN' ] || bad+="$file: RUNPATH is '$rpath', not \$ORIGIN"$'\n'
           while read -r name arrow path _; do
             # vdso (and on some hosts the dynamic loader) is listed without "=>".
             [ "$arrow" = "=>" ] || continue

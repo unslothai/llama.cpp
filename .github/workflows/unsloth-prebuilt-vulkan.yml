@@ -96,8 +96,7 @@ jobs:
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
 
       - name: Ensure unzip for the ccache action
-        # The Windows images dropped Git Bash's unzip; without it the ccache action fails and the leg builds uncached.
-        # Same step as in .github/actions/unsloth-cuda-windows-setup.
+        # Some Windows images ship Git without unzip; same step as in .github/actions/unsloth-cuda-windows-setup.
         shell: pwsh
         continue-on-error: true
         run: |
@@ -352,8 +351,7 @@ jobs:
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
 
       - name: Ensure unzip for the ccache action
-        # The Windows images dropped Git Bash's unzip; without it the ccache action fails and the leg builds uncached.
-        # Same step as in .github/actions/unsloth-cuda-windows-setup.
+        # Some Windows images ship Git without unzip; same step as in .github/actions/unsloth-cuda-windows-setup.
         shell: pwsh
         continue-on-error: true
         run: |
