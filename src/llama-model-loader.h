@@ -93,6 +93,9 @@ struct llama_model_loader {
         // pass w to also record it, or nullptr to only ask
         bool add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w);
 
+        // bytes of the tensors add() accepted, with or without w (a no_alloc measurement too): read on demand, never resident
+        size_t bytes = 0;
+
         bool any() const {
             return !ranges.empty();
         }
