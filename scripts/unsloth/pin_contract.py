@@ -214,7 +214,7 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
             added.append((cur, ln[1:]))
     asserts = {path: op_assert_lines(git(["show", f"{pin['sha']}:{path}"], cwd, check=False))
                for path in {p for p, _ in added}
-               if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES}
+               if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES}
     # main_op_pin reads the enum, not an assert line the pin may only have reworded.
     pin_n = op_count(pin["sha"], cwd)
     main_op_pin = pin_n is not None and pin_n != op_count(fork, cwd)
@@ -273,7 +273,7 @@ def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
     total = hit = 0
     for path, wanted in contract["lines"].items():
         text = git(["show", f"{base}:{path}"], cwd, check=False)
-        if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES:
+        if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES:
             text = normalize_op_asserts(text)
         total += len(wanted)
         hit += sum(1 for w in wanted if w in text)
@@ -317,7 +317,7 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
         if not target.is_file():
             continue                          # already reported, or a deletion
         text = target.read_text(errors="replace")
-        if path.startswith("ggml/") and Path(path).suffix in SCAN_SUFFIXES:
+        if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES:
             text = normalize_op_asserts(text)
         # PATCH lines are judged by rpc_raised (comment-blanked), never by raw text.
         patch = [w for w in wanted if RPC_PATCH_RE.match(w)]
