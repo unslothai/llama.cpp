@@ -119,7 +119,7 @@ jobs:
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: cpu-linux-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
@@ -294,7 +294,7 @@ jobs:
 
       - name: ccache (Vulkan)
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: vulkan-linux-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
@@ -496,25 +496,10 @@ jobs:
           mkdir -p src
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
 
-      - name: Ensure unzip for the ccache action
-        # Some Windows images ship Git without unzip; same step as in .github/actions/unsloth-cuda-windows-setup.
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          if (Get-Command unzip -ErrorAction SilentlyContinue) { exit 0 }
-          if (Test-Path (Join-Path $env:ProgramFiles 'Git\usr\bin\unzip.exe')) { exit 0 }
-          foreach ($i in 1..3) {
-            choco install unzip -y --no-progress
-            if ($LASTEXITCODE -eq 0) { break }
-            Write-Output "::warning::choco install unzip failed ($LASTEXITCODE), attempt $i of 3"
-            if ($i -lt 3) { Start-Sleep -Seconds (20 * $i) }
-          }
-          exit 0
-
       - name: ccache
         # Best-effort; see the verification in Configure ccache below.
         continue-on-error: true
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03  # v1.2.23
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af  # v1.2.28
         with:
           key: cpu-windows-${{ matrix.arch }}-${{ inputs.tag }}
           restore-keys: |
