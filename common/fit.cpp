@@ -106,6 +106,14 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
+    ret.back().model_lazy = llama_model_lazy_size(model);
+    for (size_t i = 0; i < nd; i++) {
+        ret[i].moe_borrow_n_tokens = llama_model_moe_cache_borrow_n_tokens(model, llama_model_get_device(model, i));
+        ret[i].moe_borrow          = llama_get_moe_cache_borrow_size(ctx, llama_model_get_device(model, i));
+    }
+    for (llama_device_memory_data & dmd : ret) {
+        dmd.compute_shareable = llama_get_compute_shareable(ctx);
+    }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
@@ -258,6 +266,9 @@ common_memory_reports common_measure_memory(common_params & params) {
         res.n_ctx_min = res.n_ctx_max;
         res.info_min  = res.info_max;
     } else {
+        // the fit may have moved the model onto one GPU (common_fit_one_gpu), measure min there too
+        mparams.split_mode = params.split_mode;
+        mparams.main_gpu   = params.main_gpu;
         cparams.n_ctx = n_ctx_min;
         res.info_min  = common_fit_measure(paths_model, &mparams, &cparams, nullptr, &res.n_ctx_min, log_level);
     }
@@ -285,6 +296,10 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].model   = impl[i].mb.model;
         ret[i].context = impl[i].mb.context;
         ret[i].compute = impl[i].mb.compute;
+        ret[i].model_lazy = impl[i].model_lazy;
+        ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
+        ret[i].moe_borrow = impl[i].moe_borrow;
+        ret[i].compute_shareable = impl[i].compute_shareable;
     }
     return ret;
 }
@@ -362,14 +377,19 @@ static void common_params_fit_impl(
                     dmd.mb.model = 0;
                 }
             }
+            for (llama_device_memory_data & dmd : dmds_extra) {
+                dmd.compute_shareable = extra->shares_compute && devs_extra == devs && measured.back().compute_shareable;
+            }
 
             n_ctx_extra = cparams->n_ctx;
         }
 
         for (size_t id = 0; id < dmds.size(); id++) {
+            // the two contexts use the same compute buffers if both can, see llama_get_compute_shareable
+            const bool shared = dmds[id].compute_shareable && dmds_extra[id].compute_shareable;
             dmds[id].mb.model   += dmds_extra[id].mb.model;
             dmds[id].mb.context += dmds_extra[id].mb.context;
-            dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            dmds[id].mb.compute  = shared ? std::max(dmds[id].mb.compute, dmds_extra[id].mb.compute) : dmds[id].mb.compute + dmds_extra[id].mb.compute;
         }
     };
 
@@ -1030,6 +1050,118 @@ enum common_params_fit_status common_fit_params(
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);
     return status;
+}
+
+void common_fit_one_gpu(
+        common_params & params, llama_model_params & mparams, llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    const char * env = getenv("LLAMA_FIT_ONE_GPU");
+    if ((env && atoi(env) == 0) || params.split_mode != LLAMA_SPLIT_MODE_LAYER || mparams.split_mode != LLAMA_SPLIT_MODE_LAYER ||
+            params.n_gpu_layers != llama_model_default_params().n_gpu_layers || cparams.moe_cache_size != 0 ||
+            !params.speculative.draft.devices.empty()) {
+        return;
+    }
+    if (mparams.tensor_buft_overrides && mparams.tensor_buft_overrides->pattern) {
+        return;
+    }
+    // with all layers at the default, a non-zero split is the user's -ts (the fit only writes one with the layer counts it sets)
+    if (mparams.n_gpu_layers < 0 && mparams.tensor_split) {
+        for (size_t i = 0; i < llama_max_devices(); i++) {
+            if (mparams.tensor_split[i] != 0.0f) {
+                return;
+            }
+        }
+    }
+    // a host accelerator in -dev (e.g. BLAS) reports host memory and must never be picked
+    auto is_gpu = [](ggml_backend_dev_t dev) {
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    };
+    size_t n_gpu = 0;
+    if (mparams.devices) {
+        for (const ggml_backend_dev_t * d = mparams.devices; *d; d++) {
+            n_gpu += is_gpu(*d);
+        }
+    } else {
+        for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+            n_gpu += is_gpu(ggml_backend_dev_get(i));
+        }
+    }
+    if (n_gpu < 2) {
+        return;
+    }
+
+    int     best      = -1;
+    int64_t best_free = 0;
+    int64_t need      = 0;
+    int64_t need_dft  = 0;
+    try {
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
+        const std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+            params.model.get_paths(), &mparams, &cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        if (devs.size() < 2 || (mparams.n_gpu_layers >= 0 && uint32_t(mparams.n_gpu_layers) < hp_ngl + hp_nsk + 1)) {
+            return;
+        }
+        for (size_t i = 0; i < devs.size(); i++) {
+            if (is_gpu(devs[i]) && (best < 0 || dmds[i].free > best_free)) {
+                best      = int(i);
+                best_free = dmds[i].free;
+            }
+        }
+        if (best < 0) {
+            return;
+        }
+
+        // the host row holds the input layers in every placement, so only the device rows count
+        llama_model_params mp = mparams;
+        mp.split_mode   = LLAMA_SPLIT_MODE_NONE;
+        mp.main_gpu     = best;
+        mp.n_gpu_layers = -1;
+        mp.tensor_split = nullptr;
+        std::vector<ggml_backend_dev_t> devs_1;
+        const std::vector<llama_device_memory_data> dm = common_get_device_memory_data_impl(
+            params.model.get_paths(), &mp, &cparams, devs_1, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        for (size_t i = 0; i + 1 < dm.size(); i++) {
+            need += dm[i].mb.total();
+        }
+
+        if (extra) {
+            llama_model_params   mp_dft = *extra->mparams;
+            llama_context_params cp_dft = *extra->cparams;
+            mp_dft.split_mode   = LLAMA_SPLIT_MODE_NONE;
+            mp_dft.main_gpu     = best;
+            mp_dft.tensor_split = nullptr;
+            cp_dft.n_ctx        = cparams.n_ctx;
+            std::vector<ggml_backend_dev_t> devs_dft;
+            const std::vector<llama_device_memory_data> dd = common_get_device_memory_data_impl(
+                extra->paths_model, &mp_dft, &cp_dft, devs_dft, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            for (size_t i = 0; i + 1 < dd.size(); i++) {
+                need_dft += (extra->shares_model ? 0 : dd[i].mb.model) + dd[i].mb.context + dd[i].mb.compute;
+            }
+        }
+    } catch (const std::exception & e) {
+        LOG_INF("%s: --fit: one GPU not measured (%s): the split stays\n", __func__, e.what());
+        return;
+    }
+
+    const int64_t margin = int64_t(size_t(best) < params.fit_params_target.size() ? params.fit_params_target[best] : params.fit_params_target[0]);
+    const bool    holds  = best_free - need - need_dft >= margin;
+    LOG_INF("%s: --fit: one GPU (%d) %s the model: needs %" PRId64 " + %" PRId64 " MiB, %" PRId64 " MiB free, margin %" PRId64 " MiB%s\n",
+        __func__, best, holds ? "holds" : "does not hold", need/MiB, need_dft/MiB, best_free/MiB, margin/MiB, holds ? ": -sm none on it" : "");
+    if (!holds) {
+        return;
+    }
+
+    // params too: a -md drafter and a reload take their placement from them
+    mparams.split_mode   = LLAMA_SPLIT_MODE_NONE;
+    mparams.main_gpu     = best;
+    mparams.n_gpu_layers = -1;
+    params.split_mode    = LLAMA_SPLIT_MODE_NONE;
+    params.main_gpu      = best;
+    std::fill(std::begin(params.tensor_split), std::end(params.tensor_split), 0.0f);
+    mparams.tensor_split = params.tensor_split;
 }
 
 // device buffers from host RAM; OpenCL (Adreno, Intel), Hexagon (HTP) and OpenVINO (NPU, iGPU) report these as discrete GPUs.
