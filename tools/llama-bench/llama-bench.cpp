@@ -1740,7 +1740,7 @@ struct csv_printer : public printer {
 
 static std::string escape_json(const std::string & value) {
     std::string escaped;
-    for (auto c : value) {
+    for (unsigned char c : value) {
         if (c == '"') {
             escaped += "\\\"";
         } else if (c == '\\') {
@@ -2329,6 +2329,7 @@ int llama_bench(int argc, char ** argv) {
                 margins.data(),
                 inst.fit_min_ctx,
                 nullptr,
+                false,
                 params.verbose ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
        }
 
