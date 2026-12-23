@@ -30,6 +30,7 @@
 #include "rope.cuh"
 #include "set-rows.cuh"
 #include "snake.cuh"
+#include "fwht.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
 #include "gdn-conv.cuh"
@@ -4165,6 +4166,106 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     return 0;
 }
 
+// GGML_HIP_MMVQ_MULTI=1: the outputs of the products that ggml_cuda_mmvq_multi packs into one launch are all written at the first
+// of them, so none may reuse memory of the nodes in between. No check of the column count: deps that change with the batch size
+// would force a graph reallocation on every switch between prompt and generation.
+static void ggml_cuda_mmvq_multi_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (!ggml_hip_mmvq_multi_enabled()) {
+        return;
+    }
+    static constexpr int lookahead = 64; // as ggml_cuda_mmvq_multi
+    auto root = [](const ggml_tensor * t) {
+        while (t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    auto is_mmvq_multi_proj = [](const ggml_tensor * node) -> bool {
+        if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->view_src != nullptr ||
+                !ggml_is_contiguous(node) || ggml_get_src_scale(node, 0) != nullptr) {
+            return false;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        if (src0 == nullptr || src1 == nullptr || src0->op != GGML_OP_NONE || src0->view_src != nullptr ||
+                !ggml_is_matrix(src0) || !ggml_is_contiguous(src0) ||
+                src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+                ggml_cuda_op_mul_mat_use_fwht(node)) {
+            return false;
+        }
+        switch (src0->type) {
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_Q4_0:
+                return true;
+            default:
+                return false;
+        }
+    };
+
+    std::vector<bool> grouped(cgraph->n_nodes, false);
+    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+        if (grouped[i]) {
+            continue;
+        }
+        const ggml_tensor * base = cgraph->nodes[i];
+        if (!is_mmvq_multi_proj(base)) {
+            continue;
+        }
+        const ggml_tensor * act      = base->src[1];
+        const ggml_tensor * act_root = root(act);
+        const ggml_type     w_type   = base->src[0]->type;
+        const int64_t       w_k      = base->src[0]->ne[0];
+        const size_t        w_nb1    = base->src[0]->nb[1];
+
+        int idx[MMVQ_MULTI_MAX] = { i };
+        int n = 1;
+        for (int j = i + 1; j < cgraph->n_nodes && j <= i + lookahead && n < MMVQ_MULTI_MAX; ++j) {
+            const ggml_tensor * u = cgraph->nodes[j];
+            if (u->op == GGML_OP_MUL_MAT_ID || u->op == GGML_OP_FLASH_ATTN_EXT ||
+                    u->op == GGML_OP_GATED_DELTA_NET || u->op == GGML_OP_SSM_SCAN) {
+                break;
+            }
+            if (!grouped[j] && is_mmvq_multi_proj(u) && u->src[1] == act &&
+                    u->src[0]->type == w_type && u->src[0]->ne[0] == w_k && u->src[0]->nb[1] == w_nb1) {
+                const ggml_tensor * w_root = root(u->src[0]);
+                bool ok = true;
+                for (int k = i + 1; k < j && ok; ++k) {
+                    const ggml_tensor * v = cgraph->nodes[k];
+                    ok = ggml_cuda_is_view_or_noop(v) || root(v) != w_root;
+                }
+                if (ok) {
+                    idx[n++] = j;
+                    continue;
+                }
+            }
+            if (!ggml_cuda_is_view_or_noop(u) && root(u) == act_root) {
+                break;
+            }
+        }
+        if (n >= 2) {
+            for (int m = 1; m < n; ++m) {
+                grouped[idx[m]] = true;
+            }
+            // every node of the span and its inputs stay allocated up to the last product
+            ggml_tensor * last = cgraph->nodes[idx[n - 1]];
+            for (int m = idx[0]; m < idx[n - 1]; ++m) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[m], last);
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (cgraph->nodes[m]->src[s]) {
+                        params->add_alloc_dep(params->user_data, cgraph->nodes[m]->src[s], last);
+                    }
+                }
+            }
+        }
+    }
+}
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
@@ -4179,6 +4280,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     };
 
+    ggml_cuda_mmvq_multi_add_alloc_deps(cgraph, params);
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_gdn_conv_add_alloc_deps(cgraph, params);
     ggml_cuda_qsa_topk_sparse_add_alloc_deps(cgraph, params);
