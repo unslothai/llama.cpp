@@ -1713,11 +1713,32 @@ private:
     }
 };
 
+// MTMD_GPU_OOM_CPU_FALLBACK=0: a projector whose weights do not fit on the GPU fails to load, as before
+static bool mtmd_gpu_oom_cpu_fallback_enabled() {
+    const char * env = getenv("MTMD_GPU_OOM_CPU_FALLBACK");
+    return env == nullptr || atoi(env) != 0;
+}
+
 mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         const struct llama_model * text_model,
         const struct mtmd_context_params ctx_params) {
     try {
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
+    } catch (const mtmd_buffer_alloc_error & e) {
+        if (!ctx_params.use_gpu || !mtmd_gpu_oom_cpu_fallback_enabled()) {
+            LOG_ERR("%s: error: %s\n", __func__, e.what());
+            return nullptr;
+        }
+        // the GPU context was destroyed with the exception, so its buffers are free again
+        LOG_WRN("%s: %s; loading the projector on the CPU instead (MTMD_GPU_OOM_CPU_FALLBACK=0 to fail)\n", __func__, e.what());
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+    try {
+        mtmd_context_params cpu_params = ctx_params;
+        cpu_params.use_gpu = false;
+        return new mtmd_context(mmproj_fname, text_model, cpu_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
