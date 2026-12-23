@@ -243,6 +243,10 @@ class ModelBase:
                 self._source_tensor_names[name] = titem[0] if titem else None
                 if titem:
                     tname, tgen = titem
+                    if tname in tensors:
+                        raise ValueError(
+                            f"duplicate tensor '{tname}' found in the remote model; "
+                            f"refusing to silently overwrite")
                     tensors[tname] = tgen
 
             return tensors
@@ -306,10 +310,19 @@ class ModelBase:
                             data_gen = lambda data=data_torch: LazyTorchTensor.from_eager(data)  # noqa: E731
                         else:
                             data_gen = lambda data=data_torch: data  # noqa: E731
+                    # the index maps each tensor to one shard; a duplicate would silently overwrite it
+                    if weight_map and name in weight_map and weight_map[name] != part_name:
+                        raise ValueError(
+                            f"tensor '{name}' found in '{part_name}' but the index assigns "
+                            f"it to '{weight_map[name]}'; refusing to load a wrong-shard copy")
                     titem = self.filter_tensors((name, data_gen))
                     self._source_tensor_names[name] = titem[0] if titem else None
                     if titem:
                         tname, tgen = titem
+                        if tname in tensors:
+                            raise ValueError(
+                                f"duplicate tensor '{tname}' found in multiple model parts; "
+                                f"refusing to silently overwrite")
                         tensors[tname] = tgen
 
         # verify tensor name presence and identify potentially missing files
@@ -375,6 +388,20 @@ class ModelBase:
             self.gguf_writer.add_tensor(new_name, scale.flatten().numpy())
 
     def dequant_model(self):
+        # stacked-expert NVFP4 (w13_weight/w2_weight) is silently skipped by the NVFP4 repack and the dequant below
+        quant_config = self.hparams.get("quantization_config")
+        if isinstance(quant_config, dict) and quant_config.get("quant_method") in ("modelopt", "modelopt_mixed"):
+            stacked_expert_aux = [
+                n for n in self.model_tensors
+                if n.endswith((".scale2", ".input_amax", ".original_shape"))
+            ]
+            if stacked_expert_aux:
+                raise NotImplementedError(
+                    "This checkpoint stores quantized experts in the stacked ModelOpt NVFP4 layout "
+                    f"({len(stacked_expert_aux)} auxiliary tensors like {stacked_expert_aux[0]!r}), "
+                    "which is not supported yet. Convert from the unquantized (BF16) checkpoint instead."
+                )
+
         # If all quantized tensors were already handled (e.g. pure NVFP4), skip
         if self._is_nvfp4 and not any(k.endswith((".weight_scale", ".weight_scale_inv", ".input_scale", ".activation_scale", "_activation_scale", ".k_scale", ".v_scale")) for k in self.model_tensors):
             return
@@ -1803,6 +1830,14 @@ class ModelBase:
         self.prepare_tensors()
         if (self.ple_only or self.no_ple) and not self._has_ple:
             raise ValueError("model has no per-layer embedding table to export separately")
+        # zero tensors means the shards were never discovered, yet a metadata-only GGUF logs success
+        n_written = sum(len(shard) for shard in self.gguf_writer.tensors)
+        if n_written == 0:
+            raise ValueError(
+                "no tensors were written: the model shards could not be found. "
+                "Check that the safetensors filenames are discoverable (they must "
+                "start with 'model') or that model.safetensors exists."
+            )
         self.prepare_metadata(vocab_only=False)
         self.gguf_writer.write_header_to_file(path=self.fname_out)
         self.gguf_writer.write_kv_data_to_file()
@@ -2170,8 +2205,22 @@ class TextModel(ModelBase):
         tokens: list[str] = []
         toktypes: list[int] = []
 
-        from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+        except ValueError as exc:
+            if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
+                raise
+            tokenizer_config = self.dir_model / "tokenizer_config.json"
+            if not tokenizer_config.is_file() or not (self.dir_model / "tokenizer.json").is_file():
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {self.dir_model}") from exc
+            with tokenizer_config.open(encoding="utf-8") as f:
+                config = json.load(f)
+            if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
+            # Transformers 4 uses PreTrainedTokenizerFast for this backend.
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2294,6 +2343,9 @@ class TextModel(ModelBase):
         if chkhsh == "6e040dfe72e4b85855588c53acf4909ac4e98e55bc3a33cd7db499180dc42a78":
             # ref: https://huggingface.co/Aleph-Alpha/Kolibri-1
             res = "qwen2"
+        if chkhsh == "dd29ddb08bd5e061e622ac26801218dec521be7d720b7a10fc7abcb2c42a7221":
+            # ref: https://huggingface.co/software-mansion/Reverb-TTS
+            res = "qwen2"
         if chkhsh == "b3d1dd861f1d4c5c0d2569ce36baf3f90fe8a102db3de50dd71ff860d91be3df":
             # ref: https://huggingface.co/aari1995/German_Semantic_V3
             res = "jina-v2-de"
@@ -2302,6 +2354,9 @@ class TextModel(ModelBase):
             res = "gpt-2"
         if chkhsh == "df1bc34a6366466bcb36a9a1b1cc0afdb08cfe21c9250602c930f159085390a9":
             # ref: https://huggingface.co/Lernex/Metis-1.6-Logos
+            res = "gpt-2"
+        if chkhsh == "e3601052bbf874e4485e8446b502a3b7c0ddf997401909d8171be9296a691bb6":
+            # ref: https://huggingface.co/empero-ai/Quark-150M-32K-Base
             res = "gpt-2"
         if chkhsh == "9e454714343b69b99b71795c1d27a68c2a1d15dab111f4d353109f966af29da7":
             # ref: https://huggingface.co/LiquidAI/LFM2.5-8B-A1B
@@ -2315,6 +2370,12 @@ class TextModel(ModelBase):
         if chkhsh == "1f9825a388f700a6b591722f17d470cbbcf10973ece35d2fd14239a14110ae1a":
             # ref: https://huggingface.co/IFM/K2-Horizon-0.9B
             res = "k2-horizon"
+        if chkhsh == "a39372c92460bbbac950b7bc25ddc61768b9aa10ae4bd07d3336ef66f6b9fd41":
+            # ref: https://huggingface.co/jingyaogong/minimind-3
+            res = "gpt-2"
+        if chkhsh == "3cf38efd6f790de87c7d3e13011317a2614120ad3fea535981509eef7e153699":
+            # ref: https://huggingface.co/GeneralReasoning/Relic-Y2K-20B-Chat
+            res = "gpt-2"
         if chkhsh == "0ef9807a4087ebef797fc749390439009c3b9eda9ad1a097abbe738f486c01e5":
             # ref: https://huggingface.co/meta-llama/Meta-Llama-3-8B
             res = "llama-bpe"
@@ -2558,6 +2619,9 @@ class TextModel(ModelBase):
         if chkhsh == "ffdae2f611dc6903980be2fbb108467cb97376d7d03cd332bb7e2602f87fa1f1":
             # ref: https://huggingface.co/KRAFTON/Raon-1-mini-preview
             res = "raon"
+        if chkhsh == "01afdd8ef5978ceb978175f65f846c9773537eeb4ae45ab9c5242bd8bf2224a6":
+            # ref: https://huggingface.co/BILGEM-AI/Bilge-9B-base
+            res = "bilge"
 
         if res is None:
             logger.warning("\n")
