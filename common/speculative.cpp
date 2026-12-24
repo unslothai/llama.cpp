@@ -2176,6 +2176,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     common_dflash2_head_fallback head_fallback;
     std::vector<int64_t>      dflash2_seed;
 
+    std::vector<common_draft_tree_builder> tree_builders; // LLAMA_SPEC_TREE_N: one per sequence
+    common_draft_tree_builder::options     tree_opt = common_draft_tree_builder::options::from_env();
+
     // adaptive draft length (--spec-draft-adaptive): each verify row costs about adapt_cost of a one-token target
     // decode (MoE targets read more experts per extra row), so a long draft only pays off while the target accepts
     // most of it. Per sequence, a decayed estimate of the per-position acceptance p picks the length n in
@@ -2223,6 +2226,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        tree_builders.resize(tree_opt.n_nodes > 0 ? n_seq : 0);
+        GGML_ASSERT(tree_builders.empty() || selector_top_k <= common_draft_tree_builder::K_MAX);
+        if (!tree_builders.empty()) {
+            LOG_INF("%s: draft trees of up to %d nodes, depth %d\n", __func__, tree_opt.n_nodes, std::min(block_size - 1, common_draft_tree_depth()));
+        }
 
         adapt = this->params.adaptive && this->params.n_max > 2;
         if (const char * env = getenv("LLAMA_DFLASH2_ADAPT")) {
@@ -2336,7 +2344,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = adapt ? adapt_n[seq_id] : params.n_max;
+            const int32_t n_draft = dp.result_tree ? std::min(block_size - 1, common_draft_tree_depth()) : adapt ? adapt_n[seq_id] : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2375,7 +2383,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
+            const bool sample = (params.probabilistic || dp.result_tree) && dp.result_q;
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -2384,6 +2392,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+            }
+
+            if (dp.result_tree) {
+                draft_tree(dp, lattice + (size_t) (beg + 1) * n_embd_dec, n_block_tokens - 1, seq_id);
+                adapt_last[seq_id] = 0; // the length rule only learns from linear drafts
+                continue;
             }
 
             std::vector<float>   probs;
@@ -2466,6 +2480,40 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
             adapt_last[seq_id] = (int32_t) result.size();
+        }
+    }
+
+    // Based on glimmer-turbo (MIT License, Copyright (c) 2026 The glimmer-turbo authors), see licenses/LICENSE-glimmer-turbo.
+    void draft_tree(common_speculative_draft_params & dp, const float * lattice, int32_t n_rows, llama_seq_id seq_id) {
+        auto opt = tree_opt;
+        opt.depth_max = dp.n_max;
+        opt.draw      = dp.result_q != nullptr; // greedy targets are only matched
+        opt.temp      = opt.draw ? dp.temp : 1.0f;
+        opt.entropy   = dp.entropy;
+
+        auto & rng     = dflash2_rng[seq_id];
+        auto & builder = tree_builders[seq_id];
+
+        builder.set_history(*dp.prompt, dp.id_last);
+
+        *dp.result_tree = builder.build({ lattice, (size_t) n_embd_dec, n_rows, selector_top_k }, opt,
+            [&](const auto &, int32_t, const llama_token *, const float * q, int32_t n) {
+                double  u   = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                int32_t res = -1;
+                for (int32_t k = 0; k < n; ++k) {
+                    if (q[k] > 0.0f) {
+                        res = k;
+                        u  -= q[k];
+                        if (u < 0.0) {
+                            break;
+                        }
+                    }
+                }
+                return res;
+            });
+
+        for (size_t i = 1; i < dp.result_tree->nodes.size(); ++i) {
+            dp.result->push_back(dp.result_tree->nodes[i].id);
         }
     }
 
@@ -4040,7 +4088,7 @@ static void common_speculative_extend_drafts(common_speculative * spec, const st
         }
         auto & dp     = spec->dparams[seq_id];
         auto & result = *dp.result;
-        if (result.empty()) {
+        if (result.empty() || (dp.result_tree && !dp.result_tree->empty())) {
             continue;
         }
         st.n_draft = (int32_t) result.size();
@@ -4465,6 +4513,9 @@ common_params common_base_params_to_speculative(const common_params & params) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
+        if (common_draft_tree_n() > 0) { // one slot at a time drafts a tree, from a longer block
+            result.n_outputs_max = std::max(result.n_outputs_max, common_draft_tree_depth() + 1);
+        }
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
         }
@@ -4627,8 +4678,10 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft) {
-    const int64_t per_seq = 1 + (int64_t) std::max(0, n_draft);
-    const int64_t total   = (int64_t) n_parallel * per_seq;
+    const int64_t n_tree  = common_draft_tree_n(); // rows of a draft tree, only one sequence has one
+    const int64_t n_line  = 1 + (int64_t) std::max(0, n_draft);
+    const int64_t per_seq = std::max(n_line, n_tree);
+    const int64_t total   = std::max((int64_t) n_parallel * n_line, n_tree);
 
     return {
         /* .total   = */ (int32_t) std::min<int64_t>(n_batch, total),
@@ -5135,7 +5188,7 @@ void common_speculative_draft(common_speculative * spec) {
                     n_max = n_max > 0 ? std::min(n_max, dp.n_max_model) : dp.n_max_model;
                 }
 
-                if (n_max > 0) {
+                if (n_max > 0 && !(dp.result_tree && !dp.result_tree->empty())) {
                     if (!result.empty() && (int) result.size() > n_max) {
                         SPC_DBG("truncating draft to %d tokens\n", n_max);
                         result.resize(n_max);

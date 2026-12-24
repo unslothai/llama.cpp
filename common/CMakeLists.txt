@@ -112,6 +112,8 @@ add_library(${TARGET}
     sampling.cpp
     sampling.h
     dflash-prompt-tail.h
+    spec-tree.cpp
+    spec-tree.h
     speculative.cpp
     draft-chain-cut.h
     speculative.h

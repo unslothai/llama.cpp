@@ -1715,6 +1715,116 @@ bool common_sampler_draw_has_history(const common_params_sampling & params) {
             std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) != params.samplers.end());
 }
 
+// one position of the rejection test, see common_sampler_sample_and_accept_n_rejection(): the token is returned, not accepted
+static llama_token common_sampler_sample_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, llama_token draft, const std::vector<llama_token_data> & draft_q, bool grammar_first, bool & accepted) {
+    accepted = false;
+
+    // draws come from the sampler's own stream, so they stay independent of what was drafted
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+
+    std::vector<llama_token_data> residual;
+    std::vector<float>            q_by_id;
+
+    std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
+
+    // leaves the target distribution in the candidate array
+    const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idx, grammar_first);
+
+    // the test only reads p per candidate: sorting the whole vocabulary here cost about 10 ms per position
+    const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
+    const auto & q     = draft_q;
+
+    const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+    if (masked) {
+        cand.assign(cur_p->data, cur_p->data + cur_p->size);
+        llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+        llama_sampler_apply(gsmpl->grmr, &arr);
+    }
+
+    // a candidate the grammar rejects carries no probability, whatever the target thinks
+    auto p_raw = [&](size_t k) {
+        return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
+    };
+
+    // masking drops probability mass, so rescale what is left or the residual is over-weighted
+    float p_sum = 0.0f;
+    if (masked) {
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            p_sum += p_raw(k);
+        }
+    }
+
+    const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
+
+    auto p_of = [&](size_t k) {
+        return p_raw(k)*p_norm;
+    };
+
+    // q_x is never 0 for a token the draft produced, but guard the divide
+    const float q_x = prob_of(q.data(), q.size(), draft);
+
+    // a failed softmax of the draft gives NaN for its whole list: the residual below would drop every token on it, valid
+    // or not. Keep the token the target has drawn (LLAMA_SERVER_NONFINITE_GUARD=0: as before)
+    if (!std::isfinite(q_x) && common_sampler_nonfinite_enabled()) {
+        return id_tgt;
+    }
+
+    float p_x = 0.0f;
+    for (size_t k = 0; k < cur_p->size; ++k) {
+        if (cur_p->data[k].id == draft) {
+            p_x = p_of(k);
+            break;
+        }
+    }
+
+    if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+        accepted = true;
+        return draft;
+    }
+
+    // rejected: tokens outside q's support keep all of p
+    // q indexed by token id (a sparse q, e.g. top-k candidates, would otherwise be scanned once per candidate)
+    const size_t n_vocab = (size_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    bool dense = q.size() == n_vocab;
+    for (size_t k = 0; dense && k < q.size(); ++k) {
+        dense = q[k].id == (llama_token) k;
+    }
+    if (!dense) {
+        q_by_id.assign(n_vocab, 0.0f);
+        for (const auto & e : q) {
+            if (e.id >= 0 && (size_t) e.id < n_vocab) {
+                q_by_id[e.id] = e.p;
+            }
+        }
+    }
+    residual.clear();
+    float sum = 0.0f;
+    for (size_t k = 0; k < cur_p->size; ++k) {
+        const llama_token id = cur_p->data[k].id;
+        const float q_id = id < 0 || (size_t) id >= n_vocab ? 0.0f : dense ? q[id].p : q_by_id[id];
+        const float r = p_of(k) - q_id;
+        if (r > 0.0f) {
+            residual.push_back({ cur_p->data[k].id, 0.0f, r });
+            sum += r;
+        }
+    }
+
+    llama_token id = id_tgt;
+    if (sum > 0.0f) {
+        float u = uni(gsmpl->rng) * sum;
+        id = residual.back().id;
+        for (const auto & e : residual) {
+            u -= e.p;
+            if (u <= 0.0f) {
+                id = e.id;
+                break;
+            }
+        }
+    }
+
+    return id;
+}
+
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
@@ -1729,118 +1839,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     std::vector<llama_token> result;
     result.reserve(idxs.size());
 
-    // draws come from the sampler's own stream, so they stay independent of what was drafted
-    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
-
-    std::vector<llama_token_data> residual;
-    std::vector<float>            q_by_id;
-
-    std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
-
     size_t i = 0;
     for (; i < draft.size(); i++) {
-        // leaves the target distribution in the candidate array
-        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
-
-        // the test only reads p per candidate: sorting the whole vocabulary here cost about 10 ms per position
-        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
-        const auto & q     = draft_q[i];
-
-        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
-        if (masked) {
-            cand.assign(cur_p->data, cur_p->data + cur_p->size);
-            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
-            llama_sampler_apply(gsmpl->grmr, &arr);
-        }
-
-        // a candidate the grammar rejects carries no probability, whatever the target thinks
-        auto p_raw = [&](size_t k) {
-            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
-        };
-
-        // masking drops probability mass, so rescale what is left or the residual is over-weighted
-        float p_sum = 0.0f;
-        if (masked) {
-            for (size_t k = 0; k < cur_p->size; ++k) {
-                p_sum += p_raw(k);
-            }
-        }
-
-        const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
-
-        auto p_of = [&](size_t k) {
-            return p_raw(k)*p_norm;
-        };
-
-        // q_x is never 0 for a token the draft produced, but guard the divide
-        const float q_x = prob_of(q.data(), q.size(), draft[i]);
-
-        // a failed softmax of the draft gives NaN for its whole list: the residual below would drop every token on it, valid
-        // or not. Keep the token the target has drawn (LLAMA_SERVER_NONFINITE_GUARD=0: as before)
-        if (!std::isfinite(q_x) && common_sampler_nonfinite_enabled()) {
-            common_sampler_accept(gsmpl, id_tgt, true);
-            result.push_back(id_tgt);
-            break;
-        }
-
-        float p_x = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            if (cur_p->data[k].id == draft[i]) {
-                p_x = p_of(k);
-                break;
-            }
-        }
-
-        if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
-            common_sampler_accept(gsmpl, draft[i], true);
-            result.push_back(draft[i]);
-            continue;
-        }
-
-        // rejected: tokens outside q's support keep all of p
-        // q indexed by token id (a sparse q, e.g. top-k candidates, would otherwise be scanned once per candidate)
-        const size_t n_vocab = (size_t) llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-        bool dense = q.size() == n_vocab;
-        for (size_t k = 0; dense && k < q.size(); ++k) {
-            dense = q[k].id == (llama_token) k;
-        }
-        if (!dense) {
-            q_by_id.assign(n_vocab, 0.0f);
-            for (const auto & e : q) {
-                if (e.id >= 0 && (size_t) e.id < n_vocab) {
-                    q_by_id[e.id] = e.p;
-                }
-            }
-        }
-        residual.clear();
-        float sum = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            const llama_token id = cur_p->data[k].id;
-            const float q_id = id < 0 || (size_t) id >= n_vocab ? 0.0f : dense ? q[id].p : q_by_id[id];
-            const float r = p_of(k) - q_id;
-            if (r > 0.0f) {
-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
-                sum += r;
-            }
-        }
-
-        llama_token id = id_tgt;
-        if (sum > 0.0f) {
-            float u = uni(gsmpl->rng) * sum;
-            id = residual.back().id;
-            for (const auto & e : residual) {
-                u -= e.p;
-                if (u <= 0.0f) {
-                    id = e.id;
-                    break;
-                }
-            }
-        }
+        bool accepted;
+        const llama_token id = common_sampler_sample_rejection(gsmpl, ctx, idxs[i], draft[i], draft_q[i], grammar_first, accepted);
 
         common_sampler_accept(gsmpl, id, true);
         result.push_back(id);
 
-        break;
+        if (!accepted) {
+            break;
+        }
     }
 
     if (i == draft.size()) {
@@ -1849,6 +1858,51 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         common_sampler_accept(gsmpl, id, true);
 
         result.push_back(id);
+    }
+
+    return result;
+}
+
+float common_sampler_entropy(const struct common_sampler * gsmpl) {
+    const auto & cur_p = gsmpl->cur_p;
+
+    float res = 0.0f;
+    for (size_t k = 0; k < std::min<size_t>(cur_p.size, 256); ++k) {
+        const float p = cur_p.data[k].p;
+        res -= p > 0.0f ? p*std::log(p) : 0.0f;
+    }
+    return res;
+}
+
+// Based on glimmer-turbo (MIT License, Copyright (c) 2026 The glimmer-turbo authors), see licenses/LICENSE-glimmer-turbo.
+std::vector<llama_token> common_sampler_sample_and_accept_tree(struct common_sampler * gsmpl, struct llama_context * ctx, int idx0, const common_draft_tree & tree, std::vector<int32_t> & path, std::vector<float> * entropy, bool grammar_first) {
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    std::vector<llama_token> result;
+    path.clear();
+
+    for (int32_t v = 0; v >= 0;) {
+        path.push_back(v);
+
+        const auto & node = tree.nodes[v];
+
+        // a drawn child is tested by rejection, the other children only match what the target takes itself
+        llama_token id;
+        bool accepted;
+        if (node.drawn >= 0) {
+            id = common_sampler_sample_rejection(gsmpl, ctx, idx0 + v, tree.nodes[node.drawn].id, node.q, grammar_first, accepted);
+        } else {
+            id = common_sampler_sample(gsmpl, ctx, idx0 + v, grammar_first);
+        }
+
+        if (entropy) {
+            entropy->push_back(common_sampler_entropy(gsmpl));
+        }
+
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+
+        v = llama_vocab_is_eog(vocab, id) ? -1 : tree.find(v, id);
     }
 
     return result;

@@ -77,12 +77,21 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// LLAMA_SPEC_TREE_N: positions cannot express the mask of a draft tree
+static bool llama_fa_pos_mask_blocked() {
+    static const bool blocked = [] {
+        const char * s = getenv("LLAMA_SPEC_TREE_N");
+        return s != nullptr && atoi(s) > 1;
+    }();
+    return blocked;
+}
+
 static bool llama_fa_pos_mask_enabled() {
     static const bool enabled = [] {
         const char * s = getenv("LLAMA_FA_POS_MASK");
         return s != nullptr && strcmp(s, "1") == 0;
     }();
-    return enabled;
+    return enabled && !llama_fa_pos_mask_blocked();
 }
 
 // LLAMA_FA_UNIFIED_MASK=1: the position mask also for the K/V row lists of a unified cache with several sequences
@@ -91,7 +100,7 @@ static bool llama_fa_unified_mask_enabled() {
         const char * s = getenv("LLAMA_FA_UNIFIED_MASK");
         return s != nullptr && strcmp(s, "1") == 0;
     }();
-    return enabled;
+    return enabled && !llama_fa_pos_mask_blocked();
 }
 
 static bool use_fa_pos_mask(
@@ -117,7 +126,7 @@ static bool llama_fa_pos_mask_rows_enabled() {
         const char * s = getenv("LLAMA_FA_POS_MASK_ROWS");
         return s != nullptr && strcmp(s, "1") == 0;
     }();
-    return enabled;
+    return enabled && !llama_fa_pos_mask_blocked();
 }
 
 // I32 position mask over the kv_rows slices: every query of a slice must belong to the same sequence,

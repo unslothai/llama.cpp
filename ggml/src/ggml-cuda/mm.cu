@@ -17,6 +17,7 @@
 #include "mmvq-f32.cuh"
 #include "mm-small-k.cuh"
 #include "wmma-f32.h"
+#include "u4.cuh"
 
 #include <cctype>
 #include <cinttypes>
@@ -1130,6 +1131,10 @@ void ggml_cuda_moe_scale_reduce_apply_scale(ggml_backend_cuda_context & ctx, ggm
 }
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[0]->type == GGML_TYPE_Q4_U) {
+        ggml_cuda_u4_mul_mat(ctx, dst);
+        return;
+    }
     const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ?
         ggml_cuda_mul_mat_id(ctx, dst) : ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {

@@ -12085,6 +12085,14 @@ void llama_memory_seq_keep(
     mem->seq_keep(seq_id);
 }
 
+bool llama_memory_can_keep_batch(llama_memory_t mem) {
+    return mem && mem->can_keep_batch();
+}
+
+bool llama_memory_seq_keep_batch(llama_memory_t mem, llama_seq_id seq_id, const int32_t * idxs, int32_t n_idxs) {
+    return mem ? mem->seq_keep_batch(seq_id, idxs, n_idxs) : true;
+}
+
 void llama_memory_seq_add(
         llama_memory_t mem,
           llama_seq_id seq_id,
