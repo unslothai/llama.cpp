@@ -2288,7 +2288,8 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
     output_reorder();
 
     if (!sampling.logits.has_data()) {
-        return model.vocab.n_tokens();
+        // samplers are attached but returned no logits: no row has any
+        return sampling.logits_count.empty() ? model.vocab.n_tokens() : 0;
     }
 
     try {
@@ -4581,6 +4582,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (has_samplers || sampled_ids) {
             const auto stride = n_vocab;
 
+            if (has_samplers && !output_reserve_sampling(res)) {
+                return -2;
+            }
+
             // async copy the sampling data from the backend to the host
             copy_tensor_async_rows(res->t_sampled,        sampling.sampled,    1,      n_outputs_prev, sched.get());
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
@@ -6543,6 +6548,29 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 // output
 //
 
+// the host rows for the logits, probabilities and candidates of backend samplers are allocated by the first decode whose graph
+// returns them (output_reserve_sampling). A sampler that returns only its token (the device argmax, parked or not) never needs
+// them: 65 rows of a 248K vocabulary, the outputs of one n-gram draft, were 194 MiB of pinned memory that nothing read
+// LLAMA_OUTPUT_LAZY=0: allocate them with the other outputs
+static bool llama_output_lazy() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_OUTPUT_LAZY");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+// a caller that announces several outputs per sequence (n_outputs_max_per_seq, the verified draft of a server) gets the rows of
+// one such batch with the first allocation: growing the pinned buffer in the middle of a reply stalls it
+// LLAMA_OUTPUT_RESERVE_SEQ=0: grow when the batch comes
+static bool llama_output_reserve_seq() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_OUTPUT_RESERVE_SEQ");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool sampled_probs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
@@ -6588,7 +6616,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
 
     // Allocate backend sampling output buffers if there are backend samplers configured.
     const bool has_sampling = !sampling.samplers.empty();
-    if (has_sampling) {
+    const bool sampling_lazy = has_sampling && llama_output_lazy();
+    if (sampling_lazy) {
+        backend_float_count = sampled_probs ? n_vocab * n_outputs_max : 0;
+        backend_token_count = n_outputs_max;                    // sampled
+    } else if (has_sampling) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
@@ -6604,13 +6636,27 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
     }
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
-    const size_t new_size  =
+    size_t new_size  =
         (logits.size + embd.size + embd_nextn.size + embd_layer_inp_float_count + backend_float_count) * sizeof(float) +
         (                                                                         backend_token_count) * sizeof(llama_token);
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
     if (!buf_output || prev_size < new_size) {
+        const int64_t n_rows_seq = cparams.n_outputs_max_per_seq;
+        if (llama_output_reserve_seq() && !model.no_alloc() && n_rows_seq > n_outputs_max && n_rows_seq < (int64_t) n_batch) {
+            size_t n_row = (logits.size + embd.size + backend_float_count + backend_token_count) / n_outputs_max * sizeof(float);
+            if (has_embd_nextn && cparams.embeddings_nextn_masked) {
+                n_row += n_embd_nextn * sizeof(float);
+            }
+            // one more token per row: a sampler attached later returns it
+            const size_t n_more = (n_rows_seq - n_outputs_max) * n_row + n_rows_seq * sizeof(llama_token);
+            // no more than 256 MiB ahead of the need
+            if (n_more <= 256ull*1024*1024) {
+                new_size += n_more;
+            }
+        }
+
         if (buf_output) {
 #ifndef NDEBUG
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
@@ -6641,6 +6687,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
             return 0;
         }
         ggml_backend_buffer_clear(buf_output.get(), 0);
+        n_output_allocs++;
     }
 
     float * output_base = (float *) ggml_backend_buffer_get_base(buf_output.get());
@@ -6667,7 +6714,14 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
         }
     }
 
-    if (has_sampling) {
+    if (sampling_lazy) {
+        // no rows until a graph returns some, see output_reserve_sampling
+        sampling.logits     = {nullptr, 0};
+        sampling.candidates = {nullptr, 0};
+
+        sampling.logits_count.assign(n_outputs_max, 0);
+        sampling.candidates_count.assign(n_outputs_max, 0);
+    } else if (has_sampling) {
         sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.logits.size * sizeof(float);
 
@@ -6690,7 +6744,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
         sampling.candidates_count.clear();
     }
 
-    if (has_sampling || sampled_probs) {
+    if (sampling_lazy && !sampled_probs) {
+        sampling.probs = {nullptr, 0};
+        sampling.probs_count.assign(n_outputs_max, 0);
+    } else if (has_sampling || sampled_probs) {
         sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.probs.size * sizeof(float);
         sampling.probs_count.assign(n_outputs_max, 0);
@@ -6714,6 +6771,53 @@ uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool
     GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
 
     return n_outputs_max;
+}
+
+size_t llama_context::output_buf_size(uint32_t * n_allocs) const {
+    if (n_allocs) {
+        *n_allocs = n_output_allocs;
+    }
+    return (buf_output   ? ggml_backend_buffer_get_size(buf_output.get())   : 0) +
+           (buf_sampling ? ggml_backend_buffer_get_size(buf_sampling.get()) : 0);
+}
+
+// rows for what the backend samplers of this graph return besides the token, for all outputs of the running decode
+bool llama_context::output_reserve_sampling(const llm_graph_result * res) {
+    if (sampling.logits.has_data()) {
+        return true; // the rows of this decode are there
+    }
+
+    const auto any = [](const std::vector<ggml_tensor *> & v) {
+        return std::any_of(v.begin(), v.end(), [](const ggml_tensor * t) { return t != nullptr; });
+    };
+    if (!any(res->t_sampled_logits) && !any(res->t_sampled_probs) && !any(res->t_candidates)) {
+        return true;
+    }
+
+    const size_t n      = (size_t) model.vocab.n_tokens() * sampling.logits_count.size();
+    const size_t n_size = n*(2*sizeof(float) + sizeof(llama_token));
+
+    if (!buf_sampling || ggml_backend_buffer_get_size(buf_sampling.get()) < n_size) {
+        ggml_backend_sched_synchronize(sched.get()); // a copy into the old rows may be in flight
+        buf_sampling.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(buf_output.get()), n_size));
+        if (!buf_sampling) {
+            LLAMA_LOG_ERROR("%s: failed to allocate the sampling output buffer of size %.2f MiB\n", __func__, n_size / (1024.0 * 1024.0));
+            return false;
+        }
+        ggml_backend_buffer_clear(buf_sampling.get(), 0);
+        n_output_allocs++;
+        LLAMA_LOG_DEBUG("%s: sampling output buffer size = %8.2f MiB\n", __func__, n_size / (1024.0 * 1024.0));
+    }
+
+    float * base = (float *) ggml_backend_buffer_get_base(buf_sampling.get());
+
+    sampling.logits     = {base, n};
+    sampling.candidates = {(llama_token *) (base + n), n};
+    if (!sampling.probs.has_data()) {
+        sampling.probs = {base + 2*n, n};
+    }
+
+    return true;
 }
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
@@ -6787,20 +6891,19 @@ void llama_context::output_reorder() {
         }
 
         if (!sampling.samplers.empty()) {
-            assert(sampling.logits.size > 0);
-            assert(sampling.probs.size > 0);
-            assert(sampling.candidates.size > 0);
             assert(sampling.sampled.size > 0);
             assert(sampling.logits_count.size() > 0);
             assert(sampling.probs_count.size() > 0);
             assert(sampling.candidates_count.size() > 0);
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
-            }
+            if (sampling.logits.has_data()) {
+                for (uint64_t k = 0; k < n_vocab; ++k) {
+                    std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
+                }
 
-            for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+                for (uint64_t k = 0; k < n_vocab; ++k) {
+                    std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+                }
             }
 
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);

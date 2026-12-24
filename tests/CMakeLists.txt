@@ -370,6 +370,16 @@ llama_build_and_test(test-speculative-extend.cpp LABEL behavior)
 llama_test(test-speculative-extend NAME test-speculative-extend-on ARGS on)
 set_tests_properties(test-speculative-extend-on PROPERTIES ENVIRONMENT "LLAMA_SPEC_EXTEND=16")
 
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # the host output buffers of backend samplers: rows only for what a graph returns, no growth at the first draft
+    # (internal functions, not exported with LLAMA_API on Windows)
+    llama_build_and_test(test-output-reserve.cpp LABEL behavior ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-output-reserve PROPERTIES FIXTURES_REQUIRED speculative-model)
+    llama_test(test-output-reserve NAME test-output-reserve-off ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf" off)
+    set_tests_properties(test-output-reserve-off PROPERTIES FIXTURES_REQUIRED speculative-model
+        ENVIRONMENT "LLAMA_OUTPUT_LAZY=0;LLAMA_OUTPUT_RESERVE_SEQ=0")
+endif()
+
 # the greedy argmax of common_sampler_sample selects what the sampler chain selects, also with its kill switches set
 llama_build_and_test(test-sampling-greedy-argmax.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-sampling-greedy-argmax PROPERTIES FIXTURES_REQUIRED speculative-model)
