@@ -735,6 +735,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// RDNA3 and RDNA4 have warp_size == 32, so the loops over the Q4_K / Q5_K scales never leave the tile and "if (i < I)" only costs
+// time. % is faster for all tiles on gfx1151, and for all but the widest on gfx1201. Other GPUs are not measured yet.
+#if defined(__gfx1151__)
+#define GGML_CUDA_MMQ_Q45_K_ROW_CHECK(J) false
+#elif defined(__gfx1201__)
+#define GGML_CUDA_MMQ_Q45_K_ROW_CHECK(J) ((J) >= 128)
+#endif // defined(__gfx1151__)
+
 template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_K(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -767,7 +775,12 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     constexpr int rows_per_warp = warp_size / 2;
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
-#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#if defined(GGML_CUDA_MMQ_Q45_K_ROW_CHECK)
+        constexpr bool row_check = GGML_CUDA_MMQ_Q45_K_ROW_CHECK(J);
+        const int i_all = i0 + threadIdx.y*rows_per_warp + threadIdx.x/2;
+        int i = row_check ? i_all : i_all % I;
+        if (!row_check || i < I) {
+#elif defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
         // Need if on AMD instead of % because warp_size == 64
         // This causes double work and throughput loss (MI300X)
         // H100 loses about 100 t/s with 'if' condition over '%'
@@ -857,7 +870,12 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
     constexpr int rows_per_warp = warp_size / 2;
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
-#if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
+#if defined(GGML_CUDA_MMQ_Q45_K_ROW_CHECK)
+        constexpr bool row_check = GGML_CUDA_MMQ_Q45_K_ROW_CHECK(J);
+        const int i_all = i0 + threadIdx.y*rows_per_warp + threadIdx.x/2;
+        int i = row_check ? i_all : i_all % I;
+        if (!row_check || i < I) {
+#elif defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(GCN)
         // Need if on AMD instead of % because warp_size == 64
         // This causes double work and throughput loss (MI300X)
         // H100 loses about 100 t/s with 'if' condition over '%'
