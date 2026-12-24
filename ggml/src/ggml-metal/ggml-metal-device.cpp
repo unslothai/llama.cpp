@@ -1123,6 +1123,22 @@ static int ggml_metal_mv_q8_0_nsg(int64_t ne00) {
     return (int) std::max<int64_t>(1, std::min<int64_t>(N_SG_Q8_0, (nb + 7)/8));
 }
 
+// the multi-row mul_mv kernels load every src0 row of a threadgroup, also those past ne01, and drop their sums at the store
+// true: the last threadgroup is not full, the kernel must stay inside src0. full threadgroups keep the kernel without checks
+static bool ggml_metal_mul_mv_bounds_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_METAL_MUL_MV_BOUNDS");
+        return !(env && env[0] == '0' && env[1] == '\0');
+    }();
+    return enabled;
+}
+
+static bool ggml_metal_mul_mv_need_bounds(ggml_type tsrc0, int64_t ne01, int nr0, int nsg) {
+    const bool row_group = tsrc0 == GGML_TYPE_F32  || tsrc0 == GGML_TYPE_F16  || tsrc0 == GGML_TYPE_BF16 ||
+                           tsrc0 == GGML_TYPE_Q8_0 || tsrc0 == GGML_TYPE_F8_E4M3;
+    return ggml_metal_mul_mv_bounds_enabled() && ne01 % (row_group ? nr0 : nr0*nsg) != 0;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1360,8 +1376,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
+    const bool mv_bounds = ggml_metal_mul_mv_need_bounds(tsrc0, ne01, nr0, nsg);
+
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_bc=%d", base, nsg, ne12, r2, r3, split, mv_bounds);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1372,6 +1390,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
+        ggml_metal_cv_set_bool (cv, mv_bounds,      FC_MUL_MV + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1391,11 +1410,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
 
     const int nsg = ggml_metal_mv_q8_0_nsg(op->src[0]->ne[0]);
 
+    const bool mv_bounds = ggml_metal_mul_mv_need_bounds(op->src[0]->type, op->src[0]->ne[1], N_R0_Q8_0, nsg);
+
     char base[256];
     char name[256];
 
     snprintf(base, 256, "kernel_mul_mv_q8_0_f32_scale_silu");
-    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+    snprintf(name, 256, "%s_nsg=%d_bc=%d", base, nsg, mv_bounds);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1406,6 +1427,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_scal
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, false, FC_MUL_MV + 5);
+        ggml_metal_cv_set_bool (cv, mv_bounds, FC_MUL_MV + 6);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1827,8 +1849,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             }
     };
 
+    const bool mv_bounds = ggml_metal_mul_mv_need_bounds(tsrc0, ne01, nr0, nsg);
+    // skipped expert (i02 == -1): one threadgroup clears the result, not all of them
+    const bool mv_zero1  = ggml_metal_mul_mv_bounds_enabled();
+
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+    snprintf(name, 256, "%s_nsg=%d_split=%d_bc=%d_z1=%d", base, nsg, split, mv_bounds, mv_zero1);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1839,6 +1865,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split, FC_MUL_MV + 5);
+        ggml_metal_cv_set_bool (cv, mv_bounds, FC_MUL_MV + 6);
+        ggml_metal_cv_set_bool (cv, mv_zero1,  FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
