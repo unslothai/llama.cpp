@@ -6,6 +6,8 @@
 // The mock GPU backend and the model builder are those of test-moe-early-resident.
 // Prompt batches (> 32 tokens) copy the cached experts on the device and upload the others: test_prompt_copies checks the logits
 // against a context without the cache, and that the later visits also copy their cached experts (LLAMA_MOE_CACHE_LOOP_COPY=1).
+// test_smallest_cache: the minimum of --moe-cache-mib auto counts a looped layer once, as the cache does, and a cache of that size
+// gives the logits of a large one, also with a full ubatch of 2048 tokens and with two sequences.
 #include "common.h"
 #include "ggml.h"
 #include "../ggml/src/ggml-impl.h"
@@ -23,6 +25,7 @@
 #include "../src/llama-model.h"
 #include "../src/llama-context.h"
 #undef private
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cassert>
@@ -814,6 +817,130 @@ static std::vector<float> run_chats(llama_context * ctx, int n_chats) {
     return res;
 }
 
+// logits of two sequences: a ubatch of 2048 tokens for their prompts, then ubatches with a token of each
+static std::vector<float> run_two_sequences(llama_context * ctx) {
+    const int n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const int n_prompt = 1024;
+    std::vector<float> res;
+    llama_batch batch = llama_batch_init(2*n_prompt, 0, 1);
+    auto add = [&](llama_token token, llama_pos pos, llama_seq_id seq, bool logits) {
+        batch_add(batch, token, pos);
+        batch.seq_id[batch.n_tokens - 1][0] = seq;
+        batch.logits[batch.n_tokens - 1]    = logits;
+    };
+    auto run = [&]() {
+        GGML_ASSERT(llama_decode(ctx, batch) == 0);
+        for (int i = 0; i < batch.n_tokens; ++i) {
+            if (batch.logits[i]) {
+                const float * l = llama_get_logits_ith(ctx, i);
+                res.insert(res.end(), l, l + n_vocab);
+            }
+        }
+        batch.n_tokens = 0;
+    };
+    for (int c = 0; c < 2; ++c) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        std::mt19937 gen(99 + c);
+        for (llama_seq_id seq = 0; seq < 2; ++seq) {
+            for (int i = 0; i < n_prompt; ++i) {
+                add((llama_token) (gen() % n_vocab), i, seq, i >= n_prompt - 8);
+            }
+        }
+        run();
+        for (int i = 0; i < 12; ++i) {
+            add((llama_token) ((c*17 + 5*i) % n_vocab), n_prompt + i, 0, true);
+            add((llama_token) ((c*29 + 7*i + 3) % n_vocab), n_prompt + i, 1, true);
+            run();
+        }
+    }
+    llama_batch_free(batch);
+    return res;
+}
+
+// a looped model with one layer outside the core whose experts have a size of their own (as layer 0 of Inkling-2-Mini UD-Q3_K_XL)
+static bool test_smallest_cache(const llama_model_params & mp) {
+    const uint32_t n_expert = 16;
+    const uint32_t n_ff     = 96;
+    ggml_context_ptr stubs;
+    gguf_context_ptr meta = make_inkling2_loop_scaled_meta(stubs, n_expert, n_ff);
+    ggml_tensor * up   = ggml_new_tensor_3d(stubs.get(), GGML_TYPE_F16, 64, 2*n_ff, n_expert);
+    ggml_tensor * down = ggml_new_tensor_3d(stubs.get(), GGML_TYPE_F16, n_ff, 64, n_expert);
+    ggml_set_name(up,   "blk.3.ffn_gate_up_exps.weight");
+    ggml_set_name(down, "blk.3.ffn_down_exps.weight");
+    gguf_add_tensor(meta.get(), up);
+    gguf_add_tensor(meta.get(), down);
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
+    GGML_ASSERT(model != nullptr);
+
+    // layer 3 has half the size of the layers 0 to 2: 3.5 layers of experts once, 7.5 when the 3 visits of the layers 1 and 2 count.
+    // The cache is split by the size of the groups, and layer 3 needs the slots of a token (4) and one more
+    const size_t small = ggml_nbytes(up) + ggml_nbytes(down);
+    const size_t need  = small/n_expert*(4 + 1);
+    setenv("LLAMA_MOE_CACHE_MIN_ONCE", "0", 1);
+    const size_t every = llama_model_moe_cache_min_size(model.get());
+    setenv("LLAMA_MOE_CACHE_MIN_ONCE", "1", 1); // the mock GPU is not a CUDA device
+    const size_t once  = llama_model_moe_cache_min_size(model.get());
+    printf("test-moe-cache-loop-logits: smallest cache %zu bytes, %zu when every visit counts, a token of the small layer %zu\n", once, every, need);
+    if (once != 7*need + 1 || every != 15*need + 1) {
+        fprintf(stderr, "FAIL: expected 7 and 15 times the experts of a token of the small layer\n");
+        return false;
+    }
+
+    bool ok = true;
+    const char * const names[] = { "chats, ubatch 64", "two sequences, ubatch 2048", "chats, misses on the CPU" };
+    for (int run = 0; run < 3; ++run) {
+        const bool two   = run == 1;
+        const bool share = run == 2; // each group needs the slots of one more token, they stay zero for the misses that the CPU computes
+        llama_context_params cp = llama_context_default_params();
+        cp.moe_cache_cpu_share = share ? 1.0f : 0.0f;
+        cp.n_ctx           = two ? 4096 : 256;
+        cp.n_batch         = two ? 2048 : 64;
+        cp.n_ubatch        = two ? 2048 : 64;
+        cp.n_seq_max       = two ? 2 : 1;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        // all experts, the size from which --moe-cache-mib auto starts (twice the minimum), the minimum itself: it has no room for
+        // the biases and the lookup tables beside the slots, so the small layer may stay on the host there
+        const size_t sizes[] = { 0, 8*small, 2*once, once };
+        std::vector<float> ref;
+        for (const size_t size : sizes) {
+            cp.moe_cache_size = size;
+            g_log.clear();
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+            GGML_ASSERT(ctx != nullptr && (ctx->moe_cache != nullptr) == (size > 0));
+            const std::vector<float> cur = two ? run_two_sequences(ctx.get()) : run_chats(ctx.get(), 6);
+            ctx.reset();
+            if (size == 0) {
+                ref = cur;
+                continue;
+            }
+            size_t n_diff = cur.size() != ref.size();
+            float  d_max  = 0.0f;
+            for (size_t i = 0; i < std::min(ref.size(), cur.size()); ++i) {
+                n_diff += memcmp(&ref[i], &cur[i], sizeof(float)) != 0;
+                d_max   = std::max(d_max, std::fabs(ref[i] - cur[i]));
+            }
+            const bool same = share ? cur.size() == ref.size() && d_max < 1e-3f : n_diff == 0; // the CPU part is a sum of its own
+            unsigned long long n_hits = 0;
+            for (size_t q = g_log.find(": hits = "); q != std::string::npos; q = g_log.find(": hits = ", q + 1)) {
+                n_hits += strtoull(g_log.c_str() + q + strlen(": hits = "), nullptr, 10);
+            }
+            const bool no_slots = g_log.find("budget is too small") != std::string::npos;
+            printf("test-moe-cache-loop-logits: %s, cache of %zu bytes: %zu of %zu logits differ (at most by %g), %llu hits%s\n",
+                names[run], size, n_diff, ref.size(), (double) d_max, n_hits, no_slots ? ", a layer stays on the host" : "");
+            if (!same || n_hits == 0 || (no_slots && size != once)) {
+                fprintf(stderr, "FAIL: %s\n", !same ? "the size of the cache changes the logits" :
+                    n_hits == 0 ? "the cache was not used" : "a group of layers got no slots");
+                ok = false;
+            }
+        }
+    }
+    g_log.clear();
+    return ok;
+}
+
 static bool test_prompt_copies(const llama_model_params & mp) {
     const char * env     = getenv("LLAMA_MOE_CACHE_LOOP_COPY");
     const bool loop_copy = env != nullptr && atoi(env) != 0;
@@ -919,6 +1046,10 @@ int main() {
     llama_model_params mp = llama_model_default_params();
     mp.devices               = devs;
     mp.tensor_buft_overrides = overrides;
+
+    if (!test_smallest_cache(mp)) {
+        return 1;
+    }
 
     ggml_context_ptr ink_stubs;
     gguf_context_ptr ink_meta = make_inkling2_loop_scaled_meta(ink_stubs);

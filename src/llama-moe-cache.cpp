@@ -7044,7 +7044,8 @@ ggml_tensor * llama_moe_cache::get_resident(const ggml_tensor * t) const {
 }
 
 // smallest budget that gives every group of CPU-resident expert layers on dev the slots for the experts of one token
-static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backend_dev_t dev) {
+// once: the later visits of a looped layer hold views of its weights (llama_model_shared_host_views), so the weights behind the views are compared
+static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backend_dev_t dev, bool once) {
     const int32_t n_expert_used = model.hparams.n_expert_used_max();
     const size_t  alignment     = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
 
@@ -7071,6 +7072,9 @@ static size_t llama_moe_cache_min_size_dev(const llama_model & model, ggml_backe
             it = refs.end() - 1;
         }
         if (std::find(counted.begin(), counted.end(), experts) != counted.end()) {
+            continue;
+        }
+        if (once && std::any_of(counted.begin(), counted.end(), [&](const std::vector<ggml_tensor *> & c) { return llama_moe_cache_same_roots(c, experts); })) {
             continue;
         }
         counted.push_back(experts);
@@ -7101,7 +7105,17 @@ size_t llama_model_moe_cache_min_size(const llama_model * model) {
     if (dev_type != GGML_BACKEND_DEVICE_TYPE_GPU && dev_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
         return 0;
     }
-    return llama_moe_cache_min_size_dev(*model, model->devices[0].dev);
+    // LLAMA_MOE_CACHE_MIN_ONCE=0: every visit of a looped layer counts, which asked for up to 2.1x the cache that is needed (Inkling-2-Mini)
+    // a file whose layer of an own size is inside the loop needed less by that count: the smaller one, so no cache that started before is refused
+    const size_t every = llama_moe_cache_min_size_dev(*model, model->devices[0].dev, false);
+    const char * LLAMA_MOE_CACHE_MIN_ONCE = getenv("LLAMA_MOE_CACHE_MIN_ONCE");
+    // not set: once per layer on CUDA, where it was measured, and =1 on every device
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(model->devices[0].dev);
+    const bool cuda = reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    if (LLAMA_MOE_CACHE_MIN_ONCE != nullptr ? atoi(LLAMA_MOE_CACHE_MIN_ONCE) == 0 : !cuda) {
+        return every;
+    }
+    return std::min(every, llama_moe_cache_min_size_dev(*model, model->devices[0].dev, true));
 }
 
 bool llama_moe_cache::required(const llama_model & model) {
