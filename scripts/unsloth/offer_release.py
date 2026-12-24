@@ -4,7 +4,7 @@
 """Offer the newest llama.cpp prebuilt to users once a whisper.cpp release pairs with it.
 
 Until they pair, both stay pre-releases, which Studio skips. To hold a release back, add
-`hold: <reason>` to its notes or set RELEASE_HOLD to the reason. To take back an offered release,
+`hold: <reason>` to its notes, or set RELEASE_HOLD before it is published. To take one back,
 add that line first, then mark both as pre-releases again, or the next run offers it once more.
 """
 
