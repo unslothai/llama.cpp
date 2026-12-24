@@ -19,6 +19,9 @@ To keep a release back on purpose, for example for a test of the public packages
 before it is published. The script then leaves both marks alone and succeeds; the hourly run offers
 the release after the line or the variable is gone.
 
+To take back a release that is already offered, add that line first and then mark both releases as
+pre-releases again: without the line the next run offers it once more.
+
 A release that waits is dropped for good once a newer release is offered.
 """
 
@@ -48,6 +51,9 @@ CPU_ASSETS = {
     "windows": "app-{tag}-windows-{arch}-cpu.zip",
     "macos": "llama-{tag}-bin-macos-{arch}.tar.gz",
 }
+# Our release tags, as in pick_base.py. Anything else on the page is somebody's test.
+TAG = re.compile(r"^b\d+(-mix-[0-9a-f]+)?$")
+CLEAR = ("--prerelease=false", "--latest")
 ATTEMPTS = 4
 HOLD = re.compile(r"^\s*hold:[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
 
@@ -76,9 +82,8 @@ def asset(repo: str, tag: str, name: str) -> bytes:
     return gh("release", "download", tag, "--repo", repo, "--pattern", name, "--output", "-")
 
 
-def waiting_release(llama: list[dict]) -> dict | None:
-    """The newest llama.cpp release, if it is not offered yet."""
-    return llama[0] if llama and llama[0]["prerelease"] else None
+def newest_llama() -> dict | None:
+    return next((r for r in releases(LLAMA_REPO) if TAG.match(r["tag_name"])), None)
 
 
 def hold_reason(release: dict) -> str | None:
@@ -87,6 +92,13 @@ def hold_reason(release: dict) -> str | None:
         return f"{variable} (repository variable RELEASE_HOLD)"
     line = HOLD.search(release.get("body") or "")
     return (line.group(1) or "no reason given") + " (release notes)" if line else None
+
+
+def absent_assets(release: dict, manifest: dict) -> list[str]:
+    """Files the manifest names that the release page does not hold completely."""
+    held = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
+    named = {a.get("asset_name") or a.get("asset") for a in manifest.get("artifacts") or []}
+    return sorted(str(n) for n in named - held)
 
 
 def missing_libraries(tag: str, artifacts: list[dict]) -> list[str]:
@@ -136,43 +148,86 @@ def check(tag: str, tree: str, seen: dict[str, str]) -> dict | None:
     newest = public[0]["tag_name"]
     if newest not in seen:
         manifest = json.loads(asset(WHISPER_REPO, newest, WHISPER_MANIFEST))
-        seen[newest] = why_not_paired(tag, tree, manifest) or ""
+        if absent := absent_assets(public[0], manifest):
+            seen[newest] = "not on its release page: " + ", ".join(absent)
+        else:
+            seen[newest] = why_not_paired(tag, tree, manifest) or ""
         print(f"{newest}: {seen[newest] or 'pairs with ' + tag}", flush=True)
     return public[0] if not seen[newest] else None
 
 
+def edit_whisper(tag: str, *flags: str) -> None:
+    token = os.environ.get("WHISPER_TOKEN")
+    if not token:
+        raise RuntimeError(f"no WHISPER_DISPATCH_TOKEN, so {WHISPER_REPO} {tag} cannot be edited")
+    gh("release", "edit", tag, "--repo", WHISPER_REPO, *flags, token=token)
+
+
 def offer(tag: str, partner: dict | None) -> None:
-    clear = ("--prerelease=false", "--latest")
     # whisper.cpp first: in the seconds in between macOS still finds an older partner, and a refused
     # token leaves both releases as they were.
+    switch = bool(partner and partner["prerelease"])
+    if switch:
+        edit_whisper(partner["tag_name"], *CLEAR)
+    try:
+        gh("release", "edit", tag, "--repo", LLAMA_REPO, *CLEAR)
+    except RuntimeError:
+        if switch:
+            edit_whisper(partner["tag_name"], "--prerelease")
+        raise
+
+
+def finish_partner(release: dict, dry_run: bool) -> int:
+    """Clear a mark left on the partner of an offered release, e.g. one offered by hand."""
+    tag = release["tag_name"]
+    whisper = releases(WHISPER_REPO)
+    if not whisper or not whisper[0]["prerelease"] or hold_reason(release) is not None:
+        print("every llama.cpp release is offered already; nothing to do")
+        return 0
+    tree = json.loads(asset(LLAMA_REPO, tag, LLAMA_MANIFEST)).get("ggml_tree") or ""
+    partner = check(tag, tree, {}) if tree else None
     if partner and partner["prerelease"]:
-        token = os.environ.get("WHISPER_TOKEN")
-        gh("release", "edit", partner["tag_name"], "--repo", WHISPER_REPO, *clear, token=token)
-    gh("release", "edit", tag, "--repo", LLAMA_REPO, *clear)
+        name = partner["tag_name"]
+        if not dry_run:
+            edit_whisper(name, *CLEAR)
+        print(f"{'dry run: would offer' if dry_run else 'offered'} {name}; {tag} is offered already")
+    return 0
 
 
 def run(wait_minutes: float, poll_seconds: float, force: bool, dry_run: bool) -> int:
     deadline = time.monotonic() + wait_minutes * 60
     current, tree, seen = None, "", {}
     while True:
-        # Read again every round: a newer release replaces the one being waited for.
-        release = waiting_release(releases(LLAMA_REPO))
+        release = newest_llama()
         if release is None:
-            print("every llama.cpp release is offered already; nothing to do")
+            print("no llama.cpp release; nothing to do")
             return 0
+        if not release["prerelease"]:
+            return finish_partner(release, dry_run)
         tag = release["tag_name"]
         if (reason := hold_reason(release)) is not None:
             print(f"::notice::{tag} is held on purpose: {reason}")
             return 0
-        if tag != current:
-            tree = json.loads(asset(LLAMA_REPO, tag, LLAMA_MANIFEST)).get("ggml_tree") or ""
+        if current and tag != current:
+            # RELEASE_HOLD was read when this run started and may have been set for the new one.
+            print(f"::notice::{tag} replaces {current}; the next run takes it over")
+            return 0
+        known = (current, len(seen))
+        if current is None:
+            manifest = json.loads(asset(LLAMA_REPO, tag, LLAMA_MANIFEST))
+            if absent := absent_assets(release, manifest):
+                print(f"::error::{tag} is incomplete, not on its page: {', '.join(absent)}")
+                return 1
+            tree = manifest.get("ggml_tree") or ""
             if not tree and not force:
                 print(f"::error::{tag} publishes no ggml_tree, so no pairing can be checked")
                 return 1
-            current, seen = tag, {}
+            current = tag
             print(f"{tag} waits until a whisper.cpp release pairs with it", flush=True)
         partner = None if force else check(tag, tree, seen)
         if partner or force:
+            if known != (current, len(seen)):
+                continue  # the downloads took time: read both pages again right before the switch
             name = partner["tag_name"] if partner else "no partner checked"
             if dry_run:
                 print(f"dry run: would offer {tag} ({name})")
@@ -200,7 +255,11 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="offer without a whisper.cpp partner")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    return run(a.wait_minutes, a.poll_seconds, a.force, a.dry_run)
+    try:
+        return run(a.wait_minutes, a.poll_seconds, a.force, a.dry_run)
+    except RuntimeError as e:
+        print(f"::error::{e}")
+        return 1
 
 
 if __name__ == "__main__":

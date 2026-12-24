@@ -68,6 +68,7 @@ jobs:
             echo
             echo "The nightly may be failing, or it may be completing green while"
             echo "publishing nothing. Check the most recent runs of \`Unsloth prebuilt (full release)\`."
+            echo "A newer release may also be waiting as a pre-release: check \`Unsloth prebuilt offer\`."
             echo 'ALERT_EOF'
           } >> "$GITHUB_OUTPUT"
 

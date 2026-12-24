@@ -1204,7 +1204,9 @@ jobs:
           # byte-identical and in state "uploaded".
           # Public, but still a pre-release: Studio neither installs nor offers those.
           # unsloth-prebuilt-offer.yml makes it the latest release once whisper.cpp pairs with it.
-          gh_retry release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+          # Only from the draft: a same-tag run may have published it, and it may be offered already.
+          [ "$(gh_retry release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft || true)" = "false" ] ||
+            gh_retry release edit "$TAG" --repo "$REPO" --draft=false --prerelease
 
       # Debug fallback for a failed publish. This used to upload on EVERY run,
       # ahead of the publish gate, which cost ~688 MiB of Actions artifact

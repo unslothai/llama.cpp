@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import re
+import subprocess
 import sys
 import tarfile
 import unittest
@@ -52,8 +53,10 @@ class Pages:
         self.assets: dict[tuple[str, str, str], bytes] = {}
         self.edits: list[tuple] = []
         self.tokens: list[str | None] = []
+        self.refuse: set[str] = set()
+        self.on_download = lambda: None
 
-    def add(self, repo, tag, at, *, draft=False, prerelease=False, body=""):
+    def add(self, repo, tag, at, names, *, draft=False, prerelease=False, body=""):
         self.lists[repo].append(
             {
                 "tag_name": tag,
@@ -61,21 +64,25 @@ class Pages:
                 "prerelease": prerelease,
                 "published_at": at,
                 "body": body,
+                "assets": [{"name": n, "state": "uploaded"} for n in names],
             }
         )
 
     def llama(self, tag, tree, at, *, libs=LIBS, **kw):
-        self.add(offer.LLAMA_REPO, tag, at, **kw)
-        manifest = json.dumps({"ggml_tree": tree} if tree else {}).encode()
-        self.assets[offer.LLAMA_REPO, tag, offer.LLAMA_MANIFEST] = manifest
-        for os_, arch in offer.PLATFORMS:
-            name = offer.CPU_ASSETS[os_].format(tag=tag, arch=arch)
+        names = [
+            offer.CPU_ASSETS[os_].format(tag=tag, arch=arch) for os_, arch in offer.PLATFORMS
+        ]
+        self.add(offer.LLAMA_REPO, tag, at, names, **kw)
+        manifest = {"artifacts": [{"asset_name": n} for n in names]}
+        manifest |= {"ggml_tree": tree} if tree else {}
+        self.assets[offer.LLAMA_REPO, tag, offer.LLAMA_MANIFEST] = json.dumps(manifest).encode()
+        for (os_, _), name in zip(offer.PLATFORMS, names):
             self.assets[offer.LLAMA_REPO, tag, name] = archive(name, libs[os_])
 
     def whisper(self, tag, llama_tag, tree, at, *, platforms=offer.PLATFORMS, **kw):
-        self.add(offer.WHISPER_REPO, tag, at, **kw)
         arts = [
             {
+                "asset": f"whisper-{tag}-{os_}-{arch}-slim",
                 "os": os_,
                 "arch": arch,
                 "install_kind": "slim",
@@ -85,6 +92,7 @@ class Pages:
             }
             for os_, arch in platforms
         ]
+        self.add(offer.WHISPER_REPO, tag, at, [a["asset"] for a in arts], **kw)
         body = json.dumps({"artifacts": arts}).encode()
         self.assets[offer.WHISPER_REPO, tag, offer.WHISPER_MANIFEST] = body
 
@@ -94,10 +102,16 @@ class Pages:
             return json.dumps(self.lists[repo]).encode()
         if args[:2] == ("release", "download"):
             _, _, tag, _, repo, _, name, _, _ = args
+            self.on_download()
             return self.assets[repo, tag, name]
         assert args[:2] == ("release", "edit"), args
         self.edits.append(args[2:])
         self.tokens.append(token)
+        if args[4] in self.refuse:
+            raise RuntimeError(f"gh release edit {args[2]} failed: HTTP 403")
+        for r in self.lists[args[4]]:
+            if r["tag_name"] == args[2]:
+                r["prerelease"] = "--prerelease" in args
         return b""
 
 
@@ -109,14 +123,14 @@ class OfferTest(unittest.TestCase):
         self.naps = 0
         self.on_nap = lambda: None
 
-    def go(self, wait=0.0, hold="", **kw):
+    def go(self, wait=0.0, hold="", token="whisper-token", **kw):
         def nap(_):
             self.naps += 1
             self.on_nap()
 
         kw = {"force": False, "dry_run": False, **kw}
         clock = mock.Mock(sleep=nap, monotonic=lambda: self.naps * 30.0)
-        env = {"RELEASE_HOLD": hold, "WHISPER_TOKEN": "whisper-token"}
+        env = {"RELEASE_HOLD": hold, "WHISPER_TOKEN": token}
         with (
             mock.patch.object(offer, "gh", self.p.gh),
             mock.patch.object(offer, "time", clock),
@@ -219,7 +233,7 @@ class OfferTest(unittest.TestCase):
         self.assertEqual(self.go(), 0)
         self.assertEqual(self.p.edits, [])
 
-    def test_a_newer_held_release_replaces_the_one_waited_for(self):
+    def test_a_newer_held_release_is_left_to_the_next_run(self):
         self.hold()
         newer = "b13700-mix-1234567"
 
@@ -229,8 +243,81 @@ class OfferTest(unittest.TestCase):
                 self.p.whisper("w22", newer, "c" * 40, "2026-12-24T19:00:00Z")
 
         self.on_nap = publish
-        self.assertEqual(self.go(wait=60), 0)
+        self.assertEqual((self.go(wait=60), self.naps), (0, 1))
+        self.assertEqual(self.p.edits, [])
+        self.assertEqual(self.go(), 0)
         self.assertEqual([e[0] for e in self.p.edits], [newer])
+
+    def test_latest_never_moves_back_when_a_newer_one_is_offered_during_the_check(self):
+        self.hold(tree=TREE_OLD)
+
+        def offered_by_hand():
+            self.p.on_download = lambda: None
+            self.p.llama("b13700-mix-1234567", TREE_OLD, "2026-12-24T18:00:00Z")
+
+        self.p.on_download = offered_by_hand
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.p.edits, [])
+
+    def test_an_incomplete_release_is_refused(self):
+        for force in (False, True):
+            with self.subTest(force):
+                self.setUp()
+                self.hold(tree=TREE_OLD)
+                self.p.lists[offer.LLAMA_REPO][-1]["assets"][0]["state"] = "starter"
+                self.assertEqual(self.go(force=force), 1)
+                self.assertEqual(self.p.edits, [])
+
+    def test_an_incomplete_partner_does_not_count(self):
+        self.hold()
+        self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
+        self.p.lists[offer.WHISPER_REPO][-1]["assets"].pop()
+        self.assertEqual(self.go(), 1)
+        self.assertEqual(self.p.edits, [])
+
+    def test_a_foreign_prerelease_neither_blocks_nor_is_offered(self):
+        self.hold(tree=TREE_OLD)
+        self.p.llama("offer-test", TREE_OLD, "2026-12-24T18:00:00Z", prerelease=True)
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.p.edits, self.OFFERED)
+
+    def test_a_refused_whisper_token_changes_nothing(self):
+        for token, tried in (("whisper-token", 1), ("", 0)):
+            with self.subTest(token):
+                self.setUp()
+                self.hold()
+                self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
+                self.p.refuse = {offer.WHISPER_REPO}
+                with self.assertRaises(RuntimeError):
+                    self.go(token=token)
+                self.assertEqual(len(self.p.edits), tried)
+                self.assertTrue(all(r[-1]["prerelease"] for r in self.p.lists.values()))
+
+    def test_whisper_is_put_back_when_llama_cannot_be_switched(self):
+        self.hold()
+        self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
+        self.p.refuse = {offer.LLAMA_REPO}
+        with self.assertRaises(RuntimeError):
+            self.go()
+        self.assertTrue(all(r[-1]["prerelease"] for r in self.p.lists.values()))
+        self.p.refuse = set()
+        self.assertEqual(self.go(), 0)
+        self.assertFalse(any(r[-1]["prerelease"] for r in self.p.lists.values()))
+
+    def test_a_partner_that_comes_after_a_forced_offer_loses_its_mark(self):
+        self.hold()
+        self.assertEqual(self.go(force=True), 0)
+        self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
+        self.p.edits.clear()
+        self.assertEqual((self.go(hold="test"), self.go(dry_run=True), self.p.edits), (0, 0, []))
+        self.assertEqual(self.go(), 0)
+        whisper = ("w22", "--repo", offer.WHISPER_REPO, "--prerelease=false", "--latest")
+        self.assertEqual(self.p.edits, [whisper])
+
+    def test_a_partner_of_another_release_keeps_its_mark(self):
+        self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.p.edits, [])
 
     def test_no_tree_is_an_error_not_a_pass(self):
         self.hold(tree="")
@@ -253,6 +340,22 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(len(public), 1)
         self.assertRegex(public[0], r"--prerelease$")
         self.assertRegex(run, r'gh release create "\$TAG" --repo "\$REPO" --draft --prerelease')
+
+    def test_a_release_that_is_public_already_keeps_its_mark(self):
+        jobs = yaml.safe_load((WF / "unsloth-prebuilt.yml").read_text())["jobs"]
+        run = next(s["run"] for s in jobs["assemble"]["steps"] if s.get("id") == "publish")
+        tail = run[run.index("# Reached only after") :]
+        fake = 'gh_retry() { if [ "$2" = view ]; then echo "$DRAFT"; else echo "$*" >&2; fi; }\n'
+        for draft, edits in (("true", 1), ("", 1), ("false", 0)):
+            with self.subTest(draft):
+                done = subprocess.run(
+                    ["bash", "-euc", fake + tail],
+                    env={"DRAFT": draft, "TAG": NEW, "REPO": "r"},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stderr.count("--draft=false --prerelease"), edits)
 
     def test_the_offer_runs_after_the_release_workflow(self):
         doc = yaml.safe_load((WF / "unsloth-prebuilt-offer.yml").read_text())
