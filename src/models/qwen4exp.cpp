@@ -1807,8 +1807,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
-    // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
-    if (sel_rows) {
+    // K/V in a file: finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
+    // else these nodes would stand between the rope of k and its store, which the CUDA backend runs as one kernel
+    // LLAMA_QSA_SELECT_LATE=0: always, as before
+    static const char * LLAMA_QSA_SELECT_LATE = getenv("LLAMA_QSA_SELECT_LATE");
+    const bool late = LLAMA_QSA_SELECT_LATE == nullptr || atoi(LLAMA_QSA_SELECT_LATE) != 0;
+    if (sel_rows && (!late || !cparams.kv_offload_dir.empty())) {
         ggml_build_forward_expand(gf, sel_rows);
         ggml_build_forward_expand(gf, sel);
     }
