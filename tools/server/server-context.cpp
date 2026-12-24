@@ -3459,10 +3459,17 @@ private:
 
         // Stream finalization has no content. If the last piece ends mid-character,
         // release only complete bytes, including a stop prefix held on an earlier step.
-        const bool flush_valid = hit_token_or_context_limit && incomplete && flush_tail && slot.task->params.stream &&
-                                 !slot.task->params.antiprompt.empty() && valid > slot.n_sent_text;
+        // A piece may contain whole characters before its split suffix even with
+        // no stop strings. An empty EOG piece also leaves no next token to finish it.
+        static const bool flush_utf8 = [] {
+            const char * env = getenv("LLAMA_SERVER_UTF8_TAIL");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        const bool flush_valid = incomplete && slot.task->params.stream && valid > slot.n_sent_text &&
+                                 (slot.task->params.antiprompt.empty() ? flush_utf8 : flush_tail) &&
+                                 (hit_token_or_context_limit || (flush_utf8 && llama_vocab_is_eog(vocab, result.tok)));
         if (pending_stop || flush_valid) {
-            if (hit_token_or_context_limit) {
+            if (hit_token_or_context_limit || flush_valid) {
                 result.text_to_send = slot.generated.text.substr(slot.n_sent_text, valid - slot.n_sent_text);
                 slot.n_sent_text = valid;
             }
