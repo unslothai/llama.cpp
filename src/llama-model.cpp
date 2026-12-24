@@ -2627,6 +2627,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::draft_head_memory() co
     return ret;
 }
 
+static bool llama_draft_head_is_metal(ggml_backend_dev_t dev) {
+    return dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+}
+
 void llama_model::init_draft_head(ggml_tensor * src) const {
     const char * env = getenv("LLAMA_MTP_DRAFT_VOCAB");
     const int32_t n_max = env ? atoi(env) : 98304;
@@ -2646,6 +2650,15 @@ void llama_model::init_draft_head(ggml_tensor * src) const {
             (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU)) {
         const std::string reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
         plain = reg == "CUDA" || reg == "ROCm" || reg == "MUSA" || reg == "Vulkan";
+    }
+    if (llama_draft_head_is_metal(dev)) {
+        // in place or the full head: Metal never makes the copy. Not set: only on the M5 family, where it was timed (M5 Max)
+        int gen = 0;
+        const bool timed = sscanf(ggml_backend_dev_description(dev), "Apple M%d", &gen) == 1 && gen >= 5;
+        if (timed || getenv("LLAMA_MTP_DRAFT_HEAD_VIEW") != nullptr) {
+            init_draft_head_view(src, n_max, buft, dev);
+        }
+        return;
     }
     if (!plain) {
         return;
@@ -2824,14 +2837,20 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     // long context on a 24 GB card any more (then every draft reads the full head), and for the NemoChonk head
     // (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK), which is only ever read in place; the copy for the others
     if (!view_env_set && arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_QWEN35) {
-        return false;
+        // Metal: every architecture. Without the rows in place it drafts with the full head (M5 Max: decode 1 to 8% slower)
+        if (!llama_draft_head_is_metal(dev)) {
+            return false;
+        }
     }
     const int32_t n_vocab = (int32_t) vocab.n_tokens();
     if (buft != ggml_backend_cpu_buffer_type()) {
         // CUDA / ROCm / MUSA kernels read quantized rows at any row offset; Vulkan binds views at an aligned offset, keep the copy
         const std::string reg = dev != nullptr ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
         if (reg != "CUDA" && reg != "ROCm" && reg != "MUSA") {
-            return false;
+            // Metal kernels read any row too
+            if (!llama_draft_head_is_metal(dev)) {
+                return false;
+            }
         }
         if (mode == 1) {
             static const bool keep_partial_view = [] {
@@ -2863,6 +2882,12 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
                 LLAMA_LOG_INFO("%s: the draft subset is not a few id ranges, copying its rows (LLAMA_MTP_DRAFT_HEAD_VIEW)\n", __func__);
                 return false;
             }
+        }
+    }
+    for (const auto & run : runs) {
+        // Metal binds a view at its byte offset into the buffer
+        if (llama_draft_head_is_metal(dev) && (size_t) run.first * src->nb[1] % 16 != 0) {
+            return false;
         }
     }
 
