@@ -40,6 +40,18 @@
       "replaces": "unslothai#550",
       "lines": 1,
       "why": "the prefetch of a launch takes the row offsets of a group when it is one; a launch of one matrix computes the same address as before"
+    },
+    {
+      "pin": "unslothai#869",
+      "replaces": "unslothai#579",
+      "lines": 4,
+      "why": "taking back rejected draft tokens goes through one function that reports a refusal, so that only this request ends"
+    },
+    {
+      "pin": "unslothai#875",
+      "replaces": "unslothai#850",
+      "lines": 3,
+      "why": "the rule that sends the whole characters of the last piece now also covers streams without stop strings and replies that end with an end token; with stop strings at a limit it is as before"
     }
   ]
 }
