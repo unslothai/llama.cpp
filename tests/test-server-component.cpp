@@ -908,12 +908,12 @@ static void test_server_prompt_reuse(testing & t) {
         const auto prompt = make_prompt({{0, 50}});
         const llama_pos pos_min = 0;
 
-        set_env("LLAMA_SERVER_SWA_LIVE_REUSE", "0");
+        // the default
+        unset_env("LLAMA_SERVER_SWA_LIVE_REUSE");
         auto res = prompt.get_reuse(104, true, 128, pos_min);
         t.assert_true("off: back to the checkpoint", res.ckpt && res.ckpt->pos_max == 50);
 
-        // the default
-        unset_env("LLAMA_SERVER_SWA_LIVE_REUSE");
+        set_env("LLAMA_SERVER_SWA_LIVE_REUSE", "1");
         res = prompt.get_reuse(110, false, 128, pos_min);
         t.assert_true("same prompt, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("same prompt, n_past", 110, res.n_past);
@@ -929,6 +929,7 @@ static void test_server_prompt_reuse(testing & t) {
         // a recurrent state of one token is no prefix
         res = prompt.get_reuse(104, true, 0, 109);
         t.assert_true("recurrent, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+        unset_env("LLAMA_SERVER_SWA_LIVE_REUSE");
     });
 
     t.test("checkpoint span", [&](testing & t) {
