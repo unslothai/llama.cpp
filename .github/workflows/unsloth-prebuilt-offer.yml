@@ -3,16 +3,12 @@
 
 name: Unsloth prebuilt offer
 
-# Last step of a release. unsloth-prebuilt.yml publishes as a pre-release, which Studio
-# does not install or offer as an update. This waits until whisper.cpp has published
-# bundles for it and then makes it the latest release, so no install ends up without
-# dictation. A line `hold: <reason>` in the release notes, or the repository variable
-# RELEASE_HOLD, keeps a release back on purpose. See scripts/unsloth/offer_release.py.
+# Makes a pre-release of unsloth-prebuilt.yml the latest release once whisper.cpp pairs with it.
+# How it works and how to hold a release back: scripts/unsloth/offer_release.py.
 
 on:
   # lint:workflow_triggers-allow-workflow_run
-  # Justified: checks out the default branch only, reads nothing from the triggering run,
-  # and decides from the two public release lists alone.
+  # Justified: checks out the default branch only and reads nothing from the triggering run.
   workflow_run:
     workflows: ['Unsloth prebuilt (full release)']
     types: [completed]
@@ -28,7 +24,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write   # clear the pre-release mark
+  contents: write
 
 concurrency:
   # A dispatch must not queue behind a run that waits for hours.
@@ -49,7 +45,6 @@ jobs:
       - name: Wait for the whisper.cpp partner, then offer the release
         env:
           GH_TOKEN: ${{ github.token }}
-          # Already needs contents:write there, which is also what editing a release takes.
           WHISPER_TOKEN: ${{ secrets.WHISPER_DISPATCH_TOKEN }}
           RELEASE_HOLD: ${{ vars.RELEASE_HOLD }}
           FORCE: ${{ inputs.offer_without_whisper == true }}

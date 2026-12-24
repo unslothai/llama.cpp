@@ -3,16 +3,10 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Offer the newest llama.cpp prebuilt to users once a whisper.cpp release pairs with it.
 
-The whisper.cpp bundles Studio installs for dictation ship no ggml of their own: they run on the
-libraries of the installed llama.cpp and are accepted only when their `requires_ggml_tree` is that
-release's `ggml_tree`. whisper.cpp can only be built once the llama.cpp release is public, which
-takes from minutes to hours, so every install in between got no whisper.cpp at all.
-
-unsloth-prebuilt.yml therefore publishes as a pre-release. Studio's installer and update check skip
-pre-releases, so users keep the previous, paired release. whisper.cpp publishes the partner as a
-pre-release too, because as the latest release it would not fit that previous llama.cpp. This script
-clears both marks when the partner is there. All state is on the two release pages, so running it
-twice, or for a release that is already offered, does nothing.
+whisper.cpp bundles run on the ggml of the installed llama.cpp and can only be built once that
+release is public. Both are therefore published as pre-releases, which Studio skips, and this script
+clears both marks when they pair. All state is on the two release pages, so running it twice does
+nothing.
 
 To keep a release back on purpose, for example for a test of the public packages, put a line
 `hold: <reason>` into its release notes, or set the repository variable RELEASE_HOLD to the reason
@@ -42,7 +36,6 @@ LLAMA_REPO = "unslothai/llama.cpp"
 WHISPER_REPO = "unslothai/whisper.cpp"
 LLAMA_MANIFEST = "llama-prebuilt-manifest.json"
 WHISPER_MANIFEST = "whisper-prebuilt-manifest.json"
-# Every platform whisper.cpp is published for. One missing here means users without dictation there.
 PLATFORMS = frozenset(
     (os_, arch) for os_ in ("linux", "macos", "windows") for arch in ("arm64", "x64")
 )
@@ -51,7 +44,7 @@ CPU_ASSETS = {
     "windows": "app-{tag}-windows-{arch}-cpu.zip",
     "macos": "llama-{tag}-bin-macos-{arch}.tar.gz",
 }
-# Our release tags, as in pick_base.py. Anything else on the page is somebody's test.
+# As in pick_base.py.
 TAG = re.compile(r"^b\d+(-mix-[0-9a-f]+)?$")
 CLEAR = ("--prerelease=false", "--latest")
 ATTEMPTS = 4
