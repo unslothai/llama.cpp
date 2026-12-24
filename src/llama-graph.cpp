@@ -144,12 +144,23 @@ static bool use_fa_pos_mask_rows(
     return true;
 }
 
+// the length of the row lists the attention reads, 0 = the whole cache with a mask
+static uint32_t get_attn_n_kv_rows(const llama_kv_cache_context * mctx, const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    if (!cparams.fused_kv_rows) {
+        return 0;
+    }
+    if (cparams.kv_unified) {
+        return mctx->get_n_kv_rows();
+    }
+    return cparams.swa_rows ? mctx->get_n_kv_rows_window(ubatch.n_tokens) : 0;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = get_attn_n_kv_rows(mctx, ubatch, cparams);
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -218,7 +229,7 @@ static llm_attn_mask build_attn_inp_attn_mask_rows(
     attn_mask.pos_mask_force_causal = pos_mask_force_causal;
     attn_mask.allow_pos_mask_rows = allow_pos_mask_rows;
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = get_attn_n_kv_rows(mctx, ubatch, cparams);
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -4741,8 +4752,9 @@ static ggml_tensor * build_attn_iswa_impl(
 
     // LLAMA_SWA_KV_MAX=1 (default off): tell the backend that a query of a few tokens sees at most n_swa cells of the window cache.
     // With several slots that cache holds a window per slot, a kernel for sparse masks then skips the cells of the other slots.
+    // Backends with the row list kernel attend over the lists instead (cparams.swa_rows, unified caches).
     static const bool swa_kv_max = [] { const char * e = getenv("LLAMA_SWA_KV_MAX"); return e != nullptr && atoi(e) != 0; }();
-    const bool    use_kv_max = swa_kv_max && is_swa && !kv_rows && !use_kv_cur && cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD &&
+    const bool    use_kv_max = swa_kv_max && !cparams.fused_kv_rows && is_swa && !kv_rows && !use_kv_cur && cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD &&
         hparams.n_pos_per_embd() == 1 && gctx.n_tokens <= 16 && int64_t(hparams.n_swa) < int64_t(mctx_cur->get_n_kv());
     const int64_t n_kv_max   = use_kv_max ? hparams.n_swa : 0;
     if (use_kv_max) {

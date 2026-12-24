@@ -4632,6 +4632,15 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
     return n_pos_contiguous;
 }
 
+uint32_t llama_kv_cache_context::get_n_kv_rows_window(uint32_t n_tokens) const {
+    if (n_tokens > 16 || kv->get_n_swa() == 0) {
+        return 0;
+    }
+
+    // no ubatches: the worst case for the graph reservation, with the list as long as the cache
+    return ubatches.empty() || (int64_t) n_kv_rows < (int64_t) n_kv ? n_kv_rows : 0;
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
