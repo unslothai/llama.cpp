@@ -3139,7 +3139,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (params.n_max <= (int) result.size() || (dp.n_max_model > 0 && dp.n_max_model <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3798,7 +3798,7 @@ llama_tokens common_speculative_extend_lookup(const llama_tokens & hist, const l
     return out;
 }
 
-static bool common_speculative_is_model_draft(common_speculative_type type) {
+bool common_speculative_is_model_draft(common_speculative_type type) {
     switch (type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
         case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
@@ -4830,10 +4830,25 @@ void common_speculative_draft(common_speculative * spec) {
     }
 
     for (auto & impl : spec->impls) {
+        const bool is_model = common_speculative_is_model_draft(impl->type);
+
+        // no model draft for these sequences in this call (n_max_model = 0). The implementation still runs, so that it stores what it holds back
+        std::vector<llama_seq_id> held;
+        for (llama_seq_id seq_id = 0; is_model && seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            if (dparams[seq_id].drafting && dparams[seq_id].n_max_model == 0) {
+                dparams[seq_id].drafting = false;
+                held.push_back(seq_id);
+            }
+        }
+
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+
+        for (const llama_seq_id seq_id : held) {
+            dparams[seq_id].drafting = true;
         }
 
         int n_drafting = 0;
@@ -4851,14 +4866,19 @@ void common_speculative_draft(common_speculative * spec) {
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
 
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
+                int32_t n_max = dp.n_max;
+                if (is_model && dp.n_max_model > 0) {
+                    n_max = n_max > 0 ? std::min(n_max, dp.n_max_model) : dp.n_max_model;
+                }
+
+                if (n_max > 0) {
+                    if (!result.empty() && (int) result.size() > n_max) {
+                        SPC_DBG("truncating draft to %d tokens\n", n_max);
+                        result.resize(n_max);
 
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
+                            dp.result_q->resize(n_max);
                         }
                     }
                 }

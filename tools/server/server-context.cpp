@@ -13,6 +13,7 @@
 #include "server-slot-sched.h"
 #include "server-host-ram.h"
 #include "server-park-pool.h"
+#include "server-step-plan.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -1881,6 +1882,14 @@ private:
     std::vector<ckpt_incall_cut> ckpt_incall_cuts;
     size_t                       ckpt_incall_done = 0;  // cuts handled after a decode
 
+    // several chats at once, see server-step-plan.h
+    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off)
+    server_write_share write_share;
+    server_depth_load  depth_load;
+    int32_t plan_n_writers  = 0;  // chats that write in the current step
+    int32_t plan_n_draft    = -1; // tokens each of them drafted, -1: not all the same, or the batch also holds a prompt
+    int64_t plan_t_start    = 0;
+
     // env: LLAMA_SERVER_LM_TAIL_MERGE ("1" = on, default off; "2" = also without layer-major prompts, for tests)
     // with layer-major prompts (spilled MoE: one sweep over the host experts per decode call), the checkpoint cut
     // 4 + n_ubatch tokens before the end of the prompt adds one decode call, and so one more expert sweep, for its
@@ -2616,6 +2625,22 @@ private:
                 // the h_nextn rows that stay allocated cover the default batches
                 llama_set_prompt_window(ctx_tgt, n_batch_default);
                 SRV_WRN("LLAMA_PROMPT_ONE_PASS_MIN = %d: shorter prompts keep n_batch %d and the separate checkpoint calls\n", one_pass_min, n_batch_default);
+            }
+
+            // both plan the steps of several chats: nothing to do with one slot, or when prompts wait for the writing chats anyway
+            if (slots.size() > 1 && params_base.cont_batching) {
+                write_share.pct = server_write_share::parse(getenv("LLAMA_SERVER_WRITE_SHARE"));
+                if (write_share.pct > 0) {
+                    SRV_WRN("LLAMA_SERVER_WRITE_SHARE = %d: writing chats keep %d%% of the time while a long prompt is read\n", write_share.pct, write_share.pct);
+                }
+            }
+            if (slots.size() > 1 && spec) {
+                const bool model_draft = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), common_speculative_is_model_draft);
+                depth_load.init(getenv("LLAMA_SPEC_DEPTH_LOAD"), model_draft ? params_base.speculative.draft.n_max : 0);
+                if (depth_load.on) {
+                    SRV_WRN("LLAMA_SPEC_DEPTH_LOAD = %s: the length of the model drafts (%d) follows the number of writing chats\n",
+                            getenv("LLAMA_SPEC_DEPTH_LOAD"), depth_load.n_max);
+                }
             }
 
             const char * LLAMA_SERVER_LM_TAIL_MERGE = getenv("LLAMA_SERVER_LM_TAIL_MERGE");
@@ -6518,6 +6543,12 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                if (write_share.n_steps[SERVER_STEP_PROMPT] > 0) {
+                    SRV_INF("LLAMA_SERVER_WRITE_SHARE: %" PRId64 " prompt steps and %" PRId64 " writing steps taken apart, a writing step takes %.2f ms\n",
+                            write_share.n_steps[SERVER_STEP_PROMPT], write_share.n_steps[SERVER_STEP_WRITE], write_share.t_write/1000.0);
+                    write_share.n_steps[SERVER_STEP_PROMPT] = write_share.n_steps[SERVER_STEP_WRITE] = 0;
+                }
+
                 metrics_flush_idle();
 
                 // one-pass prompts leave slots of the expert cache empty: fill them now, a few ms at a time, until a request comes
@@ -6850,9 +6881,57 @@ private:
         });
     }
 
+    // several chats at once (server-step-plan.h): what the next step holds. Also closes the timing of the step before
+    server_step_kind plan_step() {
+        const int64_t t_now = ggml_time_us();
+
+        const server_slot * writer = nullptr;
+        int32_t n_writers = 0;
+        int64_t n_pending = 0;
+        bool    any_live  = false; // an audio stream must not wait
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.state == SLOT_STATE_GENERATING && !slot.preempt_is_out() && slot.task &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                n_writers++;
+                writer = writer ? writer : &slot;
+                any_live |= slot.audio_stream != nullptr;
+            }
+        }
+        for (auto & slot : slots) {
+            if (writer == nullptr || !slot.is_processing() || slot.preempt_is_out() || !slot.task ||
+                    (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) ||
+                    slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME || !writer->can_batch_with(slot)) {
+                continue;
+            }
+            // a slot that has not started yet keeps the prefix its cache shares with the prompt
+            const int64_t n_have = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() :
+                slot.task->params.cache_prompt ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
+            n_pending += std::max<int64_t>(1, slot.task->n_tokens() - n_have);
+        }
+
+        // the last step held only the rows of the writing chats, and one of them still writes (so there was no idle time)
+        if (plan_n_draft >= 0 && n_writers > 0) {
+            depth_load.step(plan_n_writers, plan_n_draft, t_now - plan_t_start);
+        }
+        plan_n_writers = n_writers;
+        plan_n_draft   = -1;
+        plan_t_start   = t_now;
+
+        return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
+    }
+
     void pre_decode() {
         // start populating the batch for this iteration
         batch.clear();
+
+        const server_step_kind step_kind = write_share.pct > 0 || depth_load.on ? plan_step() : SERVER_STEP_MIXED;
+        const int32_t n_max_model = depth_load.on && step_kind != SERVER_STEP_PROMPT ? depth_load.pick(plan_n_writers) : -1;
+        if (depth_load.changed) {
+            depth_load.changed = false;
+            SRV_INF("LLAMA_SPEC_DEPTH_LOAD: %d chats draft %d tokens (%s)\n", plan_n_writers, depth_load.current(plan_n_writers),
+                    depth_load.describe(plan_n_writers).c_str());
+        }
 
         ckpt_incall_slot = -1;
         ckpt_incall_cuts.clear();
@@ -6867,6 +6946,12 @@ private:
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                return;
+            }
+
+            // a prompt has this step for itself
+            if (step_kind == SERVER_STEP_PROMPT) {
+                slot.i_batch = -1;
                 return;
             }
 
@@ -6940,6 +7025,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .n_max_model = */ n_max_model,
                         };
 
                         drafting.push_back(&slot);
@@ -7054,9 +7140,21 @@ private:
             slot_batched = generating.empty() ? nullptr : generating.front();
         }
 
+        if (depth_load.on && !generating.empty() && (int32_t) generating.size() == plan_n_writers) {
+            plan_n_draft = (int32_t) generating[0]->spec_draft.size();
+            for (const server_slot * slot : generating) {
+                if (!slot->can_speculate() || slot->spec_is_replay || (int32_t) slot->spec_draft.size() != plan_n_draft) {
+                    plan_n_draft = -1;
+                    break;
+                }
+            }
+        }
+
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
+
+        const int32_t n_rows_writing = batch.size();
 
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
@@ -7070,7 +7168,7 @@ private:
         auto & alora_disabled_id = batch.alora_disabled_id;
 
         // next, batch any pending prompts without exceeding n_batch
-        if (params_base.cont_batching || batch.size() == 0) {
+        if ((params_base.cont_batching || batch.size() == 0) && step_kind != SERVER_STEP_WRITE) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             iterate(slots, [&](server_slot & slot) {
@@ -7985,6 +8083,10 @@ private:
                     slot_batched = &slot;
                 }
             });
+        }
+
+        if (batch.size() != n_rows_writing) {
+            plan_n_draft = -1; // prompt tokens beside the drafts: not the time of a writing step
         }
     }
 
@@ -8995,6 +9097,9 @@ private:
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
+            }
+            if (depth_load.on && !slot.spec_is_replay) {
+                depth_load.accept((int32_t) n_draft, (int32_t) n_accepted);
             }
             slot.spec_is_replay = false;
 
