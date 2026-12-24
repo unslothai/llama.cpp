@@ -316,6 +316,12 @@
       "replaces": "unslothai#918",
       "lines": 5,
       "why": "the smaller SWA KV cache is no longer the default on CUDA; LLAMA_SWA_KV_MAX=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#926",
+      "replaces": "unslothai#902",
+      "lines": 1,
+      "why": "the late cell selection is no longer the default; LLAMA_QSA_SELECT_LATE=1 still turns it on"
     }
   ]
 }

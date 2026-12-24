@@ -948,6 +948,7 @@
     "unslothai#921": "the drafter of Inkling 2 takes the softmax of its whole layer table instead of one row that Vulkan on Intel under Windows refuses; needs a Vulkan device with 64 byte offsets, which no pipeline runner has",
     "unslothai#924": "ROCm on RDNA3: the masked value fix of #912 is out again, its test names the rounding as a known error; covered by test-flash-attn-causal on a card",
     "unslothai#925": "LLAMA_SWA_KV_MAX is off by default again; covered by tests/test-swa-rows-default.cpp",
+    "unslothai#926": "CUDA: Qwen4 with an expert cache writes as fast as in b13656-mix-852f67f again; the sparse layers store K with a second kernel, LLAMA_QSA_SELECT_LATE=1 writes it in the rope kernel",
     "unslothai#868": "server crash with an embedding batch and drafting without a draft model; covered by the server tests, no op or arch surface",
     "unslothai#869": "a refused draft rollback ends one request, not the server; covered by the server tests",
     "unslothai#870": "drafts that do not fit the batch are cut, the server no longer aborts; covered by tools/server/tests/unit/test_spec_small_batch.py",
