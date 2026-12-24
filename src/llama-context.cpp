@@ -9888,6 +9888,7 @@ void llama_context::kv_lend_release_compute() {
     if (!sched || sched_child || std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; })) {
         return; // another context allocates in them
     }
+    compute_bufs_park(true); // the logits rows and the expert routing of the last decode are still in them
     ggml_backend_sched_release_buffers(sched.get());
     gf_res_prev_active = nullptr;
     if (moe_cache) {
