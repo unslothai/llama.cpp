@@ -1158,6 +1158,28 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+
+    // LLAMA_SWA_KV_MAX=2: also count the visible cells per query against the bound given to the backend, see build_attn_iswa_impl
+    static const bool check = [] { const char * e = getenv("LLAMA_SWA_KV_MAX"); return e != nullptr && atoi(e) == 2; }();
+    const ggml_tensor * mask = self_attn_mask_swa.raw;
+    if (check && ubatch->n_tokens <= 16 && mask && mask->buffer && mask->type == GGML_TYPE_F16 && !self_attn_mask_swa.rows && ggml_backend_buffer_is_host(mask->buffer)) {
+        static int64_t n_max = 0;
+        for (int64_t j = 0; j < (int64_t) ubatch->n_tokens; ++j) {
+            const ggml_fp16_t * row = (const ggml_fp16_t *) ((const char *) mask->data + j*mask->nb[1]);
+            int64_t n = 0;
+            for (int64_t i = 0; i < mask->ne[0]; ++i) {
+                n += row[i] == 0;
+            }
+            GGML_ASSERT(!cparams.causal_attn || n <= (int64_t) hparams.n_swa);
+            if (n > n_max) {
+                n_max = n;
+                if (n % 64 == 0 || n == (int64_t) hparams.n_swa) {
+                    LLAMA_LOG_WARN("%s: LLAMA_SWA_KV_MAX check: query %d of %d sees %d of %d cells, bound %d\n",
+                        __func__, (int) j, (int) ubatch->n_tokens, (int) n, (int) mask->ne[0], (int) hparams.n_swa);
+                }
+            }
+        }
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -4671,7 +4693,14 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+    // LLAMA_SWA_KV_MAX=1 (default off): tell the backend that a query of a few tokens sees at most n_swa cells of the window cache.
+    // With several slots that cache holds a window per slot, a kernel for sparse masks then skips the cells of the other slots.
+    static const bool swa_kv_max = [] { const char * e = getenv("LLAMA_SWA_KV_MAX"); return e != nullptr && atoi(e) != 0; }();
+    const bool    use_kv_max = swa_kv_max && is_swa && !kv_rows && !use_kv_cur && cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD &&
+        hparams.n_pos_per_embd() == 1 && gctx.n_tokens <= 16 && int64_t(hparams.n_swa) < int64_t(mctx_cur->get_n_kv());
+    const int64_t n_kv_max   = use_kv_max ? hparams.n_swa : 0;
+
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
