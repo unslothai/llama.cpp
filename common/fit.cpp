@@ -220,6 +220,16 @@ private:
     common_fit_cpu_extra * prev;
 };
 
+// Metal reports a GPU, but its buffers are system RAM on Apple Silicon
+static bool common_fit_dev_is_apple_metal(ggml_backend_dev_t dev) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0;
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
 // free host memory as seen by the OS in bytes, -1 if unknown
 static int64_t common_fit_host_avail() {
 #if defined(_WIN32)
@@ -1923,9 +1933,11 @@ static void common_params_fit_impl(
                 llama_model_params mparams_host = *mparams;
                 set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, mparams_host);
                 size_t host_lazy = 0;
+                common_fit_cpu_extra host_extra; // repacked weights, private memory next to the host buffers
                 dmds_t dmds_host;
                 {
                     common_fit_lazy_bytes_scope lazy_scope(&host_lazy);
+                    common_fit_cpu_extra_scope  cpu_extra_scope(host_extra);
                     dmds_host = common_get_device_memory_data_impl(
                         paths_model, &mparams_host, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
                 }
@@ -1933,12 +1945,13 @@ static void common_params_fit_impl(
                 static const bool lazy_paged = getenv("LLAMA_FIT_HOST_LAZY") == nullptr || atoi(getenv("LLAMA_FIT_HOST_LAZY")) != 0;
                 const llama_memory_breakdown_data & host = dmds_host.back().mb;
                 const int64_t host_weights = common_fit_host_resident_weights(int64_t(host.model), lazy_paged ? int64_t(host_lazy) : 0);
-                host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights);
+                // copies of mapped weights do not refuse the load: common_fit_skip_repack drops them if they do not fit
+                host_need = int64_t(host.context + host.compute) + (common_fit_weights_mapped(mparams) ? 0 : host_weights + int64_t(host_extra.total));
                 const ptrdiff_t MiB = 1024*1024; // not int64_t: on macOS size_t/int64_t is unsigned long long, which %zu does not take
                 LOG_INF("%s: system memory: %" PRId64 " MiB needed (weights %" PRId64 " MiB%s, %zu MiB read lazily not counted, KV cache %zu MiB, "
-                    "compute %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
+                    "compute %zu MiB, repacked for the CPU %zu MiB) of %" PRId64 " MiB available\n", __func__, host_need/MiB, int64_t(host.model)/MiB,
                     common_fit_weights_mapped(mparams) ? " mapped, not counted" : "", lazy_paged ? host_lazy/MiB : size_t(0),
-                    size_t(host.context/MiB), size_t(host.compute/MiB), host_free/MiB);
+                    size_t(host.context/MiB), size_t(host.compute/MiB), size_t(host_extra.total/MiB), host_free/MiB);
             }
             // an integrated GPU's buffers are system RAM too, except what fits its BIOS carve-out (dedicated VRAM, issue 24472).
             // LLAMA_FIT_UMA_DEDICATED=0: count all of them, as before
@@ -2154,6 +2167,77 @@ static void common_params_fit_impl(
     set_final_placement();
 }
 
+// a separate GPU has a host buffer type, which the loader prefers over the repacked ones for the weights on the CPU: nothing to measure
+static bool common_fit_may_repack(const llama_model_params * mparams) {
+    if (mparams->no_host) {
+        return true;
+    }
+    auto has_host_buft = [](ggml_backend_dev_t dev) {
+        return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && ggml_backend_dev_host_buffer_type(dev) != nullptr;
+    };
+    if (mparams->devices != nullptr) {
+        for (const ggml_backend_dev_t * dev = mparams->devices; *dev != nullptr; dev++) {
+            if (has_host_buft(*dev)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        if (has_host_buft(ggml_backend_dev_get(i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// a mapped load whose repacked CPU weights would not fit in system memory keeps them in the file (slower kernels, but the system can
+// drop the pages). Runs on the final placement of every path, also without a device. LLAMA_FIT_REPACK_RAM=0: repack anyway, as before
+static void common_fit_skip_repack(
+        const std::vector<std::string> & paths_model, llama_model_params * mparams, const llama_context_params * cparams, ggml_log_level log_level) {
+    const char * env = getenv("LLAMA_FIT_REPACK_RAM");
+    const int64_t host_free = common_fit_host_free();
+    if ((env && atoi(env) == 0) || !mparams->use_extra_bufts || !common_fit_weights_mapped(mparams) || host_free < 0 || !common_fit_may_repack(mparams)) {
+        return;
+    }
+    constexpr int64_t MiB = 1024*1024;
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t hp_ngl, hp_nsk, hp_nct, hp_nex;
+    common_fit_cpu_extra extra;
+    size_t lazy = 0;
+    std::vector<llama_device_memory_data> dmds;
+    try {
+        common_fit_cpu_extra_scope  extra_scope(extra);
+        common_fit_lazy_bytes_scope lazy_scope(&lazy);
+        dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+    } catch (const std::runtime_error & e) {
+        LOG_WRN("%s: could not measure the repacked weights: %s\n", __func__, e.what());
+        return;
+    }
+    const llama_memory_breakdown_data & host = dmds.back().mb;
+    // the weights that stay in the file count too: read at every token, they need the RAM next to the copies
+    const int64_t host_need = int64_t(host.context + host.compute + extra.total - extra.model) +
+        common_fit_host_resident_weights(int64_t(host.model), int64_t(lazy));
+    int64_t shared_used = 0;
+    for (size_t id = 0; id < devs.size(); id++) {
+        if (common_fit_dev_is_apple_metal(devs[id])) {
+            shared_used += int64_t(dmds[id].mb.total());
+        } else if (ggml_backend_dev_type(devs[id]) == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            if (env == nullptr) {
+                return; // not measured on integrated GPUs other than Apple's: only with LLAMA_FIT_REPACK_RAM=1
+            }
+            shared_used += common_fit_igpu_host_used(int64_t(dmds[id].mb.total()), int64_t(dmds[id].total), int64_t(dmds.back().total));
+        }
+    }
+    if (common_fit_repack_fits(host_free, host_need, shared_used, int64_t(extra.model))) {
+        return;
+    }
+    LOG_WRN("%s: not repacking %" PRId64 " MiB of CPU weights: %" PRId64 " MiB of system memory are available and the rest of the model takes "
+        "%" PRId64 " MiB of it, so they stay mapped from the file (LLAMA_FIT_REPACK_RAM=0 repacks them)\n", __func__,
+        int64_t(extra.model)/MiB, host_free/MiB, (host_need + shared_used)/MiB);
+    mparams->use_extra_bufts = false;
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -2228,6 +2312,9 @@ enum common_params_fit_status common_fit_params(
         } else if (on_ok) {
             LOG_INF("%s: MTP verify KV allowed: %d GPU layers with and without it\n", __func__, mparams->n_gpu_layers);
         }
+    }
+    if (g_fit_refusal.empty() && status != COMMON_PARAMS_FIT_STATUS_ERROR) {
+        common_fit_skip_repack(paths_model, mparams, cparams, log_level);
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

@@ -69,6 +69,9 @@ int llama_fit_params(int argc, char ** argv) {
         if (params.moe_cache_auto || cparams.moe_cache_size > 0) {
             printf(" --moe-cache-mib %zu", cparams.moe_cache_size/(1024*1024));
         }
+        if (!mparams.use_extra_bufts && !params.no_extra_bufts) {
+            printf(" --no-repack");
+        }
         printf("\n");
     } else {
         LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
