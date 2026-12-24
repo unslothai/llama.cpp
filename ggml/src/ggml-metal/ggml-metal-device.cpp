@@ -1074,6 +1074,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     const char * infix = direct ? "_tensor_direct" : (use_tensor ? (nrb_small > 0 ? "_tensor_nr32" : "_tensor") : "");
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
     snprintf(base, 256, "kernel_mul_mm%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+
+    // src1 rows per tile of the kernels that unpack whole sub-blocks, 0 = the generic one
+    const int nrb_sub = use_tensor ? ggml_metal_op_mul_mat_tensor_sub_nrb(op) : 0;
+    if (nrb_sub > 0) {
+        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d", ggml_type_name(tsrc0), nrb_sub);
+    }
+
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
              base, bc_inp, bc_out, ne12, ne13, r2, r3);
 
@@ -1112,6 +1119,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         if (tsrc0 == GGML_TYPE_F8_E4M3 && !prec_f32) {
             res.smem += 256*sizeof(uint16_t);
         }
+    }
+
+    if (nrb_sub > 0) {
+        res.nr1  = nrb_sub;
+        res.smem = NRA * 64 * sizeof(ggml_fp16_t); // K steps of 64 weights
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
