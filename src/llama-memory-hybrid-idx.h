@@ -85,6 +85,10 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // Whether every device that holds indexer keys can score the pooled ones in place (kpool_access::view_pooled). Vulkan
+    // refuses a view whose offset is not a multiple of its storage buffer alignment, which is the case with a quantized cache.
+    bool kpool_view_supported() const;
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
@@ -166,6 +170,8 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
+    mutable int kpool_view_ok = -1; // kpool_view_supported(), asked once: -1 not yet, 0 no, 1 yes
+
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
@@ -201,6 +207,7 @@ public:
 
     private:
         friend class llama_memory_hybrid_idx_context;
+        friend class llama_memory_hybrid_idx; // kpool_view_supported
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
 
@@ -212,6 +219,7 @@ public:
     };
 
     // one sequence whose cells are 0..n-1 in position order: pool p is cells kpool*p .. kpool*p + kpool - 1
+    // false as well where a device cannot score that view, see kpool_view_supported
     bool kpool_identity() const;
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
