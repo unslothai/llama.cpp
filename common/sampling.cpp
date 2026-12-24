@@ -1758,6 +1758,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         // q_x is never 0 for a token the draft produced, but guard the divide
         const float q_x = prob_of(q.data(), q.size(), draft[i]);
 
+        // a failed softmax of the draft gives NaN for its whole list: the residual below would drop every token on it, valid
+        // or not. Keep the token the target has drawn (LLAMA_SERVER_NONFINITE_GUARD=0: as before)
+        if (!std::isfinite(q_x) && common_sampler_nonfinite_enabled()) {
+            common_sampler_accept(gsmpl, id_tgt, true);
+            result.push_back(id_tgt);
+            break;
+        }
+
         float p_x = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
             if (cur_p->data[k].id == draft[i]) {
