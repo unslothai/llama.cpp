@@ -6779,10 +6779,53 @@ private:
             }
         });
 
+        // the batch holds max(n_batch, n_parallel) rows: the new drafts share what the sampled tokens and the replayed drafts of
+        // all slots leave free. More rows than that do not fit, and handle_last_sampled_token() aborts the server
+        if (!drafting.empty()) {
+            int32_t n_free = batch.n_tokens_alloc;
+            iterate(generating, [&](server_slot & slot) {
+                n_free -= slot.inp_embd.empty() ? 1 : (int32_t) (slot.inp_embd.size() / batch.n_embd);
+                n_free -= (int32_t) slot.spec_draft.size();
+            });
+            const int32_t n_draft_share = std::max(0, n_free) / (int32_t) drafting.size();
+            iterate(drafting, [&](server_slot & slot) {
+                auto & dp = common_speculative_get_draft_params(spec.get(), slot.id);
+                if (dp.n_max > n_draft_share) {
+                    SLT_DBG(slot, "draft limited to %d tokens, the batch has %d free rows for %zu slots\n", n_draft_share, n_free, drafting.size());
+                    dp.n_max    = n_draft_share;
+                    dp.drafting = n_draft_share > 0;
+                }
+            });
+        }
+
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
+            });
+        }
+
+        // whatever is still too long for the batch is cut: a drafter that returns more than its limit, or a replayed draft next to
+        // slots that were not in the batch it was accepted in (a shorter replay is still exact, the rest is sampled again)
+        if (!generating.empty()) {
+            int32_t n_left = batch.n_tokens_alloc;
+            iterate(generating, [&](server_slot & slot) {
+                n_left -= slot.inp_embd.empty() ? 1 : (int32_t) (slot.inp_embd.size() / batch.n_embd);
+            });
+            iterate(generating, [&](server_slot & slot) {
+                auto & draft = slot.spec_draft;
+                const size_t n_keep = std::max(0, n_left);
+                if (draft.size() > n_keep) {
+                    SLT_DBG(slot, "draft of %zu tokens cut to the %zu free rows of the batch\n", draft.size(), n_keep);
+                    draft.resize(n_keep);
+                    if (!slot.spec_draft_q.empty()) {
+                        slot.spec_draft_q.resize(n_keep);
+                    }
+                    if (draft.empty()) {
+                        slot.spec_is_replay = false;
+                    }
+                }
+                n_left -= (int32_t) draft.size();
             });
         }
 
