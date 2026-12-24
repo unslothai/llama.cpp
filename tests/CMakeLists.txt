@@ -333,6 +333,15 @@ llama_build_and_test(test-spec-reject-rng-carry.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-spec-reject-rng-carry PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# a state saved or loaded while a seq_cp between separate caches is still pending: plain, sliding window, hybrid and recurrent memory
+set(STATE_SEQ_CP_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-state-seq-cp")
+file(MAKE_DIRECTORY "${STATE_SEQ_CP_MODEL_DIR}")
+llama_test(test-llama-archs NAME test-generate-state-seq-cp-models LABEL main
+    ARGS -a "^(llama|gemma3|mamba|qwen35|qwen4exp)$" -s 1 -o "${STATE_SEQ_CP_MODEL_DIR}")
+set_tests_properties(test-generate-state-seq-cp-models PROPERTIES FIXTURES_SETUP state-seq-cp-models)
+llama_build_and_test(test-state-seq-cp.cpp LINK llama ARGS "${STATE_SEQ_CP_MODEL_DIR}")
+set_tests_properties(test-state-seq-cp PROPERTIES FIXTURES_REQUIRED state-seq-cp-models)
+
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
 llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS

@@ -10954,21 +10954,51 @@ size_t llama_state_get_size(llama_context * ctx) {
     return ctx->state_get_size();
 }
 
-size_t llama_state_get_data(llama_context * ctx, uint8_t * dst, size_t size) {
+// Saving or loading a state reads or writes the cells right away, but a seq_cp between separate caches (kv_unified = false)
+// and a shift are only recorded and carried out by the next decode. Do them first: after a load into the source the copy would
+// take the loaded cells, after a load into the destination it would overwrite them, and a save of the destination would write
+// its old cells.
+// false: an update failed, the cells do not match their positions, so the caller neither saves nor loads them
+static bool llama_state_prepare(llama_context * ctx, const char * func) {
     ctx->synchronize();
+
+    bool ok = false;
+    try {
+        ok = llama_memory_update(ctx) >= 0;
+        if (!ok) {
+            LLAMA_LOG_ERROR("%s: a pending update of the memory failed\n", func);
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: a pending update of the memory failed: %s\n", func, err.what());
+    }
+
+    // a shift is started without waiting for it, and the caller reads or writes the cells directly
+    ctx->synchronize();
+
+    return ok;
+}
+
+size_t llama_state_get_data(llama_context * ctx, uint8_t * dst, size_t size) {
+    if (!llama_state_prepare(ctx, __func__)) {
+        return 0;
+    }
 
     return ctx->state_get_data(dst, size);
 }
 
 // Sets the state reading from the specified source address
 size_t llama_state_set_data(llama_context * ctx, const uint8_t * src, size_t size) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__)) {
+        return 0;
+    }
 
     return ctx->state_set_data(src, size);
 }
 
 bool llama_state_load_file(llama_context * ctx, const char * path_session, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__)) {
+        return false;
+    }
 
     try {
         return ctx->state_load_file(path_session, tokens_out, n_token_capacity, n_token_count_out);
@@ -10979,7 +11009,9 @@ bool llama_state_load_file(llama_context * ctx, const char * path_session, llama
 }
 
 bool llama_state_save_file(llama_context * ctx, const char * path_session, const llama_token * tokens, size_t n_token_count) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__)) {
+        return false;
+    }
 
     try {
         return ctx->state_save_file(path_session, tokens, n_token_count);
@@ -11060,18 +11092,25 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
+    // a checkpoint (partial) is still saved and loaded after a failed update, as before: its callers cannot go on without one
+    if (!llama_state_prepare(ctx, __func__) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        return 0;
+    }
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        return 0;
+    }
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__)) {
+        return 0;
+    }
 
     try {
         return ctx->state_seq_save_file(seq_id, filepath, tokens, n_token_count);
@@ -11082,7 +11121,9 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
 }
 
 size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
-    ctx->synchronize();
+    if (!llama_state_prepare(ctx, __func__)) {
+        return 0;
+    }
 
     try {
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
