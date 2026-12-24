@@ -156,8 +156,16 @@ static bool ggml_cuda_mmq_pipe_id_dispatch(const mmqp::id_args & p, const int J,
 }
 
 static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream) {
+    const bool iq3 = args.type_x == GGML_TYPE_IQ3_XXS || args.type_x == GGML_TYPE_IQ3_S;
+    const bool iq2 = args.type_x == GGML_TYPE_IQ2_XXS || args.type_x == GGML_TYPE_IQ2_XS || args.type_x == GGML_TYPE_IQ2_S;
     if (args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K && args.type_x != GGML_TYPE_Q6_K &&
-            args.type_x != GGML_TYPE_IQ4_XS && args.type_x != GGML_TYPE_IQ4_NL) {
+            args.type_x != GGML_TYPE_IQ4_XS && args.type_x != GGML_TYPE_IQ4_NL && !iq3 && !iq2) {
+        return false;
+    }
+    // GGML_CUDA_MMQ_PIPE_ID_IQ3=1 (default off): also IQ3_XXS and IQ3_S; GGML_CUDA_MMQ_PIPE_ID_IQ2=1 (default off): also IQ2_XXS, IQ2_XS and IQ2_S
+    static const bool iq3_on = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_IQ3", 0) == 1;
+    static const bool iq2_on = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_IQ2", 0) == 1;
+    if ((iq3 && !iq3_on) || (iq2 && !iq2_on)) {
         return false;
     }
     if (args.ids_dst == nullptr || args.tile_spec == nullptr || args.type_dst != GGML_TYPE_F32) { // the kernel writes FP32 only
@@ -172,7 +180,7 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
     if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
-            ggml_cuda_info().devices[id].smpbo < 96*1024) {
+            ggml_cuda_info().devices[id].smpbo < (iq3 || iq2 ? 99*1024 : 96*1024)) {
         return false;
     }
     const ggml_cuda_mm_fusion_args_device & f = args.fusion;
@@ -214,6 +222,11 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
         case GGML_TYPE_Q6_K:   ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::q6_K>  (p, args.J_best, id, stream); break;
         case GGML_TYPE_IQ4_XS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq4_xs>(p, args.J_best, id, stream); break;
         case GGML_TYPE_IQ4_NL: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq4_nl>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ3_XXS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq3_xxs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ3_S: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq3_s>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_XXS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_xxs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_XS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_xs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_S: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_s>(p, args.J_best, id, stream); break;
         default: break;
     }
     if (ok) {

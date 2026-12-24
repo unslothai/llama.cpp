@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
-// mmq-pipe-id: a pipelined int8 tensor-core MUL_MAT_ID (MoE expert) product of Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL weights and the
+// mmq-pipe-id: a pipelined int8 tensor-core MUL_MAT_ID (MoE expert) product of Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL (and, with
+// GGML_CUDA_MMQ_PIPE_ID_IQ3=1, IQ3_XXS / IQ3_S and, with GGML_CUDA_MMQ_PIPE_ID_IQ2=1, IQ2_XXS / IQ2_XS / IQ2_S) weights and the
 // gathered q8_1_mmq activations, on NVIDIA sm_80+ (GGML_CUDA_MMQ_PIPE_ID, default on; =0 restores MMQ).
 //
 // It consumes MMQ's own MUL_MAT_ID plan (the tile_spec list of (expert, column range) and ids_dst) and keeps MMQ's
@@ -11,7 +12,7 @@
 //     with dmA = (d, -dmin) * (sc, m) in half2 as MMQ's tile loader computes it;
 //   Q6_K (ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma): per 128 values tmp = 0, per 32 values
 //       tmp = fma((float) (dot_lo*sc_lo + dot_hi*sc_hi), dB, tmp), then sum = fma(tmp, d, sum);
-//   IQ4_XS / IQ4_NL (ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma): per 32 values sum = fma((float) dot * dA, dB, sum).
+//   IQ4_XS / IQ4_NL / IQ3_x / IQ2_x (ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma): per 32 values sum = fma((float) dot * dA, dB, sum).
 // MMQ runs MUL_MAT_ID tiles without stream-k, so the result has MMQ's bits.
 //
 // What differs is the schedule: MMQ moves a 128-row tile global -> registers -> shared between two barriers per K
@@ -24,7 +25,7 @@
 
 namespace mmqp {
 
-enum class kq { q4_K, q5_K, q6_K, iq4_xs, iq4_nl };
+enum class kq { q4_K, q5_K, q6_K, iq4_xs, iq4_nl, iq3_xxs, iq3_s, iq2_xxs, iq2_xs, iq2_s };
 
 template <kq T> struct kq_traits;
 template <> struct kq_traits<kq::q4_K> { static constexpr int SB = 144; static constexpr int XS = 144; static constexpr bool aligned = true;  };
@@ -34,6 +35,19 @@ template <> struct kq_traits<kq::q6_K> { static constexpr int SB = 210; static c
 // IQ4_XS super-blocks (136 bytes) start 8-byte aligned: 11 copies; IQ4_NL: 8 blocks of 18 bytes per 256 values.
 template <> struct kq_traits<kq::iq4_xs> { static constexpr int SB = 136; static constexpr int XS = 176; static constexpr bool aligned = false; };
 template <> struct kq_traits<kq::iq4_nl> { static constexpr int SB = 144; static constexpr int XS = 144; static constexpr bool aligned = true;  };
+
+// IQ3_XXS (98 bytes) and IQ3_S (110 bytes) super-blocks start 2-byte aligned: 7 / 8 copies cover them. The IQ3_S rows are 9 x 16 bytes apart,
+// a stride of 128 bytes would put the reads of all rows on the same banks. TAB: the codebook, in shared memory.
+template <> struct kq_traits<kq::iq3_xxs> { static constexpr int SB =  98; static constexpr int XS = 112; static constexpr bool aligned = false; };
+template <> struct kq_traits<kq::iq3_s>   { static constexpr int SB = 110; static constexpr int XS = 144; static constexpr bool aligned = false; };
+// IQ2_XXS (66 bytes), IQ2_XS (74) and IQ2_S (82) are 2-byte aligned too: 5 / 6 / 6 copies
+template <> struct kq_traits<kq::iq2_xxs> { static constexpr int SB =  66; static constexpr int XS =  80; static constexpr bool aligned = false; };
+template <> struct kq_traits<kq::iq2_xs>  { static constexpr int SB =  74; static constexpr int XS =  96; static constexpr bool aligned = false; };
+template <> struct kq_traits<kq::iq2_s>   { static constexpr int SB =  82; static constexpr int XS =  96; static constexpr bool aligned = false; };
+template <kq T> static constexpr int kq_copies = T == kq::iq3_s ? 8 : kq_traits<T>::XS/16;
+template <kq T> static constexpr int kq_table  = T == kq::iq3_xxs ? 256*4 : T == kq::iq3_s ? 512*4 :
+    T == kq::iq2_xxs ? 256*8 : T == kq::iq2_xs ? 512*8 : T == kq::iq2_s ? 1024*8 : 0;
+template <kq T> static constexpr bool kq_is_iq2 = T == kq::iq2_xxs || T == kq::iq2_xs || T == kq::iq2_s;
 
 template <kq T_, int BM_, int J_, int WM_, int ST_, int WN_ = 1>
 struct idcfg {
@@ -46,10 +60,11 @@ struct idcfg {
     static constexpr int NTL   = WTN/8;
     static constexpr int XS    = kq_traits<T>::XS;
     static constexpr int STAGE = BM*XS + 2*J*YB;  // weights + the two q8_1_mmq blocks of a 256-value super-block
-    static constexpr int ST_MAX = (99*1024)/STAGE;
+    static constexpr int TAB   = kq_table<T>;     // bytes of the codebook at the start of shared memory
+    static constexpr int ST_MAX = (99*1024 - TAB)/STAGE;
     static constexpr int ST    = ST_ > 0 ? ST_ : (ST_MAX < 4 ? ST_MAX : 4);  // 0: as many as fit, at most 4
     static_assert(ST >= 2, "stages");
-    static constexpr int SMEM  = ST*STAGE;
+    static constexpr int SMEM  = TAB + ST*STAGE;
     static_assert(WTM % 16 == 0 && WTN % 16 == 0, "tile");
     static_assert(SMEM <= 99*1024, "shared memory");
 };
@@ -107,7 +122,7 @@ static __device__ __forceinline__ void id_load_stage(const id_args & p, char * s
     char * sx = smem + s*C::STAGE;
     char * sy = sx + C::BM*C::XS;
 
-    constexpr int XCH = C::XS/16;
+    constexpr int XCH = kq_copies<C::T>;
 #pragma unroll
     for (int c0 = 0; c0 < C::BM*XCH; c0 += C::NT) {
         const int c = c0 + threadIdx.x;
@@ -456,11 +471,157 @@ static __device__ __forceinline__ void id_compute_iq4(const char * sx, const cha
     }
 }
 
+// 0xFF for the bytes whose sign bit in the low nibble of n is set
+static __device__ __forceinline__ uint32_t id_sign_mask(const uint32_t n) {
+    return __vcmpne4(((n & 0x03) << 7) | ((n & 0x0C) << 21), 0);
+}
+// the 8 signs of 7 stored bits, the 8th is their parity; h = 0 / 1: the mask of the lower / upper 4
+static __device__ __forceinline__ uint32_t id_ksign_mask(const uint32_t s7, const int h) {
+    const uint32_t s = s7 & 0x7F;
+    return id_sign_mask(((s | ((__popc(s) & 1) << 7)) >> (4*h)) & 0x0F);
+}
+
+// 4 weights (values 4e .. 4e + 3, e < 8 in er[0] and er[1]) of the 32-value block sbk of an IQ2 row, and its scale dA, as MMQ's tile loaders make them.
+// A codebook entry is 8 values; IQ2_XS and IQ2_S bring the two scales of a block to the larger one (see ggml_cuda_mmq_load_tiles_iq2_xs).
+template <kq T>
+static __device__ __forceinline__ float id_iq2_words(const uint32_t * grid, const char * row, const int sh, const float d, const int sbk, const int (&er)[2], uint32_t (&a)[2]) {
+    const uint8_t * b = (const uint8_t *) row + sh;
+    if constexpr (T == kq::iq2_xxs) {
+        const uint32_t aux = id_word_u(row, sh + 6 + 8*sbk);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int e = er[k];
+            const uint32_t neg = id_ksign_mask(aux >> (7*(e/2)), e%2);
+            a[k] = __vsub4(grid[2*b[2 + 8*sbk + e/2] + e%2] ^ neg, neg);
+        }
+        const int ls = aux >> 27 | 1;
+        return d * ls / 8;
+    } else {
+        const int ls = b[(T == kq::iq2_xs ? 66 : 74) + sbk];
+        const int s0 = 2*(ls & 0x0F) + 1;
+        const int s1 = 2*(ls >>   4) + 1;
+        const bool  s0_is_max = s0 >= s1;
+        const int   s_max = s0_is_max ? s0 : s1;
+        const float r     = (float) (s0_is_max ? s1 : s0) / (float) s_max;
+        const uint32_t q0 = __float2int_rn(16.0f * r);
+        const uint32_t q1 = __float2int_rn(50.0f * r);
+        const uint32_t q2 = __float2int_rn(86.0f * r);
+        const uint32_t lut_min = q0 | (q1 << 8) | (q2 << 16);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int e = er[k];
+            const int l = e/2; // codebook entry
+            uint32_t idx, neg;
+            if constexpr (T == kq::iq2_xs) {
+                const uint32_t v = *(const uint16_t *) (b + 2 + 8*sbk + 2*l);
+                idx = v & 0x1FF;
+                neg = id_ksign_mask(v >> 9, e%2);
+            } else {
+                idx = b[2 + 4*sbk + l] | (((uint32_t) b[66 + sbk] << (8 - 2*l)) & 0x300);
+                neg = id_sign_mask((b[34 + 4*sbk + l] >> (4*(e%2))) & 0x0F);
+            }
+            const uint32_t g   = (grid[2*idx + e%2] >> 4) & 0x03030303u; // 8, 25, 43 -> 0, 1, 2
+            const uint32_t sel = __byte_perm(g | (g >> 4), 0, 0x0020);
+            const uint32_t v   = __byte_perm((l < 2) == s0_is_max ? 0x00563210u : lut_min, 0, sel);
+            a[k] = __vsub4(v ^ neg, neg);
+        }
+        return d * (float) s_max * (1.0f / 16.0f);
+    }
+}
+
+// One super-block (256 values) of an IQ3 or IQ2 type, MMQ's Q8_0-style arithmetic per 32 values: sum = fma((float) dot * dA, dB, sum) with the
+// dA of MMQ's tile loaders. A codebook entry is 4 values, exactly the A fragment word of a lane; the signs are applied as the loaders do.
+template <typename C>
+static __device__ __forceinline__ void id_compute_iq3(const uint32_t * grid, const char * sx, const char * sy, const int wr0, const int wn0,
+        const int (&shift)[C::MT][2], float (&acc)[C::MT][C::NTL][4]) {
+    const int lane = threadIdx.x & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    constexpr bool xxs = C::T == kq::iq3_xxs;
+
+    float d[C::MT][2];
+#pragma unroll
+    for (int mt = 0; mt < C::MT; ++mt) {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+            d[mt][rr] = __half2float(*(const half *) (sx + (wr0 + mt*16 + g + 8*rr)*C::XS + shift[mt][rr]));
+        }
+    }
+
+    const int lrow = (lane & 7) + ((lane >> 4) << 3);
+    const int lcol = ((lane >> 3) & 1) * 16;
+
+#pragma unroll
+    for (int sbk = 0; sbk < 8; ++sbk) {
+        uint32_t a[C::MT][4];
+        float    dA[C::MT][2];
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt) {
+#pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+                const char    * row = sx + (wr0 + mt*16 + g + 8*rr)*C::XS;
+                const int       sh  = shift[mt][rr];
+                [[maybe_unused]] const uint8_t * qs = (const uint8_t *) row + sh + 2 + 8*sbk + t; // IQ3: entries t (k 4t) and 4 + t (k 16+4t) of the 32 values
+                if constexpr (kq_is_iq2<C::T>) {
+                    const int er[2] = {t, 4 + t};
+                    uint32_t  w[2];
+                    dA[mt][rr]    = id_iq2_words<C::T>(grid, row, sh, d[mt][rr], sbk, er, w);
+                    a[mt][rr]     = w[0];
+                    a[mt][2 + rr] = w[1];
+                } else if constexpr (xxs) {
+                    const uint32_t aux = id_word_u(row, sh + 66 + 4*sbk); // 4 x 7 sign bits (the 8th is their parity) and the 4-bit scale
+#pragma unroll
+                    for (int kk = 0; kk < 2; ++kk) {
+                        const uint32_t neg = id_ksign_mask(aux >> (7*(2*kk + t/2)), t%2);
+                        a[mt][2*kk + rr]   = __vsub4(grid[qs[4*kk]] ^ neg, neg);
+                    }
+                    const int   ls = aux >> 28;
+                    const float dr = d[mt][rr];
+                    dA[mt][rr] = (ls*dr + dr/2)/2;
+                } else {
+                    const uint32_t qh = *((const uint8_t *) row + sh + 66 + sbk);
+                    const uint32_t sg = id_word_u(row, sh + 74 + 4*sbk);
+#pragma unroll
+                    for (int kk = 0; kk < 2; ++kk) {
+                        const int      e   = 4*kk + t;
+                        const uint32_t neg = id_sign_mask((sg >> (4*e)) & 0x0F);
+                        a[mt][2*kk + rr]   = __vsub4(grid[qs[4*kk] | ((qh << (8 - e)) & 0x100)] ^ neg, neg);
+                    }
+                    const int ls = 1 + 2*((*((const uint8_t *) row + sh + 106 + sbk/2) >> (4*(sbk%2))) & 0x0F);
+                    dA[mt][rr] = ls*d[mt][rr];
+                }
+            }
+        }
+        const char * syb = sy + (sbk/4)*C::J*YB;
+#pragma unroll
+        for (int np = 0; np < C::NTL/2; ++np) {
+            uint32_t b[4];
+            ldsm_x4(b[0], b[1], b[2], b[3], smem_u32(syb + (wn0 + np*16 + lrow)*YB + 16 + (sbk%4)*32 + lcol));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int nt = 2*np + h;
+                const float dB0 = *(const float *) (syb + (wn0 + nt*8 + 2*t + 0)*YB + (sbk%4)*4);
+                const float dB1 = *(const float *) (syb + (wn0 + nt*8 + 2*t + 1)*YB + (sbk%4)*4);
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt) {
+                    int c[4] = {0, 0, 0, 0};
+                    mma_s8(c, a[mt], b[2*h + 0], b[2*h + 1]);
+                    acc[mt][nt][0] = __fmaf_rn(__fmul_rn((float) c[0], dA[mt][0]), dB0, acc[mt][nt][0]);
+                    acc[mt][nt][1] = __fmaf_rn(__fmul_rn((float) c[1], dA[mt][0]), dB1, acc[mt][nt][1]);
+                    acc[mt][nt][2] = __fmaf_rn(__fmul_rn((float) c[2], dA[mt][1]), dB0, acc[mt][nt][2]);
+                    acc[mt][nt][3] = __fmaf_rn(__fmul_rn((float) c[3], dA[mt][1]), dB1, acc[mt][nt][3]);
+                }
+            }
+        }
+    }
+}
+
 template <typename C, int MINB>
 __launch_bounds__(C::NT, MINB)
 static __global__ void mul_mat_id_kq_pipe(const id_args p) {
 #if __CUDA_ARCH__ >= 800
-    extern __shared__ __align__(16) char smem[];
+    extern __shared__ __align__(16) char smem_base[];
+    char * smem = smem_base + C::TAB;
 
     const int nrt = p.nrows / C::BM;
     int it, jt;
@@ -501,6 +662,14 @@ static __global__ void mul_mat_id_kq_pipe(const id_args p) {
         }
     }
 
+    if constexpr (C::TAB > 0) { // read after the first barrier of the K loop
+        for (int i = threadIdx.x; i < C::TAB/4; i += C::NT) {
+            const uint32_t * src = C::T == kq::iq3_xxs ? iq3xxs_grid : C::T == kq::iq3_s ? iq3s_grid :
+                C::T == kq::iq2_xxs ? (const uint32_t *) iq2xxs_grid : C::T == kq::iq2_xs ? (const uint32_t *) iq2xs_grid : (const uint32_t *) iq2s_grid;
+            ((uint32_t *) smem_base)[i] = src[i];
+        }
+    }
+
     const int nk = p.K / 256;
 #pragma unroll
     for (int s = 0; s < C::ST - 1; ++s) {
@@ -535,6 +704,8 @@ static __global__ void mul_mat_id_kq_pipe(const id_args p) {
             id_compute_q6<C>(sx, sy, wr0, wn0, shift, acc);
         } else if constexpr (C::T == kq::iq4_xs || C::T == kq::iq4_nl) {
             id_compute_iq4<C>(sx, sy, wr0, wn0, shift, acc);
+        } else if constexpr (C::T == kq::iq3_xxs || C::T == kq::iq3_s || kq_is_iq2<C::T>) {
+            id_compute_iq3<C>((const uint32_t *) smem_base, sx, sy, wr0, wn0, shift, acc);
         } else {
             id_compute_q45<C>(sx, sy, wr0, wn0, acc);
         }
