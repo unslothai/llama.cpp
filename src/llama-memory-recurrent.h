@@ -86,6 +86,19 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // [TAG_RECURRENT_ROLLBACK_MOVES]
+    // set by prepare(): a ubatch would move the cell of a sequence that an earlier ubatch of the same batch decoded. Only the final
+    // state of a cell is copied, so its rollback snapshots would be lost and seq_rm would refuse to roll the batch back. The callers
+    // then split the batch again with one sequence set per ubatch, which moves no other cell. The snapshots of a sequence that is not
+    // in the batch are given up as before: its rollback is due before the next batch, and keeping them would split the batches of
+    // the active sequences on both sides of an idle one for ever
+    bool snapshots_lost = false;
+
+    uint32_t n_split_again = 0; // batches split a second time
+
+    // call after prepare() of the first split: true if the batch must be split again
+    bool split_again();
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -102,6 +115,9 @@ public:
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
+
+        // decoded by the batch that prepare() looks at
+        bool in_batch = false;
 
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
         uint32_t rs_pend = 0;

@@ -220,7 +220,8 @@ public:
     llama_pos seq_pos_max(llama_seq_id seq_id) const;
 
     // call once before splitting the batch to reset the internal state
-    void split_reset();
+    // n_seqs_max = largest number of sequence sets in one ubatch of split_equal, 0 = no limit
+    void split_reset(uint32_t n_seqs_max = 0);
 
     // batch indices at which the state of the batch's sequence is read inside the decode, as at a batch end (in-call
     // checkpoints): the DeepSeek-V4.1 prompt prune keeps the rows before each one like the rows before the batch end
@@ -344,6 +345,7 @@ private:
     std::vector<int32_t> out_ids;
 
     uint32_t n_used;
+    uint32_t n_seqs_max = 0; // see split_reset
 
     // used[i] indicates if token i has already been used in a previous ubatch
     std::vector<bool> used;

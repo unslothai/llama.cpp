@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -483,8 +484,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_recurrent::memory_brea
 }
 
 llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
-        balloc.split_reset();
+    // [TAG_RECURRENT_ROLLBACK_MOVES]
+    // the second split has one sequence set per ubatch, only for a batch that would lose rollback snapshots
+    for (const uint32_t n_seqs_max : { 0u, 1u }) {
+        balloc.split_reset(n_seqs_max);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -518,8 +521,12 @@ llama_memory_context_ptr llama_memory_recurrent::init_batch(llama_batch_allocr &
             break;
         }
 
+        if (n_seqs_max == 0 && split_again()) {
+            continue;
+        }
+
         return std::make_unique<llama_memory_recurrent_context>(this, std::move(ubatches));
-    } while (false);
+    }
 
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
@@ -536,6 +543,12 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
 }
 
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
+    // also cleared for apply()
+    snapshots_lost = false;
+    for (auto & cell : cells) {
+        cell.in_batch = false;
+    }
+
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
     auto org_cells = cells;
@@ -557,6 +570,27 @@ bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches)
     head = org_head;
 
     return success;
+}
+
+bool llama_memory_recurrent::split_again() {
+    // LLAMA_RS_KEEP_OPEN_CELLS=0: never split again, the snapshots are lost as before
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_RS_KEEP_OPEN_CELLS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    if (!snapshots_lost || !enabled) {
+        return false;
+    }
+
+    n_split_again++;
+    // logged at powers of two
+    if ((n_split_again & (n_split_again - 1)) == 0) {
+        LLAMA_LOG_INFO("%s: batch split again with one sequence per ubatch, the rollback snapshots of a sequence would have been lost (%u batches so far)\n",
+                __func__, n_split_again);
+    }
+
+    return true;
 }
 
 bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
@@ -695,11 +729,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
+            std::swap(dst_cell.in_batch, src_cell.in_batch);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
-            // the cell moved out only gets its final state copied, its rollback snapshots stay behind
-            if (!rs_replay) {
-                src_cell.rs_max = 0;
-            }
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -710,6 +741,23 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                     tail = src_id;
                 }
             }
+        }
+    }
+
+    // the other cells of the range only get their final state copied, see [TAG_RECURRENT_ROLLBACK_MOVES]
+    for (int32_t i = min + (int32_t) n_seqs; !rs_replay && i <= max; ++i) {
+        auto & cell = cells[i];
+        if (cell.rs_max == 0 || cell.is_empty()) {
+            continue;
+        }
+        // an earlier ubatch of the batch uses the pending rollback up, but prepare() still sees it
+        const bool pending = !cell.in_batch && std::any_of(cell.seq_id.begin(), cell.seq_id.end(), [&](llama_seq_id seq_id) { return rs_idx[seq_id] != 0; });
+        if (pending) {
+            // the copy applies the pending rollback, there is no second one
+            cell.rs_max = 0;
+        } else if (cell.src != i) {
+            cell.rs_max = 0;
+            snapshots_lost |= cell.in_batch;
         }
     }
 
@@ -727,6 +775,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;
+        cell.in_batch = true;
         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
