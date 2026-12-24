@@ -1525,6 +1525,18 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
+    // store k_cur and v_cur in the cache as the build_attn() below does, without attending
+    void build_attn_store_kv(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+                    int   il) const;
+
+    // true for a ubatch of an MTP context whose block is read only through the K/V it stores: no outputs, and nothing taps
+    // the hidden state. LLAMA_MTP_KV_ONLY=0 always builds the whole block, LLAMA_MTP_KV_ONLY_Q35=0 only for the callers of this
+    // (qwen35, qwen35moe)
+    bool mtp_kv_only() const;
+
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,

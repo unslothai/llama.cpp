@@ -627,7 +627,10 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     res->add_input(std::move(inp));
 
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    // the prompt mirror and the accepted-token catch-up have no outputs: the next MTP row pairs the target's h with a token,
+    // never this block's output, so the block stops after its K/V writes
+    const bool kv_only = mtp_kv_only();
+    ggml_tensor * inp_out_ids = kv_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -679,6 +682,12 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+
+    if (kv_only) {
+        build_attn_store_kv(inp_attn, Kcur, Vcur, il);
+        LLAMA_LOG_DEBUG("%s: MTP ubatch without outputs: the block stops after its K/V writes (LLAMA_MTP_KV_ONLY=0 off)\n", __func__);
+        return;
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
