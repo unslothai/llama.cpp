@@ -14,6 +14,7 @@ struct llama_context::prompt_up {
     const ggml_tensor * pending = nullptr;
     std::vector<std::pair<size_t, size_t>> spans;
     size_t consumed = 0;
+    bool single = false; // staged for graphs of one ubatch (LLAMA_MOE_PROMPT_STAGE_LOOP), kept from one ubatch to the next
 
     ~prompt_up() {
         if (queue) {
@@ -21,8 +22,8 @@ struct llama_context::prompt_up {
             ggml_backend_synchronize(queue.get());
         }
         if (consumed) {
-            LLAMA_LOG_INFO("%s: routed prompt up used %.2f MiB, buffer %.2f MiB\n",
-                    __func__, consumed/1048576.0, ggml_nbytes(scratch)/1048576.0);
+            LLAMA_LOG_INFO("%s: routed prompt up used %.2f MiB, buffer %.2f MiB%s\n",
+                    __func__, consumed/1048576.0, ggml_nbytes(scratch)/1048576.0, single ? ", single ubatches (LLAMA_MOE_PROMPT_STAGE_LOOP)" : "");
         }
     }
 
@@ -31,7 +32,12 @@ struct llama_context::prompt_up {
         ggml_backend_event_wait(queue.get(), released.get());
     }
 
-    void init(ggml_backend_t b, size_t reserve) {
+    // the bank of down experts staged last is the one that src reads: each visit of a looped layer has its own view of the weight
+    bool holds(const ggml_tensor * src) const {
+        return pending == src || (single && pending && pending->data == src->data && ggml_nbytes(pending) == ggml_nbytes(src));
+    }
+
+    void init(ggml_backend_t b, size_t reserve, size_t cap_max) {
         const auto dev = ggml_backend_get_device(b);
         size_t avail = 0, total = 0;
         ggml_backend_dev_memory(dev, &avail, &total);
@@ -39,7 +45,7 @@ struct llama_context::prompt_up {
         if (avail <= reserve || avail - reserve < (16u << 20)) {
             return;
         }
-        const size_t cap = std::min<size_t>(40u << 20, (avail - reserve) >> 20 << 20);
+        const size_t cap = std::min<size_t>(cap_max, (avail - reserve) >> 20 << 20);
         queue.reset(ggml_backend_dev_init(dev, nullptr));
         released.reset(ggml_backend_event_new(dev));
         ready.reset(ggml_backend_event_new(dev));
@@ -166,29 +172,37 @@ struct llama_context::prompt_up {
             const char * env = getenv("LLAMA_MOE_PROMPT_STAGE_ANY");
             return env && strcmp(env, "1") == 0;
         }();
+        // LLAMA_MOE_PROMPT_STAGE_LOOP=1: stage the down experts of fused (gate_up->down) layers also in a graph of one ubatch.
+        // Looped layers (Inkling 2) never merge their ubatches, so STAGE_ANY does nothing for them. Both products of a layer
+        // read the same ids; use() compares the staged spans with the real copy plan before anything is read from the scratch
+        static const bool stage_loop = [] {
+            const char * env = getenv("LLAMA_MOE_PROMPT_STAGE_LOOP");
+            return env && strcmp(env, "1") == 0;
+        }();
+        const bool single = stage_loop && !ctx.lm_merged_active;
         auto & dma = ctx.up_dma;
-        const bool active = enabled || stage_any;
-        const bool shape_ok = stage_any
+        const bool active = enabled || stage_any || single;
+        const bool shape_ok = stage_any || single
             ? (src->ne[0] > 0 && src->ne[1] > 0 && src->ne[2] > 0 && src->ne[3] == 1 && src->nb[2] > 512)
             : (ctx.model.arch == LLM_ARCH_QWEN4EXP &&
                src->ne[0] == 2048 && src->ne[1] == 512 &&
                src->ne[2] == 256 && src->ne[3] == 1 &&
                (src->type == GGML_TYPE_Q4_K || src->type == GGML_TYPE_Q5_K));
-        if (!active || !n || !ctx.moe_cache || !ctx.lm_merged_active || !ctx.lm_sync_mode ||
+        if (!active || !n || !ctx.moe_cache || (!single && (!ctx.lm_merged_active || !ctx.lm_sync_mode)) ||
                 !shape_ok || ctx.model.n_devices() != 1 ||
                 ctx.backends.size() != 2 || ctx.backends.front().get() != b ||
                 !src->buffer || strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)), "CUDA_Host") != 0 ||
-                (dma && dma->main != b)) {
+                (dma && (dma->main != b || dma->single != single))) {
             return ggml_backend_tensor_copy_regions_async(b, r, n);
         }
-        if (dma && dma->pending == src && dma->use(src, r, n)) {
+        if (dma && dma->holds(src) && dma->use(src, r, n)) {
             return true;
         }
         if (!ggml_backend_tensor_copy_regions_async(b, r, n)) {
             return false;
         }
         const auto it = ctx.lm_union_ids.find(src);
-        if (it == ctx.lm_union_ids.end() || it->second.size() < 2) {
+        if (!single && (it == ctx.lm_union_ids.end() || it->second.size() < 2)) {
             return true;
         }
         for (const auto & layer : ctx.model.layers) {
@@ -196,7 +210,7 @@ struct llama_context::prompt_up {
             bool same_layout_req = true;
             if (layer.ffn_gate_exps == src) {
                 next = layer.ffn_up_exps;
-            } else if (stage_any && layer.ffn_gate_up_exps == src) {
+            } else if ((stage_any || single) && layer.ffn_gate_up_exps == src) {
                 next = layer.ffn_down_exps;
                 same_layout_req = false;
             } else {
@@ -207,7 +221,16 @@ struct llama_context::prompt_up {
                     next->ne[2] == src->ne[2] && next->ne[3] == 1 && next->nb[2] > 512 &&
                     ggml_backend_buffer_get_type(next->buffer) == ggml_backend_buffer_get_type(src->buffer) &&
                     (!same_layout_req || (next->type == src->type && ggml_are_same_shape(src, next) && ggml_are_same_stride(src, next)));
-            if (!layout_ok || ids == ctx.lm_union_ids.end() || it->second != ids->second || !ctx.moe_cache->get_experts(next)) {
+            if (single) {
+                // the cache knows a looped layer by the weight of its first visit
+                const ggml_tensor * root = next;
+                while (root && root->view_src) {
+                    root = root->view_src;
+                }
+                if (!layout_ok || same_layout_req || !ctx.moe_cache->get_experts(root)) {
+                    return true;
+                }
+            } else if (!layout_ok || ids == ctx.lm_union_ids.end() || it->second != ids->second || !ctx.moe_cache->get_experts(next)) {
                 return true;
             }
             if (!dma) {
@@ -216,7 +239,8 @@ struct llama_context::prompt_up {
                     return true;
                 }
                 dma = std::make_unique<prompt_up>();
-                dma->init(b, std::max<size_t>(ctx.lm_pool_reserve, 128u << 20));
+                dma->single = single;
+                dma->init(b, std::max<size_t>(ctx.lm_pool_reserve, 128u << 20), (single ? 64u : 40u) << 20);
             }
             if (dma->main == b) {
                 dma->stage(src, next, r, n);
