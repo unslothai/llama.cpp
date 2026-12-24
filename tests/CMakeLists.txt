@@ -154,6 +154,11 @@ if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test
     # its own process, because LLAMA_MOE_PROMPT_LEND is read once
     llama_test(test-kv-lend-keep NAME test-kv-lend-keep-idle)
     set_tests_properties(test-kv-lend-keep-idle PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=idle")
+    # the graphs of small ubatches with the MoE cache: kept, and with LLAMA_GRAPH_SMALL_CACHE_MOE=0 (read once) built each time
+    llama_test(test-kv-lend-keep NAME test-moe-cache-kept-graphs)
+    set_tests_properties(test-moe-cache-kept-graphs PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=kept;LLAMA_GRAPH_SMALL_CACHE_MOE=1")
+    llama_test(test-kv-lend-keep NAME test-moe-cache-kept-graphs-off)
+    set_tests_properties(test-moe-cache-kept-graphs-off PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=kept;LLAMA_GRAPH_SMALL_CACHE_MOE=0")
 endif()
 
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
