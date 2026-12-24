@@ -544,6 +544,13 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
+        // a state always has its header, so 0 is the size query's error return: an entry without a state would be restored as
+        // these tokens on top of the K/V of another chat
+        if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
+            SLT_WRN(*this, "could not size the state of the prompt (%d tokens), it is not saved to the prompt cache\n", (int) prompt.tokens.size());
+            return false;
+        }
+
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
@@ -4480,6 +4487,10 @@ private:
             // stash the draft's speculative state with the checkpoint
             common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
         }
+        if (cur.data_tgt.empty()) {
+            SLT_WRN(slot, "%s", "could not size the state for a context checkpoint, none is made here\n");
+            return;
+        }
         trace.report("checkpoint", cur.size());
         ckpt_size_max = std::max(ckpt_size_max, cur.size());
 
@@ -7928,6 +7939,11 @@ private:
                     //const int64_t t_start = ggml_time_us();
 
                     ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
+                    if (ckpt.data_tgt.empty()) {
+                        SLT_WRN(slot, "%s", "could not size the state for a speculative checkpoint, no draft for this token\n");
+                        draft.clear();
+                    }
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);

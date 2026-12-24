@@ -358,6 +358,13 @@ llama_test(test-llama-archs NAME test-generate-state-seq-cp-models LABEL main
 set_tests_properties(test-generate-state-seq-cp-models PROPERTIES FIXTURES_SETUP state-seq-cp-models)
 llama_build_and_test(test-state-seq-cp.cpp LINK llama ARGS "${STATE_SEQ_CP_MODEL_DIR}")
 set_tests_properties(test-state-seq-cp PROPERTIES FIXTURES_REQUIRED state-seq-cp-models)
+if (UNIX AND NOT APPLE AND BUILD_SHARED_LIBS)
+    # a failed state size query in the server: the test replaces the function of the shared library with its own
+    llama_build_and_test(test-server-state-size-zero.cpp ARGS "${STATE_SEQ_CP_MODEL_DIR}")
+    target_include_directories(test-server-state-size-zero PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-server-state-size-zero PRIVATE server-context ${CMAKE_DL_LIBS})
+    set_tests_properties(test-server-state-size-zero PROPERTIES FIXTURES_REQUIRED state-seq-cp-models)
+endif()
 
 # To avoid recreating the model use the fixture exclude any option:
 # -FA "^speculative-model$"
