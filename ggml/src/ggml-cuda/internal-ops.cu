@@ -1084,10 +1084,11 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 }
 
 void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
-#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    // with the cache ops on ROCm all fills run on the stream of the graph: nothing overlaps, so there is nothing to reorder
+#if defined(GGML_CUDA_INTERNAL_CACHE_OPS) && !defined(GGML_USE_HIP)
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CACHE_OVERLAP");
-        return env == nullptr || atoi(env) != 0;
+        return env != nullptr && atoi(env) != 0; // not timed in this fork yet: off unless asked for
     }();
     if (!enabled || cgraph == nullptr || cgraph->n_nodes <= 1) {
         return;
