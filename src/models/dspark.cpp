@@ -262,7 +262,10 @@ void llama_model_dflash::load_tensors_inkling2_head() {
 
 ggml_tensor * llama_model_dflash::graph_base::mix_target_features(ggml_tensor * features, int row, ggml_tensor * norm) {
     const int64_t count = model.target_layer_ids.size();
-    auto * weights = ggml_soft_max(ctx0, ggml_view_1d(ctx0, model.dspark_fuse, count, row*model.dspark_fuse->nb[1]));
+    // a row of the table has a few values, so a view of one does not start at the offset that Intel's Windows driver wants for a storage
+    // buffer (64 bytes), and SOFT_MAX aborts there. The softmax takes the whole table, row by row as before; MUL reads a row at any offset
+    auto * weights = ggml_soft_max(ctx0, model.dspark_fuse);
+    weights = ggml_view_1d(ctx0, weights, count, row*weights->nb[1]);
     auto * x = ggml_reshape_3d(ctx0, features, n_embd, count, n_tokens);
     x = ggml_cont(ctx0, ggml_permute(ctx0, x, 1, 0, 2, 3));
     x = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, weights));
