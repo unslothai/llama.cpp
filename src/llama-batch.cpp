@@ -830,6 +830,20 @@ uint32_t llama_batch_allocr::find_cut(llama_seq_id seq_id, llama_pos pos, bool &
 }
 
 bool llama_batch_allocr::cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
+    if (!cuts.empty() && ubatch_cut_min_piece > 0 && seq_set_map.size() == 1) {
+        // the same balance for the piece before each cut of set_cuts()
+        uint32_t cur = 0;
+        while (cur < used.size() && used[cur]) {
+            ++cur;
+        }
+        const uint32_t r = split_limit() - cur;
+        if (n_ubatch >= 2*ubatch_cut_min_piece && r > n_ubatch && r - n_ubatch < ubatch_cut_min_piece) {
+            n_ubatch    = (r + 1)/2;
+            n_keep_tail = 0;
+            return true;
+        }
+        return false;
+    }
     if (ubatch_cut == 0 || seq_set_map.size() != 1 || used.size() <= ubatch_cut) {
         return false;
     }

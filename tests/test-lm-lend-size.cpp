@@ -106,6 +106,72 @@ int main() {
             }
         }
     }
+    // recorded one-pass groups of Qwen4-35B-A3B on an RTX 5060 Ti held to a 12 and a 16 GB plan (LLAMA_PROMPT_ONE_PASS_MIN=auto, 12-22):
+    // the members with in-call cuts, the ask before the group, and what the group left free
+    {
+        struct { int64_t ub, at, c0, c1, all; int k; } t[] = {
+            { 1536,    0,  3068,  4604,  4608,  3 }, { 1536,    0,  3080,  4616,  4620,  2 }, { 1536,   13,  6662,  8198,  8202,  6 },
+            { 1536,    0,  6235,  7771,  7775,  6 }, { 1536,   13,  4658,  6194,  6198,  5 }, { 1024,    0,  4092,  5116,  5120,  5 },
+            { 1024,    0,  4112,  5136,  5140,  4 }, { 1024,   13,  5170,  6194,  6198,  7 }, { 1024,   13,  7174,  8198,  8202,  8 },
+            { 1024,    0,  6747,  7771,  7775,  8 }, { 1024,   13, 14825, 15849, 15853, 16 }, { 1024, 2088,  7200,  8224,  8228,  6 },
+        };
+        for (const auto & r : t) {
+            expect(llama_lm_cut_members({ 13, r.c0, r.c1 }, r.at, r.all, r.ub, 256, 32, 4) == r.k || (r.at == 0 && llama_lm_cut_members({ r.c0, r.c1 }, r.at, r.all, r.ub, 256, 32, 4) == r.k), "members of a recorded group");
+        }
+        expect(llama_lm_cut_members({ 13, 4658, 6194 }, 13, 6198, 1536, 256, 32, 0) == 3, "nothing may join: the group ends at the short remainder");
+        expect(llama_lm_cut_members({}, 0, 8192, 1024, 256, 32, 4) == 8, "no cuts");
+    }
+    {
+        // the ask before the group: staging slots, (k - 1) x per member, the pools' reserve, the margin, less the free memory
+        const size_t stag = 840*MiB, pool = 128*MiB, m = 160*MiB, floor = 320*MiB, cuda = 86*MiB; // cuda: the most a group took beyond its measured growth
+        auto ask = [&](int k, size_t pm, size_t fr) { return stag + (size_t) (k - 1)*pm + pool + m - fr; };
+        auto near = [&](size_t a, double b) { return a > mib(b) ? a - mib(b) < MiB/2 : mib(b) - a < MiB/2; };
+        llama_lm_learned windowed, one_pass;
+        windowed.pm = std::max(windowed.pm, mib(777.04)/(2 - 1)); // the refused graph [0, 2) of the 2K prompt
+        const size_t est = 15*MiB;
+        expect(near(ask(6, std::max(est, windowed.pm), mib(788.75)), 4224.47), "recorded: a shared value asks for 4224 MiB");
+        expect(near(ask(6, std::max(est, one_pass.pm), mib(266.75)), 936.25), "recorded: its own value asks for 936 MiB");
+        expect(near(ask(4, est, mib(266.75)), 906.25), "recorded: the 6198-token group, one member short");
+        struct { int k; double free1, over, pend, buf_kept, low; } g[] = { // free after the ask, growth, staging, second loan recorded (0: none), lowest free sampled
+            { 3, 1166.75, 1450.86 - 520.15 - 840, 840,   0, 234.8 }, { 2, 1154.75, 1360.15 - 520.15 - 840, 840,   0, 314.8 },
+            { 6, 1734.75,  893.56,                840, 300, 300.8 }, { 6, 1218.75,  783.47 + 60,           840, 700, 232.8 },
+            { 5, 1180.75, 1523.58 - 520.15 - 840, 840,   0, 178.8 }, { 5, 1194.75,  738.90,                840, 626, 240.0 },
+            { 2,  746.75, 616.92,                   0,   0, 130.8 }, // a windowed prompt, the pools' reserve alone kept free
+            { 6, 1830.75,  893.56,                840,  72, 169.2 }, { 2, 1026.75,  415.56,                840, 384, 155.2 }, // margin 32
+            { 8, 1690.75,  816.65,                840, 352, 386.1 }, { 8, 1208.75,  777.86,                840, 740, 330.9 }, // 16 GB plan
+        };
+        int below = 0, refused = 0;
+        for (const auto & r : g) {
+            const double low = r.free1 + r.buf_kept - r.over - r.pend;
+            expect(low - r.low < 15 && r.low - low < 15, "free memory after a recorded group: before it, plus the loan, less the measured growth");
+            below += low < 223;
+            const double free_seen = r.free1 + r.buf_kept; // what the check at the allocation reads
+            refused += mib(free_seen) < mib(r.over + r.pend) + floor;
+            const size_t a = llama_lm_topup_ask(mib(r.over), mib(r.pend), floor, mib(r.free1), 64*MiB);
+            expect(mib(r.free1) + a >= mib(r.over + r.pend) + floor, "the loan covers the measured growth and the floor");
+            expect(mib(r.free1) + std::max(a, (size_t) 0) - mib(r.over + r.pend) - cuda >= 223*MiB, "every recorded group leaves today's plan minus 16 MiB (239 - 16), what CUDA takes on top included");
+        }
+        expect(below == 4, "recorded: four groups left less than 223 MiB");
+        expect(refused == 9, "the check at the allocation refuses every recorded group that would leave less than the floor");
+    }
+    {
+        // recorded groups whose loan share was spent: their slots were no longer counted, and the memory ran out
+        const size_t floor = 400*MiB;
+        struct { double fr, over, pend; int d; } g[] = {
+            { 2144.69, 1356.35,  840.00, 1 }, // RTX 4090 held to 12 GB, 16K tokens: cudaMalloc failed
+            { 2119.69, 1229.84,  840.00, 2 }, // RTX 5060 Ti held to 12 GB, 16K tokens: 198 MiB left free
+            { 3549.31,  747.65, 2754.00, 3 }, // Inkling-2 on 16 GB, 8K tokens: aborted, 48 MiB would have been left
+        };
+        for (const auto & r : g) {
+            expect(mib(r.fr) < mib(r.over + r.pend) + floor, "recorded: the graph and all slots together do not leave the floor");
+            const int d = llama_lm_pipe_depth_fit(4, mib(r.over), mib(r.pend), floor, mib(r.fr));
+            expect(d == r.d, "slots that fit");
+            expect(mib(r.fr) >= mib(r.over) + (size_t) d*mib(r.pend/4) + floor, "what fits leaves the floor");
+        }
+        expect(llama_lm_pipe_depth_fit(4, mib(1356), mib(840), floor, mib(1500)) == 1, "nothing fits: one slot, the allocation check refuses it");
+        expect(llama_lm_pipe_depth_fit(1, mib(1356), mib(210), floor, mib(1500)) == 1, "one slot already: no change, the group is split");
+        expect(llama_lm_pipe_depth_fit(4, mib(1356), 0, floor, mib(1500)) == 4, "no slot left to allocate: no change");
+    }
     printf("test-lm-lend-size: %d checks, %d failures\n", checks, fails);
     return fails == 0 ? 0 : 1;
 }

@@ -1234,6 +1234,7 @@ struct ggml_backend_sched_split {
     // host weight prefetch: index among the prefetched splits of its backend (-1 if none), the copies use staging slot pf_ordinal % depth
     int  pf_ordinal;
     size_t pf_size; // bytes of its weight copies in the slot
+    int    pf_last; // last split that reads the slot, the split itself unless pf_hold is set
     // copies issued ahead on the copy queue, else the regular path fills the slot (a callback changed since the graph was allocated)
     bool pf_async;
 };
@@ -1264,6 +1265,7 @@ struct ggml_backend_sched_prefetch {
     // progress during graph compute
     int issued;
     int consumed;
+    int retired; // splits whose slot was read for the last time, in order: equal to consumed after each split unless slots are held longer
     bool pending; // work was queued on the copy queue since it was last synchronized
 };
 
@@ -1357,6 +1359,8 @@ struct ggml_backend_sched {
     // host weight prefetch [GGML_SCHED_PREFETCH]
     int  pf_mode;      // 0 = off, 1 = CUDA-family backends, 2 = any backend with async copies and events
     int  pf_depth;     // number of staging slots per backend
+    int  pf_depth_init; // pf_depth at creation, see ggml_backend_sched_set_prefetch_depth
+    bool pf_hold;       // see ggml_backend_sched_set_prefetch_hold
     size_t pf_headroom; // free device memory a reserve must leave with a staging arena, else the prefetch is dropped
     bool pf_active;    // the current graph has prefetched splits
     bool pf_check;     // a staging arena was allocated since the headroom was last checked
@@ -2557,11 +2561,21 @@ static void ggml_backend_sched_prefetch_release(ggml_backend_sched_t sched, int 
     }
 }
 
+// how far ahead of the retired slots the copies are issued
+static int ggml_backend_sched_prefetch_ahead(ggml_backend_sched_t sched) {
+    // with a depth set for this graph (ggml_backend_sched_set_prefetch_depth) one split more: the last reader of its slot is already queued,
+    // so the copy queue waits for it on the device and the look-ahead does not shrink while the host is blocked
+    return sched->pf_depth != sched->pf_depth_init ? sched->pf_depth : std::max(sched->pf_depth - 1, 1);
+}
+
 // make sure that the arena of a backend can hold pf->staging bytes
 static bool ggml_backend_sched_prefetch_ensure(ggml_backend_sched_t sched, int backend_id) {
     struct ggml_backend_sched_prefetch * pf = &sched->pf[backend_id];
     ggml_backend_t backend = sched->backends[backend_id];
 
+    // a depth raised after the copy queue was created needs events for the new slots (below)
+    const bool pf_events = pf->ready[sched->pf_depth - 1] != NULL && pf->retire[sched->pf_depth - 1] != NULL;
+    if (pf_events)
     if (pf->arena != NULL && pf->arena_size >= pf->staging) {
         return true;
     }
@@ -2587,6 +2601,21 @@ static bool ggml_backend_sched_prefetch_ensure(ggml_backend_sched_t sched, int b
         }
         if (!ok) {
             GGML_LOG_WARN("%s: %s: cannot create a copy queue, host weight prefetch disabled\n", __func__, ggml_backend_name(backend));
+            ggml_backend_sched_prefetch_release(sched, backend_id);
+            pf->failed = true;
+            return false;
+        }
+    }
+
+    for (int s = 0; s < sched->pf_depth; s++) {
+        if (pf->ready[s] == NULL) {
+            pf->ready[s] = ggml_backend_event_new(backend->device);
+        }
+        if (pf->retire[s] == NULL) {
+            pf->retire[s] = ggml_backend_event_new(backend->device);
+        }
+        if (pf->ready[s] == NULL || pf->retire[s] == NULL) {
+            GGML_LOG_WARN("%s: %s: cannot create the events of %d staging slots, host weight prefetch disabled\n", __func__, ggml_backend_name(backend), sched->pf_depth);
             ggml_backend_sched_prefetch_release(sched, backend_id);
             pf->failed = true;
             return false;
@@ -2631,6 +2660,7 @@ static void ggml_backend_sched_prefetch_bind(ggml_backend_sched_t sched, bool dr
     for (int i = 0; i < sched->n_splits; i++) {
         sched->splits[i].pf_ordinal = -1;
         sched->splits[i].pf_async   = false;
+        sched->splits[i].pf_last    = i;
     }
 
     // pipeline parallelism keeps n_copies versions of every input, it is never used together with host weights
@@ -2680,6 +2710,7 @@ static void ggml_backend_sched_prefetch_bind(ggml_backend_sched_t sched, bool dr
     // a weight used by several splits of the same backend has a single copy, made by the first split
     // the later splits read it after the slot may have been reused, so the copy stays with the graph allocator
     std::unordered_set<const ggml_tensor *> shared;
+    std::unordered_map<const ggml_tensor *, int> last; // the last split that reads a shared copy
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         for (int n = 0; n < split->graph.n_nodes; n++) {
@@ -2689,8 +2720,56 @@ static void ggml_backend_sched_prefetch_bind(ggml_backend_sched_t sched, bool dr
                     auto it = owner.find(t);
                     if (it != owner.end() && it->second != i) {
                         shared.insert(t);
+                        last[t] = i;
                     }
                 }
+            }
+        }
+    }
+
+    // ggml_backend_sched_set_prefetch_hold: the slots are retired in order, each after its last reader. Every split must still find its own
+    // slot issued when it starts, else the shared copies stay with the graph allocator
+    if (sched->pf_hold && !shared.empty() && sync_copies.empty()) {
+        const int ahead = ggml_backend_sched_prefetch_ahead(sched);
+        std::vector<std::vector<int>> lasts(sched->n_backends);
+        std::vector<std::pair<int, int>> held;
+        bool ok = true;
+        for (int i = 0; i < sched->n_splits && ok; i++) {
+            struct ggml_backend_sched_split * split = &sched->splits[i];
+            int  end = i;
+            bool own = false;
+            for (int j = 0; j < split->n_inputs; j++) {
+                const struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
+                const auto it = owner.find(input_cpy);
+                if (it == owner.end() || it->second != i) {
+                    continue;
+                }
+                own = true;
+                const auto il = last.find(input_cpy);
+                if (il != last.end()) {
+                    end = std::max(end, il->second);
+                    ok  = ok && sched->splits[il->second].backend_id == split->backend_id;
+                }
+            }
+            if (!own) {
+                continue;
+            }
+            auto & l = lasts[split->backend_id];
+            if (!l.empty()) {
+                end = std::max(end, l.back());
+            }
+            int live = 0;
+            for (size_t k = l.size(); k > 0 && l[k - 1] >= i; k--) {
+                live++;
+            }
+            ok = ok && live < ahead;
+            l.push_back(end);
+            held.emplace_back(i, end);
+        }
+        if (ok) {
+            shared.clear();
+            for (const auto & h : held) {
+                sched->splits[h.first].pf_last = h.second;
             }
         }
     }
@@ -2929,13 +3008,13 @@ static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, int 
     return freed;
 }
 
-// issue the copies of the next prefetched splits of every backend, up to depth - 1 splits ahead of the `consumed` splits queued for compute
+// issue the copies of the next prefetched splits of every backend, up to depth - 1 splits ahead of the `retired` slots, whose readers are queued for compute
 // a copy only waits for computes queued before the last one: with depth = 2, the copy of split k + 1 overlaps the compute of split k
 static void ggml_backend_sched_prefetch_issue(ggml_backend_sched_t sched) {
-    const int ahead = std::max(sched->pf_depth - 1, 1);
+    const int ahead = ggml_backend_sched_prefetch_ahead(sched);
     for (int b = 0; b < sched->n_backends; b++) {
         struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
-        while (pf->issued < pf->n_bound && pf->issued < pf->consumed + ahead) {
+        while (pf->issued < pf->n_bound && pf->issued < pf->retired + ahead) {
             struct ggml_backend_sched_split * split = &sched->splits[pf->split_ids[pf->issued]];
             if (split->pf_async) {
                 const int slot = pf->issued % sched->pf_depth;
@@ -3560,6 +3639,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_prefetch * pf = &sched->pf[b];
         pf->issued   = 0;
         pf->consumed = 0;
+        pf->retired  = 0;
         // the copies of this graph run after the work queued on the backend before it (e.g. earlier graphs writing memory a copy callback reads)
         if (sched->pf_active && pf->n_async > 0 && pf->start != NULL) {
             ggml_backend_event_record(pf->start, sched->backends[b]);
@@ -3707,11 +3787,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
-        // the slot can be refilled once this split has been computed
-        if (pf_split) {
-            ggml_backend_event_record(sched->pf[split_backend_id].retire[pf_slot], split_backend);
-            sched->pf[split_backend_id].consumed++;
-            ggml_backend_sched_prefetch_issue(sched);
+        // the slots whose last reader is this split can be refilled once it has been computed
+        if (sched->pf_active) {
+            struct ggml_backend_sched_prefetch * pf = &sched->pf[split_backend_id];
+            pf->consumed += pf_split ? 1 : 0;
+            bool retired = false;
+            while (pf->retired < pf->consumed && splits[pf->split_ids[pf->retired]].pf_last <= split_id) {
+                ggml_backend_event_record(pf->retire[pf->retired % sched->pf_depth], split_backend);
+                pf->retired++;
+                retired = true;
+            }
+            if (retired) {
+                ggml_backend_sched_prefetch_issue(sched);
+            }
         }
 
         prev_backend_id = split_backend_id;
@@ -3860,6 +3948,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         sched->pf_mode      = GGML_SCHED_PREFETCH           ? atoi(GGML_SCHED_PREFETCH)           : 1;
         sched->pf_depth     = GGML_SCHED_PREFETCH_DEPTH     ? atoi(GGML_SCHED_PREFETCH_DEPTH)     : 2;
         sched->pf_depth     = std::min(std::max(sched->pf_depth, 1), GGML_SCHED_MAX_PREFETCH_DEPTH);
+        sched->pf_depth_init = sched->pf_depth;
         const char * GGML_SCHED_PREFETCH_HEADROOM_MIB = getenv("GGML_SCHED_PREFETCH_HEADROOM_MIB");
         sched->pf_headroom  = (size_t) (GGML_SCHED_PREFETCH_HEADROOM_MIB ? std::max(0, atoi(GGML_SCHED_PREFETCH_HEADROOM_MIB)) : 512)*1024*1024;
     }
@@ -4493,6 +4582,22 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
         size += ggml_backend_buffer_get_size(sched->pf[backend_index].arena);
     }
     return size;
+}
+
+int ggml_backend_sched_set_prefetch_depth(ggml_backend_sched_t sched, int depth) {
+    GGML_ASSERT(sched);
+    depth = depth <= 0 ? sched->pf_depth_init : std::min(depth, GGML_SCHED_MAX_PREFETCH_DEPTH);
+    if (depth != sched->pf_depth) {
+        // the copies in flight use the slots of the old depth
+        ggml_backend_sched_prefetch_drain(sched);
+        sched->pf_depth = depth;
+    }
+    return sched->pf_depth;
+}
+
+void ggml_backend_sched_set_prefetch_hold(ggml_backend_sched_t sched, bool hold) {
+    GGML_ASSERT(sched);
+    sched->pf_hold = hold;
 }
 
 void ggml_backend_sched_set_prefetch_headroom(ggml_backend_sched_t sched, size_t headroom) {

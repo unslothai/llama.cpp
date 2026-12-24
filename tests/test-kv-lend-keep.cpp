@@ -1025,6 +1025,59 @@ static void test_model(const char * name, llama_model * model, size_t cache, loo
     }
 }
 
+#ifndef KV_LEND_R15
+// a prompt loan leaves empty slots, the KV grows (resize), then idle_fill() uploads experts into the slots: only into those that still exist.
+// The memory behind the last slot is unmapped, so a write there crashes
+static void test_idle_fill(llama_model * model, size_t cache) {
+    setenv("LLAMA_KV_LEND", "256", 1);
+    setenv("LLAMA_KV_LEND_KEEP", "2", 1);
+    setenv("LLAMA_KV_LEND_KEEP_VERIFY", "1", 1);
+    setenv("LLAMA_MOE_CACHE_WARM", "0", 1); // every slot is empty
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 4096;
+    cp.n_batch         = 192;
+    cp.n_ubatch        = 64;
+    cp.kv_unified      = true;
+    cp.swa_full        = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.moe_cache_size  = cache;
+    g_log.clear();
+    llama_context_ptr ctx(llama_init_from_model(model, cp));
+    GGML_ASSERT(ctx != nullptr && ctx->moe_cache != nullptr);
+    llama_moe_cache & c = *ctx->moe_cache;
+    ggml_backend_t backend = nullptr;
+    for (ggml_backend_t b : ctx->backend_ptrs) {
+        if (ggml_backend_get_device(b) == g_mock_dev) {
+            backend = b;
+        }
+    }
+    GGML_ASSERT(backend != nullptr);
+    const size_t size = c.device_size();
+    const size_t lent = c.prompt_lend(backend, size, 0.95);
+    for (const auto & l : model->layers) {
+        if (l.ffn_down_exps != nullptr) {
+            c.set_seed_counts(l.ffn_down_exps, std::vector<int32_t>(l.ffn_down_exps->ne[2], 3));
+        }
+    }
+    const bool back = c.prompt_return();
+    size_t n_moved = 0, n_dropped = 0, bytes = 0;
+    const bool less = c.resize(size - size/4, n_moved, n_dropped);
+    printf("idle fill: lent %zu of %zu, returned %d, resized %d\n", lent, size, back, less);
+    while (const size_t n = c.idle_fill(1 << 16)) {
+        bytes += n;
+    }
+    const size_t n_cached = c.n_cached();
+    const bool more = c.resize(size, n_moved, n_dropped);
+    size_t n_check = 0, n_bad = 0;
+    const size_t p = g_log.rfind("keep check: ");
+    const bool checked = p != std::string::npos && sscanf(g_log.c_str() + p, "keep check: %zu experts, %zu slots", &n_check, &n_bad) == 2;
+    printf("idle fill: %zu bytes, %zu experts cached, resized %d, checked %zu, wrong %zu\n", bytes, n_cached, more, n_check, n_bad);
+    expect(lent > 0 && back && less && more, "idle fill: the loan and the two resizes");
+    expect(bytes > 0 && n_cached > 0 && checked && n_check == n_cached && n_bad == 0, "idle fill: every slot holds its expert");
+    unsetenv("LLAMA_MOE_CACHE_WARM");
+}
+#endif
+
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     ggml_backend_load_all();
@@ -1099,7 +1152,21 @@ int main(int argc, char ** argv) {
         test_model(arch.c_str(), model.get(), cache, LOOKUP_DEVICE);
     } else {
         const size_t expert = (64*192 + 96*64)*sizeof(float);
-        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales or inkling
+        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, or idle (alone: LLAMA_MOE_PROMPT_LEND is read once)
+#ifndef KV_LEND_R15
+        if (only != nullptr && strcmp(only, "idle") == 0) {
+            setenv("LLAMA_MOE_PROMPT_LEND", "1", 1);
+            ggml_context_ptr stubs;
+            gguf_context_ptr meta = make_gemma4_scaled_meta(stubs, false);
+            llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
+            GGML_ASSERT(model != nullptr);
+            for (const lookup_mode lookup : { LOOKUP_HOST, LOOKUP_IN_GRAPH, LOOKUP_DEVICE }) {
+                g_lookup = lookup;
+                setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
+                test_idle_fill(model.get(), 40*expert);
+            }
+        }
+#endif
         if (only == nullptr || strcmp(only, "gemma4") == 0) {
             ggml_context_ptr stubs;
             gguf_context_ptr meta = make_gemma4_scaled_meta(stubs, false);
