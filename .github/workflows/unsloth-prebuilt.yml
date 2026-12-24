@@ -78,6 +78,12 @@ on:
         default: ''
         required: false
         type: string
+      pin_check:
+        description: 'pin_contract.py to run: new, previous (slow), or both (fails if their reports differ)'
+        default: 'new'
+        required: false
+        type: choice
+        options: [new, previous, both]
       force_publish:
         description: 'EMERGENCY ONLY: publish without a passing release-gate record (needs publish=true and force_reason; logged in the run summary and the release notes)'
         default: false
@@ -161,6 +167,18 @@ jobs:
       # and fetches what it needs. The one-line note it writes goes to the summary, the release notes, the health issue and, through
       # UNSLOTH_BASE_FALLBACK.txt in the source tree, every bundle's BUILD_INFO.txt (package_bundle.py).
       # Step r runs before the source tar, since the tar is what ships.
+      #
+      # What read_pins.py asks of a pin:
+      # - A PR that is no longer open stays in. Merging upstream does NOT put an arch in the build: upstream tags lag their merges, and BASE is
+      #   then aged a further UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS on top of that. 26841 merged at 11:07 with the newest tag cut at 07:53, so
+      #   dropping the pin on merge left the arch in neither the base nor the mix, and repinning was impossible because the old gate refused a
+      #   non-open pin. Once BASE contains the commit the merge is an empty no-op, and the pin can be deleted at leisure. A PR closed unmerged
+      #   was declined upstream; the warning is the only signal, drop the pin once you no longer want that code. "required": false keeps the
+      #   old rot-away behaviour for an entry that should disappear the moment it stops being open.
+      # - The pinned commit must be a commit of its PR: a pin pasted from the wrong PR would build arbitrary code while the manifest blames
+      #   PR #<num>. The API lists at most 250 commits of a PR; past that the check is skipped unless the pin is one of the last 100.
+      # PRS holds no url: it is an environment string of every later step, Linux caps one at 128 KiB, and with the urls 357 pins took 104 KiB.
+      # Readers put the url together from repo, number and sha.
       - id: r
         run: |
           set -euo pipefail
@@ -242,74 +260,9 @@ jobs:
           # lint does not stop the schedule, so the gate must live here.
           # An entry is a bare url string (required) or {"url", "required": false}.
           # Bare strings stay valid, so the file needs no migration.
-          jq -e '.prs | type == "array" and all(.[];
-                   type == "string"
-                   or (type == "object" and (.url | type == "string")
-                       and ((if .required == null then true else .required end) | type == "boolean")))' \
-             scripts/unsloth/pr-set.json >/dev/null \
-            || { echo "scripts/unsloth/pr-set.json: .prs must be an array of PR url strings, or {url, required} objects" >&2; exit 1; }
           PHASE='parse pr-set.json'
-          PRS='[]'
-          URL_RE='^https://github\.com/(ggml-org|unslothai)/llama\.cpp/pull/([0-9]+)/commits/([0-9a-f]{40})/?$'
-          while read -r url REQUIRED; do
-            [[ "$url" =~ $URL_RE ]] || { echo "refusing malformed PR url '$url' (expected https://github.com/{ggml-org,unslothai}/llama.cpp/pull/<n>/commits/<40-hex-sha>)" >&2; exit 1; }
-            SRC="${BASH_REMATCH[1]}/llama.cpp"; NUM="${BASH_REMATCH[2]}"; SHA="${BASH_REMATCH[3]}"
-            # Abort naming the entry on a gh failure (typo'd numbers 404).
-            # Title can contain spaces, so it can't ride a space-delimited
-            # read -- pull each field out on its own.
-            PR_JSON="$(gh_retry api "repos/${SRC}/pulls/${NUM}")" \
-              || { echo "refusing ${SRC}#${NUM}: could not fetch PR metadata (nonexistent PR number in '$url', or a transient API failure); fix the pin in scripts/unsloth/pr-set.json or retry" >&2; exit 1; }
-            STATE="$(jq -r '.state' <<<"$PR_JSON")"
-            HEAD="$(jq -r '.head.sha' <<<"$PR_JSON")"
-            N_COMMITS="$(jq -r '.commits' <<<"$PR_JSON")"
-            TITLE="$(jq -r '.title' <<<"$PR_JSON")"
-            MERGED_AT="$(jq -r '.merged_at // ""' <<<"$PR_JSON")"
-            if [ "$STATE" != "open" ]; then
-              # Merging upstream does NOT put an arch in the build: upstream tags
-              # lag their merges, and BASE is then aged a further
-              # UNSLOTH_LLAMA_MIN_RELEASE_AGE_HOURS on top of that. 26841 merged
-              # at 11:07 with the newest tag cut at 07:53, so dropping the pin on
-              # merge left the arch in neither the base nor the mix, and repinning
-              # was impossible because the old gate refused a non-open pin. So a
-              # non-open pin keeps being merged: once BASE contains the commit the
-              # merge is an empty no-op, and the pin can be deleted at leisure.
-              # "required": false keeps the old rot-away behaviour for an entry
-              # that should disappear the moment it stops being open.
-              if [ "$REQUIRED" = "false" ]; then
-                echo "::warning::skipping optional pin ${SRC}#${NUM} (${STATE}): $url"
-                continue
-              fi
-              if [ -n "$MERGED_AT" ]; then
-                echo "::warning::${SRC}#${NUM} merged upstream at ${MERGED_AT}; still mixing its pinned commit until a base tag contains it"
-              else
-                # Closed unmerged means upstream declined it. Nothing stops it
-                # shipping now, so the warning is the only signal -- drop the pin
-                # once you have decided you do not want that code.
-                echo "::warning::${SRC}#${NUM} is closed without being merged (upstream declined it); still mixing its pinned commit because the entry is required"
-              fi
-            fi
-            # A pin pasted from the wrong PR would build arbitrary code while
-            # the manifest blames PR #<num>; require the pinned commit to be
-            # a commit of that PR. The commits listing is capped at 250 by
-            # the API; past that, skip rather than false-fail.
-            if [ "$N_COMMITS" -gt 250 ]; then
-              echo "note: ${SRC}#${NUM} has ${N_COMMITS} commits (over the API listing cap); skipping pin membership check"
-            # Listed into a variable, not piped: `gh ... | grep -q` under pipefail
-            # fails whenever grep matches before gh has written its last page
-            # (gh dies of SIGPIPE, 141), which refused #61's pin on every run once
-            # that PR's commits spanned several pages and the pin sat on the first.
-            elif ! PR_SHAS="$(gh_retry api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha')"; then
-              echo "refusing ${SRC}#${NUM}: could not list the PR's commits (transient API failure); retry" >&2
-              exit 1
-            elif ! grep -qxF -- "$SHA" <<<"$PR_SHAS"; then
-              echo "refusing ${SRC}#${NUM}: pinned commit ${SHA} is not a commit of that PR (wrong paste, or force-pushed away); fix the pin in scripts/unsloth/pr-set.json" >&2
-              exit 1
-            fi
-            [ "$SHA" = "$HEAD" ] || echo "note: ${SRC}#${NUM} is pinned to ${SHA} but its head has moved to ${HEAD}"
-            echo "including ${SRC}#${NUM} @ ${SHA}"
-            PRS="$(jq -c --arg r "$SRC" --arg n "$NUM" --arg s "$SHA" --arg u "$url" --arg t "$TITLE" '. + [{repo: $r, number: ($n|tonumber), sha: $s, url: $u, title: $t}]' <<<"$PRS")"
-          done < <(jq -r '.prs[] | if type == "string" then {url: ., required: true} else . end
-                          | "\(.url)\t\(if .required == null then true else .required end)"' scripts/unsloth/pr-set.json | tr '\t' ' ')
+          python3 scripts/unsloth/read_pins.py meta --out "${RUNNER_TEMP}/prs.json"
+          PRS="$(cat "${RUNNER_TEMP}/prs.json")"
 
           # Decide the tag and source repo first; the source tree is built
           # further down, only if this release isn't already published.
@@ -370,7 +323,6 @@ jobs:
             git remote add upstream https://github.com/ggml-org/llama.cpp.git
             # 3 tries, 15/30 s apart: one dropped fetch must not cost the whole nightly.
             retry() { local i; for i in 1 2 3; do "$@" && return 0; [ "$i" = 3 ] || sleep $((15 * i)); done; return 1; }
-            ADDITIVE_MERGE="${RUNNER_TEMP}/us/additive_merge.py"
             if [ "$(jq length <<<"$PRS")" != 0 ]; then
               # Merges need a merge-base, so unshallow first.
               if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
@@ -378,42 +330,9 @@ jobs:
               fi
               retry git fetch -q --no-tags upstream "refs/tags/${BASE}:refs/tags/${BASE}"
               git checkout -q --detach "refs/tags/${BASE}"
-              # Each pin is fetched from the repo its PR lives in (repo/number/
-              # sha are machine fields, so the space-delimited read is safe;
-              # titles stay out of this loop).
-              while read -r SRC NUM SHA; do
-                # The PR's own repo first, then our refs/pins mirror, which is
-                # the only copy left once an author force-pushes the reviewed
-                # commit out of the PR. That is what took the nightly down on
-                # 07-31, and it is unrecoverable without a ref of our own.
-                retry git fetch -q --no-tags "https://github.com/${SRC}.git" "$SHA" 2>/dev/null \
-                  || retry git fetch -q --no-tags origin "refs/pins/${SHA}" 2>/dev/null \
-                  || { echo "could not fetch commit ${SHA} for ${SRC}#${NUM}; it is gone from ${SRC} and was never mirrored to refs/pins -- update or remove the pin in scripts/unsloth/pr-set.json" >&2; exit 1; }
-                if ! git rev-parse --verify -q "${SHA}^{commit}" >/dev/null; then
-                  echo "fetched something for ${SRC}#${NUM} but ${SHA} is still missing" >&2; exit 1
-                fi
-                # diff3 so additive_merge.py can see the merge base and refuse
-                # anything that is not a pure add/add.
-                if ! git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-                       -c merge.conflictStyle=diff3 \
-                       merge --no-ff --no-edit -m "Merge ${SRC}#${NUM} @ ${SHA}" "$SHA"; then
-                  # The recurring conflict is two PRs adding a line to the same
-                  # architecture table, where the answer is always "keep both".
-                  # additive_merge.py resolves only that, and refuses when
-                  # either side edited existing text, so a real disagreement
-                  # still hard-fails here rather than being papered over.
-                  if python3 "$ADDITIVE_MERGE" \
-                       && [ -z "$(git diff --name-only --diff-filter=U)" ]; then
-                    git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-                      commit -q --no-edit
-                    echo "::warning::${SRC}#${NUM} needed an additive merge; every conflict was a pure add/add and both sides were kept"
-                  else
-                    git merge --abort 2>/dev/null
-                    echo "- pin \`${SRC}#${NUM}\` (\`${SHA}\`) does not merge onto \`${BASE}\` + the pins before it" >> "$GITHUB_STEP_SUMMARY"
-                    echo "${SRC}#${NUM} (${SHA}) does not merge cleanly onto ${BASE} + the PRs listed before it; reorder or drop it in scripts/unsloth/pr-set.json" >&2; exit 1
-                  fi
-                fi
-              done < <(jq -r '.[] | "\(.repo) \(.number) \(.sha)"' <<<"$PRS")
+              # Fetches every pin at once and merges them in list order; a conflict that is not a
+              # pure add/add stops here and names the pin.
+              python3 "${RUNNER_TEMP}/us/merge_pins.py" --base "$BASE" <<<"$PRS"
               PHASE='reconcile ggml op counts'
               python3 "${RUNNER_TEMP}/us/reconcile_op_count.py" --root . --base-ref "refs/tags/${BASE}"
               # Commit the rewrite so HEAD:ggml below (the ABI key) is the tree that ships.
@@ -613,10 +532,24 @@ jobs:
         env:
           PRS: ${{ steps.m.outputs.prs }}
           BASE: ${{ steps.m.outputs.base }}
+          PIN_CHECK: ${{ inputs.pin_check || 'new' }}
         run: |
           set -euo pipefail
-          if ! python3 "${RUNNER_TEMP}/us/pin_contract.py" --root . --base "$BASE" \
-               --prs-json "$PRS" --report "${RUNNER_TEMP}/pin_contract.json" ; then
+          run() { local s="$1" r="$2"; shift 2; python3 "${RUNNER_TEMP}/us/$s" --root . --base "$BASE" --prs-json "$PRS" --report "${RUNNER_TEMP}/$r" "$@"; }
+          check() {
+            case "$PIN_CHECK" in
+              new)      run pin_contract.py pin_contract.json --jobs "$(nproc)" ;;
+              previous) run pin_contract_previous.py pin_contract.json ;;
+              both)     local a=0 b=0
+                        run pin_contract.py pin_contract.json --jobs "$(nproc)" || a=1
+                        run pin_contract_previous.py pin_contract_previous.json || b=1
+                        cmp "${RUNNER_TEMP}/pin_contract.json" "${RUNNER_TEMP}/pin_contract_previous.json" || return 1
+                        echo "both versions of pin_contract.py wrote the same report"
+                        return $(( a | b )) ;;
+              *)        echo "unknown pin_check '$PIN_CHECK'" >&2; return 1 ;;
+            esac
+          }
+          if ! check ; then
             echo "::error::the pinned PRs merged, but the merged tree is missing code a pin carries; see the log for the pin and file" >&2
             exit 1
           fi
@@ -1197,7 +1130,10 @@ jobs:
           if [ "$(jq length <<<"$PRS")" = 0 ]; then
             NOTES="${NOTES}."
           else
-            PR_LIST="$(jq -r 'map("- \(.title) ([\(if .repo == "ggml-org/llama.cpp" then "" else .repo end)#\(.number)](https://github.com/\(.repo)/pull/\(.number)), commit [\(.sha[0:7])](\(.url)))") | join("\n")' <<<"$PRS")"
+            PR_LIST="$(jq -r 'map("- \(.title) ([\(if .repo == "ggml-org/llama.cpp" then "" else .repo end)#\(.number)](https://github.com/\(.repo)/pull/\(.number)), commit [\(.sha[0:7])](https://github.com/\(.repo)/pull/\(.number)/commits/\(.sha)))") | join("\n")' <<<"$PRS")"
+            # GitHub refuses a release body over 125000 characters (283 per pin, so about 430 pins): then one plain reference per
+            # line, which GitHub links by itself.
+            [ "${#PR_LIST}" -le 118000 ] || PR_LIST="$(jq -r 'map("- \(.title) (\(.repo)#\(.number))") | join("\n")' <<<"$PRS")"
             NOTES="$(printf '%s, merged with:\n\n%s' "$NOTES" "$PR_LIST")"
           fi
           # Base-tag fallback: say the base is older than the newest aged tag, and which pins refused that one.

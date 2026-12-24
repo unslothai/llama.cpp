@@ -231,7 +231,7 @@ jobs:
             # what each pin carries. A pin that has rotted into a no-op, or an
             # arch registration a resolution quietly dropped, is invisible to
             # every other check here and to the compiler.
-            if ! python3 ../scripts/unsloth/pin_contract.py --root . --base "$BASE" \
+            if ! python3 ../scripts/unsloth/pin_contract.py --root . --base "$BASE" --jobs "$(nproc)" \
                  --pr-set ../scripts/unsloth/pr-set.json --report "${RUNNER_TEMP}/pin_contract.json" ; then
               PROBLEMS="${PROBLEMS}- the merged tree is missing code a pin carries. See the run log for the pin and file.\n"
             fi

@@ -80,13 +80,22 @@ def make_repo():
     return d, pr_set, sha
 
 
-def run(repo, pr_set, *extra):
+def run_once(repo, pr_set, *extra):
     rep = repo / "r.json"
+    rep.unlink(missing_ok=True)
     p = subprocess.run([sys.executable, str(SCRIPT), "--root", str(repo),
                         "--pr-set", str(pr_set), "--base", "b1",
                         "--report", str(rep), *extra],
                        capture_output=True, text=True)
-    return p.returncode, (json.loads(rep.read_text()) if rep.exists() else {}), p.stderr
+    return p.returncode, rep.read_text() if rep.exists() else "{}", p.stdout, p.stderr
+
+
+def run(repo, pr_set, *extra):
+    """Every case runs in one process and in three; both must say exactly the same."""
+    one, many = (run_once(repo, pr_set, *extra, "--jobs", n) for n in ("1", "3"))
+    if one != many:
+        check("--jobs does not change the verdict, the report or the log", False, (one, many))
+    return one[0], json.loads(one[1]), one[3]
 
 
 # --- 1. an intact merge passes -------------------------------------------
@@ -523,6 +532,87 @@ rc, rep, err = run(repo, pr_set, *declare(None))
 check("a set without replacements passes with an empty file", rc == 0 and rep["pins"][0]["replaced"] == [], err)
 rc, rep, err = run(repo, pr_set, *declare(3))
 check("a declared pair whose pins are not in the set is left alone", rc == 0, err)
+
+# --- a line of upstream that the pin's diff only lists again ----------------
+# The pin puts new functions before an upstream function, and git diff shows that function as added.
+OWN = "    int upstream_value = compute_upstream_value();"
+KEEP = f"void keep() {{\n{OWN}\n}}\n"
+BODY = "".join(f"void f() {{\n    call_number_{i}();\n}}\n" for i in range(3))
+
+
+def upstream_line(pin_copies_it, upstream_drops_it, other_pin=False):
+    d = Path(tempfile.mkdtemp(prefix="pcu_"))
+    git(d, "init", "-q", "-b", "main")
+    (d / "a.cpp").write_text(KEEP + BODY)
+    git(d, "add", "-A"); git(d, "commit", "-qm", "root")
+    git(d, "checkout", "-qb", "pin")
+    (d / "a.cpp").write_text(BODY + KEEP + (OWN + "\n" if pin_copies_it else ""))
+    git(d, "commit", "-qam", "pin")
+    shas = [git(d, "rev-parse", "HEAD").stdout.strip()]
+    git(d, "checkout", "-q", "main")
+    gone = KEEP.replace("compute_upstream_value", "read_it_from_the_batch")
+    if upstream_drops_it:
+        (d / "a.cpp").write_text(gone + BODY); git(d, "commit", "-qam", "upstream rewrote it")
+    git(d, "tag", "b1")
+    if other_pin:
+        git(d, "checkout", "-qb", "other", "b1"); (d / "a.cpp").write_text(gone + BODY); git(d, "commit", "-qam", "other pin")
+        shas.append(git(d, "rev-parse", "HEAD").stdout.strip())
+        git(d, "checkout", "-q", "main")
+    (d / "a.cpp").write_text(BODY + (gone if upstream_drops_it or other_pin else KEEP.replace(OWN, "    ;")))   # the merged tree
+    ps = Path(tempfile.mkdtemp(prefix="pcset_")) / "pr-set.json"
+    ps.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in enumerate(shas, 1)]}))
+    return run(d, ps)
+
+
+rc, rep, err = upstream_line(False, True)
+check("a line upstream wrote and upstream dropped is not the pin's loss", rc == 0, err)
+rc, rep, err = upstream_line(True, True)
+check("a copy the pin itself wrote is still owed", rc == 1 and "compute_upstream_value" in err, err)
+rc, rep, err = upstream_line(False, False)
+check("a line the base tag still has and the merge lost is still a loss", rc == 1 and "compute_upstream_value" in err, err)
+rc, rep, err = upstream_line(False, False, other_pin=True)
+check("a line another pin dropped is still a loss", rc == 1 and "compute_upstream_value" in err, err)
+
+# --- the parallel run and the shared object reader --------------------------
+repo, pr_set, sha = make_repo()
+fake = "f" * 40
+urls = [f"https://github.com/unslothai/llama.cpp/pull/{i}/commits/{s}" for i, s in ((8, fake), (1, sha), (9, fake))]
+pr_set.write_text(json.dumps({"prs": urls}))
+rc, rep, err = run(repo, pr_set)
+check("a pin whose commit does not exist fails and names it", rc == 1 and err.count(f"merge-base {fake} b1") == 2, err)
+check("the pins around it are still checked, in list order",
+      [p["pin"] for p in rep["pins"]] == ["unslothai#8", "unslothai#1", "unslothai#9"]
+      and [bool(p["problems"]) for p in rep["pins"]] == [True, False, True], rep)
+
+sys.path.insert(0, str(SCRIPT.parent))
+import pin_contract as pc  # noqa: E402
+
+lines = pc.Lines("  int alpha = 1;  \nfoo(int beta_value); // tail\n")
+check("Lines finds a whole line and a part of one, and nothing else",
+      "int alpha = 1;" in lines and "int beta_value);" in lines and "int gamma_value;" not in lines
+      and "int gamma_value;" not in lines)
+(repo / "crlf.txt").write_bytes(b"one\r\ntwo\rthree\n")
+(repo / "sub").mkdir()
+(repo / "sub" / "f.txt").write_text("x\n")
+git(repo, "add", "-A"); git(repo, "commit", "-qm", "odd files")
+for path in ("crlf.txt", "sub", "missing.txt", "src/llama-arch.h"):
+    check(f"text_at({path}) is what git show prints",
+          pc.text_at("HEAD", path, repo) == pc.git(["show", f"HEAD:{path}"], repo, check=False))
+
+g = pc.Graph([sha, fake], "b1", repo)
+check("the graph gives the same fork and the same history as git",
+      g.fork(sha) == git(repo, "merge-base", sha, "b1").stdout.strip()
+      and set(g.bit) == set(git(repo, "rev-list", sha, "^b1").stdout.split()) and fake not in g.known)
+# two merge bases: the graph must leave the choice to git
+git(repo, "checkout", "-qb", "side", "b1"); git(repo, "commit", "-q", "--allow-empty", "-m", "side")
+side = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "checkout", "-qb", "base2", "b1"); git(repo, "commit", "-q", "--allow-empty", "-m", "base work")
+other = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "merge", "-q", "--no-ff", "-m", "base takes side", side); git(repo, "tag", "b2")
+git(repo, "checkout", "-qb", "criss", side); git(repo, "merge", "-q", "--no-ff", "-m", "pin takes base work", other)
+criss = git(repo, "rev-parse", "HEAD").stdout.strip()
+check("a pin with two merge bases is left to git", pc.Graph([criss], "b2", repo).fork(criss) is None
+      and pc.fork_point(criss, "b2", repo) == git(repo, "merge-base", criss, "b2").stdout.strip())
 
 print()
 print(f"{len(FAILS)} failure(s)" + (": " + ", ".join(FAILS) if FAILS else ""))

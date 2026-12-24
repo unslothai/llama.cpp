@@ -31,6 +31,8 @@ Four assertions per pin, cheapest first:
   files     every file the pin adds still exists.
   lines     every non-comment code line the pin adds is still in that file.
             Catches a resolution that ate a hunk without touching a symbol.
+            Two exceptions: a later pin of the set replaced the line and
+            says so, or the line is upstream's and upstream dropped it.
   redundancy
             a pin whose added lines the BASE TAG already has is work upstream
             took. Reported, never fatal -- upstream landing a feature overnight
@@ -48,10 +50,14 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import locale
+import multiprocessing
+import os
 import re
 import subprocess
 import sys
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -108,6 +114,96 @@ def git(args: list[str], cwd: Path | None = None, check: bool = True) -> str:
     return r.stdout
 
 
+class Objects:
+    """Two long-lived `git cat-file` processes that answer every object read.
+
+    One `git show` process per question was 120,000 processes for 310 pins, 6 of 7 of them for a
+    file that had been read before.
+    """
+
+    def __init__(self, cwd: Path):
+        self.cwd = cwd
+        self.names = self._start("--batch-check")
+        self.contents = self._start("--batch")
+
+    def _start(self, mode: str) -> subprocess.Popen:
+        return subprocess.Popen(["git", "cat-file", mode], cwd=self.cwd,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def _ask(self, proc: subprocess.Popen, name: str) -> tuple[str, str, int] | None:
+        """(oid, type, size) of the object `name`, or None if there is no such object."""
+        proc.stdin.write(name.encode("utf-8", "surrogateescape") + b"\n")
+        proc.stdin.flush()
+        head = proc.stdout.readline()
+        if not head.endswith(b"\n"):
+            raise RuntimeError(f"git cat-file ended while it was asked for {name[:200]}")
+        m = re.fullmatch(rb"([0-9a-f]{40,64}) (blob|tree|commit|tag) (\d+)\n", head)
+        return (m[1].decode(), m[2].decode(), int(m[3])) if m else None
+
+    def name(self, name: str) -> tuple[str, str, int] | None:
+        return self._ask(self.names, name)
+
+    def read(self, oid: str) -> str:
+        found = self._ask(self.contents, oid)
+        if found is None:
+            raise RuntimeError(f"git cat-file cannot read {oid}")
+        data = self.contents.stdout.read(found[2] + 1)
+        if len(data) != found[2] + 1:
+            raise RuntimeError(f"git cat-file ended inside {oid}")
+        # what subprocess does for text=True, so this is the text `git show` gave
+        return data[:-1].decode(locale.getpreferredencoding(False)).replace("\r\n", "\n").replace("\r", "\n")
+
+
+@functools.lru_cache(maxsize=None)
+def _objects(cwd: Path, pid: int) -> Objects:
+    return Objects(cwd)
+
+
+def objects(cwd: Path) -> Objects:
+    # by process id: a forked worker must not share the pipes of its parent.
+    return _objects(cwd, os.getpid())
+
+
+@functools.lru_cache(maxsize=1024)
+def text_of(oid: str, cwd: Path) -> str:
+    return objects(cwd).read(oid)
+
+
+@functools.lru_cache(maxsize=65536)
+def blob_id(rev: str, path: str, cwd: Path) -> str | None:
+    """The oid of the file, "" if the rev has no such path, None if it is not a file."""
+    found = objects(cwd).name(f"{rev}:{path}")
+    return "" if found is None else found[0] if found[1] == "blob" else None
+
+
+def text_at(sha: str, path: str, cwd: Path) -> str:
+    """The text of `git show sha:path`, empty if the rev has no such path."""
+    oid = blob_id(sha, path, cwd)
+    if oid is None:                          # a directory or a submodule
+        return git(["show", f"{sha}:{path}"], cwd, check=False)
+    return text_of(oid, cwd) if oid else ""
+
+
+class Lines:
+    """`line in Lines(text)` is `line in text`, for lines without a newline.
+
+    Most lines asked for are whole lines of the file, which a set answers at once. A line it
+    does not have can still be part of a longer line, so only then is the text searched.
+    """
+
+    def __init__(self, text: str):
+        self.text = text
+        self.whole = {ln.strip() for ln in text.split("\n")}
+        self.seen: dict[str, bool] = {}
+
+    def __contains__(self, line: str) -> bool:
+        if line in self.whole:
+            return True
+        if line not in self.seen:
+            self.seen[line] = line in self.text
+        return self.seen[line]
+
+
 def blob(rev: str, path: str, cwd: Path) -> str | None:
     """The tree entry as "mode oid", or None if the rev has no such path.
 
@@ -153,6 +249,10 @@ def load_pins(pr_set: Path) -> list[dict]:
 
 
 def _op_assert_spans(text: str) -> list[range]:
+    # Blanking only writes spaces, newlines and S, so a text without the names has no assert to
+    # find. Blanking those texts too was 80% of the run time.
+    if "static_assert" not in text or not any(count in text for count, _, _ in FAMILIES):
+        return []
     joined = blank_comments_and_strings(text)
     spans = []
     for count, _, _ in FAMILIES:
@@ -168,10 +268,14 @@ def normalize_op_asserts(text: str) -> str:
     return text
 
 
+@functools.lru_cache(maxsize=4096)
 def op_assert_lines(text: str) -> dict[str, str]:
     """Stripped op-count assert lines -> their normalize_op_asserts form: owed, with only the count free."""
+    spans = _op_assert_spans(text)
+    if not spans:
+        return {}
     hit = [False] * len(text)
-    for span in _op_assert_spans(text):
+    for span in spans:
         for i in span:
             hit[i] = True
     out, pos = {}, 0
@@ -185,11 +289,28 @@ def op_assert_lines(text: str) -> dict[str, str]:
 
 
 def op_count(rev: str, cwd: Path) -> int | None:
-    text = git(["show", f"{rev}:{HEADER}"], cwd, check=False)
+    return op_count_of(text_at(rev, HEADER, cwd))
+
+
+@functools.lru_cache(maxsize=None)
+def op_count_of(text: str) -> int | None:
     try:
         return enum_count(text, blank_comments_and_strings(text), "ggml_op", "GGML_OP_COUNT")[0]
     except LayoutError:
         return None
+
+
+def tracked(line: str) -> str:
+    """The stripped line if its survival is worth tracking, else nothing."""
+    return line if len(line) >= MIN_LINE and not TRIVIAL_RE.match(line) else ""
+
+
+# Pins that are built on each other add the same lines over and over.
+@functools.lru_cache(maxsize=1 << 19)
+def line_facts(text: str) -> tuple[str, tuple[str, ...] | None]:
+    """(the line a pin that adds `text` is owed, the feature names in its code; None if it is all comment)."""
+    code = COMMENT_RE.sub("", text).strip()
+    return tracked(text.strip()), tuple(SYMBOL_RE.findall(code)) if code else None
 
 
 def derive(pin: dict, base: str, cwd: Path) -> dict:
@@ -199,8 +320,10 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
     has already had the base merged into it (which repin.py and every carry
     branch produce) would otherwise look like it contributed all of upstream.
     """
-    fork = git(["merge-base", pin["sha"], base], cwd).strip()
-    diff = git(["diff", "--no-renames", fork, pin["sha"]], cwd)
+    fork = fork_point(pin["sha"], base, cwd)
+    # --raw puts one ":mode mode oid oid status<TAB>path" line per file before the patch.
+    diff = git(["diff", "--raw", "--patch", "--no-renames", fork, pin["sha"]], cwd)
+    status, _, diff = diff.partition("\n\n") if diff.startswith(":") else ("", "", diff)
 
     symbols: dict[str, set[str]] = defaultdict(set)
     lines: dict[str, list[str]] = defaultdict(list)
@@ -213,20 +336,20 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
             cur = None                       # /dev/null: a deletion
         elif cur and ln.startswith("+") and not ln.startswith("+++"):
             added.append((cur, ln[1:]))
-    asserts = {path: op_assert_lines(git(["show", f"{pin['sha']}:{path}"], cwd, check=False))
+    asserts = {path: op_assert_lines(text_at(pin["sha"], path, cwd))
                for path in {p for p, _ in added}
-               if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES}
+               if in_op_scan(path)}
     # main_op_pin reads the enum, not an assert line the pin may only have reworded.
     pin_n = op_count(pin["sha"], cwd)
     main_op_pin = pin_n is not None and pin_n != op_count(fork, cwd)
     for cur, text in added:
-        stripped = text.strip()
-        owed = asserts.get(cur, {}).get(stripped, stripped)
-        if len(owed) >= MIN_LINE and not TRIVIAL_RE.match(owed):
+        owed, names = line_facts(text)
+        if cur in asserts and text.strip() in asserts[cur]:
+            owed = tracked(asserts[cur][text.strip()])
+        if owed:
             lines[cur].append(owed)
-        code = COMMENT_RE.sub("", text).strip()
-        if code:
-            symbols[cur].update(SYMBOL_RE.findall(code))
+        if names is not None:
+            symbols[cur].update(names)
 
     # Only symbols the base does not ALREADY have in that file are evidence of
     # this pin. Upstream naming an arch in a file the pin also touches is not
@@ -234,18 +357,17 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
     new_symbols: dict[str, list[str]] = {}
     for path, names in symbols.items():
         fresh = sorted(n for n in names
-                       if n not in git(["show", f"{base}:{path}"], cwd, check=False))
+                       if n not in text_at(base, path, cwd))
         if fresh:
             new_symbols[path] = fresh
 
-    status = git(["diff", "--name-status", "--no-renames", fork, pin["sha"]], cwd)
     added, owned = [], []
     for ln in status.split("\n"):
         if not ln.strip():
             continue
         code, path = ln.split("\t", 1)
         owned.append(path)
-        if code.startswith("A"):
+        if code.split(" ")[-1].startswith("A"):
             added.append(path)
 
     return {
@@ -257,6 +379,28 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
         "lines": {p: v for p, v in lines.items()
                   if not p.endswith(SKIP_SUFFIXES)},
     }
+
+
+def in_op_scan(path: str) -> bool:
+    return path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES
+
+
+@functools.lru_cache(maxsize=4096)
+def base_lines(base: str, path: str, cwd: Path) -> Lines:
+    text = text_at(base, path, cwd)
+    return Lines(normalize_op_asserts(text) if in_op_scan(path) else text)
+
+
+@functools.lru_cache(maxsize=4096)
+def merged_text(root: Path, path: str) -> str | None:
+    target = root / path
+    return target.read_text(errors="replace") if target.is_file() else None
+
+
+@functools.lru_cache(maxsize=4096)
+def merged_lines(root: Path, path: str) -> Lines:
+    text = merged_text(root, path)
+    return Lines(normalize_op_asserts(text) if in_op_scan(path) else text)
 
 
 def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
@@ -273,9 +417,7 @@ def redundancy(contract: dict, base: str, cwd: Path) -> tuple[int, int]:
     """
     total = hit = 0
     for path, wanted in contract["lines"].items():
-        text = git(["show", f"{base}:{path}"], cwd, check=False)
-        if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES:
-            text = normalize_op_asserts(text)
+        text = base_lines(base, path, cwd)
         total += len(wanted)
         hit += sum(1 for w in wanted if w in text)
     return hit, total
@@ -343,22 +485,97 @@ def replacement_problems(replaced: list[tuple[str, str, str, str]],
     return out
 
 
+class Graph:
+    """The commits the pins contain and the base tag does not, read once.
+
+    `inside[c]` has the bit of every such commit that `c` contains, itself included.
+    `forks[c]` has the bit of every commit of the base that a commit of `c` sits on.
+    """
+
+    def __init__(self, shas: list[str], base: str, cwd: Path):
+        known = [s for s in dict.fromkeys(shas) if (objects(cwd).name(s) or ("", ""))[1] == "commit"]
+        self.known = frozenset(known)
+        self.bit: dict[str, int] = {}
+        self.inside: dict[str, int] = {}
+        self.forks: dict[str, int] = {}
+        self.fork_names: list[str] = []
+        fork_bit: dict[str, int] = {}
+        r = subprocess.run(["git", "rev-list", "--topo-order", "--reverse", "--parents", "--stdin"], cwd=cwd,
+                           input="\n".join([*known, f"^{base}"]) + "\n", capture_output=True, text=True)
+        if r.returncode != 0:                # the per-pin calls below report it
+            self.known = frozenset()
+            return
+        for row in r.stdout.splitlines():    # parents before children
+            sha, *parents = row.split()
+            self.bit[sha] = len(self.bit)
+            inside, forks = 1 << self.bit[sha], 0
+            for p in parents:
+                if p in self.inside:
+                    inside |= self.inside[p]
+                    forks |= self.forks[p]
+                else:
+                    if p not in fork_bit:
+                        fork_bit[p] = len(self.fork_names)
+                        self.fork_names.append(p)
+                    forks |= 1 << fork_bit[p]
+            self.inside[sha], self.forks[sha] = inside, forks
+
+    def fork(self, sha: str) -> str | None:
+        """The merge base with the base tag, if it can only be one commit.
+
+        Every commit that `sha` and the base share is reached over one of the forks, so a
+        single fork is the merge base. With more than one, git has to choose.
+        """
+        forks = self.forks.get(sha, 0)
+        return self.fork_names[forks.bit_length() - 1] if forks and forks & (forks - 1) == 0 else None
+
+
+GRAPH: Graph | None = None
+
+
+def fork_point(sha: str, base: str, cwd: Path) -> str:
+    return (GRAPH.fork(sha) if GRAPH else None) or git(["merge-base", sha, base], cwd).strip()
+
+
 @functools.lru_cache(maxsize=None)
 def history(sha: str, base: str, cwd: Path) -> frozenset[str]:
     """Every commit that `sha` contains and the base tag does not."""
     return frozenset(git(["rev-list", sha, f"^{base}"], cwd).split())
 
 
-@functools.lru_cache(maxsize=256)
-def text_at(sha: str, path: str, cwd: Path) -> str:
-    return git(["show", f"{sha}:{path}"], cwd, check=False)
+@functools.lru_cache(maxsize=None)
+def contains(sha: str, pinned: str, base: str, cwd: Path) -> bool:
+    """`pinned` is in `sha` and not in the base tag."""
+    if GRAPH and sha in GRAPH.inside:
+        return pinned in GRAPH.bit and bool(GRAPH.inside[sha] >> GRAPH.bit[pinned] & 1)
+    if GRAPH and sha in GRAPH.known:
+        return False                         # the base tag has all of it
+    return pinned in history(sha, base, cwd)
+
+
+@functools.lru_cache(maxsize=1024)
+def changes(base: str, sha: str, path: str, cwd: Path) -> tuple[tuple[str, str, str], ...]:
+    """(commit, text oid before, text oid after) for the ordinary (non-merge) commits of base..sha that change `path`."""
+    fields = git(["log", "--no-merges", "--format=%x01%H", "--raw", "--no-abbrev", "--no-renames", "-z",
+                  f"{base}..{sha}", "--", path], cwd).split("\0")
+    out, commit = [], ""
+    for i, f in enumerate(fields):
+        f = f.lstrip("\n")
+        if f.startswith("\x01"):
+            commit = f[1:].strip()
+        elif f.startswith(":") and fields[i + 1] == path:
+            old_mode, new_mode, old, new, _ = f[1:].split(" ")
+            is_file = lambda mode: mode[:2] in ("10", "12")  # noqa: E731 - not a submodule
+            out.append((commit, old if is_file(old_mode) else "", new if is_file(new_mode) else ""))
+    return tuple(out)
 
 
 @functools.lru_cache(maxsize=None)
 def removals(base: str, sha: str, path: str, line: str, cwd: Path) -> frozenset[str]:
     """Ordinary (non-merge) commits in base..sha after which `path` no longer has `line`."""
-    commits = git(["log", "--no-merges", "--format=%H", f"-S{line}", f"{base}..{sha}", "--", path], cwd).split()
-    return frozenset(c for c in commits if line not in text_at(c, path, cwd) and line in text_at(f"{c}^", path, cwd))
+    def has(oid: str) -> bool:
+        return bool(oid) and line in text_of(oid, cwd)
+    return frozenset(c for c, old, new in changes(base, sha, path, cwd) if has(old) and not has(new))
 
 
 def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, cwd: Path) -> str | None:
@@ -373,11 +590,25 @@ def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, c
         side branch that never held this pin.
     """
     for other in later:
-        if (pin["sha"] in history(other["sha"], base, cwd)
+        if (contains(other["sha"], pin["sha"], base, cwd)
                 and line not in text_at(other["sha"], path, cwd)
-                and any(pin["sha"] in history(c, base, cwd) for c in removals(base, other["sha"], path, line, cwd))):
+                and any(contains(c, pin["sha"], base, cwd) for c in removals(base, other["sha"], path, line, cwd))):
             return f"{other['src']}#{other['num']}"
     return None
+
+
+def dropped_upstream(pin: dict, fork: str, path: str, line: str, base: str, cwd: Path) -> bool:
+    """Upstream wrote `line` and upstream took it out again, so its absence is not the pin's loss.
+
+    `git diff` lists an unchanged line as removed and added again when the pin puts new code around it. As long as
+    upstream keeps the line that costs nothing. Once upstream drops it the merge rightly drops it too, and every pin
+    with such a diff would count as broken (b13685: 4 lines of server-context.cpp, 63 pins). Both must hold:
+      * the file has no more copies of the line at the pin than at its fork point, so the pin did not write one,
+      * the base tag no longer has it. If the base still does, a merge of this set lost it.
+    """
+    def copies(rev: str) -> int:
+        return sum(w.strip() == line for w in text_at(rev, path, cwd).split("\n"))
+    return line not in base_lines(base, path, cwd) and 0 < copies(pin["sha"]) <= copies(fork)
 
 
 def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
@@ -386,8 +617,7 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
     problems = []
 
     for path, names in sorted(contract["symbols"].items()):
-        target = root / path
-        text = target.read_text(errors="replace") if target.is_file() else ""
+        text = merged_text(root, path) or ""
         for name in names:
             if name not in text:
                 problems.append(
@@ -399,23 +629,21 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
             problems.append(f"{path} is added by the pin and missing from the merged tree")
 
     for path, wanted in sorted(contract["lines"].items()):
-        target = root / path
-        if not target.is_file():
+        if merged_text(root, path) is None:
             continue                          # already reported, or a deletion
-        text = target.read_text(errors="replace")
-        if path.startswith(("ggml/", "tests/")) and Path(path).suffix in SCAN_SUFFIXES:
-            text = normalize_op_asserts(text)
+        text = merged_lines(root, path)
         # PATCH lines are judged by rpc_raised (comment-blanked), never by raw text.
         patch = [w for w in wanted if RPC_PATCH_RE.match(w)]
         lost = [w for w in wanted if not RPC_PATCH_RE.match(w) and w not in text]
-        if patch and not rpc_raised(git(["show", f"{pin['sha']}:{path}"], cwd, check=False), text,
+        if patch and not rpc_raised(text_at(pin["sha"], path, cwd), text.text,
                                     allow_newer_series=contract.get("main_op_pin", False)):
             lost += patch
         kept_out = []
         for w in lost:
             by = replaced_by(pin, path, w, later or [], base, cwd)
             if by is None:
-                kept_out.append(w)
+                if not dropped_upstream(pin, contract["fork"], path, w, base, cwd):
+                    kept_out.append(w)
             elif replaced is not None:
                 replaced.append((f"{pin['src']}#{pin['num']}", by, path, w))
         lost = kept_out
@@ -429,6 +657,84 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
                 f"({ratio:.0%}); first missing: {lost[0][:90]}")
 
     return problems
+
+
+def judge(i: int, pins: list[dict], root: Path, cwd: Path, args: argparse.Namespace) -> dict:
+    """Everything one pin adds to the report and the log. Reads only; safe in any order."""
+    pin = pins[i]
+    name = f"{pin['src']}#{pin['num']}"
+    out: dict = {"stdout": [], "stderr": [], "failed": False, "notice": None}
+    try:
+        contract = derive(pin, args.base, cwd)
+    except RuntimeError as e:
+        out["entry"] = {"pin": name, "sha": pin["sha"], "problems": [str(e)]}
+        out["stderr"].append(f"ERROR {name}: {e}")
+        out["failed"] = True
+        return out
+
+    entry = out["entry"] = {
+        "pin": name,
+        "sha": pin["sha"],
+        "fork": contract["fork"],
+        "symbols": contract["symbols"],
+        "added_files": contract["added_files"],
+        "line_count": sum(len(v) for v in contract["lines"].values()),
+        "problems": [],
+    }
+
+    if args.emit:
+        # Only the families that NAME a feature are printed. Every symbol
+        # is still checked; a new file legitimately contributes a hundred
+        # LLM_TENSOR_ names and listing them buries the one that matters.
+        sym = sorted({s for v in contract["symbols"].values() for s in v
+                      if s.startswith(HEADLINE)})
+        out["stdout"].append(f"{name:>18}  {entry['line_count']:>5} lines, "
+                             f"{len(contract['added_files'])} new files, symbols: "
+                             f"{', '.join(sym) if sym else '-'}")
+        return out
+
+    replaced: list[tuple[str, str, str, str]] = []
+    problems = check(pin, contract, root, args.base, cwd, args.threshold,
+                     later_pins(pins, pin), replaced)
+    entry["replaced"] = replaced
+    hit, total = redundancy(contract, args.base, cwd)
+    entry["problems"] = problems
+    entry["redundant_lines"] = [hit, total]
+
+    if total and hit / total >= args.redundant_at:
+        note = (f"the base tag already has {hit}/{total} ({hit / total:.0%}) of the "
+                "lines this pin adds; upstream has taken this work and the entry "
+                "should be deleted from pr-set.json")
+        entry["notices"] = [note]
+        out["notice"] = f"{name}: {note}"
+
+    if problems:
+        out["failed"] = True
+        out["stderr"] += [f"FAIL {name}", *(f"     {p}" for p in problems)]
+    else:
+        out["stdout"].append(
+            f"ok   {name}: {len(contract['symbols'])} file(s) with new symbols, "
+            f"{entry['line_count']} line(s) accounted for"
+            + (f", {len(replaced)} of them replaced by a later pin" if replaced else ""))
+        out["stdout"] += [f"     {path}: replaced by {by}: {line[:90]}" for _, by, path, line in replaced]
+    return out
+
+
+def judge_all(pins: list[dict], root: Path, cwd: Path, args: argparse.Namespace):
+    """One judge() result per pin, in list order whatever the number of processes."""
+    global GRAPH
+    GRAPH = Graph([p["sha"] for p in pins], args.base, cwd)
+    job = functools.partial(judge, pins=pins, root=root, cwd=cwd, args=args)
+    if args.jobs < 2 or len(pins) < 2:
+        yield from map(job, range(len(pins)))
+        return
+    # fork, so the workers have GRAPH. An executor and not a Pool: if a worker is killed it
+    # raises, where a Pool waits for ever. Last pins first: they are built on the pins before
+    # them, so they are the largest, and a large one at the end would run alone.
+    with ProcessPoolExecutor(min(args.jobs, len(pins)), multiprocessing.get_context("fork")) as pool:
+        futures = [pool.submit(job, i) for i in reversed(range(len(pins)))]
+        for f in reversed(futures):
+            yield f.result()
 
 
 def main() -> int:
@@ -448,6 +754,8 @@ def main() -> int:
                          "at this fraction or more (never fatal)")
     ap.add_argument("--replacements", default=str(REPLACEMENTS),
                     help="the declared pairs of a pin and the earlier pin whose lines it changes")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="processes to check with; the verdict, the report and the log do not depend on it")
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--emit", action="store_true",
                     help="print the derived contracts and check nothing")
@@ -463,66 +771,19 @@ def main() -> int:
     notices: list[str] = []
     all_replaced: list[tuple[str, str, str, str]] = []
 
-    for pin in pins:
-        name = f"{pin['src']}#{pin['num']}"
-        try:
-            contract = derive(pin, args.base, cwd)
-        except RuntimeError as e:
-            report["pins"].append({"pin": name, "sha": pin["sha"], "problems": [str(e)]})
-            print(f"ERROR {name}: {e}", file=sys.stderr)
-            failed += 1
-            continue
-
-        entry = {
-            "pin": name,
-            "sha": pin["sha"],
-            "fork": contract["fork"],
-            "symbols": contract["symbols"],
-            "added_files": contract["added_files"],
-            "line_count": sum(len(v) for v in contract["lines"].values()),
-            "problems": [],
-        }
-
-        if args.emit:
-            report["pins"].append(entry)
-            # Only the families that NAME a feature are printed. Every symbol
-            # is still checked; a new file legitimately contributes a hundred
-            # LLM_TENSOR_ names and listing them buries the one that matters.
-            sym = sorted({s for v in contract["symbols"].values() for s in v
-                          if s.startswith(HEADLINE)})
-            print(f"{name:>18}  {entry['line_count']:>5} lines, "
-                  f"{len(contract['added_files'])} new files, symbols: "
-                  f"{', '.join(sym) if sym else '-'}")
-            continue
-
-        replaced: list[tuple[str, str, str, str]] = []
-        problems = check(pin, contract, root, args.base, cwd, args.threshold,
-                         later_pins(pins, pin), replaced)
-        entry["replaced"] = replaced
-        all_replaced += replaced
-        hit, total = redundancy(contract, args.base, cwd)
-        entry["problems"] = problems
-        entry["redundant_lines"] = [hit, total]
-
-        if total and hit / total >= args.redundant_at:
-            note = (f"the base tag already has {hit}/{total} ({hit / total:.0%}) of the "
-                    "lines this pin adds; upstream has taken this work and the entry "
-                    "should be deleted from pr-set.json")
-            entry["notices"] = [note]
-            notices.append(f"{name}: {note}")
-
+    for result in judge_all(pins, root, cwd, args):
+        entry = result["entry"]
         report["pins"].append(entry)
-        if problems:
-            failed += 1
-            print(f"FAIL {name}", file=sys.stderr)
-            for p in problems:
-                print(f"     {p}", file=sys.stderr)
-        else:
-            print(f"ok   {name}: {len(contract['symbols'])} file(s) with new symbols, "
-                  f"{entry['line_count']} line(s) accounted for"
-                  + (f", {len(replaced)} of them replaced by a later pin" if replaced else ""))
-            for _, by, path, line in replaced:
-                print(f"     {path}: replaced by {by}: {line[:90]}")
+        all_replaced += entry.get("replaced", [])
+        failed += result["failed"]
+        if result["notice"]:
+            notices.append(result["notice"])
+        for ln in result["stdout"]:
+            print(ln)
+        for ln in result["stderr"]:
+            print(ln, file=sys.stderr)
+    if len(report["pins"]) != len(pins):
+        raise SystemExit(f"checked {len(report['pins'])} of {len(pins)} pins")
 
     listed = {f"{p['src']}#{p['num']}" for p in pins}
     declared = {k: n for k, n in load_replacements(Path(args.replacements)).items() if listed.issuperset(k)}  # a pair whose pin is not in this set says nothing about it
