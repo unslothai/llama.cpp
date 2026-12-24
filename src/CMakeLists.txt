@@ -30,6 +30,7 @@ set(LLAMA_CORE_SOURCES
     llama-lookahead.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-prompt-cpu.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

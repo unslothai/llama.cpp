@@ -12,6 +12,7 @@
 struct llama_model;
 struct llm_graph_context;
 struct llama_test_moe_cache_borrow_info;
+class llama_moe_prompt_cpu;
 
 struct llama_moe_cache_layer {
     int32_t       il;
@@ -156,6 +157,9 @@ public:
 
     void seed_end();
 
+    // the most experts of the layer of w that a seed admits
+    size_t n_seed(const ggml_tensor * w) const;
+
     // fills the empty cache at load (LLAMA_MOE_CACHE_WARM=0 disables)
     void warm();
 
@@ -257,9 +261,13 @@ public:
 
     llama_test_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 
+    // LLAMA_MOE_PROMPT_CPU=1: the CPU computes part of the uncached experts of the large ubatches, else nullptr
+    llama_moe_prompt_cpu * prompt_cpu() const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
+    std::unique_ptr<llama_moe_prompt_cpu> pc;
 };
 
 using llama_moe_cache_ptr = std::unique_ptr<llama_moe_cache>;
