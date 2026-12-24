@@ -861,11 +861,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
-#ifdef RDNA3
-    // WMMA on RDNA3 rounds a sum depending on both factors of each product, even if one of them is zero. If the mask separates
-    //     the two columns of a pair for some row, the pair is multiplied as two passes to keep the masked V out of that row.
-    bool mask_splits_pair = false;
-#endif // RDNA3
 
     if constexpr (cols_per_warp == 8) {
         if (banded_ok && rel_f) {
@@ -978,9 +973,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
         if (ncols2 > 1 || mask_h) {
-#ifdef RDNA3
-            bool mixed = false;
-#endif // RDNA3
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -994,14 +986,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     const int jc = (threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l);
                     const int j  = jc / ncols2;
 
-                    // The other half of the pair is the partner of this column in the VKQ dot product.
-                    const half2 mask_pair = ((const half2 *) tile_mask)[(j*(nbatch_fa + 8) + i)/2];
-                    float tmp = __half2float(i % 2 == 0 ? mask_pair.x : mask_pair.y);
+                    float tmp = __half2float(tile_mask[j*(nbatch_fa + 8) + i]);
                     if constexpr (bias_indexed) {
                         tmp = flash_attn_ext_f16_add_bias<ncols1, ncols2, nbatch_fa, nstages, oob_check>(bias, tile_mask, tmp, jt, zt_gqa, jc, ne01, k_VKQ_0, i, k_VKQ_sup);
                     }
                     KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*tmp;
-                    mixed = mixed || isinf(__half2float(mask_pair.x)) != isinf(__half2float(mask_pair.y));
                 }
 #else
 #pragma unroll
@@ -1020,9 +1009,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 }
 #endif // RDNA3
             }
-#ifdef RDNA3
-            mask_splits_pair = __any(mixed);
-#endif // RDNA3
         }
 
         // Calculate softmax for each KQ column using the current max. value.
@@ -1237,17 +1223,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     // Wide version of VKQ_C is column-major.
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
                     // AMD matrix C is column-major.
-#ifdef RDNA3
-                    if (mask_splits_pair) {
-                        T_A_VKQ A_odd = A;
-#pragma unroll
-                        for (int l = 0; l < T_A_VKQ::ne; ++l) {
-                            *((uint32_t *) &A.x[l])     &= 0x0000FFFFu;
-                            *((uint32_t *) &A_odd.x[l]) &= 0xFFFF0000u;
-                        }
-                        mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A_odd, B[k00/(np*T_A_VKQ::J)]);
-                    }
-#endif // RDNA3
                     mma(VKQ_C[i_VKQ_0/T_A_VKQ::I], A, B[k00/(np*T_A_VKQ::J)]);
 #else
                     // swap A and B for CUDA.

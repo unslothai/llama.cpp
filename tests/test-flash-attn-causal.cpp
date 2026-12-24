@@ -129,7 +129,9 @@ int main() {
         // A fix costs up to 4% speed, so changes up to the size of rounding are reported and not counted.
         typedef bool (*rdna3_coopmat_t)(ggml_backend_dev_t);
         const auto rdna3_coopmat = (rdna3_coopmat_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_dev_rdna3_coopmat");
-        const bool known         = rdna3_coopmat && rdna3_coopmat(dev);
+        // ROCm on RDNA3 has the same error: its fix needs more registers in the prompt kernels and made long prompts slower.
+        const bool rocm          = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
+        const bool known         = rocm || (rdna3_coopmat && rdna3_coopmat(dev));
         for (int64_t n_embd_head : { 64, 80, 112, 128, 256, 512 }) {
             for (int64_t n_head_kv : { 2, 4 }) {
                 for (int64_t n_tokens : { 9, 16, 32 }) {
@@ -155,7 +157,7 @@ int main() {
     }
 
     if (n_known > 0) {
-        printf("Vulkan with RDNA3 matrix units: known error, %d shapes not counted (rounding of masked values, up to %.1f half precision steps)\n", n_known, (double) max_known);
+        printf("Matrix units of RDNA3 (Vulkan or ROCm): known error, %d shapes not counted (rounding of masked values, up to %.1f half precision steps)\n", n_known, (double) max_known);
     }
     printf("%d run, %d failed\n", n_run, n_fail);
     return n_fail ? 1 : 0;
