@@ -242,6 +242,13 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
+    // the task that is about to restore a state after the next alloc(), if any: when RAM is short (server-host-ram.h), that state is not dropped
+    const server_tokens *                          next_tokens = nullptr;
+    const std::vector<common_adapter_lora_info> *  next_lora   = nullptr;
+
+    // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
+    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
+
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
@@ -262,6 +269,9 @@ struct server_prompt_cache {
     void flush_to_disk();
 
 private:
+    // drops the oldest states if the system runs short of RAM with the new state of `need` bytes. false: there is no room for it
+    bool make_ram_room(const server_prompt & prompt, size_t need);
+
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();

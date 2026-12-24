@@ -207,6 +207,43 @@ static uint64_t llama_moe_cache_stat(const std::string & path, const char * name
     return 0;
 }
 
+// the file ranges registered with a device driver, see llama_moe_cache_locked_file_bytes: contexts of one model share a registration
+struct llama_moe_cache_locked_files {
+    std::mutex mutex;
+    std::map<const void *, std::pair<size_t, size_t>> ranges; // start -> size, references
+
+    static llama_moe_cache_locked_files & get() {
+        static llama_moe_cache_locked_files res;
+        return res;
+    }
+
+    void add(const void * ptr, size_t size) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto & r = ranges[ptr];
+        r.first = std::max(r.first, size);
+        r.second++;
+    }
+
+    // nothing happens for memory that was not added
+    void remove(const void * ptr) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto it = ranges.find(ptr);
+        if (it != ranges.end() && --it->second.second == 0) {
+            ranges.erase(it);
+        }
+    }
+};
+
+uint64_t llama_moe_cache_locked_file_bytes(void) {
+    auto & locked = llama_moe_cache_locked_files::get();
+    std::lock_guard<std::mutex> lock(locked.mutex);
+    uint64_t res = 0;
+    for (const auto & r : locked.ranges) {
+        res += r.second.first;
+    }
+    return res;
+}
+
 uint64_t llama_moe_cache_available_memory_linux(const char * root_c) {
     const std::string root = root_c != nullptr ? root_c : "";
     uint64_t res   = UINT64_MAX;
@@ -1339,6 +1376,7 @@ struct moe_cache_pins {
             const auto it = t.entries.find(key);
             if (it != t.entries.end() && --it->second.refs == 0) {
                 it->second.unpin(key.second);
+                llama_moe_cache_locked_files::get().remove(key.second);
                 t.total_bytes -= it->second.size;
                 t.entries.erase(it);
             }
@@ -1447,6 +1485,7 @@ struct moe_cache_pins {
             }
             const auto key = std::make_pair(reg, ptr);
             tab.entries.emplace(key, entry{ size, 1, unpin_fn });
+            llama_moe_cache_locked_files::get().add(ptr, size);
             handles.push_back(key);
             ptrs.insert(ptr);
             n_pinned += size;
@@ -3472,6 +3511,7 @@ struct llama_moe_cache::impl {
         log_stats();
         for (const auto & [unmap, buf] : mapped) {
             unmap(buf);
+            llama_moe_cache_locked_files::get().remove(buf);
         }
         if (trace != nullptr) {
             fclose(trace);
@@ -3587,6 +3627,9 @@ struct llama_moe_cache::impl {
                             if (registered) {
                                 mapped.emplace_back(host_unmap, base);
                                 added.emplace_back(dev, t->buffer);
+                                if (llama_moe_cache_is_mapped_file(t->buffer)) {
+                                    llama_moe_cache_locked_files::get().add(base, ggml_backend_buffer_get_size(t->buffer));
+                                }
                             }
                             it = dev_base.emplace(std::make_pair(dev, t->buffer), (uint8_t *) dev_ptr).first;
                         }
@@ -3600,6 +3643,7 @@ struct llama_moe_cache::impl {
                 if (!ok) {
                     for (size_t i = n_mapped; i < mapped.size(); ++i) {
                         mapped[i].first(mapped[i].second);
+                        llama_moe_cache_locked_files::get().remove(mapped[i].second);
                     }
                     mapped.resize(n_mapped);
                     for (const auto & key : added) {
@@ -5203,6 +5247,7 @@ struct llama_moe_cache::impl {
         ~host_locks() {
             for (const auto & [unmap, buf] : mapped) {
                 unmap(buf);
+                llama_moe_cache_locked_files::get().remove(buf);
             }
         }
     };
@@ -5235,6 +5280,9 @@ struct llama_moe_cache::impl {
                     host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered);
                     if (registered) {
                         res->mapped.emplace_back(host_unmap, base);
+                        if (llama_moe_cache_is_mapped_file(t->buffer)) {
+                            llama_moe_cache_locked_files::get().add(base, ggml_backend_buffer_get_size(t->buffer));
+                        }
                     }
                 }
             }

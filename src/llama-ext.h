@@ -332,6 +332,10 @@ LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
 
 LLAMA_API uint64_t llama_moe_cache_available_memory(void);
 
+// bytes of memory-mapped files that a device driver holds locked in RAM for this process (experts registered for the device lookup or for faster
+// uploads): the system cannot drop these pages, but Linux and llama_moe_cache_available_memory() still count them as available
+LLAMA_API uint64_t llama_moe_cache_locked_file_bytes(void);
+
 //
 // MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
 //

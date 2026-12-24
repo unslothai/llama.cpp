@@ -4152,6 +4152,29 @@ void common_state_free(void * ptr, size_t size) {
 #endif
 }
 
+size_t common_state_trim() {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::vector<std::pair<void *, size_t>> release;
+    size_t res = 0;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        release.swap(pool.free_list);
+        res = pool.free_bytes;
+        pool.free_bytes = 0;
+        for (const auto & buf : release) {
+            pool.capacity.erase(buf.first);
+        }
+    }
+    for (const auto & buf : release) {
+        free(buf.first);
+    }
+    return res;
+#else
+    return 0;
+#endif
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }

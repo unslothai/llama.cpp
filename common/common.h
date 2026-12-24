@@ -1422,6 +1422,8 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 
 void * common_state_alloc(size_t size);
 void   common_state_free(void * ptr, size_t size);
+// gives the freed buffers that are kept for reuse back to the system, returns their size
+size_t common_state_trim();
 
 // Where the time of a slow state copy (checkpoint, prompt cache) went. Construct it before the copy, call report() after it: one
 // warning if the copy took LLAMA_STATE_TRACE_MS (default 500, negative: never) or longer, nothing otherwise.
