@@ -565,7 +565,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-draft-head-view calls the CPU backe
     llama_build_and_test(test-draft-head-view.cpp  LABEL "main" LINK ggml)
 endif() # test-draft-head-view
 llama_build_and_test(test-draft-head-extra.cpp LABEL "main") # test-draft-head-extra: host-only slot bookkeeping
-# needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
+# needs a k-pool model, see tests/test-qsa-kpool-reuse.sh and tests/test-qsa-pool-lists.sh
 llama_build(test-qsa-kpool-reuse.cpp)
 # needs a qwen4exp model, see tests/test-qsa-pool-inplace.sh
 llama_build(test-qsa-pool-inplace.cpp)
