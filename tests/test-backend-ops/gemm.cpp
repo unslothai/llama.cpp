@@ -1167,6 +1167,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
     }
 
+    // mat-vec with a last row group that is not full: the multi-row kernels must not read past the end of src0
+    for (ggml_type type_a : all_types) {
+        for (int m : {5, 9, 13, 15}) { // m = 1 has a single sum that can cancel to nearly zero, its relative error says nothing
+            test_cases.emplace_back(new test_mul_mat   (type_a, GGML_TYPE_F32, m, 1, 512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, m, 1, 512));
+        }
+    }
+
     std::default_random_engine rng(0);
     for (ggml_type type : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(type));
@@ -2588,6 +2596,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 3072*512, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 3072*512, 3, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 3072*512, 1, {1, 1}, {1, 1}));
+
+    // mat-vec with a last row group that is not full (m = 1: the shared expert gate of an MoE), and the full control
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, 1, 2048, {1, 1}, {1, 1}));
+    for (int m : {2048, 2049}) {
+        for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, 1, 2048, {1, 1}, {1, 1}));
+        }
+    }
+
 
     // MoE expert projections at decode sizes, 256 experts, 8 used: gate/up [2048 -> 512] and down [512 -> 2048]
     for (int n : {1, 2, 4, 8}) {
