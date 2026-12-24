@@ -3854,14 +3854,138 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op);
+
+// GGML_METAL_FA_GQA_MATRIX=0: off, 1: on for every Apple GPU, not set: on for GPUs with matrix units (M5, A19). The limits in
+// ggml_metal_op_flash_attn_ext_gqa_fold were timed on an M5 Max only; an M1 to M4 would leave its vector kernel for them untimed.
+// Set once per device, before a buffer size or a node asks for the kernel
+static bool g_fa_gqa_matrix_default = false;
+
+void ggml_metal_fa_gqa_matrix_set_default(bool has_tensor) {
+    g_fa_gqa_matrix_default = has_tensor;
+}
+
+static bool ggml_metal_fa_gqa_matrix_enabled() {
+    static const int env = []() {
+        const char * e = getenv("GGML_METAL_FA_GQA_MATRIX");
+        return e ? atoi(e) != 0 : -1;
+    }();
+    return env >= 0 ? env != 0 : g_fa_gqa_matrix_default;
+}
+
+// folded only: over how many workgroups the KV chunks are split. one tile per head group does not fill the GPU on a long cache
+// one token uses the smallest tiles, so it takes shorter pieces of the cache
+static int32_t ggml_metal_op_flash_attn_ext_gqa_nwg(const ggml_tensor * op, int32_t fold) {
+    if (fold <= 1) {
+        return 1;
+    }
+    const int64_t ne11 = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
+    const int64_t piece = op->src[0]->ne[1] == 1 ? 2*OP_FLASH_ATTN_EXT_NCPSG : 4*OP_FLASH_ATTN_EXT_NCPSG;
+    int32_t nwg = 1;
+    while (nwg < 32 && ne11 > nwg*piece) {
+        nwg *= 2;
+    }
+    return nwg;
+}
+
+// folded only: with K/V row lists, the kernels read a chunk that is one run of cache rows straight from the cache
+// this needs the layout of llama_kv_cache (the heads of a row side by side) and whole chunks
+static bool ggml_metal_op_flash_attn_ext_rows_direct_ok(const ggml_tensor * op) {
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+
+    return (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && v->type == k->type &&
+        op->src[5]->ne[0] % OP_FLASH_ATTN_EXT_NCPSG == 0 &&
+        k->nb[2] == ggml_row_size(k->type, k->ne[0]) && k->nb[1] == k->nb[2]*k->ne[2] &&
+        v->nb[2] == ggml_row_size(v->type, v->ne[0]) && v->nb[1] == v->nb[2]*v->ne[2];
+}
+
+// power-of-two GQA head fold factor F dividing both gqa = ne02 / ne12 and nqptg, or 1 when off / ineligible
+static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int32_t nqptg) {
+    if (!ggml_metal_fa_gqa_matrix_enabled() || op->op != GGML_OP_FLASH_ATTN_EXT) {
+        return 1;
+    }
+    // biases keep the kernels they have
+    if (op->src[6] != nullptr || op->src[7] != nullptr || (op->src[5] != nullptr && !ggml_metal_op_flash_attn_ext_rows_direct_ok(op))) {
+        return 1;
+    }
+    float max_bias = 0.0f;
+    memcpy(&max_bias, ((const float *) op->op_params) + 1, sizeof(max_bias));
+    if (max_bias != 0.0f) {
+        return 1;
+    }
+    if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
+        return 1;
+    }
+
+    const int64_t ne00 = op->src[0]->ne[0];
+    const int64_t ne01 = op->src[0]->ne[1];
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne03 = op->src[0]->ne[3];
+    const int64_t ne12 = op->src[1]->ne[2];
+    const int64_t ne13 = op->src[1]->ne[3];
+    const int64_t ne22 = op->src[2]->ne[2];
+    const int64_t ne23 = op->src[2]->ne[3];
+
+    // only where the vec kernel ran before: larger batches fill the matrix kernels without help
+    if (ne00 % 32 != 0 || ne01 >= 20 || ne12 <= 0 || ne02 <= ne12 || (ne02 % ne12) != 0 || ne12 != ne22 || ne13 != ne23) {
+        return 1;
+    }
+    if (ne13 <= 0 || (ne03 % ne13) != 0) {
+        return 1;
+    }
+    if (op->src[3] != nullptr && op->src[3]->ne[2] != 1) {
+        return 1;
+    }
+
+    // the matrix kernels need an F16 copy of the whole quantized cache for large heads, the vec kernel does not
+    if (ne00 >= 512 && ggml_is_quantized(op->src[1]->type)) {
+        return 1;
+    }
+
+    const int64_t gqa  = ne02 / ne12;
+    const int64_t ne11 = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
+
+    auto fold_for = [&](int32_t nq) {
+        auto n_tgs_for = [&](int32_t f) -> int64_t {
+            const int64_t q_tok = nq / f;
+            return ((ne01 + q_tok - 1) / q_tok) * (ne02 / f);
+        };
+
+        int32_t fold = 1;
+        for (int32_t cand = 2; cand <= nq; cand *= 2) {
+            if ((gqa % cand) == 0 && (nq % cand) == 0 && n_tgs_for(cand) < n_tgs_for(fold)) {
+                fold = cand;
+            }
+        }
+        return fold;
+    };
+
+    // measured on M5 Max: the vec kernel is faster on a short cache and where few of the 8 rows of a tile are filled
+    const int32_t fold8 = fold_for(OP_FLASH_ATTN_EXT_NQPSG);
+    const bool    ok    = ne11 >= 2048 && (
+            ne01 == 1 ? fold8 >= 8 || (fold8 >= 4 && ne11 >= 8192) :
+            ne01 == 2 ? gqa >= 8 :
+                        ne01*fold8 >= 6);
+
+    return ok ? fold_for(nqptg) : 1;
+}
+
 bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
-    // use vec kernel if the batch size is small and if the head size is supported
-    return (ne01 < 20) && (ne00 % 32 == 0);
+    if ((ne01 < 20) && (ne00 % 32 == 0)) {
+        const int32_t fold = ggml_metal_op_flash_attn_ext_gqa_fold(op, OP_FLASH_ATTN_EXT_NQPSG);
+        if (fold > 1) {
+            return false;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
@@ -3893,10 +4017,18 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
 
     // large heads use fewer queries per threadgroup, so that the queries fit in threadgroup memory
     const int64_t nqptg = dk >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG;
+    const int32_t fold  = ggml_metal_op_flash_attn_ext_gqa_fold(op, (int32_t) nqptg);
+    const int64_t ne01_eff = ne01 * fold;
+    const int64_t ne02_eff = ne02 / fold;
+    const int64_t ne11_attn = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
 
     // few heads and small batches do not fill the GPU - the 8x8 simdgroup kernel is faster there
     // TODO: tune per device
-    if (((ne01 + nqptg - 1)/nqptg)*ne02*ne03*dk < 8192) {
+    // folded: the 8x8 simdgroup kernel is faster for one token and for pairs of heads
+    if (fold > 1 && (ne01 == 1 || fold < 4)) {
+        return false;
+    }
+    if (((ne01_eff + nqptg - 1)/nqptg)*ne02_eff*ne03*ggml_metal_op_flash_attn_ext_gqa_nwg(op, fold)*dk < 8192) {
         return false;
     }
 
@@ -3908,9 +4040,6 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     if (op->op == GGML_OP_FLASH_ATTN_EXT_BANDED) {
         return true;
     }
-
-    // with kv_rows, the attention runs over the compacted row lists (padded to 256), not over the cache
-    const int64_t ne11_attn = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
 
     return ne11_attn % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
 }
@@ -4068,6 +4197,23 @@ static bool ggml_metal_op_flash_attn_ext_dequant_kv(const ggml_tensor * op) {
         ggml_metal_op_flash_attn_ext_kv_type(op) == GGML_TYPE_F16;
 }
 
+// the folded kernels take the listed rows from the cache, see ggml_metal_op_flash_attn_ext_rows_direct_ok
+static bool ggml_metal_op_flash_attn_ext_rows_direct(const ggml_tensor * op) {
+    return op->src[5] != nullptr && ggml_metal_op_flash_attn_ext_gqa_fold(op, OP_FLASH_ATTN_EXT_NQPSG) > 1;
+}
+
+int32_t ggml_metal_op_flash_attn_ext_gqa(const ggml_tensor * op, int32_t nqptg, int32_t * nwg, bool * has_rows) {
+    const int32_t fold = ggml_metal_op_flash_attn_ext_gqa_fold(op, nqptg);
+    *nwg      = ggml_metal_op_flash_attn_ext_gqa_nwg(op, fold);
+    *has_rows = ggml_metal_op_flash_attn_ext_rows_direct(op);
+    return fold;
+}
+
+// size of the first part of the scratch: one int per chunk and slice
+static size_t ggml_metal_op_flash_attn_ext_rows_direct_k_off(const ggml_tensor * op) {
+    return GGML_PAD(sizeof(int32_t)*(size_t) (op->src[5]->ne[0]/OP_FLASH_ATTN_EXT_NCPSG)*op->src[5]->ne[1], 16);
+}
+
 // size of the F16 dequantized K tensor; the dequantized V tensor follows it in the same scratch buffer
 static size_t ggml_metal_op_flash_attn_ext_kv_f16_k_size(const ggml_tensor * op) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
@@ -4095,7 +4241,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
 
     // the KV strides below must match the ones used by ggml_metal_op_flash_attn_ext
     const bool has_rows = op->src[5] != nullptr;
-    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op);
+    const bool rows_gather = has_rows && !ggml_metal_op_flash_attn_ext_use_vec(op) && !ggml_metal_op_flash_attn_ext_rows_direct(op);
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
     const ggml_type kv_type = dequant_kv ? GGML_TYPE_F16 : op->src[1]->type;
 
@@ -4169,8 +4315,12 @@ size_t ggml_metal_op_flash_attn_ext_extra_blk(const ggml_tensor * op) {
     //    return res;
     //}
 
-    const int nqptg = is_vec ? OP_FLASH_ATTN_EXT_VEC_NQPSG : OP_FLASH_ATTN_EXT_NQPSG;
-    const int ncpsg = is_vec ? OP_FLASH_ATTN_EXT_VEC_NCPSG : OP_FLASH_ATTN_EXT_NCPSG;
+    const int     nqptg_ten   = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG;
+    const int32_t fold_common = is_vec ? 1 : ggml_metal_op_flash_attn_ext_gqa_fold(op, OP_FLASH_ATTN_EXT_NQPSG);
+    const int32_t fold_ten    = is_vec ? 1 : ggml_metal_op_flash_attn_ext_gqa_fold(op, nqptg_ten);
+    const int     nqptg       = is_vec ? OP_FLASH_ATTN_EXT_VEC_NQPSG
+                                       : std::min(OP_FLASH_ATTN_EXT_NQPSG / fold_common, nqptg_ten / fold_ten);
+    const int     ncpsg       = is_vec ? OP_FLASH_ATTN_EXT_VEC_NCPSG : OP_FLASH_ATTN_EXT_NCPSG;
 
     const int64_t ne1 = (ne01 + nqptg - 1)/nqptg;
     const int64_t ne0 = (ne30 + ncpsg - 1)/ncpsg;
@@ -4281,6 +4431,10 @@ size_t ggml_metal_op_flash_attn_ext_extra_rows(const ggml_tensor * op) {
 
     const int64_t n_rows   = kv_rows->ne[0];
     const int64_t n_slices = kv_rows->ne[1];
+
+    if (ggml_metal_op_flash_attn_ext_rows_direct(op)) {
+        return ggml_metal_op_flash_attn_ext_rows_direct_k_off(op) + (size_t) n_rows*n_slices*(op->src[1]->nb[1] + op->src[2]->nb[1]);
+    }
 
     // note: when V is a view of K, the gathered V is read from the gathered K, so only K is gathered
     const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
@@ -4437,7 +4591,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     // with kv_rows, the non-vec path gathers the referenced rows into a contiguous buffer of the
     // attention type - quantized KV is first dequantized with the F16 pass
-    const bool rows_gather = has_rows && !use_vec;
+    // folded: only the chunks that are not one run of cache rows are gathered
+    const bool rows_direct = ggml_metal_op_flash_attn_ext_rows_direct(op);
+    const bool rows_gather = has_rows && !use_vec && !rows_direct;
 
     // the vec kernels dequantize the KV inline; no need for the F16 dequant pass in the sparse path
     const bool dequant_kv = ggml_metal_op_flash_attn_ext_dequant_kv(op);
@@ -4620,6 +4776,32 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             nb23_attn = nb22_attn*ne22;
         }
     } else if (has_rows) {
+        if (rows_direct) {
+            const uint64_t k_off = ggml_metal_op_flash_attn_ext_rows_direct_k_off(op);
+
+            ggml_metal_kargs_flash_attn_ext_rows_chunk args0 = {
+                /*.ne11    =*/ (int32_t) ne11_attn,
+                /*.ne11_kv =*/ ne11,
+                /*.k_off   =*/ k_off,
+                /*.v_off   =*/ k_off + (uint64_t) ne11_attn*ne03*nb11,
+                /*.nb11    =*/ nb11,
+                /*.nb21    =*/ nb21,
+            };
+
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_rows_chunk(lib);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_k, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_v, 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_rows), 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_rows, 4);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11_attn/OP_FLASH_ATTN_EXT_NCPSG, ne03, 1, 32, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+
         // the row lists select the rows from the K/V cache shared by all slices
         nb13_attn = 0;
         nb23_attn = 0;
@@ -4669,11 +4851,43 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_dispatch_threadgroups(enc, ncpsg, std::max(ne12, ne32), std::max<int64_t>(ne_12_3_attn, ne33), 32, 1, 1);
     };
 
+    // reduce the partial results of nwg workgroups from bid_tmp into bid_dst
+    const auto encode_fa_reduce = [&](int32_t nwg) {
+        ggml_metal_op_concurrency_reset(ctx);
+
+        const int32_t nrows = ne1*ne2*ne3;
+
+        ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = {
+            nrows,
+        };
+
+        auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline0);
+        ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
+    };
+
     if (!use_sparse && ggml_metal_op_flash_attn_ext_use_tensor(op, props_dev->has_tensor)) {
         // tensor API kernel
         const int nqptg = ne00 >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_TENSOR_NCPSG; // cache values per threadgroup
         const int nsg   = OP_FLASH_ATTN_EXT_TENSOR_NSG;
+        const int32_t gqa_fold  = ggml_metal_op_flash_attn_ext_gqa_fold(op, nqptg);
+        const int     nqptg_blk = nqptg / gqa_fold;
+        const int32_t gqa_nwg   = ggml_metal_op_flash_attn_ext_gqa_nwg(op, gqa_fold);
+
+        if (gqa_fold > 1) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: GGML_METAL_FA_GQA_MATRIX engaged on tensor FA (ne01=%d, ne02=%d, ne12=%d, fold=%d, nwg=%d)\n",
+                        __func__, ne01, ne02, ne12, gqa_fold, gqa_nwg);
+            }
+        }
 
         static_assert(OP_FLASH_ATTN_EXT_TENSOR_NCPSG == OP_FLASH_ATTN_EXT_NCPSG, "pad buffer size");
 
@@ -4701,14 +4915,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.nb33 =*/ nb33,
             };
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg, ncpsg);
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg_blk, ncpsg, gqa_fold > 1);
 
             ggml_metal_encoder_set_pipeline(enc, pipeline0);
             ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_blk,  2);
 
-            const int32_t nblk1 = ((ne01 + nqptg - 1)/nqptg);
+            const int32_t nblk1 = ((ne01 + nqptg_blk - 1)/nqptg_blk);
             const int32_t nblk0 = ((ne30 + ncpsg - 1)/ncpsg);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, nblk0, nblk1, ne32*ne33, 32, 1, 1);
@@ -4784,18 +4998,37 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  6);
-        ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+        ggml_metal_encoder_set_buffer  (enc, gqa_nwg > 1 ? bid_tmp : bid_dst,  7);
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
         ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
+        if (rows_direct) {
+            ggml_metal_encoder_set_buffer(enc, bid_rows, 10); // the folded kernels have no indexed bias
+        }
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg_blk - 1)/nqptg_blk, ne02/gqa_fold, ne03*gqa_nwg, 32, nsg, 1);
+
+        if (gqa_nwg > 1) {
+            encode_fa_reduce(gqa_nwg);
+        }
     } else if (!use_sparse && !ggml_metal_op_flash_attn_ext_use_vec(op)) {
         // 8x8 simdgroup kernel
         const int nqptg = OP_FLASH_ATTN_EXT_NQPSG; // queries per threadgroup
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
+        const int32_t gqa_fold  = ggml_metal_op_flash_attn_ext_gqa_fold(op, nqptg);
+        const int     nqptg_blk = nqptg / gqa_fold;
+        const int32_t gqa_nwg   = ggml_metal_op_flash_attn_ext_gqa_nwg(op, gqa_fold);
+
+        if (gqa_fold > 1) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("%s: GGML_METAL_FA_GQA_MATRIX engaged on simdgroup FA (ne01=%d, ne02=%d, ne12=%d, fold=%d, nwg=%d)\n",
+                        __func__, ne01, ne02, ne12, gqa_fold, gqa_nwg);
+            }
+        }
 
         GGML_ASSERT(nqptg <= 32);
         GGML_ASSERT(nqptg  % 8  == 0);
@@ -4825,14 +5058,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.nb33 =*/ nb33,
             };
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg, ncpsg);
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg_blk, ncpsg, gqa_fold > 1);
 
             ggml_metal_encoder_set_pipeline(enc, pipeline0);
             ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_blk,  2);
 
-            const int32_t nblk1 = ((ne01 + nqptg - 1)/nqptg);
+            const int32_t nblk1 = ((ne01 + nqptg_blk - 1)/nqptg_blk);
             const int32_t nblk0 = ((ne30 + ncpsg - 1)/ncpsg);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, nblk0, nblk1, ne32*ne33, 32, 1, 1);
@@ -4926,15 +5159,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
         ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
         ggml_metal_encoder_set_buffer  (enc, bid_blk,  7);
-        ggml_metal_encoder_set_buffer  (enc, bid_dst,  8);
+        ggml_metal_encoder_set_buffer  (enc, gqa_nwg > 1 ? bid_tmp : bid_dst,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
         ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
+        if (rows_direct) {
+            ggml_metal_encoder_set_buffer(enc, bid_rows, 10); // the folded kernels have no indexed bias
+        }
 
         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, ne02, ne03, 32, nsg, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg_blk - 1)/nqptg_blk, ne02/gqa_fold, ne03*gqa_nwg, 32, nsg, 1);
+
+        if (gqa_nwg > 1) {
+            encode_fa_reduce(gqa_nwg);
+        }
     } else {
         // vec kernel
         // sparse: the index lists are per query row, so a threadgroup can share KV with Q == 1 only

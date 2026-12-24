@@ -432,6 +432,17 @@ typedef struct {
     uint64_t nb22;
 } ggml_metal_kargs_flash_attn_ext_rows;
 
+// the same for whole chunks, only where a chunk is not one run of cache rows
+// dst: [first cache row of each chunk, -1 if gathered], then K at k_off and V at v_off, with the row strides of the cache
+typedef struct {
+    int32_t  ne11;      // number of rows per list (n_kv_rows)
+    int32_t  ne11_kv;   // number of rows of the cache
+    uint64_t k_off;
+    uint64_t v_off;
+    uint64_t nb11;      // bytes of one row, all heads
+    uint64_t nb21;
+} ggml_metal_kargs_flash_attn_ext_rows_chunk;
+
 typedef struct {
     int32_t  ne11;
     int32_t  ne_12_2; // assume K and V are same shape

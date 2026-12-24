@@ -1360,11 +1360,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const int64_t run;      // > 0: the lists are made of runs of this many consecutive cells, 0: single random cells
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
+        return VARS_TO_STR12(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening, run);
     }
 
     double max_nmse_err() override {
@@ -1381,9 +1382,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, int64_t run = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), run(run) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -1424,7 +1425,18 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             for (int64_t i = 0; i < n_cells; ++i) {
                 order[i] = i;
             }
-            std::shuffle(order.begin(), order.end(), gen);
+            if (run > 0) {
+                std::vector<int32_t> starts(n_cells/run);
+                for (size_t i = 0; i < starts.size(); ++i) {
+                    starts[i] = i;
+                }
+                std::shuffle(starts.begin(), starts.end(), gen);
+                for (int64_t i = 0; i < (int64_t) starts.size()*run; ++i) {
+                    order[i] = starts[i/run]*run + i%run;
+                }
+            } else {
+                std::shuffle(order.begin(), order.end(), gen);
+            }
             const int64_t n_used = std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
             for (int64_t i = 0; i < n_used; ++i) {
                 rows[s*kv + i] = order[i];
@@ -2720,6 +2732,38 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_verify6_list(16384, 2));
     test_cases.emplace_back(new test_flash_attn_verify6_list(16384, 3));
 
+    // the same through K/V row lists: runs of cells (the usual cache of one sequence), short runs and single cells
+    for (int64_t run : { 4096, 100, 0, }) {
+        for (int nb : { 1, 3, 4, 9, }) {
+            for (int n_slices : { 1, 2, }) {
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 4096, 2304, nb, n_slices, GGML_TYPE_F16, false, false, false, run));
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2,  8, 4096, 4096, nb, n_slices, GGML_TYPE_BF16, false, false, false, run));
+                test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2,  8, 4096, 2304, nb, n_slices, GGML_TYPE_F16, false, false, false, run));
+            }
+        }
+    }
+
+    // small batches with many query heads per K/V head: the sibling heads can share one matrix tile (GGML_METAL_FA_GQA_MATRIX)
+    for (int nr2 : { 2, 4, 6, 8, 16, }) {
+        for (int kv : { 256, 2100, 4096, }) {
+            for (int nb : { 1, 2, 3, 4, 5, 9, 17, }) {
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                }
+            }
+        }
+    }
+    for (int hs : { 64, 256, 512, }) {
+        for (int nb : { 1, 3, 9, 33, }) {
+            for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 2}, 2048, nb, true,  false, 0, 0,     GGML_PREC_F32, type_KV, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, 2110, nb, true,  true,  0, 0,     GGML_PREC_F32, type_KV, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, 2110, nb, false, true,  0, 50.0f, GGML_PREC_F32, type_KV, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {8, 1}, 2048, nb, true,  false, 0, 0,     GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}));
+            }
+        }
+    }
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -3591,6 +3635,23 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // the same through K/V row lists, as llama-server runs it with a unified cache
+    for (int kv : { 2048, 4096, 16384, }) {
+        for (int nb : { 1, 2, 3, 4, }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, kv, kv, nb, 1, GGML_TYPE_F16, false, false, false, kv));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 4,  4, kv, kv, nb, 1, GGML_TYPE_F16, false, false, false, kv));
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(512, 2,  8, kv, kv, nb, 1, GGML_TYPE_F16, false, false, false, kv));
+        }
+    }
+    // decode and small verify batches with many query heads per K/V head, interleaved cache like llama_kv_cache
+    for (int kv : { 1024, 4096, 16384, }) {
+        for (int nb : { 1, 4, }) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, { 4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+            test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, { 8, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        }
+    }
+
     // Inkling-2-Mini speculative verify (a few tokens): banded attention at small n_kv
     for (int64_t n_kv : {256, 1024, 4096}) {
         for (int64_t n_q : {1, 2, 3, 4, 8}) {
