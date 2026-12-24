@@ -3873,6 +3873,15 @@ static bool ggml_metal_fa_gqa_matrix_enabled() {
     return env >= 0 ? env != 0 : g_fa_gqa_matrix_default;
 }
 
+// GGML_METAL_FA_GQA_VERIFY8=0: off, else on with matrix units: 8 tokens (7 draft tokens and the last one) use the 32-row tensor tiles
+static bool ggml_metal_fa_gqa_verify8_enabled() {
+    static const bool off = []() {
+        const char * e = getenv("GGML_METAL_FA_GQA_VERIFY8");
+        return e && atoi(e) == 0;
+    }();
+    return !off && g_fa_gqa_matrix_default;
+}
+
 // folded only: over how many workgroups the KV chunks are split. one tile per head group does not fill the GPU on a long cache
 // one token uses the smallest tiles, so it takes shorter pieces of the cache
 static int32_t ggml_metal_op_flash_attn_ext_gqa_nwg(const ggml_tensor * op, int32_t fold) {
@@ -3969,6 +3978,14 @@ static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int
             ne01 == 1 ? fold8 >= 8 || (fold8 >= 4 && half) :
             ne01 == 2 ? gqa >= 8 :
                         ne01*fold8 >= 6);
+
+    // 8 tokens fill a tile of 8 rows, so no fold saves a workgroup there and the vec kernel would win the tie. Four heads fill a
+    // 32-row tensor tile: timed on M5 Max for heads of 128, 32 of them on 2 K/V heads, F16 rows of a shared cache
+    if (ok && fold8 == 1 && nqptg == OP_FLASH_ATTN_EXT_NQPSG && ne01 == 8 && ne00 == 128 && ne02 == 32 && ne12 == 2 && ne03 == 1 &&
+            op->src[2]->ne[0] == 128 && op->src[1]->type == GGML_TYPE_F16 && op->src[3] && !op->src[4] && op->src[5] &&
+            ggml_metal_fa_gqa_verify8_enabled() && fold_for(OP_FLASH_ATTN_EXT_TENSOR_NQPSG) == 4) {
+        return 4;
+    }
 
     return ok ? fold_for(nqptg) : 1;
 }
