@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -77,7 +78,8 @@ public:
     // Call when the state of one slot is changed, it will move all the deferred tasks to the front of the main queue
     // the first task that asks for the specified slot goes first, the others keep their order
     // the tasks that still cannot start are deferred again in the same order
-    void pop_deferred_tasks(int id_slot);
+    // in_order: keep the order of arrival, also for a task that asked for this slot
+    void pop_deferred_tasks(int id_slot, bool in_order = false);
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
@@ -126,6 +128,12 @@ public:
     bool has_queued() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return !queue_tasks.empty();
+    }
+
+    // whether a deferred task meets the condition
+    bool any_deferred(const std::function<bool(const server_task &)> & cond) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), cond);
     }
 
     size_t queue_tasks_deferred_size() {

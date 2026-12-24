@@ -33,6 +33,19 @@ struct llama_kv_resident_scope {
     ~llama_kv_resident_scope();
 };
 
+// [TAG_KVU_RESIDENT] while one is alive, a unified iSWA cache created on this thread sizes its SWA cells for the windows of n
+// sequences instead of n_seq_max (0 = off). More sequences may hold cells while their windows fit; when they do not, a ubatch
+// finds no slot and the caller parks one (llama-server --preempt-ram). llama_context sets it from cparams.n_seq_resident.
+struct llama_kv_seq_resident_scope {
+    explicit llama_kv_seq_resident_scope(uint32_t n);
+    ~llama_kv_seq_resident_scope();
+};
+
+uint32_t llama_kv_seq_resident_cap();
+
+// LLAMA_KVU_RESIDENT=0: n_seq_resident is ignored (the kill switch of the resident cap)
+bool llama_kvu_resident_enabled();
+
 //
 // llama_kv_cache
 //
@@ -470,6 +483,10 @@ private:
     };
     std::unique_ptr<kv_file_map> kv_file;
     std::set<int32_t>            kv_file_layers;
+
+    // [TAG_KVU_RESIDENT] prepare() also restores the cells apply_ubatch() purges outside the slot: only an SWA cache created under a
+    // resident cap (llama_kv_seq_resident_scope), whose SWA cells run out; any other cache keeps the code path as before
+    const bool keep_purged_swa = n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE && llama_kv_seq_resident_cap() > 0 && llama_kvu_resident_enabled();
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

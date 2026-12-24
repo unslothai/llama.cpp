@@ -16,6 +16,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -527,6 +528,14 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
+    // [TAG_KVU_RESIDENT] a unified cache whose caller keeps at most n_seq_resident sequences in it (llama-server parks the
+    // others with --preempt-ram) needs the SWA windows and the worst-case ubatch of those only; LLAMA_KVU_RESIDENT=0 turns it off
+    cparams.n_seq_resident = 0;
+    if (params.n_seq_resident > 0 && params.n_seq_resident < cparams.n_seq_max && cparams.kv_unified &&
+            !llm_arch_is_recurrent(model.arch) && llama_kvu_resident_enabled()) {
+        cparams.n_seq_resident = params.n_seq_resident;
+    }
+
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
@@ -904,6 +913,7 @@ llama_context::llama_context(
             }
         }
         llama_kv_resident_scope kvres_scope(kvres_params.n_cells > 0 ? &kvres_params : nullptr);
+        llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);  // [TAG_KVU_RESIDENT]
 
         // KV-tail lending (LLAMA_KV_LEND): makes the memory itself, with fewer cells than the context
         if (!kv_lend_init(params_mem)) {
@@ -930,6 +940,19 @@ llama_context::llama_context(
         // batches use a fraction of that. It gives the buffers back after the reserve, as when a prompt group reclaims them (lm_lend_idle)
         static const bool draft_free = getenv("LLAMA_KV_LEND_DRAFT") != nullptr && atoi(getenv("LLAMA_KV_LEND_DRAFT")) != 0;
         kv_lend_draft_free = draft_free && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && ctx_parent && ctx_parent->kv_lend.active;
+
+        // [TAG_KVU_RESIDENT] a cache with its own cells per sequence cannot park one to make room: created again with full windows
+        if (cparams.n_seq_resident > 0 && !(memory && memory->shares_cells())) {
+            LLAMA_LOG_WARN("%s: n_seq_resident = %u ignored, this cache does not share its cells between sequences\n", __func__, cparams.n_seq_resident);
+            cparams.n_seq_resident = 0;
+            llama_kv_seq_resident_scope seq_res_off(0);
+            memory.reset();
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
+        if (cparams.n_seq_resident > 0) {
+            LLAMA_LOG_INFO("%s: n_seq_resident        = %u (of %u sequences: SWA windows sized for %u, more run while their windows fit)\n",
+                    __func__, cparams.n_seq_resident, cparams.n_seq_max, cparams.n_seq_resident);
+        }
     }
 
     // init backends
@@ -1642,7 +1665,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_seqs = llama_kvu_rs_reserve_seqs(memory.get(), cparams.n_seq_max);  // pin-kvu-rsrows
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1694,7 +1717,10 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
         mctx.reset();
         memory.reset();
-        memory.reset(model.create_memory(params_mem, cparams));
+        {
+            llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);  // [TAG_KVU_RESIDENT]
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
         mctx = memory->init_full();
         if (!mctx) {
             throw std::runtime_error("failed to initialize memory module");
@@ -2004,7 +2030,7 @@ bool llama_context::memory_update(bool optimize) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs = cparams.n_seq_max;
+        const uint32_t n_seqs = llama_kvu_rs_reserve_seqs(memory.get(), cparams.n_seq_max);  // pin-kvu-rsrows
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
@@ -10155,6 +10181,7 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
         llama_log_get(&cb, &cb_data);
         llama_log_set(llama_kv_lend_log_drop, nullptr);
         try {
+            llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);  // [TAG_KVU_RESIDENT] as the memory kv_lend_remake() makes
             std::unique_ptr<llama_memory_i> mem(model.create_memory(pm, cp));
             kv_new = kv_lend_dev_bytes(mem.get());
             if (llama_kv_cache_iswa * iswa = llama_kv_lend_iswa(mem.get())) {
@@ -10328,7 +10355,11 @@ bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, 
         // the old memory stays until the new one is complete
         llama_memory_params pm_new = kv_lend.mem_params;
         pm_new.swa_moves = llama_kv_lend_keep(); // llama_kv_lend_transplant
-        mem_new.reset(model.create_memory(pm_new, cp));
+        {
+            // [TAG_KVU_RESIDENT] the SWA windows and state rows stay sized for the resident sequences, or the sizes differ from the old memory's
+            llama_kv_seq_resident_scope seq_res_scope(cparams.n_seq_resident);
+            mem_new.reset(model.create_memory(pm_new, cp));
+        }
 
         const auto kv_src = llama_kv_lend_grown(memory.get());
         const auto kv_dst = llama_kv_lend_grown(mem_new.get());
@@ -10876,6 +10907,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_seq_resident              =*/ 0,
     };
 
     return result;
@@ -11507,6 +11539,44 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+uint32_t llama_n_seq_resident(const llama_context * ctx) {
+    return ctx ? ctx->get_cparams().n_seq_resident : 0;
+}
+
+int32_t llama_swa_n_cells(const llama_context * ctx, int32_t * n_window) {
+    if (n_window) {
+        *n_window = 0;
+    }
+
+    if (!ctx) {
+        return -1;
+    }
+
+    // [TAG_KVU_RESIDENT] a standard sliding window of a unified iSWA cache whose SWA cells are fewer than the base cache's
+    // at the size of the context: while the KV tail is lent the base cache is small for now, and the SWA cells still run out once it has grown
+    const auto & hp   = ctx->get_model().hparams;
+    const auto * mem  = ctx->memory_full();
+    const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(mem);
+
+    // a hybrid model with sliding-window layers holds that iSWA cache beside its recurrent state (llama-memory-hybrid-iswa)
+    if (!iswa) {
+        if (const auto * hyb = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+            iswa = hyb->get_mem_attn();
+        }
+    }
+
+    if (!iswa || hp.swa_type != LLAMA_SWA_TYPE_STANDARD || hp.n_swa == 0 || !iswa->get_swa() || !iswa->get_base() ||
+            iswa->get_swa()->get_size() >= iswa->get_base()->get_size()) {
+        return -1;
+    }
+
+    if (n_window) {
+        *n_window = (int32_t) hp.n_swa;
+    }
+
+    return (int32_t) iswa->get_swa()->get_size();
+}
+
 bool llama_memory_shares_cells(llama_memory_t mem) {
     if (!mem) {
         return false;
@@ -11524,6 +11594,21 @@ int32_t llama_memory_n_cells_used(llama_memory_t mem, const llama_seq_id * seq_f
 }
 
 size_t llama_memory_size_bytes(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & [buft, size] : mem->memory_breakdown()) {
+        GGML_UNUSED(buft);
+        total += size;
+    }
+
+    return total;
+}
+
+size_t llama_memory_size_bytes_full(const llama_context * ctx) {
+    const llama_memory_i * mem = ctx ? ctx->memory_full() : nullptr;
     if (!mem) {
         return 0;
     }
