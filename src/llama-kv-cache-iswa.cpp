@@ -105,6 +105,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc || swa_moves, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+    kv_swa->set_swa_full(swa_full);
 }
 
 void llama_kv_cache_iswa::clear(bool data) {

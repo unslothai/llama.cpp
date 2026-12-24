@@ -234,6 +234,12 @@ public:
     void lend_set_cells(const llama_kv_cells_vec & cells) { v_cells = cells; }
 
     uint32_t get_n_seq_max() const;
+
+    // A full-size window cache (llama_context_params::swa_full): its owner cuts a sequence back to any position without asking what is
+    // left, so a cell outside the window must stay. The cache of the other layers has the same size and never gives a cell away, so it is
+    // full first. LLAMA_SWA_FULL_KEEP=0: such cells are overwritten and left out of saved states, as before
+    void set_swa_full(bool full);
+
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
@@ -442,6 +448,9 @@ private:
 
     // [TAG_SWA_KEEP_DRAFT] first position in the batch of each sequence whose rows can be taken back, only set during prepare()
     std::unordered_map<llama_seq_id, llama_pos> swa_keep_pos;
+
+    // the cells outside the window are not reused and are part of a saved state, see set_swa_full()
+    bool swa_full = false;
 
     bool     swa_keep_failed = false; // the last prepare() had no room to keep these windows
     uint32_t n_split_again   = 0;     // batches split a second time
