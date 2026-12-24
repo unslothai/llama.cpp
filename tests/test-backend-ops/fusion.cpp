@@ -200,6 +200,7 @@ struct test_rope_set_rows : public test_case {
 // RMS_NORM MUL (FFN input norms) of the sum, in the node order the CUDA backend fuses (GGML_CUDA_FUSE_GEMMA4_TAIL)
 struct test_gemma4_attn_tail : public test_case {
     const int64_t ncols;
+    const int64_t nrows;
     std::vector<ggml_tensor *> verify;
 
     std::string op_desc(ggml_tensor * t) override {
@@ -211,15 +212,15 @@ struct test_gemma4_attn_tail : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR1(ncols);
+        return nrows == 1 ? VARS_TO_STR1(ncols) : VARS_TO_STR2(ncols, nrows);
     }
 
-    test_gemma4_attn_tail(int64_t ncols = 2816) : ncols(ncols) {}
+    test_gemma4_attn_tail(int64_t ncols = 2816, int64_t nrows = 1) : ncols(ncols), nrows(nrows) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
-        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
-        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, 1);
+        ggml_tensor * a  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
+        ggml_tensor * r  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ncols, nrows);
         ggml_tensor * w0 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
         ggml_tensor * s  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
         ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ncols);
@@ -7293,6 +7294,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // Gemma 4 one-token attention tail (2816 = gemma-4-26B-A4B)
     for (int64_t n : { 512, 1536, 2816, 4096 }) {
         test_cases.emplace_back(new test_gemma4_attn_tail(n));
+    }
+    // multi-token tails (MTP / DFlash verify widths, GGML_CUDA_FUSE_GEMMA4_TAIL_MULTI); 17 rows is past the fused limit
+    for (int64_t r : { 2, 3, 4, 8, 16, 17 }) {
+        test_cases.emplace_back(new test_gemma4_attn_tail(2816, r));
     }
     // a CLAMP between the ROPE and the SET_ROWS, as llama-kv-cache writes a float cache
     for (int mode : { GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_IMROPE }) {
