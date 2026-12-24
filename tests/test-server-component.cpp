@@ -816,6 +816,22 @@ static void test_json_helpers(testing & t) {
 // server_prompt
 //
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+static void unset_env(const char * name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 static void test_server_prompt_reuse(testing & t) {
     // 110 text tokens, the position of a token is its index
     auto make_prompt = [](std::vector<std::array<llama_pos, 2>> checkpoints) {
@@ -885,6 +901,34 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+    });
+
+    t.test("swa, prompt shorter than n_swa", [&](testing & t) {
+        // n_swa is 128: nothing was evicted, the live state starts at 0
+        const auto prompt = make_prompt({{0, 50}});
+        const llama_pos pos_min = 0;
+
+        set_env("LLAMA_SERVER_SWA_LIVE_REUSE", "0");
+        auto res = prompt.get_reuse(104, true, 128, pos_min);
+        t.assert_true("off: back to the checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+
+        // the default
+        unset_env("LLAMA_SERVER_SWA_LIVE_REUSE");
+        res = prompt.get_reuse(110, false, 128, pos_min);
+        t.assert_true("same prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("same prompt, n_past", 110, res.n_past);
+
+        res = prompt.get_reuse(104, true, 128, pos_min);
+        t.assert_true("cut at 104, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("cut at 104, n_past", 104, res.n_past);
+
+        // position 0 is gone: the window rule decides
+        res = prompt.get_reuse(104, true, 128, 1);
+        t.assert_true("position 0 evicted, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
+
+        // a recurrent state of one token is no prefix
+        res = prompt.get_reuse(104, true, 0, 109);
+        t.assert_true("recurrent, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
     });
 }
 

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -29,7 +30,12 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a SWA cache that still holds position 0 has evicted nothing: it holds the whole prefix, also when that is shorter than the window
+    // env: LLAMA_SERVER_SWA_LIVE_REUSE (default 1, 0: such a prompt goes back to a checkpoint)
+    const char * env_live = getenv("LLAMA_SERVER_SWA_LIVE_REUSE");
+    const bool   live     = n_swa > 0 && pos_min == 0 && (env_live == nullptr || atoi(env_live) != 0);
+
+    if (pos_min < pos_min_thold || live) {
         return res;
     }
 

@@ -827,8 +827,11 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
 # a restored context checkpoint must be kept for the next request that shares the same prefix
 @pytest.mark.fresh_server
-def test_completion_checkpoint_kept_after_restore():
+@pytest.mark.parametrize("live", [False, True])
+def test_completion_checkpoint_kept_after_restore(live, monkeypatch):
     global server
+    # the prompts are shorter than the window: by default the live state holds the whole prefix and no checkpoint is needed
+    monkeypatch.setenv("LLAMA_SERVER_SWA_LIVE_REUSE", "1" if live else "0")
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
     server.n_batch = 16
@@ -864,7 +867,7 @@ def test_completion_checkpoint_kept_after_restore():
     # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
-        assert cache_n(prefix + suffix) == len(prefix) - 1
+        assert cache_n(prefix + suffix) == (len(prefix) if live else len(prefix) - 1)
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
