@@ -164,6 +164,15 @@ def finish_partner(release: dict, dry_run: bool) -> int:
     partner = check(tag, tree, {}) if tree else None
     if partner and partner["prerelease"]:
         name = partner["tag_name"]
+        # The downloads took time, as in run().
+        now, whisper = newest_llama(), releases(WHISPER_REPO)
+        if (
+            (now["tag_name"], now["prerelease"]) != (tag, False)
+            or hold_reason(now) is not None
+            or (whisper[0]["tag_name"], whisper[0]["prerelease"]) != (name, True)
+        ):
+            print("::notice::the release pages changed during the check; the next run looks again")
+            return 0
         if not dry_run:
             edit_whisper(name, *CLEAR)
         print(f"{'dry run: would offer' if dry_run else 'offered'} {name}; {tag} is offered already")

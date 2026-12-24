@@ -311,6 +311,29 @@ class OfferTest(unittest.TestCase):
         whisper = ("w22", "--repo", offer.WHISPER_REPO, "--prerelease=false", "--latest")
         self.assertEqual(self.p.edits, [whisper])
 
+    def test_a_late_partner_is_left_alone_when_the_pages_change_during_the_check(self):
+        newer = ("b13700-mix-1234567", "c" * 40, "2026-12-24T18:00:00Z")
+        changes = {
+            "newer pair": lambda: (
+                self.p.llama(*newer),
+                self.p.whisper("w23", newer[0], newer[1], "2026-12-24T19:00:00Z"),
+            ),
+            "taken back": lambda: self.p.lists[offer.LLAMA_REPO][-1].update(prerelease=True),
+            "held": lambda: self.p.lists[offer.LLAMA_REPO][-1].update(body="hold: test"),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.setUp()
+                self.p.whisper("w22", OLD, TREE_OLD, "2026-12-24T15:00:00Z", prerelease=True)
+
+                def once(change=change):
+                    self.p.on_download = lambda: None
+                    change()
+
+                self.p.on_download = once
+                self.assertEqual(self.go(), 0)
+                self.assertEqual(self.p.edits, [])
+
     def test_a_partner_of_another_release_keeps_its_mark(self):
         self.p.whisper("w22", NEW, TREE_NEW, "2026-12-24T15:00:00Z", prerelease=True)
         self.assertEqual(self.go(), 0)
