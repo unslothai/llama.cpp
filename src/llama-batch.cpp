@@ -747,7 +747,7 @@ uint32_t llama_batch_allocr::split_limit() const {
     return get_n_tokens();
 }
 
-void llama_batch_allocr::split_reset(uint32_t n_seqs_max) {
+void llama_batch_allocr::split_reset(uint32_t n_seqs_max, uint32_t n_rows_last) {
     this->n_seqs_max = n_seqs_max;
 
     out_ids.clear();
@@ -756,6 +756,26 @@ void llama_batch_allocr::split_reset(uint32_t n_seqs_max) {
 
     used.clear();
     used.resize(get_n_tokens(), false);
+
+    sets_last.clear();
+    n_last = 0;
+
+    // the tokens of coupled sequences keep the batch order
+    if (n_rows_last > 0 && !has_cpl && seq_set_map.size() > 1) {
+        for (const auto & [seqs, idxs] : seq_set_map) {
+            if (idxs.size() > 1 && idxs.size() <= n_rows_last) {
+                sets_last.push_back(idxs);
+                n_last += idxs.size();
+                for (const int32_t idx : idxs) {
+                    used[idx] = true;
+                }
+            }
+        }
+
+        std::sort(sets_last.begin(), sets_last.end(), [](const idx_vec_t & a, const idx_vec_t & b) {
+            return a.size() != b.size() ? a.size() > b.size() : a[0] < b[0];
+        });
+    }
 }
 
 bool llama_batch_allocr::stride_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) const {
@@ -901,6 +921,18 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         LLAMA_LOG_ERROR("%s: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)\n", __func__);
 
         return {};
+    }
+
+    // all tokens before them are done: the next sequence sets of equal length, see split_reset
+    if (!sets_last.empty() && n_used + n_last == used.size()) {
+        const size_t n_rows = sets_last.front().size();
+        while (!sets_last.empty() && sets_last.front().size() == n_rows) {
+            for (const int32_t idx : sets_last.front()) {
+                used[idx] = false;
+            }
+            n_last -= n_rows;
+            sets_last.erase(sets_last.begin());
+        }
     }
 
     std::vector<seq_set_t> cur_seq_set;

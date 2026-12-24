@@ -70,8 +70,14 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // [TAG_RECURRENT_ROLLBACK_MOVES]
     // the second split has one sequence set per ubatch, only for a batch that would lose rollback snapshots
-    for (const uint32_t n_seqs_max : { 0u, 1u }) {
-        balloc.split_reset(n_seqs_max);
+    uint32_t n_seqs_max = 0;
+
+    // [TAG_SWA_KEEP_DRAFT]
+    // set for the split with the drafts last, only for a batch that would lose window cells
+    uint32_t n_rows_last = 0;
+
+    while (true) {
+        balloc.split_reset(n_seqs_max, n_rows_last);
 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
@@ -114,6 +120,7 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         }
 
         if (n_seqs_max == 0 && mem_recr->split_again()) {
+            n_seqs_max = 1;
             continue;
         }
 
@@ -128,6 +135,15 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
         if (sinfos_swa.empty()) {
             LLAMA_LOG_ERROR("%s: failed to prepare attention swa ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
+        if (!embd_all && n_rows_last == 0) {
+            n_rows_last = mem_attn->get_swa()->split_again();
+            if (n_rows_last > 0) {
+                // with the drafts last the recurrent cells can fit without the second split
+                n_seqs_max = 0;
+                continue;
+            }
         }
 
         return std::make_unique<llama_memory_hybrid_iswa_context>(
