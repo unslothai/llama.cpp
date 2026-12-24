@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -163,6 +164,20 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         default:
             return 2;
     }
+}
+
+// src1 rows per tile of the small-batch tensor kernels, 0 = the usual 128-row tile
+// measured on M5 Max (apple10): faster from 17 to 64 rows, below 17 the few-row MMA kernels are faster
+int ggml_metal_op_mul_mat_tensor_nrb(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_TENSOR_NARROW"); return !(env && atoi(env) == 0); }();
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    return enabled && ggml_is_quantized(src0->type) && src0->type != GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F32 &&
+        prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 && src1->ne[1] > 16 && src1->ne[1] <= 64 ? 32 : 0;
 }
 
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
