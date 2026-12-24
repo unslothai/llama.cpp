@@ -53,6 +53,13 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// rows of a verify step that the drafts above the model drafter's length share (LLAMA_SPEC_LONG_ROWS), 0 = no limit
+static int32_t server_long_rows(const common_params & params) {
+    const int32_t n_rows = common_speculative_long_rows();
+    // at least one a chat, or a draft could be cut to nothing where no model drafter gives it a length
+    return n_rows > 0 ? std::max(n_rows, params.n_parallel) : 0;
+}
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -73,6 +80,11 @@ static common_speculative_output_limits server_output_limits(const common_params
         // LLAMA_SPEC_EXTEND: size the output rows for the longest verified draft (model rows + lookup rows)
         result = common_speculative_get_output_limits(
                 params.n_batch, params.n_parallel, common_speculative_n_max_verify(&params.speculative));
+    }
+    if (const int32_t n_rows = server_long_rows(params); n_rows > 0) {
+        const int32_t n_base = common_speculative_n_max_base(&params.speculative);
+        result.total   = std::min(result.total,   params.n_parallel*(1 + n_base) + n_rows);
+        result.per_seq = std::min(result.per_seq, 1 + n_base + n_rows);
     }
 
     result.total   = std::max<int32_t>(1, result.total);
@@ -7904,6 +7916,35 @@ private:
                 }
                 n_left -= (int32_t) draft.size();
             });
+        }
+
+        // the context has rows for LLAMA_SPEC_LONG_ROWS long draft tokens a step: share them before the checkpoints are made
+        if (const int32_t n_rows = spec ? server_long_rows(params_base) : 0; n_rows > 0) {
+            const int32_t n_base = common_speculative_n_max_base(&params_base.speculative);
+
+            // a replayed draft (tokens the target had accepted) stays whole, it was cut when it was made
+            int32_t n_left = n_rows;
+            iterate(generating, [&](server_slot & slot) {
+                if (std::find(drafting.begin(), drafting.end(), &slot) == drafting.end()) {
+                    n_left -= std::max(0, (int32_t) slot.spec_draft.size() - n_base);
+                }
+            });
+
+            std::vector<int32_t> n_draft;
+            iterate(drafting, [&](server_slot & slot) { n_draft.push_back((int32_t) slot.spec_draft.size()); });
+            common_speculative_share_rows(n_draft, n_base, n_left);
+
+            for (size_t i = 0; i < drafting.size(); ++i) {
+                auto & slot = *drafting[i];
+                if (n_draft[i] < (int32_t) slot.spec_draft.size()) {
+                    SLT_DBG(slot, "draft cut from %zu to %d tokens (LLAMA_SPEC_LONG_ROWS)\n", slot.spec_draft.size(), n_draft[i]);
+                    slot.spec_draft.resize(n_draft[i]);
+                    if (!slot.spec_draft_q.empty()) {
+                        slot.spec_draft_q.resize(n_draft[i]);
+                    }
+                    common_speculative_cut(spec.get(), slot.id, n_draft[i]);
+                }
+            }
         }
 
         // make checkpoints if needed
