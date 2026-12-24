@@ -6881,6 +6881,29 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+// Drafts of another length are ubatches of another size: with one graph per size each of them runs again instead of being built, split and
+// allocated anew (about 11 ms on an RTX 4090 with Qwen4-35B-A3B), also when the experts are read from the MoE cache:
+// - a lookup within the graph copies no weight between backends, so the split and allocation of the graph can be kept
+//   (ggml_backend_sched_plan_save). A lookup on the host copies its slot map with the callback of the cache: such graphs are never kept,
+//   and after 8 of them the shared graph is back
+// - banks in the compute buffer (llama_moe_cache::borrow) are the first leafs of every small graph, so they sit at one address in all of
+//   them: a graph that runs again finds its experts there, or fills the banks again when a large graph ran in between (borrow_prepare)
+// LLAMA_GRAPH_SMALL_CACHE_MOE=0: off, 1: on, not set: on for CUDA devices, where it was timed
+bool llama_context::gf_small_moe() const {
+    static const char * env = getenv("LLAMA_GRAPH_SMALL_CACHE_MOE");
+    static const bool   set = env != nullptr && atoi(env) != 0;
+    if (env == nullptr) {
+        for (const auto & dev : model.devices) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
+            if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+                return false;
+            }
+        }
+    }
+
+    return (set || env == nullptr) && moe_cache && !moe_cache_seed && n_small_moe_unkept < 8;
+}
+
 llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, const llama_memory_context_i * mctx, llm_graph_type gtype) {
     static const bool enabled = getenv("LLAMA_GRAPH_SMALL_CACHE") == nullptr || atoi(getenv("LLAMA_GRAPH_SMALL_CACHE")) != 0;
 
@@ -6893,12 +6916,16 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
         gf_small_cur->sched == sched.get() && gf_small_cur->epoch == gf_small_epoch) {
         gf_small_cur->plan.reset(ggml_backend_sched_plan_save(sched.get()));
         n_small_plan_saves += gf_small_cur->plan != nullptr;
+        if (moe_cache) {
+            n_small_moe_unkept = gf_small_cur->plan ? 0 : n_small_moe_unkept + 1;
+        }
     }
 
     gf_small_cur = nullptr;
 
-    // a MoE cache plans its expert copies per graph, so it keeps the shared graph
-    if (!enabled || graph_reuse_disable || moe_cache || gtype == LLM_GRAPH_TYPE_ENCODER || n == 0 || n > GF_SMALL_MAX ||
+    // a MoE cache plans its expert copies per graph, so it keeps the shared graph, except with gf_small_moe()
+    const bool moe = plans && gf_small_moe();
+    if (!enabled || graph_reuse_disable || (moe_cache && !moe) || gtype == LLM_GRAPH_TYPE_ENCODER || n == 0 || n > GF_SMALL_MAX ||
         (n > 1 && (uint32_t) n_outputs != n && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP)) {
         return get_gf_res_prev();
     }
@@ -6918,6 +6945,10 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
             !c.res->can_reuse(graph_params(c.res.get(), ubatch, mctx, gtype))) {
             continue;
         }
+        // with a MoE cache only the saved split is restored, the graph is not split again
+        if (moe && !c.plan) {
+            continue;
+        }
 
         // the same graph allocates to the same addresses, so the backend replays its captured graph
         gf_res_prev_active = nullptr;
@@ -6931,10 +6962,22 @@ llm_graph_result * llama_context::gf_small_select(const llama_ubatch & ubatch, c
                 n_small_plan_restores++;
                 gf_res_prev_active = c.res.get();
                 e = &c;
+                if (moe) {
+                    moe_cache_seed_graph = moe_cache_seed; // kept graphs are built without seeding
+                    if (!small_moe_logged) {
+                        small_moe_logged = true;
+                        LLAMA_LOG_INFO("%s: a kept graph of %u tokens runs again with the MoE cache (LLAMA_GRAPH_SMALL_CACHE_MOE=0 disables)\n", __func__, n);
+                    }
+                }
                 continue;
             }
             c.plan.reset();
             n_small_plan_stale++;
+            if (moe) {
+                c.built = false;
+                e = &c;
+                continue;
+            }
         }
 
         for (const auto & st : c.state) {
@@ -6997,7 +7040,8 @@ void llama_context::gf_small_save(llm_graph_result * res) {
 
     e.plan.reset();
     e.state.clear();
-    for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+    // with a MoE cache only the plan is used, see gf_small_select
+    for (ggml_tensor * t = moe_cache ? nullptr : ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
         gf_small_tensor st;
         st.t = t;
         memcpy(st.src, t->src, sizeof(st.src));

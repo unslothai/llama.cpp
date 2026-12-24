@@ -1026,6 +1026,87 @@ static void test_model(const char * name, llama_model * model, size_t cache, loo
 }
 
 #ifndef KV_LEND_R15
+// two chats with drafts of changing length: ubatches of 1 to 8 tokens in turn, from one chat or in equal parts from both, so a size comes in
+// two shapes, with a larger ubatch now and then. The graphs are kept with a MoE cache too where a device looks the experts up, and one that
+// runs again must read the experts and the K/V cells of now: bit-identical logits without a cache, with one, and with one and growths of the KV
+static void test_kept_graphs(const char * name, llama_model * model, size_t cache, lookup_mode lookup) {
+    static const char * modes[] = { "lookups on the host", "lookups within the graph", "lookup op" };
+    g_lookup = lookup;
+    setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
+    const char * env  = getenv("LLAMA_GRAPH_SMALL_CACHE_MOE");
+    const bool   on   = env != nullptr && atoi(env) != 0; // the mock GPU is not a CUDA device: off unless asked for
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx           = 4096;
+    cp.n_batch         = 192;
+    cp.n_ubatch        = 64;
+    cp.n_seq_max       = 2;
+    cp.n_threads       = 2;
+    cp.n_threads_batch = 2;
+    cp.kv_unified      = true;
+    cp.swa_full        = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const auto run_two = [&](size_t size, bool lend, std::vector<float> & out) {
+        lend ? setenv("LLAMA_KV_LEND", "256", 1) : unsetenv("LLAMA_KV_LEND");
+        lend ? setenv("LLAMA_KV_LEND_KEEP", g_keep, 1) : unsetenv("LLAMA_KV_LEND_KEEP");
+        cp.moe_cache_size = size;
+        g_log.clear();
+        {
+            llama_context_ptr ctx(llama_init_from_model(model, cp));
+            GGML_ASSERT(ctx != nullptr);
+            llama_batch batch = llama_batch_init(cp.n_batch, 0, 1);
+            std::mt19937 gen(42);
+            int pos[2] = { 0, 0 };
+            for (int step = 0; step < 240; ++step) {
+                const bool large = step % 29 == 28;
+                const bool both  = !large && step % 3 != 0;
+                const int  chat  = (step/2) % 2;
+                const int  n     = large ? 60 : 1 + (3*step + step/7) % 4;
+                batch.n_tokens = 0;
+                for (int q = 0; q < 2; ++q) {
+                    for (int i = 0; i < n && (both || q == chat); ++i) {
+                        const int k = batch.n_tokens;
+                        batch_add(batch, (llama_token) (((step/40)*23 + gen() % 14) % std::min(n_vocab, 128)), pos[q]++);
+                        batch.seq_id[k][0] = q;
+                    }
+                }
+                llama_kv_lend_prepare(ctx.get(), batch.n_tokens);
+                GGML_ASSERT(llama_decode(ctx.get(), batch) == 0);
+                for (int i = 0; i < batch.n_tokens; ++i) {
+                    const float * l = llama_get_logits_ith(ctx.get(), i);
+                    out.insert(out.end(), l, l + n_vocab);
+                }
+            }
+            llama_batch_free(batch);
+        }
+        unsetenv("LLAMA_KV_LEND");
+        unsetenv("LLAMA_KV_LEND_KEEP");
+        return g_log;
+    };
+    std::vector<float> ref;
+    run_two(0, false, ref);
+    for (const bool lend : { false, true }) {
+        // without lending the experts of one layer are in the compute buffer, and the lookup op leaves that layer to the host: nothing is kept then
+        const bool want = on && (lookup == LOOKUP_IN_GRAPH || (lookup == LOOKUP_DEVICE && lend));
+        std::vector<float> cur;
+        const std::string log = run_two(cache, lend, cur);
+        size_t saved = 0, restored = 0;
+        const size_t p = log.rfind("kept graph plans (LLAMA_SCHED_SIZE_CACHE): ");
+        if (p != std::string::npos) {
+            GGML_ASSERT(sscanf(log.c_str() + p, "kept graph plans (LLAMA_SCHED_SIZE_CACHE): %zu saved, %zu restored", &saved, &restored) == 2);
+        }
+        const bool   kept   = log.find("runs again with the MoE cache") != std::string::npos;
+        const size_t n_grow = count(log, "KV lend: growth ");
+        printf("%s, %s, kept graphs%s: %zu of %zu logits differ, %zu graphs saved, %zu run again (want %s), growths %zu\n", name, modes[lookup], lend ? ", lending" : "",
+            n_diff(ref, cur), ref.size(), saved, restored, want ? "some" : "none", n_grow);
+        expect(n_diff(ref, cur) == 0, "kept graphs: the logits differ");
+        expect(kept == want && (restored > 0) == want, "kept graphs: LLAMA_GRAPH_SMALL_CACHE_MOE");
+        expect(!lend || n_grow > 0, "kept graphs: no growth of the KV");
+    }
+}
+
 // a prompt loan leaves empty slots, the KV grows (resize), then idle_fill() uploads experts into the slots: only into those that still exist.
 // The memory behind the last slot is unmapped, so a write there crashes
 static void test_idle_fill(llama_model * model, size_t cache) {
@@ -1152,7 +1233,7 @@ int main(int argc, char ** argv) {
         test_model(arch.c_str(), model.get(), cache, LOOKUP_DEVICE);
     } else {
         const size_t expert = (64*192 + 96*64)*sizeof(float);
-        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, or idle (alone: LLAMA_MOE_PROMPT_LEND is read once)
+        const char * only = getenv("LLAMA_TEST_ONLY"); // gemma4, scales, inkling, kept, or idle (alone: LLAMA_MOE_PROMPT_LEND is read once)
 #ifndef KV_LEND_R15
         if (only != nullptr && strcmp(only, "idle") == 0) {
             setenv("LLAMA_MOE_PROMPT_LEND", "1", 1);
@@ -1164,6 +1245,17 @@ int main(int argc, char ** argv) {
                 g_lookup = lookup;
                 setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
                 test_idle_fill(model.get(), 40*expert);
+            }
+        }
+#endif
+#ifndef KV_LEND_R15
+        if (only == nullptr || strcmp(only, "kept") == 0) {
+            ggml_context_ptr stubs;
+            gguf_context_ptr meta = make_gemma4_scaled_meta(stubs, false);
+            llama_model_ptr model(llama_model_init_from_user(meta.get(), fill_deterministic_tensor, nullptr, mp));
+            GGML_ASSERT(model != nullptr);
+            for (const lookup_mode lookup : { LOOKUP_IN_GRAPH, LOOKUP_DEVICE, LOOKUP_HOST }) {
+                test_kept_graphs("gemma4", model.get(), 40*expert, lookup);
             }
         }
 #endif
