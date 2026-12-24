@@ -322,6 +322,12 @@
       "replaces": "unslothai#902",
       "lines": 1,
       "why": "the late cell selection is no longer the default; LLAMA_QSA_SELECT_LATE=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#927",
+      "replaces": "unslothai#879",
+      "lines": 2,
+      "why": "the live state of a short sliding-window chat is no longer reused by default; LLAMA_SERVER_SWA_LIVE_REUSE=1 still turns it on"
     }
   ]
 }
