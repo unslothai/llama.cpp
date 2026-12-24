@@ -22465,8 +22465,17 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+// for test-flash-attn-causal: flash attention runs on the matrix units of RDNA3
+static bool ggml_backend_vk_dev_rdna3_coopmat(ggml_backend_dev_t dev) {
+    const vk_device device = ggml_vk_get_device(((ggml_backend_vk_device_context *) dev->context)->device);
+    return device->architecture == vk_device_architecture::AMD_RDNA3 && device->coopmat1_fa_support;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_dev_rdna3_coopmat") == 0) {
+        return (void *) ggml_backend_vk_dev_rdna3_coopmat;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
     }
