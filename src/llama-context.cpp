@@ -912,6 +912,10 @@ llama_context::llama_context(
                 (!memory || memory->n_layers_in_file() == 0)) {
             throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
         }
+        // LLAMA_KV_LEND_DRAFT=1 (default 0): the MTP context of the same model reserves graphs for whole prompt batches at the full context, and its
+        // batches use a fraction of that. It gives the buffers back after the reserve, as when a prompt group reclaims them (lm_lend_idle)
+        static const bool draft_free = getenv("LLAMA_KV_LEND_DRAFT") != nullptr && atoi(getenv("LLAMA_KV_LEND_DRAFT")) != 0;
+        kv_lend_draft_free = draft_free && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && ctx_parent && ctx_parent->kv_lend.active;
     }
 
     // init backends
@@ -1834,6 +1838,12 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    if (kv_lend_draft_free && !sched_child && !model.no_alloc()) {
+        LLAMA_LOG_INFO("%s: KV lend: the draft context gives these compute buffers back, each graph allocates what it needs (LLAMA_KV_LEND_DRAFT=1)\n", __func__);
+        ggml_backend_sched_release_buffers(sched.get());
+        gf_res_prev_active = nullptr;
+    }
 }
 
 void llama_context::synchronize() {
@@ -4139,7 +4149,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (kv_lend.broken && kv_lend_rebuild(kv_lend.cache_want) && moe_cache) {
         moe_cache->warm();
     }
-    if (kv_lend.active || kv_lend_src != nullptr) {
+    if (kv_lend.active || kv_lend_src != nullptr || kv_lend_draft_free) {
         try {
             if (!kv_lend.broken) {
                 sched_reserve();
