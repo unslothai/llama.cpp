@@ -136,10 +136,157 @@ static void test_depth() {
     assert(dl.pick(3) == 2);
 }
 
+struct sim_prompt {
+    int32_t id_task;
+    int32_t id_slot;
+    int64_t n;       // tokens
+    int     at;      // the step in which it arrives
+    int64_t tail  = 0; // tokens at its end that need a step of their own, after a context checkpoint
+    int     first = -1;
+    int     done  = -1;
+    int64_t left  = 0;
+    int64_t cost  = 0; // micro batches of all prompts until it is done
+};
+
+// reads the prompts step by step like the server; returns the number of steps
+static int sim_prompts(std::vector<sim_prompt> & r, int32_t pct, int64_t n_batch, int64_t n_ubatch, bool * planned, int64_t n_kv = INT64_MAX) {
+    server_prompt_share ps;
+    ps.pct   = pct;
+    *planned = false;
+    for (auto & x : r) {
+        x.left  = x.n;
+        x.first = x.done = -1;
+    }
+    int     t      = 0;
+    int64_t n_cost = 0;
+    for (; t < 100000; ++t) {
+        std::vector<sim_prompt *> by_slot(16, nullptr);
+        bool any = false;
+        for (auto & x : r) {
+            any |= x.done < 0;
+            if (x.done < 0 && x.at <= t) {
+                assert(by_slot[x.id_slot] == nullptr);
+                by_slot[x.id_slot] = &x;
+            }
+        }
+        if (!any) {
+            break;
+        }
+        std::vector<server_prompt_share::prompt> p;
+        for (auto * x : by_slot) {
+            if (x) {
+                p.push_back({ x->id_slot, x->id_task, x->left });
+            }
+        }
+        int64_t n_read = 0; // of the prompts that are not done, the others are idle and give their cells back
+        for (auto * x : by_slot) {
+            n_read += x ? x->n - x->left : 0;
+        }
+        std::vector<int32_t> order = ps.next(p, n_batch, n_ubatch, n_kv - n_read);
+        *planned |= !order.empty();
+        if (order.empty()) {
+            for (const auto & x : p) {
+                order.push_back(x.id_slot);
+            }
+        }
+        int64_t room = n_batch;
+        for (const int32_t id : order) {
+            sim_prompt & x = *by_slot[id];
+            const int64_t k = std::min(room, x.left > x.tail ? x.left - x.tail : x.left);
+            if (k > 0) {
+                x.first = x.first < 0 ? t : x.first;
+                x.left -= k;
+                room   -= k;
+                x.done  = x.left == 0 ? t : -1;
+            }
+        }
+        assert(p.empty() || room < n_batch); // a step always reads something
+        n_cost += (n_batch - room + n_ubatch - 1)/n_ubatch;
+        for (auto & x : r) {
+            x.cost = x.done == t ? n_cost : x.cost;
+        }
+    }
+    return t;
+}
+
+static void test_prompts() {
+    bool planned = false;
+    std::vector<sim_prompt> r;
+
+    assert(server_prompt_share::parse(nullptr) == 0 && server_prompt_share::parse("0") == 0 && server_prompt_share::parse("-3") == 0);
+    assert(server_prompt_share::parse("25") == 25 && server_prompt_share::parse("90") == 50);
+
+    // one prompt alone, prompts that fit into one batch, and short prompts only: read as before
+    r = {{ 0, 0, 100000, 0 }};
+    assert(sim_prompts(r, 25, 2048, 512, &planned) == 49 && !planned);
+    r = {{ 0, 0, 300, 0 }, { 1, 1, 1500, 0 }};
+    sim_prompts(r, 25, 2048, 512, &planned);
+    assert(!planned);
+    r = {{ 0, 3, 512, 0 }, { 1, 1, 512, 0 }, { 2, 2, 512, 0 }};
+    assert(sim_prompts(r, 25, 1024, 512, &planned) == 2 && !planned);
+
+    // a short prompt behind a long one: off = after 48 steps, on = in the next step, and its last tokens right after
+    r = {{ 0, 0, 100000, 0 }, { 1, 1, 60, 3, 4 }};
+    sim_prompts(r, 0, 2048, 512, &planned);
+    assert(!planned && r[1].first == 48);
+    assert(sim_prompts(r, 25, 2048, 512, &planned) == 51 && r[1].first == 3 && r[1].done == 4 && r[0].done == 50);
+
+    // more short ones go ahead until they have had one micro batch together, then the long one has a step
+    r = {{ 0, 0, 100000, 0 }, { 1, 1, 200, 3 }, { 2, 2, 200, 4 }, { 3, 3, 200, 5 }};
+    sim_prompts(r, 25, 2048, 512, &planned);
+    assert(r[1].first == 3 && r[2].first == 4 && r[3].first == 6);
+
+    // two long prompts: the newer one gets every fourth step, also from a lower slot
+    r = {{ 5, 1, 100000, 0 }, { 6, 0, 100000, 5 }};
+    sim_prompts(r, 25, 2048, 512, &planned);
+    printf("prompts: two of 100000 tokens in steps %d..%d and %d..%d\n", r[0].first, r[0].done, r[1].first, r[1].done);
+    assert(r[1].first <= 9 && r[0].done <= 48*4/3 + 3);
+
+    // both do not fit into the KV cache: the newer one waits, a short one still goes ahead
+    r = {{ 5, 1, 100000, 0 }, { 6, 0, 100000, 5 }, { 7, 2, 60, 9 }};
+    sim_prompts(r, 25, 2048, 512, &planned, 131072);
+    assert(r[1].first >= r[0].done && r[2].first <= 11);
+
+    // short prompts without an end leave the long one every second step, very short ones too
+    r = {{ 0, 0, 100000, 0 }};
+    for (int i = 1; i < 200; ++i) {
+        r.push_back({ i, 1 + i % 3, 500, i*2 });
+    }
+    sim_prompts(r, 25, 2048, 512, &planned);
+    assert(r[0].done <= 100);
+
+    // random mixes: every prompt is read, no short one waits long, the first long one keeps its share
+    uint32_t seed = 3;
+    auto rnd = [&](int n) { seed = seed*1664525u + 1013904223u; return (int) ((seed >> 8) % (uint32_t) n); };
+    int    wait_max = 0;
+    double lead_max = 0;
+    for (int k = 0; k < 5000; ++k) {
+        r.clear();
+        const int n = 2 + rnd(3);
+        for (int i = 0; i < n; ++i) {
+            r.push_back({ i, (i*3 + k) % 4, rnd(3) ? 1 + rnd(512) : 1 + rnd(60000), i ? rnd(20) : 0, rnd(2)*4 });
+        }
+        const int64_t n_batch = rnd(2) ? 2048 : 4096;
+        sim_prompts(r, 25, n_batch, 512, &planned);
+        if (r[0].n > 12*n_batch) {
+            lead_max = std::max(lead_max, (double) r[0].cost*512/r[0].n);
+        }
+        for (const auto & x : r) {
+            assert(x.done >= 0);
+            if (x.n <= 512) {
+                wait_max = std::max(wait_max, x.first - x.at);
+            }
+        }
+    }
+    printf("prompts: 5000 mixes, a short prompt waits %d steps at most, the first long one is done after %.2f times its micro batches at most\n", wait_max, lead_max);
+    assert(wait_max <= 6 && lead_max < 1.5);
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_share();
     test_depth();
+    test_prompts();
     printf("OK\n");
     return 0;
 }
