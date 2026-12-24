@@ -179,13 +179,13 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     return result;
 }
 
-// LLAMA_SPEC_REJECT_RNG_CARRY=1: a checkpoint restore after a partly rejected draft keeps the verifier's
-// rejection stream where the verify left it. Unset or 0 (default): the restore rewinds it with the rest of
-// the sampler, the replay draws nothing from it, so the next draft reuses the same uniforms (old behaviour).
+// a checkpoint restore after a partly rejected draft keeps the verifier's rejection stream where the verify left it.
+// LLAMA_SPEC_REJECT_RNG_CARRY=0: the restore rewinds it with the rest of the sampler, the replay draws nothing from it,
+// so the next draft is tested with the same uniforms and the reply repeats tokens (old behaviour)
 static bool server_spec_reject_rng_carry() {
     static const bool enabled = [] {
         const char * env = getenv("LLAMA_SPEC_REJECT_RNG_CARRY");
-        return env != nullptr && atoi(env) != 0;
+        return env == nullptr || atoi(env) != 0;
     }();
     return enabled;
 }
