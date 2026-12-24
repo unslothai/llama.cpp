@@ -4116,6 +4116,69 @@ struct test_moe_down_sum : public test_case {
     }
 };
 
+// The routed experts of Inkling 2 as llama-graph builds them: gate and up in one matrix, the SiTU activation, down, the weighted sum
+struct test_moe_ffn_situ : public test_case {
+    const ggml_type type;
+    const int64_t n_embd, n_ff, n_mats, n_used, n_tokens;
+    const bool scaled; // one factor per expert for both matrices
+
+    std::string vars() override {
+        return VARS_TO_STR7(type, n_embd, n_ff, n_mats, n_used, n_tokens, scaled);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_FFN_SITU";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-3; // the CPU rounds the input of both products to 8 bits
+    }
+
+    test_moe_ffn_situ(ggml_type type, int64_t n_embd, int64_t n_ff, int64_t n_mats, int64_t n_used, int64_t n_tokens, bool scaled)
+        : type(type), n_embd(n_embd), n_ff(n_ff), n_mats(n_mats), n_used(n_used), n_tokens(n_tokens), scaled(scaled) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu   = ggml_new_tensor_3d(ctx, type, n_embd, 2*n_ff, n_mats);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_mats);
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_tensor * w    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+        ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+        ggml_tensor * s_gu   = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+        ggml_tensor * s_down = scaled ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+
+        ggml_tensor * h = ggml_mul_mat_id_ext(ctx, gu, x, ids, s_gu, nullptr);
+        ggml_tensor * g = ggml_view_3d(ctx, h, n_ff, n_used, n_tokens, h->nb[1], h->nb[2], 0);
+        ggml_tensor * u = ggml_view_3d(ctx, h, n_ff, n_used, n_tokens, h->nb[1], h->nb[2], n_ff*h->nb[0]);
+        ggml_tensor * act = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, g, 1.0f/4.0f)), 4.0f);
+        act = ggml_mul(ctx, act, ggml_sigmoid(ctx, g));
+        u   = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, 1.0f/25.0f)), 25.0f);
+        ggml_tensor * experts = ggml_mul(ctx, ggml_mul_mat_id_ext(ctx, down, ggml_mul(ctx, act, u), ids, s_down, nullptr), w);
+        std::vector<ggml_tensor *> views(n_used);
+        for (int e = 0; e < n_used; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], e*experts->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_used; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+    }
+};
+
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
     MUL_MAT_ADD_RES_MM,     // res + mm
@@ -7164,6 +7227,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+    for (ggml_type type : { GGML_TYPE_NVFP4, GGML_TYPE_Q8_0 }) {
+        for (int64_t n_tokens : { 3, 63, 64, 65, 200, 1024 }) {
+            test_cases.emplace_back(new test_moe_ffn_situ(type, 256, 128, 16, 4, n_tokens, type == GGML_TYPE_NVFP4));
+        }
+        test_cases.emplace_back(new test_moe_ffn_situ(type, 2304, 1152, 16, 8, 256, type == GGML_TYPE_NVFP4));
+    }
     // Set GGML_VK_SITU to 0 and 1 for the same extended cases in both arms.
     if (std::getenv("GGML_VK_SITU")) {
         // 3, 12, 32, 63: decode / verify widths that stay unfused (GGML_VK_SITU_MIN_T, default 64); 64 = first fused width
