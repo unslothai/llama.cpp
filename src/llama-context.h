@@ -434,6 +434,12 @@ private:
     void     kv_lend_take_dep(size_t delta);
     void     kv_lend_set_budget();
     uint32_t kv_lend_used() const;
+
+public:
+    // the memory at the size of the context (kv_lend.mem_log while the KV tail is lent), for its sizes only
+    const llama_memory_i * memory_full() const { return kv_lend.active && kv_lend.mem_log ? kv_lend.mem_log.get() : memory.get(); }
+
+private:
     uint32_t kv_lend_extent() const;
     bool     kv_lend_grow(uint32_t need, const char * why);
     bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);

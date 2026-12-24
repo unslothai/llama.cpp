@@ -1417,7 +1417,9 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare_impl(const std::vector<l
     }();
 
     swa_undo.clear();
-    swa_trial = restore_purged && ubatches.size() > 1;
+    // [TAG_KVU_RESIDENT] a SWA cache made for fewer windows than sequences runs out of cells, so a prepare is often retried with another split:
+    // there the purges of a single ubatch count too
+    swa_trial = (restore_purged && ubatches.size() > 1) || keep_purged_swa;
 
     bool success = true;
 

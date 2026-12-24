@@ -887,25 +887,33 @@ def test_a_hybrid_model_parks_synchronously():
     _assert_recovered(text, "preempted on request")
 
 
+def _usable_model(src: str) -> str:
+    """A copy the server loads with several slots: the generated files carry pooling and decoder keys with their "not set" values, and the server
+    refuses the first and takes one slot for the second, so these keys get a name nobody reads."""
+    data = bytearray(open(src, "rb").read())
+    for key in (b".pooling_type", b".decoder_start_token_id", b".decoder_block_count"):
+        i = data.find(key)
+        if i > 0:
+            data[i:i + len(key)] = key[:-1] + b"X"
+    fd, path = tempfile.mkstemp(suffix=".gguf")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    _scratch.append(path)
+    return path
+
+
 def _generated_model(arch: str, name: str) -> str:
     """A model made by test-llama-archs beside the server binary; LLAMA_SERVER_TEST_GENERATED_MODELS names a directory that already holds it."""
     have = os.environ.get("LLAMA_SERVER_TEST_GENERATED_MODELS")
     if have:
-        return os.path.join(have, f"{name}.gguf")
+        return _usable_model(os.path.join(have, f"{name}.gguf"))
     gen = os.path.join(os.path.dirname(os.environ.get("LLAMA_SERVER_BIN_PATH", "../../../build/bin/llama-server")),
                        "test-llama-archs.exe" if os.name == "nt" else "test-llama-archs")
     if not os.path.exists(gen):
         pytest.skip("build test-llama-archs, or set LLAMA_SERVER_TEST_GENERATED_MODELS to a directory of its models")  # ty: ignore[too-many-positional-arguments]
-    out = tempfile.mkdtemp()
-    subprocess.run([gen, "-a", f"^{arch}$", "-s", "2981215097", "-o", out], check=True, capture_output=True, timeout=300)
-    fd, path = tempfile.mkstemp(suffix=".gguf")
-    os.close(fd)
-    _scratch.append(path)
-    os.replace(os.path.join(out, f"{name}.gguf"), path)
-    for f in os.listdir(out):
-        os.remove(os.path.join(out, f))
-    os.rmdir(out)
-    return path
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run([gen, "-a", f"^{arch}$", "-s", "2981215097", "-o", out], check=True, capture_output=True, timeout=300)
+        return _usable_model(os.path.join(out, f"{name}.gguf"))
 
 
 @pytest.mark.parametrize("arch,name,shared", [("deepseek4", "deepseek4-moe", False), ("llama", "llama-dense", True)])
@@ -1754,21 +1762,23 @@ def test_oversubscribed_bounded_chats_are_not_time_sliced():
 # The contract the Studio side reads (keep in step with its server-preempt patch): /props.preempt {enabled, ram_mib,
 # notices, policy}; it arms only on enabled, ram_mib != 0 and notices >= 2. The server itself reports enabled false
 # without --kv-unified, with one slot, with --preempt-ram 0 (the default), on a cache whose sequences do not share cells
-# (deepseek4) and on a pure recurrent model; -1 means no limit. --help names the flags.
+# (deepseek4 with LLAMA_DSV4_UNIFIED_KV=0; its row pools do share) and on a pure recurrent model; -1 means no limit. --help names the flags.
 _STUDIO_KEYS = {"enabled", "ram_mib", "notices", "policy"}
 
 
 @pytest.mark.parametrize("case,enabled,ram_mib", [
     ("default", False, 0), ("ram", True, 8192), ("unlimited", True, -1), ("ram-0", False, 0),
-    ("one-slot", False, 8192), ("split-cache", False, 8192), ("deepseek4", False, 64), ("recurrent", False, 8192),
+    ("one-slot", False, 8192), ("split-cache", False, 8192), ("deepseek4", False, 64), ("deepseek4-pool", True, 64), ("recurrent", False, 8192),
 ])
 def test_studio_contract_props(case, enabled, ram_mib):
     if case == "default":
         os.environ.pop("LLAMA_ARG_PREEMPT_RAM", None)
     elif case in ("unlimited", "ram-0"):
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "-1" if case == "unlimited" else "0"
-    elif case == "deepseek4":
+    elif case.startswith("deepseek4"):
         os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+        if case == "deepseek4":
+            os.environ["LLAMA_DSV4_UNIFIED_KV"] = "0"
         server.model_file = _generated_model("deepseek4", "deepseek4-moe")
         server.model_hf_repo = server.model_hf_file = None
     elif case == "recurrent":
@@ -1778,7 +1788,7 @@ def test_studio_contract_props(case, enabled, ram_mib):
         server.n_slots = 1
     if case == "split-cache":
         server.kv_unified = False
-    _start(n_ctx=256, **({"fa": "on", "n_gpu_layer": 0} if case == "deepseek4" else {}))
+    _start(n_ctx=256, **({"fa": "on", "n_gpu_layer": 0} if case.startswith("deepseek4") else {}))
     preempt = server.make_request("GET", "/props").body["preempt"]
     assert _STUDIO_KEYS <= set(preempt), preempt
     assert preempt["enabled"] is enabled

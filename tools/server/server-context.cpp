@@ -426,6 +426,9 @@ struct server_slot {
 
     bool one_pass = true; // LLAMA_PROMPT_ONE_PASS_MIN: this request's prompt is decoded in one pass
 
+    // [TAG_PREEMPT] a trim ahead of the batch builder restored one already, see preempt_normalize_started()
+    bool preempt_ckpt_restored = false;
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -603,6 +606,9 @@ struct server_slot {
     int64_t              t_wait_us                = 0;     // since when the prompt gets no rows because others fill the batch, 0 = it gets some
     bool                 wait_notified            = false; // and its stream was told
     int64_t              preempt_rank             = -1;     // fcfs resume order once rotated out, -1 = by arrival
+
+    // [TAG_PREEMPT] The prompt cache may hold a chat this request goes on with, but there was no room for it yet: it is loaded when the request starts.
+    bool                 prompt_load_later = false;
 
     // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
     int32_t              preempt_task_id   = -1;
@@ -1027,6 +1033,8 @@ struct server_slot {
         preempt_hold_logged  = false;
         t_wait_us            = 0;
         wait_notified        = false;
+        preempt_ckpt_restored = false;
+        prompt_load_later    = false;
         preempt_rank         = -1;
         preempt_refused_n    = -1;
         preempt_task_id      = -1;
@@ -1775,6 +1783,19 @@ public:
         std::string msg;
         error_type  type = ERROR_TYPE_SERVER;
 
+        // [TAG_KVU_RSROWS] an n_cmpl family is never parked and each member needs its own recurrent state row at once
+        // DO NOT REWORD the message below. Unsloth Studio reads "recurrent state rows in parallel; this server keeps" in the binary and then parks
+        // by default; it marks a build with the parking fixes. Builds without them said "at once, but" there, and Studio releases from 2026-12-21
+        // on park when they find that text, so it must not come back. Checked by tests/unit/test_studio_parking_marker.py.
+        for (const auto & task : tasks) {
+            if (preempt_rs_rows > 0 && task.params.n_cmpl > preempt_rs_rows) {
+                error = format_error_response(string_format(
+                        "n_cmpl = %d needs %d recurrent state rows in parallel; this server keeps %d (--kv-resident-seqs %d), so use n_cmpl <= %d",
+                        task.params.n_cmpl, task.params.n_cmpl, preempt_rs_rows, preempt_n_seq_resident, preempt_rs_rows), ERROR_TYPE_INVALID_REQUEST);
+                return true;
+            }
+        }
+
         for (const auto & task : tasks) {
             if (!task_prompt_rejected(task, msg, type, /* with_sampler */ true)) {
                 continue;
@@ -2465,7 +2486,7 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 n_slot_release++;
-                queue_tasks.pop_deferred_tasks(id_slot);
+                queue_tasks.pop_deferred_tasks(id_slot, /* in_order = */ params_base.preempt_ram_mib != 0);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -2550,13 +2571,37 @@ private:
                 SRV_WRN("%s", "preemption: off, this cache keeps its own cells per sequence even when unified, so parking one frees no room for another\n");
             }
 
+            // [TAG_KVU_RESIDENT] the context sized its SWA windows for this many sequences: the SWA cells are a second pool, and a
+            // parked slot comes back only when its window fits there too (LLAMA_KVU_RESIDENT=0 sizes a window per slot again)
+            preempt_n_seq_resident = (int32_t) llama_n_seq_resident(ctx_tgt);
+            if (preempt_n_seq_resident > 0) {
+                if (!preempt_last_resort_possible() || params_base.preempt_ram_mib == 0) {
+                    SRV_ERR("--kv-resident-seqs %d needs a shared pool of cells and --preempt-ram to park the other slots\n", preempt_n_seq_resident);
+                    return false;
+                }
+                preempt_swa_cells = std::max(0, llama_swa_n_cells(ctx_tgt, &preempt_swa_window));
+                if (preempt_swa_cells > 0) {
+                    SRV_INF("preemption: SWA cache of %d cells holds the windows (%d tokens) of %d of %d slots (--kv-resident-seqs); more run while their windows fit, the others are parked in host RAM\n",
+                            preempt_swa_cells, preempt_swa_window, preempt_n_seq_resident, (int) slots.size());
+                } else if (llama_rs_n_rows(ctx_tgt, nullptr) <= 0) {
+                    SRV_INF("preemption: --kv-resident-seqs %d has no effect here (no sliding-window cache smaller than the pool)\n", preempt_n_seq_resident);
+                }
+            }
+
+            // [TAG_KVU_RSROWS] the recurrent state rows of a hybrid model are sized for the resident sequences too: a third pool, counted in rows
+            preempt_rs_rows = preempt_n_seq_resident > 0 ? std::max(0, llama_rs_n_rows(ctx_tgt, nullptr)) : 0;
+            if (preempt_rs_rows > 0) {
+                SRV_INF("preemption: %d recurrent state rows for %d slots (--kv-resident-seqs); a prompt waits for a free row, the others are parked in host RAM\n",
+                        preempt_rs_rows, (int) slots.size());
+            }
+
             // [TAG_PREEMPT] Without --preempt-recompute every park must be a swap, so the number of requests in flight is capped
             // by how many full-size states the budget holds beside one resident; the bound is the whole cache of each context
             // (its memory buffers only: the breakdown's context column also carries a MoE expert cache, which is never parked).
             preempt_full_state = 0;
             for (llama_context * c : { ctx_tgt, ctx_dft }) {
                 if (c != nullptr) {
-                    preempt_full_state += llama_memory_size_bytes(llama_get_memory(c));
+                    preempt_full_state += llama_memory_size_bytes_full(c);
                 }
             }
 
@@ -2970,10 +3015,22 @@ private:
             return {};
         }
 
+        // [TAG_KVU_RSROWS] the copy shares the donor's recurrent state row, and the slot needs one of its own at once. While it waits it can also
+        // hold the row its donor waits for. The row gate knows neither, so with fewer rows than slots each prompt is processed on its own.
+        if (preempt_rs_rows > 0) {
+            return {};
+        }
+
+        // [TAG_PREEMPT] every gate makes a request wait for older ones only. A task that was deferred can start behind a newer one: as its donor,
+        // the newer one would wait for this task and this task for it, for ever. So with parks only an older request is a donor.
+        const bool older_only = params_base.preempt_ram_mib != 0;
+
         auto infos = get_slot_infos();
         for (size_t i = 0; i < infos.size(); i++) {
             const server_slot & other = slots[i];
-            infos[i].can_donate = other.is_processing()
+            // [TAG_PREEMPT] a parked slot keeps its tokens but holds no cells to share
+            infos[i].can_donate = other.is_processing() && !other.preempt_is_out()
+                && (!older_only || other.task->id < task.id)
                 && other.task->type == task.type
                 && can_share_task(*other.task)
                 && are_lora_equal(other.lora, task_loras);
@@ -3002,7 +3059,8 @@ private:
 
             server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
 
-            const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
+            // [TAG_PREEMPT] a donor parked meanwhile has no cells: the slot starts from what it has instead of taking tokens without their cells
+            const bool same_task = donor.is_processing() && !donor.preempt_is_out() && donor.task->id == slot.id_task_donor;
             const bool is_pending = same_task &&
                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
 
@@ -3089,8 +3147,13 @@ private:
 
         const auto lora = get_task_lora(task);
 
+        slot.prompt_load_later = false;
+
         if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
+
+            // [TAG_PREEMPT] with parks the request can wait for its cells or its recurrent state row: the saved chat is loaded then
+            slot.prompt_load_later = params_base.preempt_ram_mib != 0;
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry once
@@ -3101,6 +3164,8 @@ private:
 
                 if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
                     slot.prompt_clear();
+                } else {
+                    slot.prompt_load_later = false;
                 }
             }
         }
@@ -3115,6 +3180,16 @@ private:
     int32_t kv_cells_now() const {
         const int32_t n_stuck = (int32_t) llama_kv_lend_stuck_cells(ctx_tgt);
         return n_stuck > 0 ? std::min(n_ctx, n_stuck) : n_ctx;
+    }
+
+    // what a request ended for want of cells is told
+    std::string kv_full_error() const {
+        if (const uint32_t n_stuck = llama_kv_lend_stuck_cells(ctx_tgt); n_stuck > 0) {
+            return string_format("Not enough free device memory to grow the KV cache past %u tokens. Close other programs that use the GPU "
+                    "and try again, or start a shorter chat.", n_stuck);
+        }
+
+        return "Context size has been exceeded.";
     }
 
     static bool kv_full_abort_all() {
@@ -3689,6 +3764,33 @@ private:
 
     void send_error(const server_slot & slot, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
         send_error(slot.task->id, error, type, slot.task->n_tokens(), slot.n_ctx);
+    }
+
+    // LLAMA_SERVER_CKPT_FAIL_EVERY=N (test knob): every Nth restore of a checkpoint fails, as if the cache had no room for it.
+    const int32_t ckpt_fail_every = [] {
+        const char * env = getenv("LLAMA_SERVER_CKPT_FAIL_EVERY");
+        return env == nullptr ? 0 : atoi(env);
+    }();
+
+    int32_t n_ckpt_load = 0;
+
+    // Restores the checkpoint into the slot. false: a part of the slot's cells is gone, so the caller has to clear the slot or process its prompt again.
+    bool ckpt_load(server_slot & slot, const common_prompt_checkpoint & ckpt, bool dft_only = false) {
+        if (ckpt_fail_every > 0 && ++n_ckpt_load % ckpt_fail_every == 0) {
+            llama_memory_seq_rm(llama_get_memory(dft_only ? ctx_dft : ctx_tgt), slot.id, -1, -1);
+            return false;
+        }
+
+        return (dft_only || ckpt.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) &&
+               ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    }
+
+    // A restore that fails in the middle of a reply ends this request only. The next turn of the chat processes its prompt again.
+    void slot_reset_restore(server_slot & slot, const char * where) {
+        SLT_ERR(slot, "failed to restore the speculative checkpoint (%s): ending the task and clearing the slot state\n", where);
+        send_error(slot, "failed to restore the state of the request after a rejected draft; the slot state was reset", ERROR_TYPE_SERVER);
+        slot.prompt_clear();
+        slot.release();
     }
 
     // the slot sampled from non-finite logits: its sequence state (KV cells, recurrent state) is poisoned, and every
@@ -4666,6 +4768,13 @@ private:
                         break;
                     }
 
+                    // [TAG_PREEMPT] an older n_cmpl > 1 request still waits for several free slots at once
+                    if (preempt_older_parent_waits(task)) {
+                        SRV_DBG("an older n_cmpl > 1 request waits for its slots, defer task, id_task = %d\n", id_task);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
                     std::vector<server_slot *> child_slots;
                     if (task.is_parent()) {
                         // try getting free slots for all child tasks
@@ -4721,6 +4830,11 @@ private:
                             slot.release();
                             break;
                         }
+                    }
+
+                    // [TAG_PREEMPT] the cancelled one may be the n_cmpl > 1 request that newer ones wait for
+                    if (params_base.preempt_ram_mib != 0) {
+                        queue_tasks.pop_deferred_tasks(-1, /* in_order = */ true);
                     }
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
@@ -5142,7 +5256,290 @@ private:
 
     bool preempt_unshared = false;  // the sequences do not draw on one pool of cells
 
+    // [TAG_KVU_RESIDENT] sequences that may hold cells at once (--kv-resident-seqs), 0 = every slot
+    int32_t preempt_n_seq_resident = 0;
+
+    // [TAG_KVU_RESIDENT] the SWA cache when it holds fewer windows than slots (0 = not modelled): between steps a sequence holds
+    // at most preempt_swa_window of its cells there, plus what it decodes next (one step, or one ubatch of its prompt)
+    int32_t preempt_swa_cells  = 0;
+    int32_t preempt_swa_window = 0;
+
+    // [TAG_KVU_RSROWS] recurrent state rows when fewer than the slots (0 = one per slot): a slot in the cache holds one while it has
+    // tokens there; a slot that has none yet takes one with its first ubatch
+    int32_t preempt_rs_rows = 0;
+
+    static bool preempt_rs_holds(const server_slot & slot) {
+        return slot.state != SLOT_STATE_PARKED && slot.prompt.n_tokens() > 0;
+    }
+
+    static bool preempt_rs_wants(const server_slot & slot) {
+        return slot.is_processing() && slot.state != SLOT_STATE_PARKED && slot.prompt.n_tokens() == 0 && slot.task;
+    }
+
+    // one that waits for the swap budget takes no row before a request in flight ends, so that one does not wait for it
+    bool preempt_rs_asks(const server_slot & slot) const {
+        return preempt_rs_wants(slot) && !preempt_concurrency_held(slot);
+    }
+
+    // rows the processing slots hold, plus the rows of the slots that come before `slot` in fcfs order and still need one
+    // (parked ones included, so a prompt does not take the row a parked head waits for)
+    int32_t preempt_rs_ahead(const server_slot & slot) const {
+        int32_t res = 0;
+
+        for (const auto & other : slots) {
+            if (&other == &slot || !other.is_processing()) {
+                continue;
+            }
+
+            if (preempt_rs_holds(other)) {
+                res++;
+            } else if ((other.state == SLOT_STATE_PARKED || preempt_rs_asks(other)) && other.task &&
+                       preempt_rank(other) < preempt_rank(slot)) {
+                res++;
+            }
+        }
+
+        return res;
+    }
+
+    // the rows a prompt takes: an n_cmpl family shares the parent's row after the prompt, then each member needs its own (the
+    // children come after the parent, so preempt_rs_ahead() of the parent does not count them)
+    static int32_t preempt_rs_need(const server_slot & slot) {
+        return slot.task && slot.task->is_parent() ? std::max(1, slot.task->params.n_cmpl) : 1;
+    }
+
+    // a request not started yet that already holds a row with the cached prompt of its slot
+    static bool preempt_rs_cached(const server_slot & slot) {
+        return slot.state == SLOT_STATE_STARTED && slot.task && slot.n_preempt == 0 && !slot.preempt_reprefill && preempt_rs_holds(slot);
+    }
+
+    // a prompt that has no row yet waits while the rows are taken, or promised to older requests. So does one whose slot still has a row: with
+    // its cached prompt it would start at once, and a stream of those kept an older request without a row out for ever
+    bool preempt_rs_held(const server_slot & slot) const {
+        return preempt_rs_rows > 0 && (preempt_rs_wants(slot) || preempt_rs_cached(slot)) &&
+            preempt_rs_ahead(slot) + preempt_rs_need(slot) > preempt_rs_rows;
+    }
+
+    // The row gate looks at prompts without a row only, but a request not started yet can hold one with its cached prefix. Two cases take more rows
+    // than there are, once an n_cmpl > 1 family is involved: its prompt starts from a cached prefix (one row) and each member needs one, or a newer
+    // request loads its prefix into the row a member still has to take (the members share the parent's row until their first own step).
+    // The newest such request drops its cached prefix, which only saves a re-prefill, and then waits at the row gate without cells.
+    bool preempt_rs_release_over() {
+        if (preempt_rs_rows <= 0) {
+            return false;
+        }
+
+        server_slot * res = nullptr;
+
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_STARTED || !slot.task || slot.n_preempt > 0 || slot.preempt_reprefill || !preempt_rs_holds(slot)) {
+                continue;
+            }
+
+            int32_t n_other = 0;
+            if (slot.task->is_parent()) {
+                n_other = preempt_rs_ahead(slot);
+            } else {
+                for (const auto & other : slots) {
+                    n_other += &other != &slot && other.is_processing() && other.state != SLOT_STATE_PARKED &&
+                        (preempt_rs_holds(other) || preempt_rs_member_starts(other));
+                }
+            }
+
+            if (n_other + preempt_rs_need(slot) > preempt_rs_rows && (!res || slot.task->id > res->task->id)) {
+                res = &slot;
+            }
+        }
+
+        if (!res) {
+            return false;
+        }
+
+        preempt_drop_cached(*res, "the recurrent state rows are taken");
+
+        return true;
+    }
+
+    // an n_cmpl > 1 member that waits for the end of a prompt under way: it needs a row of its own right after it
+    bool preempt_rs_member_starts(const server_slot & slot) const {
+        if (!slot.task || !slot.task->is_child() || slot.prompt.n_tokens() > 0) {
+            return false;
+        }
+
+        for (const auto & other : slots) {
+            if (other.task && other.is_processing() && other.task->id == slot.task->id_parent) {
+                return other.state != SLOT_STATE_STARTED;
+            }
+        }
+
+        return false;
+    }
+
+    // a request not started yet that still holds the row of its previous prompt, while it waits (for the older request itself, the swap
+    // budget, a parked head's reservation): it holds that row against an older request the row gate keeps waiting, and the
+    // two would wait on each other. It is parked with its cached prompt, or, if the budget cannot hold that, the cached prompt is
+    // dropped (it only saves a re-prefill), so the older one takes the row.
+    bool preempt_rs_release_held() {
+        if (preempt_rs_rows <= 0) {
+            return false;
+        }
+
+        const server_slot * older = nullptr;
+        for (const auto & slot : slots) {
+            if (preempt_rs_wants(slot) && preempt_rs_held(slot) && (!older || preempt_rank(slot) < preempt_rank(*older))) {
+                older = &slot;
+            }
+        }
+
+        if (!older) {
+            return false;
+        }
+
+        for (auto & slot : slots) {
+            if (&slot == older || slot.state != SLOT_STATE_STARTED || !slot.task || slot.n_preempt > 0 || slot.preempt_reprefill ||
+                    !preempt_rs_holds(slot) || preempt_is_family(slot) || preempt_rank(slot) < preempt_rank(*older) || !preempt_held(slot)) {
+                continue;
+            }
+
+            // only the part its request keeps is worth a copy
+            preempt_normalize_started(slot);
+
+            if (!preempt_rs_holds(slot)) {
+                return true;
+            }
+
+            if (preempt_victim_eligible(slot, nullptr, false) && preempt_park(slot)) {
+                SLT_INF(slot, "parked before its start with its cached prompt of %d tokens: the older task %d needs its recurrent state row\n",
+                        slot.prompt.n_tokens(), older->task->id);
+                return true;
+            }
+
+            preempt_drop_cached(slot, string_format("the older task %d needs its recurrent state row", older->task->id).c_str());
+
+            return true;
+        }
+
+        return false;
+    }
+
+    // a parked slot comes back when a row is free for it, beside the rows promised to older requests; rows held by idle slots
+    // are not free yet (the caller purges them and asks again)
+    bool preempt_rs_room(const server_slot & slot) const {
+        if (preempt_rs_rows <= 0) {
+            return true;
+        }
+
+        if (preempt_rs_ahead(slot) >= preempt_rs_rows) {
+            return false;
+        }
+
+        int32_t n_free = 0;
+        llama_rs_n_rows(ctx_tgt, &n_free);
+
+        int32_t n_older = 0;
+        for (const auto & other : slots) {
+            if (&other != &slot && preempt_rs_asks(other) && preempt_rank(other) < preempt_rank(slot)) {
+                n_older++;
+            }
+        }
+
+        return n_free > n_older;
+    }
+
+    int32_t preempt_swa_step(const server_slot & slot) const {
+        switch (slot.state) {
+            case SLOT_STATE_GENERATING:
+            case SLOT_STATE_DONE_PROMPT:
+                return 1 + preempt_n_spec(slot);
+            case SLOT_STATE_STARTED:
+            case SLOT_STATE_PROCESSING_PROMPT:
+                return preempt_held(slot) ? 0 : std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - preempt_n_retained(slot)));
+            default:
+                return 0;
+        }
+    }
+
+    // SWA cells the slots in the cache hold or take next (idle slots with a cached prompt included)
+    int32_t preempt_swa_used() const {
+        int32_t res = 0;
+
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_PARKED) {
+                res += std::min(slot.prompt.n_tokens(), preempt_swa_window) + preempt_swa_step(slot);
+            }
+        }
+
+        return res;
+    }
+
+    // a parked slot's window plus its first step after the resume
+    int32_t preempt_swa_need(const server_slot & slot) const {
+        const int32_t n_have = preempt_n_retained(slot);
+        const int32_t n_step = slot.state_before_preempt == SLOT_STATE_GENERATING ? 1 + preempt_n_spec(slot) :
+                std::min((int32_t) llama_n_ubatch(ctx_tgt), std::max(0, slot.preempt_n_input() - n_have));
+
+        return std::min(n_have, preempt_swa_window) + n_step;
+    }
+
+    // a parked slot fits the SWA cache beside everyone's next step (with nobody there, any window fits by construction)
+    bool preempt_swa_room(const server_slot & slot) const {
+        if (preempt_swa_cells <= 0) {
+            return true;
+        }
+
+        const int32_t used = preempt_swa_used();
+
+        return used == 0 || used + preempt_swa_need(slot) + preempt_n_margin() <= preempt_swa_cells;
+    }
+
+    // [TAG_KVU_RESIDENT] The fewest prompt tokens a step should read while the windows of the running requests fill the SWA cache: a quarter of a micro-batch.
+    // LLAMA_SERVER_PREEMPT_SWA_READ=0: no limit, a prompt crawls on in steps of one or two tokens (the earlier behaviour)
+    int32_t preempt_swa_read_min() const {
+        static const bool on = [] {
+            const char * env = getenv("LLAMA_SERVER_PREEMPT_SWA_READ");
+            return env == nullptr || atoi(env) != 0;
+        }();
+
+        return on && preempt_swa_cells > 0 ? std::max(1, (int32_t) llama_n_ubatch(ctx_tgt) / 4) : 0;
+    }
+
+    // [TAG_KVU_RESIDENT] Requests that started with room side by side grow until their windows fill the SWA cache. A cell is only free again once its own window
+    // has moved on, so a prompt is then read one or two tokens per step, and everyone else gets one token per such batch.
+    bool preempt_swa_crowded() const {
+        const int32_t n_read_min = preempt_swa_read_min();
+
+        if (n_read_min == 0) {
+            return false;
+        }
+
+        int32_t n_room = preempt_swa_cells;
+        int32_t n_want = 0;
+
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PARKED) {
+                continue;
+            }
+
+            n_room -= std::min(slot.prompt.n_tokens(), preempt_swa_window);
+
+            if (slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_DONE_PROMPT) {
+                n_room -= preempt_swa_step(slot);
+            } else {
+                n_want = std::max(n_want, std::min(n_read_min, preempt_swa_step(slot)));
+            }
+        }
+
+        return n_want > 0 && n_room < n_want;
+    }
+
+    // LLAMA_SERVER_PREEMPT_TRIM_CKPT=0: a trim drops the context checkpoints with the cells (the earlier behaviour)
+    const bool preempt_trim_ckpt = [] {
+        const char * env = getenv("LLAMA_SERVER_PREEMPT_TRIM_CKPT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
     bool preempt_batch_abandoned = false;
+    bool preempt_in_batch        = false;  // set while decode() asks for a victim
 
     // [TAG_PREEMPT] Set when preempt_last_resort() rewound the residents to their cached tokens: the batch no longer matches them.
     bool preempt_rewound = false;
@@ -5203,6 +5600,11 @@ private:
     }
 
     bool preempt_fits_budget(const server_slot & slot) {
+        // [TAG_PREEMPT] The admission bound promises the whole budget to the requests in flight; a prompt waiting outside it has no swap of its own.
+        if (preempt_concurrency_held(slot)) {
+            return false;
+        }
+
         const size_t budget = preempt_ram_budget();
 
         if (budget == SIZE_MAX) {
@@ -5542,6 +5944,41 @@ private:
         return res;
     }
 
+    // Restore the checkpoint the batch builder would pick for this prefix and trim to it; false (nothing changed) if it needs none or has none.
+    bool preempt_trim_to_checkpoint(server_slot & slot, size_t n_keep) {
+        const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+
+        if (n_keep == 0 || pos_min == -1 || slot.prompt.checkpoints.empty()) {
+            return false;
+        }
+
+        const auto reuse = slot.prompt.get_reuse((int32_t) n_keep, (int32_t) n_keep < slot.task->n_tokens(), n_swa_reuse, pos_min);
+
+        if (!reuse.ckpt || reuse.n_past <= 0) {
+            return false;
+        }
+
+        const auto & cur = *reuse.ckpt;
+
+        if (!ckpt_load(slot, cur)) {
+            SLT_WRN(slot, "%s", "failed to load the context checkpoint ahead of the batch builder, dropping the cached prompt\n");
+            slot.prompt_clear();
+            return true;
+        }
+
+        common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+
+        slot.prompt.tokens.keep_first(reuse.n_past);
+        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+        slot.preempt_ckpt_restored = true;
+
+        SLT_INF(slot, "restored context checkpoint ahead of the batch builder (pos_max = %d, n_tokens = %" PRId64 ", n_past = %d)\n",
+                cur.pos_max, cur.n_tokens, reuse.n_past);
+
+        return true;
+    }
+
     void preempt_normalize_started(server_slot & slot) {
         if (slot.state != SLOT_STATE_STARTED || !slot.task) {
             return;
@@ -5556,6 +5993,12 @@ private:
         // A memory without partial removal aborts on one, so drop the whole stale sequence.
         const bool partial_ok = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                                 (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART);
+
+        // [TAG_PREEMPT] A state that cannot be cut at the prefix (recurrent, or a window that moved past it) goes back to the context checkpoint
+        // the batch builder would restore: dropped with the cells, the whole conversation is prefilled again. LLAMA_SERVER_PREEMPT_TRIM_CKPT=0: dropped
+        if (preempt_trim_ckpt && preempt_trim_to_checkpoint(slot, n_keep)) {
+            return;
+        }
 
         if (!partial_ok) {
             slot.prompt.tokens.clear();
@@ -5620,10 +6063,11 @@ private:
 
         server_slot * victim = pick(oldest);
 
-        // [TAG_PREEMPT] Beside slots that cannot be parked (n_cmpl > 1, TTS, realtime transcription) the oldest may be the only one that can; parking it lets them finish. A held one would not take the cells, so it does not count.
+        // [TAG_PREEMPT] Beside slots that cannot be parked (n_cmpl > 1, TTS, realtime transcription) the oldest may be the only one that can; parking it lets them finish. A held one would not take the cells,
+        // nor would a member that waits for its parent's prompt, so they do not count: the oldest would be parked for nobody and come back at once, for ever.
         if (!victim && oldest) {
             for (const auto & slot : slots) {
-                if (slot.is_processing() && !slot.preempt_is_out() && !preempt_parkable(slot) && !preempt_held(slot)) {
+                if (slot.is_processing() && !slot.preempt_is_out() && slot.state != SLOT_STATE_WAIT_OTHER && !preempt_parkable(slot) && !preempt_held(slot)) {
                     victim = pick(nullptr);
                     break;
                 }
@@ -5706,10 +6150,17 @@ private:
         return (int32_t) std::min<size_t>(INT32_MAX - 1, budget / preempt_full_state) + 1;
     }
 
-    // [TAG_PREEMPT] A never-started parkable request waits while the older requests in flight already use every swap the budget can hold; released in arrival order.
+    // [TAG_PREEMPT] A request the admission bound can hold back. An n_cmpl > 1 request is held as one, by its parent: it needs no swap itself, but the
+    // cells it takes are never given back before it ends, so every other request in flight must fit the swaps.
+    static bool preempt_boundable(const server_slot & slot) {
+        return preempt_parkable(slot) || (slot.task && slot.task->is_parent());
+    }
+
+    // [TAG_PREEMPT] A never-started request waits while the requests in flight already use every swap the budget can hold; released in arrival order.
+    // A newer request can be in flight already: a request gets its id before its sampling parameters are read, and joins the queue after that.
     bool preempt_concurrency_held(const server_slot & slot) const {
         if (params_base.preempt_recompute || !slot.task || slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 ||
-            !preempt_parkable(slot) || !preempt_last_resort_possible()) {
+            !preempt_boundable(slot) || !preempt_last_resort_possible()) {
             return false;
         }
 
@@ -5719,34 +6170,140 @@ private:
             return false;
         }
 
-        std::vector<const server_slot *> older;
-
-        for (const auto & other : slots) {
-            if (&other != &slot && other.task && other.is_processing() && other.task->id < slot.task->id) {
-                older.push_back(&other);
-            }
-        }
-
-        std::sort(older.begin(), older.end(), [](const server_slot * a, const server_slot * b) { return a->task->id < b->task->id; });
-
         int32_t n_active = 0;
 
-        for (const auto * other : older) {
-            const bool waiting = other->state == SLOT_STATE_STARTED && other->n_preempt == 0 && preempt_parkable(*other) && n_active >= n_max;
-
-            if (!waiting) {
-                n_active++;
+        for (const auto & other : slots) {
+            if (&other == &slot || !other.task || !other.is_processing() || other.task->is_child()) {
+                continue;
             }
+
+            // an older one is in flight, or starts first
+            n_active += other.task->id < slot.task->id || preempt_newer_in_flight(other);
         }
 
         return n_active >= n_max;
     }
 
+    // [TAG_PREEMPT] Whether an older request that has not started counts this newer one. Not one that waits for its own start or for the prompt of its
+    // donor (which can be the older one), nor one that may never end: the older one would wait for it for ever.
+    bool preempt_newer_in_flight(const server_slot & slot) const {
+        const bool waits = slot.state == SLOT_STATE_WAIT_OTHER || (slot.state == SLOT_STATE_STARTED && slot.n_preempt == 0 && preempt_boundable(slot));
+
+        return !waits && !preempt_endless(slot);
+    }
+
+    // [TAG_PREEMPT] A never-started prompt that waits holds only the cached prefix of its previous request, which saves a re-prefill and nothing else.
+    // It goes to the prompt cache, as an idle chat does, and is loaded again when the request starts.
+    void preempt_drop_cached(server_slot & slot, const char * why) {
+        SLT_INF(slot, "drops its cached prompt of %d tokens: it waits, and %s\n", slot.prompt.n_tokens(), why);
+
+        if (params_base.cache_idle_slots && slot.task && slot_reuses_prefix(*slot.task)) {
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+
+            slot.prompt_load_later = true;  // also when an equal prompt was in the cache already
+        }
+
+        slot.prompt_clear();
+        slot.preempt_ckpt_restored = false;
+    }
+
+    // [TAG_PREEMPT] A request that starts now gets its saved chat back from the prompt cache, if there was no room for it at its launch. Else the whole
+    // chat was read again: with three chats on two recurrent state rows that was nearly every turn.
+    void preempt_load_waiting() {
+        for (auto & slot : slots) {
+            if (!slot.prompt_load_later || slot.state != SLOT_STATE_STARTED || !slot.task || slot.prompt.n_tokens() > 0 || preempt_held(slot)) {
+                continue;
+            }
+
+            if (!prompt_cache || !slot_reuses_prefix(*slot.task)) {
+                slot.prompt_load_later = false;
+                continue;
+            }
+
+            const auto lora = get_task_lora(*slot.task);
+
+            bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
+            while (!loaded && try_clear_idle_slots()) {
+                loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
+            }
+
+            // no room yet: it starts without, or is parked before its first token and tries again when it comes back
+            if (!loaded) {
+                slot.prompt_clear();
+                continue;
+            }
+
+            slot.prompt_load_later = false;
+
+            if (slot.prompt.n_tokens() > 0) {
+                SLT_INF(slot, "loaded its saved prompt of %d tokens at its start\n", slot.prompt.n_tokens());
+                prompt_cache->update();
+            }
+        }
+    }
+
+    // [TAG_PREEMPT] Under pressure the prompts outside the admission bound, and held n_cmpl > 1 prompts, which cannot be parked, give up their cells first (newest first) and keep waiting. Parked
+    // instead, they would spend the swaps promised to the requests in flight and come back past the bound.
+    // A slot waiting for a prompt donor gets that slot's cells in place of its own, and nothing else can move them meanwhile.
+    bool preempt_release_waiting(bool donor_only = false) {
+        server_slot * res = nullptr;
+
+        for (auto & slot : slots) {
+            const bool on_donor = slot.state == SLOT_STATE_WAIT_OTHER && slot.id_slot_donor != -1;
+            const bool on_bound = !donor_only && slot.state == SLOT_STATE_STARTED &&
+                (preempt_concurrency_held(slot) || (preempt_is_family(slot) && preempt_held(slot)));
+
+            if ((on_donor || on_bound) && slot.prompt.n_tokens() > 0 && (!res || slot.task->id > res->task->id)) {
+                res = &slot;
+            }
+        }
+
+        if (!res) {
+            return false;
+        }
+
+        preempt_drop_cached(*res, "the requests in flight need the cells");
+
+        return true;
+    }
+
+    // [TAG_PREEMPT] Whether the head comes back once every held prompt has left the cache: they take no step, so the head need not wait its turn for them.
+    bool preempt_held_make_room(const server_slot & head) const {
+        int32_t n_held = 0;
+
+        for (const auto & slot : slots) {
+            if (preempt_held(slot)) {
+                n_held += slot.prompt.n_tokens();
+            }
+        }
+
+        if (n_held == 0) {
+            return false;
+        }
+
+        const int32_t n_ctx  = kv_cells_now(); // in place of the member
+        const int32_t n_left = std::max(0, preempt_kv_used() + preempt_kv_reserve() - n_held);
+        const int32_t margin = n_left == 0 ? 0 : preempt_n_margin();
+
+        if (n_left + preempt_n_need(head) + margin > (int32_t) n_ctx) {
+            return false;
+        }
+
+        const int64_t projected = preempt_kv_projected();
+        const int32_t n_final   = preempt_n_final(head);
+
+        return n_left == 0 || projected < 0 || n_final < 0 || projected - n_held + n_final + margin <= (int64_t) n_ctx;
+    }
+
     bool preempt_victim_eligible(server_slot & slot, const server_slot * exempt, bool recompute) {
         // Before the batch is built every slot is at a token boundary; a slot holding no cells is still worth parking.
+        // In the middle of a batch a prompt whose last tokens are in it counts too: giving the batch up makes it a prompt being read again.
         if (slot.state != SLOT_STATE_GENERATING &&
             slot.state != SLOT_STATE_PROCESSING_PROMPT &&
-            slot.state != SLOT_STATE_STARTED) {
+            slot.state != SLOT_STATE_STARTED &&
+            !(slot.state == SLOT_STATE_DONE_PROMPT && preempt_in_batch)) {
             return false;
         }
 
@@ -5795,6 +6352,66 @@ private:
         preempt_reserved_for = head;
     }
 
+    // [TAG_PREEMPT] Whether any request takes a step: neither parked, nor held, nor waiting for another one's prompt. If none does, no cell ever comes
+    // free by itself.
+    bool preempt_any_step() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && slot.state != SLOT_STATE_WAIT_OTHER && !preempt_held(slot)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // [TAG_PREEMPT] The newest held request gives up its cells: a prompt that has not started drops its cached prefix, one under way is parked.
+    bool preempt_release_held() {
+        server_slot * res = nullptr;
+
+        for (auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && slot.prompt.n_tokens() > 0 && preempt_held(slot) &&
+                    (slot.state == SLOT_STATE_STARTED || preempt_parkable(slot)) && (!res || preempt_rank(slot) > preempt_rank(*res))) {
+                res = &slot;
+            }
+        }
+
+        if (!res) {
+            return false;
+        }
+
+        if (res->state == SLOT_STATE_STARTED) {
+            preempt_drop_cached(*res, "nobody runs, so the oldest parked request needs the cells");
+            return true;
+        }
+
+        return preempt_park(*res, !preempt_fits_budget(*res));
+    }
+
+    // [TAG_PREEMPT] A request that may never end by itself: a realtime transcription, or no output limit with context shift.
+    bool preempt_endless(const server_slot & slot) const {
+        return slot.is_processing() && slot.task && (slot.audio_stream || slot.task->type == SERVER_TASK_TYPE_REALTIME ||
+                slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT || (params_base.ctx_shift && slot.n_remaining() < 0));
+    }
+
+    // [TAG_PREEMPT] An n_cmpl > 1 request needs all its slots at once. Single requests that came later took every slot that got free, so with parks a
+    // stream of them passed it without a limit. They wait for it now, in the order of arrival, unless too many slots run without an end: then it cannot
+    // start whatever they do.
+    bool preempt_older_parent_waits(const server_task & task) {
+        if (params_base.preempt_ram_mib == 0) {
+            return false;
+        }
+
+        size_t n_ending = 0;
+        for (const auto & slot : slots) {
+            n_ending += !preempt_endless(slot);
+        }
+
+        return queue_tasks.any_deferred([&](const server_task & other) {
+            const bool on_endless = other.id_slot != -1 && preempt_endless(slots[other.id_slot % slots.size()]);
+            return other.is_parent() && other.id < task.id && !on_endless && other.child_tasks.size() + 1 <= n_ending;
+        });
+    }
+
     // [TAG_PREEMPT] Resume order: arrival.
     bool preempt_resumes_before(const server_slot & a, const server_slot & b) const {
         return preempt_rank(a) < preempt_rank(b);
@@ -5805,9 +6422,35 @@ private:
         return slot.preempt_rank >= 0 ? slot.preempt_rank : 2 * (int64_t) slot.task->id;
     }
 
+    // [TAG_PREEMPT] A request that cannot be parked (n_cmpl > 1) pushes even the oldest one out when it needs cells. So it does not start before an older
+    // resumed request has had its turn (preempt_served()), or a stream of them would swap that one in and out without progress.
+    bool preempt_turn_held(const server_slot & slot) const {
+        if (slot.state != SLOT_STATE_STARTED || !preempt_is_family(slot) || !preempt_last_resort_possible()) {
+            return false;
+        }
+
+        for (const auto & other : slots) {
+            if (&other != &slot && other.is_processing() && !other.preempt_is_out() && other.n_preempt > 0 && preempt_parkable(other) &&
+                    other.task->id < slot.task->id && !preempt_served(other)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // [TAG_PREEMPT] A never-resident prompt waits while the head's reservation stands. Re-prefills, resumed prompts, and empty or rejected prompts go on.
     bool preempt_held(const server_slot & slot) const {
         if (preempt_concurrency_held(slot)) {
+            return true;
+        }
+
+        // [TAG_KVU_RSROWS] no free recurrent state row
+        if (preempt_rs_held(slot)) {
+            return true;
+        }
+
+        if (preempt_turn_held(slot)) {
             return true;
         }
 
@@ -5819,8 +6462,9 @@ private:
             return false;
         }
 
-        // [TAG_PREEMPT] An n_cmpl > 1 prompt on cells cannot be parked or rotated, so holding it keeps the head from the cells it sits on.
-        if (preempt_is_family(slot) && slot.prompt.n_tokens() > 0) {
+        // [TAG_PREEMPT] An n_cmpl > 1 prompt being processed cannot be parked or rotated, so holding it keeps the head from the cells it sits on. One that
+        // has not started only sits on the slot's previous prompt, which is dropped for the head: let through, a stream of them kept the head out for ever.
+        if (preempt_is_family(slot) && slot.prompt.n_tokens() > 0 && slot.state != SLOT_STATE_STARTED) {
             return false;
         }
 
@@ -5853,8 +6497,15 @@ private:
 
         slot.preempt_hold_logged = true;
 
+        // [TAG_KVU_RSROWS]
+        if (preempt_rs_held(slot) && !preempt_concurrency_held(slot)) {
+            SLT_INF(slot, "request waits: the %d recurrent state rows (--kv-resident-seqs) are held or promised to older requests%s\n",
+                    preempt_rs_rows, preempt_rs_need(slot) > 1 ? " (an n_cmpl family takes one per member)" : "");
+            return;
+        }
+
         if (preempt_concurrency_held(slot) || !preempt_reserved_for) {
-            SLT_INF(slot, "request waits: %d older requests in flight already use every swap --preempt-ram %d MiB can hold (--preempt-recompute is off)\n",
+            SLT_INF(slot, "request waits: %d requests in flight already use every swap --preempt-ram %d MiB can hold (--preempt-recompute is off)\n",
                     preempt_max_active(), params_base.preempt_ram_mib);
             return;
         }
@@ -5978,7 +6629,12 @@ private:
             }
         }
 
-        send_preempt_notice(slot, true);
+        // a prompt that waited behind the prompts of other slots has told its stream already, see notice_wait()
+        if (!slot.wait_notified) {
+            send_preempt_notice(slot, true);
+        }
+        slot.wait_notified = false;
+        slot.t_wait_us     = 0;
 
         return true;
     }
@@ -6027,6 +6683,10 @@ private:
         const int32_t n_ctx = kv_cells_now(); // in place of the member
         const int32_t n_cells = n_ctx;
 
+        // [TAG_KVU_RSROWS] before a parked slot asks for a row
+        while (preempt_rs_release_over()) {
+        }
+
         // nobody parked: nothing to resume
         while (any_out) {
             preempt_update_reservation();
@@ -6052,12 +6712,13 @@ private:
 
             server_slot * best = nullptr;
 
+            // against the whole context, not n_cells: a KV that could not grow is tried again by the decode of the resumed request
             const auto impossible = std::find_if(parked.begin(), parked.end(),
-                    [this, n_cells](const server_slot * slot) { return preempt_n_need(*slot) > n_cells; });
+                    [this](const server_slot * slot) { return preempt_n_need(*slot) > this->n_ctx; });
 
             if (impossible != parked.end()) {
                 SLT_WRN(**impossible, "parked sequence of %d tokens cannot fit the pool of %d cells even alone, failing it\n",
-                        preempt_n_need(**impossible), n_cells);
+                        preempt_n_need(**impossible), this->n_ctx);
                 send_error(**impossible, "Context size has been exceeded.");
                 (*impossible)->release();
                 continue;
@@ -6072,6 +6733,23 @@ private:
                 const int64_t projected = occupied == 0 ? 0 : preempt_kv_projected();
 
                 for (auto * slot : parked) {
+                    // [TAG_KVU_RESIDENT] the SWA cache is a second pool when it holds fewer windows than slots
+                    if (!preempt_swa_room(*slot)) {
+                        continue;
+                    }
+
+                    // [TAG_KVU_RSROWS] and the recurrent state rows a third one
+                    if (!preempt_rs_room(*slot)) {
+                        continue;
+                    }
+
+                    // [TAG_PREEMPT] In an empty cache the head always resumes. It may end past the cells a lent KV has while it cannot grow (n_cells < n_ctx),
+                    // but only a decode tries the growth again: waiting for it with nobody running would never end.
+                    if (occupied == 0) {
+                        best = slot;
+                        break;
+                    }
+
                     if (occupied + preempt_n_need(*slot) + margin <= n_cells &&
                         (projected < 0 || preempt_n_final(*slot) < 0 || projected + preempt_n_final(*slot) + margin <= (int64_t) n_cells)) {
                         best = slot;
@@ -6087,16 +6765,30 @@ private:
                     continue;
                 }
 
-                if (!try_clear_idle_slots()) {
+                if (!try_clear_idle_slots() && !preempt_release_waiting(/* donor_only */ true)) {
                     break;
                 }
             }
 
+            // [TAG_PREEMPT] Nobody takes a step, so waiting would never end, however few cells are in use: the held requests give theirs up one by one, until
+            // the head fits or the cache is empty. With nothing left to give up it resumes all the same, and goes on or ends with an error.
+            if (!best && !preempt_any_step()) {
+                if (preempt_release_held()) {
+                    continue;
+                }
+
+                best = parked.front();
+            }
+
             // Nothing fits: once the head has waited its turn, park a resident, since one may hold the room indefinitely.
+            // [TAG_PREEMPT] Held prompts on cells go at once when that is enough: with nobody else resident nothing would ever move them.
             if (!best) {
                 server_slot * head = parked.front();
 
-                if (ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_US) {
+                const bool waited    = ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_US;
+                const bool held_room = preempt_held_make_room(*head);
+
+                if (waited || held_room) {
                     const int32_t occupied = preempt_kv_used() + preempt_kv_reserve();
                     const int32_t need     = preempt_n_need(*head);
                     const int32_t margin   = preempt_n_margin();
@@ -6126,11 +6818,14 @@ private:
                             // [TAG_PREEMPT] Residents that have had their service since resuming, and held prompts sitting on cells.
                             const bool held = preempt_held(slot) && slot.prompt.n_tokens() > 0;
 
-                            if (!held && (slot.state != SLOT_STATE_GENERATING || !preempt_served(slot))) {
+                            if (!held && (!waited || slot.state != SLOT_STATE_GENERATING || !preempt_served(slot))) {
                                 continue;
                             }
 
-                            if (!preempt_parkable(slot)) {
+                            // an n_cmpl > 1 prompt is only dropped, and only while it is held before its start: it has no members on its cells yet
+                            const bool drop_only = !preempt_parkable(slot);
+
+                            if (drop_only && !(held && slot.state == SLOT_STATE_STARTED)) {
                                 continue;
                             }
 
@@ -6144,7 +6839,8 @@ private:
                             }
 
                             // The head's bytes are not credited: the resident is parked before the head is freed, so both states are held at once.
-                            if (!with_recompute && !preempt_fits_budget(slot)) {
+                            // [TAG_PREEMPT] A held prompt has sent nothing, so when the budget cannot swap it, its cells are dropped and it starts over.
+                            if (!with_recompute && !(held && (held_room || drop_only)) && !preempt_fits_budget(slot)) {
                                 budget_refused = true;
                                 continue;
                             }
@@ -6187,6 +6883,15 @@ private:
                         drop_futile();
 
                         recompute = pick != nullptr;
+                    }
+
+                    if (pick && preempt_held(*pick) && (!preempt_parkable(*pick) || !preempt_fits_budget(*pick))) {
+                        if (pick->state == SLOT_STATE_STARTED) {
+                            preempt_drop_cached(*pick, "the oldest parked request needs the cells");
+                            continue;
+                        }
+
+                        recompute = true;
                     }
 
                     const int32_t n_rotated = pick ? pick->prompt.n_tokens() : 0;
@@ -6281,6 +6986,27 @@ private:
 
         preempt_update_reservation();
 
+        // [TAG_KVU_RSROWS] the prompts that may take a row now find it free: purge idle slots that still hold one
+        while (preempt_rs_rows > 0) {
+            int32_t n_free = 0;
+            llama_rs_n_rows(ctx_tgt, &n_free);
+
+            int32_t n_want = 0;
+            for (const auto & slot : slots) {
+                n_want += preempt_rs_wants(slot) && !preempt_held(slot) ? 1 : 0;
+            }
+
+            if (n_want <= n_free || !try_clear_idle_slots()) {
+                break;
+            }
+        }
+
+        // [TAG_KVU_RSROWS] a waiting request must not keep the row of its previous prompt from an older one the row gate holds
+        while (preempt_rs_release_held()) {
+        }
+
+        preempt_load_waiting();
+
         if (preempt_test_every > 0) {
             for (auto & slot : slots) {
                 if (slot.state != SLOT_STATE_GENERATING || !preempt_parkable(slot) ||
@@ -6314,12 +7040,12 @@ private:
                 continue;
             }
 
-            // [TAG_PREEMPT] The step fits and purging idle slots would cover the margin: purging is instant, so keep their caches until the step needs the cells.
+            // [TAG_PREEMPT] The step fits and purging idle slots would cover the margin: purging is quick, so keep their caches until the step needs the cells.
             if (n_used <= n_cells && n_used - preempt_n_idle_cells() + preempt_n_margin() <= n_cells) {
                 break;
             }
 
-            if (try_clear_idle_slots()) {
+            if (try_clear_idle_slots() || preempt_release_waiting()) {
                 continue;
             }
 
@@ -6355,6 +7081,34 @@ private:
                         preempt_kv_used(), n_cells, n_used,
                         victim->n_preempt);
             }
+        }
+
+        // [TAG_KVU_RESIDENT] the SWA cache is a second pool when it holds fewer windows than slots
+        while (preempt_swa_crowded()) {
+            if (preempt_normalize_started_all() || try_clear_idle_slots() || preempt_release_waiting()) {
+                continue;
+            }
+
+            bool recompute = false;
+
+            server_slot * victim = preempt_pick_victim(&recompute);
+
+            if (!victim) {
+                break;
+            }
+
+            const int32_t n_tokens = victim->prompt.n_tokens();
+
+            if (!preempt_park(*victim, recompute)) {
+                break;
+            }
+
+            SLT_WRN(*victim, "preempted: %d cells %s, %.1f MiB parked: beside the windows of the others a prompt would be read less than %d tokens per step (SWA cache of %d cells), preemptions %d\n",
+                    n_tokens,
+                    victim->preempt_recompute ? "dropped" : "released",
+                    victim->preempt_state_size() / (1024.0 * 1024.0),
+                    preempt_swa_read_min(), preempt_swa_cells,
+                    victim->n_preempt);
         }
     }
 
@@ -6810,7 +7564,7 @@ private:
                 }
 
                 // to prevent starvation, requests that waited while a request was paused can start again
-                queue_tasks.pop_deferred_tasks(slot.id);
+                queue_tasks.pop_deferred_tasks(slot.id, /* in_order = */ params_base.preempt_ram_mib != 0);
             }
         });
 
@@ -7152,11 +7906,11 @@ private:
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
             if (ctx_dft) {
-                if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                }
-
-                if (!spec_rollback(slot, ckpt.pos_max + 1, true)) {
+                if (use_ckpt_dft && !ckpt_load(slot, ckpt, /* dft_only = */ true)) {
+                    SLT_WRN(slot, "%s", "failed to restore the draft state, no draft for this token\n");
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                    draft.clear();
+                } else if (!spec_rollback(slot, ckpt.pos_max + 1, true)) {
                     slot_reset_rollback(slot);
                     return;
                 }
@@ -7328,7 +8082,8 @@ private:
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
-                        slot.ckpt_restored = false;
+                        slot.ckpt_restored = slot.preempt_ckpt_restored;
+                        slot.preempt_ckpt_restored = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
@@ -7503,6 +8258,13 @@ private:
                                 n_past = 0;
                             }
 
+                            // the cells are gone although the slot still lists the tokens - process the whole prompt again, only this request pays for it
+                            // ref: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237
+                            if (n_past > 0 && n_past <= slot.prompt.n_tokens() && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) == -1) {
+                                SLT_ERR(slot, "no cells for %d of %d cached tokens, the whole prompt is processed again\n", n_past, (int) slot.prompt.tokens.size());
+                                n_past = 0;
+                            }
+
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
@@ -7513,10 +8275,6 @@ private:
 
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
-                                if (pos_min == -1) {
-                                    SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
-                                    GGML_ABORT("pos_min == -1, but n_past > 0 - should not happen: https://github.com/ggml-org/llama.cpp/pull/13833#discussion_r2116181237");
-                                }
 
                                 // when the prompt prefix does not match, print the tokens around the mismatch
                                 // this is useful for debugging prompt caching
@@ -7567,13 +8325,18 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
-                                        !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                                        if (cur.id_task != -1) {
-                                            GGML_ABORT("failed to restore context checkpoint\n");
-                                        }
-                                        // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
-                                        SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
+                                    bool loaded = ckpt_load(slot, cur);
+
+                                    // [TAG_KVU_RESIDENT] With fewer windows than slots (--kv-resident-seqs) the windows of the running requests can leave no
+                                    // room for this one, which can be larger than what the slot holds now.
+                                    while (!loaded && preempt_n_seq_resident > 0 && try_clear_idle_slots()) {
+                                        loaded = ckpt_load(slot, cur);
+                                    }
+
+                                    if (!loaded) {
+                                        // no room, or restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
+                                        SLT_WRN(slot, "failed to load context checkpoint%s, the whole prompt is processed again\n",
+                                                cur.id_task != -1 ? "" : " restored from a slot file");
                                         reuse = {};
                                     } else {
                                         // restore the draft's speculative state
@@ -8377,7 +9140,7 @@ private:
 
     // [TAG_PREEMPT] For clients deciding whether to rely on parking; notices is the in-stream notice protocol version.
     json preempt_props() const {
-        return json {
+        json res = json {
             { "enabled",     params_base.kv_unified && slots.size() >= 2 && params_base.preempt_ram_mib != 0 &&
                              !preempt_recurrent && !preempt_unshared && ctx_tgt && llama_get_memory(ctx_tgt) },
             { "ram_mib",     params_base.preempt_ram_mib },
@@ -8388,6 +9151,13 @@ private:
             { "policy",      "fcfs" },
             { "recompute",   params_base.preempt_recompute },
         };
+
+        // [TAG_KVU_RESIDENT] only with --kv-resident-seqs, so the default contract keeps its keys
+        if (preempt_n_seq_resident > 0) {
+            res["resident"] = preempt_n_seq_resident;
+        }
+
+        return res;
     }
 
     bool preempt_last_resort_possible() const {
@@ -8439,6 +9209,10 @@ private:
         const int32_t n_ctx = kv_cells_now(); // in place of the member
         const int32_t n_cells  = n_ctx;
         int32_t       n_parked = 0;
+
+        while (preempt_release_waiting()) {
+            n_parked++;
+        }
 
         for (;;) {
             const int32_t n_used = preempt_kv_used() + preempt_kv_reserve();
@@ -8517,6 +9291,11 @@ private:
                 n = n_freed;
             }
 
+            // one that waits for its start holds no cells: ending it frees nothing, and the next one that comes would be ended as well
+            if (n <= 0) {
+                continue;
+            }
+
             if (family < 0 || n > n_cells) {
                 family  = family_of(slot);
                 n_cells = n;
@@ -8536,7 +9315,7 @@ private:
         for (auto & slot : slots) {
             if (running(slot) && preempt_is_family(slot) && family_of(slot) == family) {
                 SLT_WRN(slot, "%s", "the n_cmpl > 1 request holding the most cells cannot be parked, ending it alone\n");
-                send_error(slot, "Context size has been exceeded.");
+                send_error(slot, kv_full_error());
                 slot.release();
                 slot.prompt_clear();
             }
@@ -8623,6 +9402,12 @@ private:
         }
 
         return false;
+    }
+
+    bool batch_reads_prompt() const {
+        return std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT;
+        });
     }
 
     // returns true = success ; false = retry with smaller batch size
@@ -8730,7 +9515,31 @@ private:
                 std::string err;
 
                 // [TAG_PREEMPT] Halving would split a slot's sampled token from its draft and make the verify step throw.
-                if (ret == 1 && n_batch > 1 && preempt_last_resort_possible() && batch_has_spec_groups()) {
+                // [TAG_KVU_RESIDENT] When only the window cache is short, a narrower step still reads the prompt at speed and spec_view_size() keeps the drafts
+                // whole. Parked at the first failure, a second chat would wait for the whole reply of the first.
+                const bool narrower = (int32_t) batch.view.size() > preempt_swa_read_min() && preempt_swa_read_min() > 0;
+
+                // [TAG_KVU_RESIDENT] The windows filled up in the middle of the batch: the rest of it would crawl through, so the batch is given up and the newest
+                // request parked, as preempt_swa_crowded() does between steps. With nobody to park it goes on as before.
+                if (ret == 1 && n_batch > 1 && preempt_swa_read_min() > 0 && !narrower && preempt_last_resort_possible() && batch_reads_prompt()) {
+                    if (try_clear_idle_slots()) {
+                        return false;  // retry at the same width
+                    }
+
+                    // asked first: with nobody to park, the last resort ends an n_cmpl > 1 request
+                    bool recompute = false;
+
+                    preempt_in_batch = true;
+                    const bool any = preempt_pick_victim(&recompute) != nullptr;
+                    preempt_in_batch = false;
+
+                    if (any && preempt_last_resort(off)) {
+                        preempt_batch_abandoned = true;
+                        return true;
+                    }
+                }
+
+                if (ret == 1 && n_batch > 1 && preempt_last_resort_possible() && batch_has_spec_groups() && !narrower) {
                     if (try_clear_idle_slots()) {
                         SRV_WRN("%s", "failed to find free space in the KV cache, retrying after purging an idle slot\n");
                         return false;  // retry at the same width
@@ -8747,11 +9556,7 @@ private:
 
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
-                    err = "Context size has been exceeded.";
-                    if (const uint32_t n_stuck = llama_kv_lend_stuck_cells(ctx_tgt); n_stuck > 0) {
-                        err = string_format("Not enough free device memory to grow the KV cache past %u tokens. Close other programs that use the GPU "
-                                "and try again, or start a shorter chat.", n_stuck);
-                    }
+                    err = kv_full_error();
                 }
 
                 if (ret == -1) {
@@ -8831,7 +9636,8 @@ private:
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
-            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent()) {
+            // when the batch was split for lack of cells, the end of the prompt can still be ahead: its members would start from a cut state
+            if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() && slot.i_batch < off + (int32_t) batch.view.size()) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
@@ -9126,10 +9932,9 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-
-                        if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                        if (!ckpt_load(slot, ckpt)) {
+                            slot_reset_restore(slot, "draft verify");
+                            return;
                         }
 
                         if (!spec_rollback(slot, ckpt.pos_max + 1)) {
@@ -9296,16 +10101,16 @@ private:
                 // back to the state before the verify batch: the cache ends before the token sampled last
                 const auto & ckpt = slot.spec_ckpt;
 
-                GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-
-                if (slot.ctx_dft) {
-                    GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                if (ckpt_load(slot, ckpt)) {
+                    if (!spec_rollback(slot, ckpt.pos_max + 1)) {
+                        return false;
+                    }
+                    slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                } else {
+                    // the reply is complete, only the next turn processes the prompt again
+                    SLT_WRN(slot, "%s", "failed to restore the speculative checkpoint after the last token, the cached prompt is dropped\n");
+                    slot.prompt_clear();
                 }
-
-                if (!spec_rollback(slot, ckpt.pos_max + 1)) {
-                    return false;
-                }
-                slot.prompt.tokens.keep_first(ckpt.n_tokens);
                 restored = true;
             } else {
                 n_drop = 0;
