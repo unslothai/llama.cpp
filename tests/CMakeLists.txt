@@ -492,6 +492,9 @@ unset(LLAMA_TEST_NAME)
 llama_build(test-backend-allreduce.cpp LINK ggml)
 llama_build_and_test(test-moe-scale-reduce.cpp LABEL "main behavior" LINK ggml)
 
+# needs a qwen4exp model and a device, see tests/test-qsa-view-device.cpp
+llama_build(test-qsa-view-device.cpp LINK llama ggml)
+
 # needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
 llama_build(test-qsa-compact-indexer.cpp)
 

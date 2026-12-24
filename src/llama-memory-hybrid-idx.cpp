@@ -5,6 +5,8 @@
 #include "llama-io.h"
 #include "llama-model.h"
 
+#include "ggml-cpp.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -785,6 +787,54 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled(int64_t
             (kpool - 1)*k_src->nb[1] + ggml_row_size(k_src->type, n_tok));
 }
 
+// The scheduler places the scoring by what the device accepts: a refused view would move it to the CPU in every QSA layer of
+// every small ubatch, with a copy of the keys and two more graph splits each. LLAMA_QSA_VIEW_CHECK=0 skips the question.
+bool llama_memory_hybrid_idx::kpool_view_supported() const {
+    if (kpool_view_ok >= 0) {
+        return kpool_view_ok != 0;
+    }
+    static const bool check = [] {
+        const char * env = getenv("LLAMA_QSA_VIEW_CHECK");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    kpool_view_ok = 1;
+    if (!check || mem_idx == nullptr || get_kpool() == 0) {
+        return true;
+    }
+    const int64_t kpool  = get_kpool();
+    const int64_t n_embd = hparams_idx.indexer_head_size;
+    const int64_t n_head = hparams_idx.indexer_n_head;
+    for (const uint32_t il : mem_idx->get_layer_ids()) {
+        ggml_tensor * k = mem_idx->get_k_storage(il);
+        if (k == nullptr || k->buffer == nullptr || k->ne[1] < kpool) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k->buffer));
+        if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        ggml_init_params params = {
+            /*.mem_size   =*/ 16*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        // the op of build_qsa_mask for one token, over every pool the cache can hold
+        const int64_t n_pool = k->ne[1]/kpool;
+        ggml_tensor * keys = llama_memory_hybrid_idx_context::kpool_access(ctx.get(), k, n_embd).view_pooled(n_pool, kpool);
+        ggml_tensor * q    = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_embd, n_head, 1);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_head, 1);
+        ggml_tensor * m    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_pool, 1);
+        if (!ggml_backend_dev_supports_op(dev, ggml_lightning_indexer(ctx.get(), q, keys, w, m))) {
+            LLAMA_LOG_INFO("%s: %s cannot score the pooled %s keys of layer %u in place, they are gathered instead\n", __func__,
+                    ggml_backend_dev_name(dev), ggml_type_name(k->type), il);
+            kpool_view_ok = 0;
+            break;
+        }
+    }
+    return kpool_view_ok != 0;
+}
+
 bool llama_memory_hybrid_idx_context::kpool_identity() const {
     static const bool enabled = [] {
         const char * env = getenv("LLAMA_QSA_VIEW");
@@ -794,6 +844,9 @@ bool llama_memory_hybrid_idx_context::kpool_identity() const {
         return false;
     }
     if (mem->get_mem_idx()->get_n_stream() != 1) {
+        return false;
+    }
+    if (!mem->kpool_view_supported()) {
         return false;
     }
     const auto & lay = mem->kpool_layout_get();
