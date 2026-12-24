@@ -2398,8 +2398,20 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
     }
 
+    const bool keep_plans = ggml_gallocr_keeps_plans(sched->galloc);
+    bool moved = false;
+    if (keep_plans && ggml_gallocr_use_plan(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, &moved)) {
+        if (moved) {
+            // the split inputs are at other addresses than those of the last graph
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
+        }
+        return ggml_gallocr_alloc_graph(sched->galloc, &sched->graph);
+    }
+
     // allocate graph
-    if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    if (keep_plans || backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -3940,6 +3952,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
     }
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+    if (sched->n_copies > 1) {
+        ggml_gallocr_set_keep_plans(sched->galloc, false); // the copies take turns as sources of the same graph
+    }
     sched->op_offload = op_offload;
 
     {
@@ -4123,6 +4138,9 @@ ggml_backend_sched_t ggml_backend_sched_new_child(
 
     ggml_gallocr_free(sched->galloc);
     sched->galloc = ggml_gallocr_new_child(parent->galloc);
+    if (sched->n_copies > 1) {
+        ggml_gallocr_set_keep_plans(sched->galloc, false);
+    }
 
     return sched;
 }
@@ -4149,7 +4167,10 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
         // measured with the prefetched copies bound as placeholders; otherwise a too large graph would drop the prefetch for good
         ggml_backend_sched_prefetch_bind(sched, /*dry =*/ true);
         size_t sizes[GGML_SCHED_MAX_BACKENDS] = { 0 };
-        ggml_gallocr_measure_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+        // with a kept plan nothing grows
+        if (!ggml_gallocr_has_plan(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+            ggml_gallocr_measure_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);
+        }
         for (int i = 0; i < sched->n_splits; i++) {
             struct ggml_backend_sched_split * split = &sched->splits[i];
             for (int j = 0; j < split->n_inputs; j++) {
