@@ -3,9 +3,6 @@
 
 name: Unsloth prebuilt offer
 
-# Makes a pre-release of unsloth-prebuilt.yml the latest release once whisper.cpp pairs with it.
-# How it works and how to hold a release back: scripts/unsloth/offer_release.py.
-
 on:
   # lint:workflow_triggers-allow-workflow_run
   # Justified: checks out the default branch only and reads nothing from the triggering run.

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Tests for offer_release.py and its two callers. Self-running like the sibling tests."""
 
 from __future__ import annotations
 
@@ -46,8 +45,6 @@ def archive(name: str, libs: list[str]) -> bytes:
 
 
 class Pages:
-    """Both release pages, answering the exact gh calls the script makes."""
-
     def __init__(self) -> None:
         self.lists: dict[str, list[dict]] = {offer.LLAMA_REPO: [], offer.WHISPER_REPO: []}
         self.assets: dict[tuple[str, str, str], bytes] = {}

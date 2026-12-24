@@ -3,20 +3,9 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Offer the newest llama.cpp prebuilt to users once a whisper.cpp release pairs with it.
 
-whisper.cpp bundles run on the ggml of the installed llama.cpp and can only be built once that
-release is public. Both are therefore published as pre-releases, which Studio skips, and this script
-clears both marks when they pair. All state is on the two release pages, so running it twice does
-nothing.
-
-To keep a release back on purpose, for example for a test of the public packages, put a line
-`hold: <reason>` into its release notes, or set the repository variable RELEASE_HOLD to the reason
-before it is published. The script then leaves both marks alone and succeeds; the hourly run offers
-the release after the line or the variable is gone.
-
-To take back a release that is already offered, add that line first and then mark both releases as
-pre-releases again: without the line the next run offers it once more.
-
-A release that waits is dropped for good once a newer release is offered.
+Until they pair, both stay pre-releases, which Studio skips. To hold a release back, add
+`hold: <reason>` to its notes or set RELEASE_HOLD to the reason. To take back an offered release,
+add that line first, then mark both as pre-releases again, or the next run offers it once more.
 """
 
 from __future__ import annotations
@@ -80,7 +69,6 @@ def newest_llama() -> dict | None:
 
 
 def hold_reason(release: dict) -> str | None:
-    """Why somebody keeps this release back, or None."""
     if (variable := os.environ.get("RELEASE_HOLD", "").strip()):
         return f"{variable} (repository variable RELEASE_HOLD)"
     line = HOLD.search(release.get("body") or "")
@@ -88,14 +76,12 @@ def hold_reason(release: dict) -> str | None:
 
 
 def absent_assets(release: dict, manifest: dict) -> list[str]:
-    """Files the manifest names that the release page does not hold completely."""
     held = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
     named = {a.get("asset_name") or a.get("asset") for a in manifest.get("artifacts") or []}
     return sorted(str(n) for n in named - held)
 
 
 def missing_libraries(tag: str, artifacts: list[dict]) -> list[str]:
-    """Libraries the whisper.cpp bundles load that llama.cpp release `tag` does not ship."""
     missing = []
     for art in artifacts:
         name = CPU_ASSETS[art["os"]].format(tag=tag, arch=art["arch"])
@@ -116,7 +102,6 @@ def missing_libraries(tag: str, artifacts: list[dict]) -> list[str]:
 
 
 def why_not_paired(tag: str, tree: str, manifest: dict) -> str | None:
-    """None when this whisper.cpp release works with llama.cpp `tag` on every platform."""
     slim = [a for a in manifest.get("artifacts") or [] if a.get("install_kind") == "slim"]
     fits = [
         a
@@ -133,7 +118,6 @@ def why_not_paired(tag: str, tree: str, manifest: dict) -> str | None:
 
 
 def check(tag: str, tree: str, seen: dict[str, str]) -> dict | None:
-    """The whisper.cpp release Studio would install after the switch, if it pairs with `tag`."""
     public = releases(WHISPER_REPO)
     if not public:
         return None
@@ -157,8 +141,7 @@ def edit_whisper(tag: str, *flags: str) -> None:
 
 
 def offer(tag: str, partner: dict | None) -> None:
-    # whisper.cpp first: in the seconds in between macOS still finds an older partner, and a refused
-    # token leaves both releases as they were.
+    # whisper.cpp first, so a refused token never leaves llama.cpp offered without its partner.
     switch = bool(partner and partner["prerelease"])
     if switch:
         edit_whisper(partner["tag_name"], *CLEAR)
@@ -220,7 +203,7 @@ def run(wait_minutes: float, poll_seconds: float, force: bool, dry_run: bool) ->
         partner = None if force else check(tag, tree, seen)
         if partner or force:
             if known != (current, len(seen)):
-                continue  # the downloads took time: read both pages again right before the switch
+                continue  # downloads took time: re-read both pages right before switching
             name = partner["tag_name"] if partner else "no partner checked"
             if dry_run:
                 print(f"dry run: would offer {tag} ({name})")

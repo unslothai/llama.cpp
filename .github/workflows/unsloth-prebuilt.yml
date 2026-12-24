@@ -1202,9 +1202,8 @@ jobs:
 
           # Reached only after the uploader verified every asset is present,
           # byte-identical and in state "uploaded".
-          # Public, but still a pre-release: Studio neither installs nor offers those.
-          # unsloth-prebuilt-offer.yml makes it the latest release once whisper.cpp pairs with it.
-          # Only from the draft: a same-tag run may have published it, and it may be offered already.
+          # Public, but still a pre-release: Studio skips it until unsloth-prebuilt-offer.yml offers it.
+          # Only from the draft: a same-tag run may already have published, and offered, it.
           [ "$(gh_retry release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft || true)" = "false" ] ||
             gh_retry release edit "$TAG" --repo "$REPO" --draft=false --prerelease
 
@@ -1244,8 +1243,7 @@ jobs:
 
       # whisper.cpp slim bundles are compiled against this release's ggml and
       # ship no libggml*, so a new ggml means whisper has to republish. Without
-      # this it only finds out on its own cron, and the release stays held back
-      # (unsloth-prebuilt-offer.yml) until then.
+      # this, it only finds out on its own cron.
       - name: Notify whisper.cpp
         if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
