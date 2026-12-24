@@ -56,7 +56,7 @@ import os
 import re
 import subprocess
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -600,15 +600,17 @@ def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, c
 def dropped_upstream(pin: dict, fork: str, path: str, line: str, base: str, cwd: Path) -> bool:
     """Upstream wrote `line` and upstream took it out again, so its absence is not the pin's loss.
 
-    `git diff` lists an unchanged line as removed and added again when the pin puts new code around it. As long as
-    upstream keeps the line that costs nothing. Once upstream drops it the merge rightly drops it too, and every pin
-    with such a diff would count as broken (b13685: 4 lines of server-context.cpp, 63 pins). Both must hold:
-      * the file has no more copies of the line at the pin than at its fork point, so the pin did not write one,
+    `git diff` lists an unchanged line as removed and added again when the pin puts new code around it. Once upstream
+    drops that line the merge rightly drops it too (b13685: 4 lines of server-context.cpp, 63 pins). Both must hold:
+      * every copy at the pin is at its fork point too, with the same indentation and the same line before and after
+        it: a line the pin wrote, moved into other code or indented anew is the pin's own,
       * the base tag no longer has it. If the base still does, a merge of this set lost it.
     """
-    def copies(rev: str) -> int:
-        return sum(w.strip() == line for w in text_at(rev, path, cwd).split("\n"))
-    return line not in base_lines(base, path, cwd) and 0 < copies(pin["sha"]) <= copies(fork)
+    def copies(rev: str) -> Counter:
+        lines = ["", *text_at(rev, path, cwd).split("\n"), ""]
+        return Counter(c for c in zip(lines, lines[1:], lines[2:]) if c[1].strip() == line)
+    at_pin = copies(pin["sha"])
+    return line not in base_lines(base, path, cwd) and bool(at_pin) and not at_pin - copies(fork)
 
 
 def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,

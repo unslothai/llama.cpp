@@ -540,13 +540,13 @@ KEEP = f"void keep() {{\n{OWN}\n}}\n"
 BODY = "".join(f"void f() {{\n    call_number_{i}();\n}}\n" for i in range(3))
 
 
-def upstream_line(pin_copies_it, upstream_drops_it, other_pin=False):
+def upstream_line(pin_copies_it, upstream_drops_it, other_pin=False, pin_text=None):
     d = Path(tempfile.mkdtemp(prefix="pcu_"))
     git(d, "init", "-q", "-b", "main")
     (d / "a.cpp").write_text(KEEP + BODY)
     git(d, "add", "-A"); git(d, "commit", "-qm", "root")
     git(d, "checkout", "-qb", "pin")
-    (d / "a.cpp").write_text(BODY + KEEP + (OWN + "\n" if pin_copies_it else ""))
+    (d / "a.cpp").write_text(pin_text or BODY + KEEP + (OWN + "\n" if pin_copies_it else ""))
     git(d, "commit", "-qam", "pin")
     shas = [git(d, "rev-parse", "HEAD").stdout.strip()]
     git(d, "checkout", "-q", "main")
@@ -568,6 +568,10 @@ rc, rep, err = upstream_line(False, True)
 check("a line upstream wrote and upstream dropped is not the pin's loss", rc == 0, err)
 rc, rep, err = upstream_line(True, True)
 check("a copy the pin itself wrote is still owed", rc == 1 and "compute_upstream_value" in err, err)
+for how, text in (("moved into its own code", KEEP.replace(OWN + "\n", "") + BODY.replace("    call_number_1();", OWN)),
+                  ("indented anew", BODY + KEEP.replace(OWN, "    " + OWN))):
+    rc, rep, err = upstream_line(False, True, pin_text=text)
+    check(f"a line of upstream the pin {how} is still owed", rc == 1 and "compute_upstream_value" in err, err)
 rc, rep, err = upstream_line(False, False)
 check("a line the base tag still has and the merge lost is still a loss", rc == 1 and "compute_upstream_value" in err, err)
 rc, rep, err = upstream_line(False, False, other_pin=True)
