@@ -881,6 +881,7 @@ bool llama_memory_hybrid_idx::kpool_view_supported() const {
     const int64_t kpool  = get_kpool();
     const int64_t n_embd = hparams_idx.indexer_head_size;
     const int64_t n_head = hparams_idx.indexer_n_head;
+    int n_ok = 0;
     for (const uint32_t il : mem_idx->get_layer_ids()) {
         ggml_tensor * k = mem_idx->get_k_storage(il);
         if (k == nullptr || k->buffer == nullptr || k->ne[1] < kpool) {
@@ -906,10 +907,14 @@ bool llama_memory_hybrid_idx::kpool_view_supported() const {
             LLAMA_LOG_INFO("%s: %s cannot score the pooled %s keys of layer %u in place, they are gathered instead\n", __func__,
                     ggml_backend_dev_name(dev), ggml_type_name(k->type), il);
             kpool_view_ok = 0;
-            break;
+            return false;
         }
+        n_ok++;
     }
-    return kpool_view_ok != 0;
+    if (n_ok > 0) {
+        LLAMA_LOG_INFO("%s: small ubatches score the pooled keys of %d layers in place\n", __func__, n_ok);
+    }
+    return true;
 }
 
 bool llama_memory_hybrid_idx_context::kpool_identity() const {
