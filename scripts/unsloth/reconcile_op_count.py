@@ -9,6 +9,7 @@ Two pins that each add an op both take `GGML_OP_COUNT`'s assert to N+1; git merg
 from __future__ import annotations
 
 import argparse
+import functools
 import re
 import subprocess
 import sys
@@ -33,46 +34,43 @@ class LayoutError(Exception):
     """A layout this tool cannot read, or a git lookup it needs, failed."""
 
 
+# The only places where something can start that has to be blanked.
+START_RE = re.compile(r"""R"|//|/\*|["']""")
+QUOTE_END = {q: re.compile(r"\\|" + q) for q in "\"'"}
+
+
+@functools.lru_cache(maxsize=256)
 def blank_comments_and_strings(text: str) -> str:
     """Same length as text, comments blanked to spaces, string and char literals to 'S'."""
-    out = list(text)
+    out, done = [], 0
     i, n = 0, len(text)
-    while i < n:
+    while m := START_RE.search(text, i):
+        i = m.start()
         c = text[i]
         delim = _raw_delim(text, i)
+        fill = "S"
         if delim is not None:
-            end =text.find(")" + delim + '"', i + len(delim) + 3)
+            end = text.find(")" + delim + '"', i + len(delim) + 3)
             j = n if end < 0 else end + len(delim) + 2
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = "S"
-            i = j
         elif text.startswith("//", i):
             j = text.find("\n", i)
             j = n if j < 0 else j
-            for k in range(i, j):
-                out[k] = " "
-            i = j
+            fill = " "
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
             j = n if j < 0 else j + 2
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = " "
-            i = j
-        elif c == "'" and re.search(r"(?<![\w.])\.?\d[\w.']*$", text[max(0, i - 64):i]):
-            i += 1      # C++14 digit separator, not a char literal
-        elif c in "\"'":
-            j = i + 1
-            while j < n and text[j] != c:
-                j += 2 if text[j] == "\\" else 1
-            j = min(j + 1, n)
-            for k in range(i, j):
-                if out[k] != "\n":
-                    out[k] = "S"
-            i = j
+            fill = " "
+        elif c == "R" or c == "'" and re.search(r"(?<![\w.])\.?\d[\w.']*$", text[max(0, i - 64):i]):
+            i += 1      # not a raw string, or a C++14 digit separator and not a char literal
+            continue
         else:
-            i += 1
+            j = i + 1
+            while (q := QUOTE_END[c].search(text, j)) and q[0] == "\\":
+                j = q.end() + 1
+            j = q.end() if q else n
+        out += (text[done:i], re.sub(r"[^\n]", fill, text[i:j]))
+        i = done = j
+    out.append(text[done:])
     return "".join(out)
 
 

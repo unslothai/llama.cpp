@@ -17,6 +17,8 @@ on:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
       - scripts/unsloth/pin_merge.py
+      - scripts/unsloth/read_pins.py
+      - scripts/unsloth/merge_pins.py
       - scripts/unsloth/pick_base.py
       - scripts/unsloth/merge_checks.py
       - scripts/unsloth/reconcile_op_count.py
@@ -50,6 +52,8 @@ on:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
       - scripts/unsloth/pin_merge.py
+      - scripts/unsloth/read_pins.py
+      - scripts/unsloth/merge_pins.py
       - scripts/unsloth/pick_base.py
       - scripts/unsloth/merge_checks.py
       - scripts/unsloth/reconcile_op_count.py
@@ -109,63 +113,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
-      - run: |
-          set -euo pipefail
-          . scripts/unsloth/net_retry.sh   # gh_retry: 3 retries, 15/30/60 s apart; a 404 fails at once
-          FILE=scripts/unsloth/pr-set.json
-          # Mirrors the resolve step's schema: a bare url string (required),
-          # or {"url": ..., "required": false} for a pin the release may ship
-          # without.
-          jq -e '.prs | type == "array" and all(.[];
-                   type == "string"
-                   or (type == "object" and (.url | type == "string")
-                       and ((if .required == null then true else .required end) | type == "boolean")))' "$FILE" >/dev/null \
-            || { echo "::error file=$FILE::.prs must be an array of PR url strings, or {url, required} objects" >&2; exit 1; }
-          URL_RE='^https://github\.com/(ggml-org|unslothai)/llama\.cpp/pull/([0-9]+)/commits/([0-9a-f]{40})/?$'
-          fail=0
-          while read -r url REQUIRED; do
-            if ! [[ "$url" =~ $URL_RE ]]; then
-              echo "::error file=$FILE::malformed entry '$url' (expected https://github.com/{ggml-org,unslothai}/llama.cpp/pull/<n>/commits/<40-hex-sha>)"
-              fail=1
-              continue
-            fi
-            SRC="${BASH_REMATCH[1]}/llama.cpp"; NUM="${BASH_REMATCH[2]}"; PIN="${BASH_REMATCH[3]}"
-            # Don't let a 404 under set -e kill the collect-all-errors loop.
-            if ! PR_JSON="$(gh_retry api "repos/${SRC}/pulls/${NUM}" --jq '{state: .state, commits: .commits, head: .head.sha}')"; then
-              echo "::error file=$FILE::could not fetch ${SRC}#${NUM} (nonexistent PR number in '$url', or a transient API failure)"
-              fail=1
-              continue
-            fi
-            STATE="$(jq -r .state <<<"$PR_JSON")"
-            COMMITS="$(jq -r .commits <<<"$PR_JSON")"
-            HEAD="$(jq -r .head <<<"$PR_JSON")"
-            if [ "$STATE" != "open" ]; then
-              if [ "$REQUIRED" != "false" ]; then
-                echo "::warning file=$FILE::${SRC}#${NUM} is ${STATE}; the nightly will keep merging its pinned commit (a no-op once the base tag contains it), so drop the entry when you no longer want that code"
-              else
-                echo "::warning file=$FILE::${SRC}#${NUM} is ${STATE}; the nightly will skip this optional entry"
-              fi
-            fi
-            # The commits listing is capped at 250 by the API; past that the
-            # membership check cannot be trusted, so skip it rather than
-            # false-fail a legitimate giant PR.
-            if [ "$COMMITS" -gt 250 ]; then
-              echo "::notice::${SRC}#${NUM} has ${COMMITS} commits (over the API listing cap); skipping pin membership check"
-            # Listed into a variable, not piped, for the same SIGPIPE reason as unsloth-prebuilt.yml.
-            elif ! PR_SHAS="$(gh_retry api "repos/${SRC}/pulls/${NUM}/commits" --paginate --jq '.[].sha')"; then
-              echo "::error file=$FILE::could not list the commits of ${SRC}#${NUM} (transient API failure); retry"
-              fail=1
-              continue
-            elif ! grep -qxF -- "$PIN" <<<"$PR_SHAS"; then
-              echo "::error file=$FILE::pinned commit ${PIN} is not a commit of ${SRC}#${NUM}"
-              fail=1
-              continue
-            fi
-            [ "$PIN" = "$HEAD" ] || echo "::notice::${SRC}#${NUM} pin ${PIN} is behind its head ${HEAD}"
-            echo "OK: ${SRC}#${NUM} @ ${PIN} (${STATE}, required=${REQUIRED})"
-          done < <(jq -r '.prs[] | if type == "string" then {url: ., required: true} else . end
-                          | "\(.url)\t\(if .required == null then true else .required end)"' "$FILE" | tr '\t' ' ')
-          exit "$fail"
+      # The resolve step's own checks (read_pins.py), but every bad entry is reported, not only the first.
+      - run: python3 scripts/unsloth/read_pins.py lint
 
   resolver-tests:
     # These tests existed for additive_merge.py and ran nowhere, so a change to a merge resolver was covered by nothing at all.
@@ -182,6 +131,8 @@ jobs:
           fail=0
           for t in scripts/unsloth/test_additive_merge.py \
                    scripts/unsloth/test_pin_merge.py \
+                   scripts/unsloth/test_read_pins.py \
+                   scripts/unsloth/test_merge_pins.py \
                    scripts/unsloth/test_pick_base.py \
                    scripts/unsloth/test_merge_checks.py \
                    scripts/unsloth/test_reconcile_op_count.py \

@@ -116,6 +116,8 @@ def ensure_objects(repo: Path, cands: list[tuple[str, str]], pins: list[dict], u
             if not (fetch(repo, f"https://github.com/{p['repo']}.git", p["sha"])
                     or fetch(repo, "origin", f"refs/pins/{p['sha']}")):
                 raise RuntimeError(f"could not fetch commit {p['sha']} for {p['repo']}#{p['number']}")
+    # only makes git faster (merge bases of a few hundred pins), so it may fail
+    git(repo, "commit-graph", "write", "--reachable", "--no-progress", check=False)
 
 
 def run_check(script: str, *args: str, cwd: Path) -> tuple[bool, str]:
@@ -185,7 +187,7 @@ def trial(repo: Path, ref: str, pins: list[dict], prs_json: str, tmp: Path) -> d
         return {"pin": "", "check": "merge_checks", "detail": out.splitlines()[-1] if out else ""}
     report = tmp / "pin_contract.json"
     ok, out = run_check("pin_contract.py", "--root", ".", "--base", ref, "--prs-json", prs_json,
-                        "--report", str(report), cwd=repo)
+                        "--jobs", str(os.cpu_count() or 1), "--report", str(report), cwd=repo)
     if not ok:
         bad = []
         try:
