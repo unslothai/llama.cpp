@@ -1682,7 +1682,7 @@ enum best_fattn_kernel {
 };
 
 // GGML_HIP_FA_WMMA_512: HIP head-512 prompt tiles on the WMMA kernel (fattn-wmma512.cuh).
-// Off by default (tile kernel). "1": on for all of RDNA3_0 (gfx1100-1103) and RDNA4.
+// Off by default (tile kernel). "1": on for RDNA3 and RDNA4.
 // The variable is read once per process.
 static bool ggml_cuda_fattn_wmma512_enabled() {
     static const int mode = [] {
@@ -1692,7 +1692,7 @@ static bool ggml_cuda_fattn_wmma512_enabled() {
         }
         const bool on = strcmp(env, "1") == 0;
         if (on) {
-            GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, F16 K/V) uses WMMA on RDNA3_0/RDNA4\n", __func__);
+            GGML_LOG_INFO("%s: GGML_HIP_FA_WMMA_512=1: head-512 prompt attention (n_q > 8, 8+ query heads per K/V head) uses WMMA on RDNA3/RDNA4\n", __func__);
         }
         return on ? 1 : 0;
     }();
@@ -2103,11 +2103,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
-    // Head 512 prompt tiles on WMMA (fattn-wmma512.cuh): off by default, GGML_HIP_FA_WMMA_512=1 turns it on for RDNA3_0 and RDNA4.
+    // Head 512 prompt tiles on WMMA (fattn-wmma512.cuh): off by default, GGML_HIP_FA_WMMA_512=1 turns it on for RDNA3 and RDNA4.
     // Decode and MTP verify (n_q <= 8) keep the tile kernel, so their logits are unchanged.
-    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), amd_wmma_available(cc), GGML_CUDA_CC_IS_RDNA3_0(cc),
-            GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2,
-            K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16)) {
+    if (ggml_fa_wmma512_dispatch(ggml_cuda_fattn_wmma512_enabled(), GGML_CUDA_CC_IS_RDNA3(cc),
+            GGML_CUDA_CC_IS_RDNA4(cc), Q->ne[0], V->ne[0], Q->ne[1], gqa_opt_applies, ncols2)) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 

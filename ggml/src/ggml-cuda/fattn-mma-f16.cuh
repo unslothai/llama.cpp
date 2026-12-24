@@ -147,10 +147,10 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
 }
 
 static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config_rdna(const int DKQ, const int DV, const int ncols,
-        const bool is_rdna3_0 = false) {
+        const bool is_rdna3_0 = false, const bool is_rdna3_5 = false) {
     // GGML_HIP_FA_WMMA_512 rows for DKQ == DV == 512, see fattn-wmma512.cuh (only reachable through that path).
     {
-        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(DKQ, DV, ncols, is_rdna3_0);
+        const ggml_fa_wmma512_row r = ggml_fa_wmma512_get_row(DKQ, DV, ncols, is_rdna3_0, is_rdna3_5);
         if (r.nthreads != 0) {
             return fattn_mma_config(r.nthreads, r.occupancy, r.nbatch_fa, r.nbatch_K2, r.nbatch_V2, r.nbatch_combine,
                 r.nstages_target, r.Q_in_reg);
@@ -290,7 +290,7 @@ static __host__ fattn_mma_config ggml_cuda_fattn_mma_get_config(const int DKQ, c
         return ggml_cuda_fattn_mma_get_config_cdna(DKQ, DV, ncols);
     }
     if (amd_wmma_available(cc)) {
-        return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, GGML_CUDA_CC_IS_RDNA3_0(cc));
+        return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, GGML_CUDA_CC_IS_RDNA3_0(cc), GGML_CUDA_CC_IS_RDNA3_5(cc));
     }
     GGML_ASSERT(volta_mma_available(cc));
     return ggml_cuda_fattn_mma_get_config_volta(DKQ, DV, ncols);
@@ -308,6 +308,8 @@ static constexpr __device__ fattn_mma_config ggml_cuda_fattn_mma_get_config(cons
 #elif defined(AMD_WMMA_AVAILABLE)
 #if defined(RDNA3_0)
     return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, true);
+#elif defined(RDNA3_5)
+    return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, false, true);
 #else
     return ggml_cuda_fattn_mma_get_config_rdna(DKQ, DV, ncols, false);
 #endif // defined(RDNA3_0)
@@ -1501,6 +1503,64 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         KQ_max[col] = -FLT_MAX/2.0f;
     }
 
+#if defined(AMD_WMMA_AVAILABLE)
+    // Head size 512 (fattn-wmma512.cuh): one FP16 sum of the values has an error of up to 6% at 32K cells. The sum stays in FP16 for ggml_fa_wmma512_sum_cells K/V cells,
+    //     then it is added to an FP32 total. The total does not fit into registers (256 values per thread), so it lives in private memory, which is read
+    //     and written once per block of cells and not once per K/V tile. The total keeps the scale of KQ_max at its last update.
+    // Smaller head sizes keep one FP16 sum: blocks cost them up to 7% of the prompt speed at 32K cells.
+    constexpr bool vkq_blocks = DKQ == 512 && DV == 512 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
+    constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
+    float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
+    float * VKQ_T = VKQ_T_mem;
+    float   VKQ_T_KQ_max = 0.0f;
+    bool    VKQ_T_used   = false;
+    int     VKQ_cells    = 0;
+    if constexpr (vkq_blocks) {
+        __asm__ volatile("" : "+v"(VKQ_T)); // keeps the compiler from putting the total into registers, it would spill them for every K/V tile
+    }
+    // after a K/V tile that is not the last one
+    auto vkq_block_end = [&]() {
+        if constexpr (vkq_blocks) {
+            VKQ_cells += nbatch_fa;
+            if (VKQ_cells < ggml_fa_wmma512_sum_cells) {
+                return;
+            }
+            VKQ_cells = 0;
+            const float diff = VKQ_T_KQ_max - KQ_max[0];
+            const float s    = VKQ_T_used && diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
+            if (VKQ_T_used) {
+#pragma unroll
+                for (int i = 0; i < vkq_tiles; ++i) {
+#pragma unroll
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        const float2 v = __half22float2(VKQ_C[i].x[l]);
+                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        t[0] = t[0]*s + v.x;
+                        t[1] = t[1]*s + v.y;
+                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < vkq_tiles; ++i) {
+#pragma unroll
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        const float2 v = __half22float2(VKQ_C[i].x[l]);
+                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        t[0] = v.x;
+                        t[1] = v.y;
+                        VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
+                    }
+                }
+            }
+            VKQ_T_KQ_max = KQ_max[0];
+            VKQ_T_used   = true;
+        }
+    };
+#else
+    auto vkq_block_end = [&]() {};
+#endif // defined(AMD_WMMA_AVAILABLE)
+
     // Load Q data into tile_Q, either temporarily or permanently.
     // Q in registers is faster, but register pressure is the biggest bottleneck.
     // The loading is done with decreasing granularity for D for better memory bandwidth.
@@ -1636,6 +1696,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0_next, k_VKQ_sup);
             kb0 = kb0_next;
+            vkq_block_end();
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1656,6 +1717,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (Q_f2, K_h2, V_h2, mask_h, indices, rel_f, dstk, dstk_fixup, scale, slope, logit_softcap,
                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
+            vkq_block_end();
         }
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
@@ -1685,6 +1747,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 (Q_f2, K_h2, V_h2, mask_h, indices, rel_f, dstk, dstk_fixup, scale, slope, logit_softcap,
                  rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
                  KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0 + 1, k_VKQ_sup);
+            vkq_block_end();
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
@@ -1695,6 +1758,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              rel_extent, head_q0, ne01, ne02, ne11, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     }
+
+#if defined(AMD_WMMA_AVAILABLE)
+    if constexpr (vkq_blocks) {
+        if (VKQ_T_used) {
+            const float diff = VKQ_T_KQ_max - KQ_max[0];
+            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < vkq_tiles; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const float2  v = __half22float2(VKQ_C[i].x[l]);
+                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                    VKQ_C[i].x[l] = make_half2(t[0]*s + v.x, t[1]*s + v.y);
+                }
+            }
+        }
+    }
+#endif // defined(AMD_WMMA_AVAILABLE)
 
     // With multi-stage loading there is no __syncthreads at the end of the iter,
     //     there can be a race condition on shared memory access for combining/writing back results.
@@ -2201,11 +2282,11 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-#if defined(RDNA3_0) || defined(RDNA4)
+#if defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
     constexpr bool wmma512_arch = true;
 #else
     constexpr bool wmma512_arch = false;
-#endif // defined(RDNA3_0) || defined(RDNA4)
+#endif // defined(RDNA3_0) || defined(RDNA3_5) || defined(RDNA4)
     // head 512 compiles only the 32-column GGML_HIP_FA_WMMA_512 prompt tile (fattn-wmma512.cuh)
     if (ncols1*ncols2 < 16 || (DKQ > 256 && !ggml_fa_wmma512_device_body(DKQ, DV, ncols1*ncols2, wmma512_arch))) {
         NO_DEVICE_CODE;

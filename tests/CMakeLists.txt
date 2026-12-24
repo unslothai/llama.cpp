@@ -195,6 +195,9 @@ set(LLAMA_CONTEXT_TEST_SRC
 )
 llama_build(${LLAMA_CONTEXT_TEST_SRC})
 
+llama_build_and_test(test-fa-wmma512.cpp LABEL behavior)
+target_include_directories(test-fa-wmma512 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
+
 llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
 
 llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
