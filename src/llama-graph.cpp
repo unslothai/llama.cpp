@@ -2346,6 +2346,9 @@ ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
     if (s == nullptr && cparams.ctx_other) {
         s = llama_get_model(cparams.ctx_other)->w_scales.get(w);
     }
+    if (s == nullptr && cparams.model_tgt) {
+        s = cparams.model_tgt->w_scales.get(w);
+    }
     return s;
 }
 
@@ -2354,6 +2357,9 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     // weights shared from the target model
     if (s == nullptr && cparams.ctx_other) {
         s = llama_get_model(cparams.ctx_other)->w_scales.get_input(w);
+    }
+    if (s == nullptr && cparams.model_tgt) {
+        s = cparams.model_tgt->w_scales.get_input(w);
     }
     return s;
 }

@@ -144,6 +144,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
+    void set_embeddings_nextn_unread(bool value) { nextn_unread = value; }
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
     void set_dflash2_head_full(bool value);
@@ -606,6 +607,8 @@ private:
     buffer_view<float> embd = {nullptr, 0};
 
     // hidden state required by the nextn layers (2-dimensional array: [n_outputs][n_embd])
+    bool nextn_unread = false; // see llama_set_embeddings_nextn_unread()
+
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};

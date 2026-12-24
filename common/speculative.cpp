@@ -229,6 +229,12 @@ struct common_speculative_impl {
     // true when process() is a no-op that reads neither target nor draft state
     virtual bool is_process_noop() const { return false; }
 
+    // (optional) the position after the last token of the prompt being read, -1: not known
+    virtual void set_prompt_end(llama_seq_id /*seq_id*/, llama_pos /*pos_end*/) {}
+
+    // true when process() will read nothing of this batch from the target context
+    virtual bool is_batch_unread(const common_batch & /*batch*/) const { return is_process_noop(); }
+
     // copy any pinned target readback queued during process() after llama_synchronize(ctx_tgt) completes
     virtual void finish_target_read() {}
 
@@ -2570,6 +2576,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
+
+    // LLAMA_MTP_PROMPT_TAIL=N (default 0: off): of a long prompt the head reads only the first LLAMA_MTP_KV_WINDOW_FIRST (256)
+    // positions and the last N. The tokens between them cost prompt time and hardly change the drafts. The server names the end of
+    // the prompt (common_speculative_set_prompt_end); the target decodes of the tokens left out make no rows for the head.
+    // Only with M-RoPE, whose positions may jump, and only for one head with its own K/V cache
+    int32_t prompt_tail  = 0;
+    int32_t prompt_first = 256;
+    bool    prompt_tail_logged = false;
+    std::vector<llama_pos> prompt_end; // [n_seq] position after the last prompt token, -1: every token is read
+
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     // a verify batch of at most this many rows is read from the device in one go, see process()
@@ -2725,6 +2741,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        prompt_end.assign(n_seq, -1);
+        if (const char * env = getenv("LLAMA_MTP_PROMPT_TAIL")) {
+            const auto rope = llama_model_rope_type(llama_get_model(ctx_dft));
+            if (!is_mem_shared && !chain_heads && (rope == LLAMA_ROPE_TYPE_MROPE || rope == LLAMA_ROPE_TYPE_IMROPE)) {
+                prompt_tail = std::max(0, atoi(env));
+            }
+            if (const char * first = getenv("LLAMA_MTP_KV_WINDOW_FIRST")) {
+                prompt_first = std::max(0, atoi(first));
+            }
+        }
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2754,9 +2781,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    // the row after which the next token of seq_id is not read: a token that comes there after all (another request) starts from zeros
+    void forget_last_row(llama_seq_id seq_id) {
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+
+        prompt_end[seq_id] = -1;
 
         const int32_t N = (int32_t) prompt.size();
         auto * ctx_dft = this->params.ctx_dft;
@@ -2796,6 +2832,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
     }
 
+    void set_prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
+        prompt_end[seq_id] = prompt_tail > 0 ? pos_end : -1;
+    }
+
+    // true for a prompt position between the first and the last ones that the head reads
+    bool is_left_out(llama_seq_id seq_id, llama_pos pos) const {
+        return prompt_end[seq_id] >= 0 && pos >= prompt_first && pos < prompt_end[seq_id] - prompt_tail;
+    }
+
+    // the token after the last one of the batch reads the last row, so that position counts too
+    bool is_batch_unread(const common_batch & batch_in) const override {
+        if (prompt_tail <= 0 || batch_in.size() <= 0) {
+            return false;
+        }
+        for (const auto & t : batch_in.tokens) {
+            if (!is_left_out(t.seq_id, t.pos[0]) || !is_left_out(t.seq_id, t.pos[0] + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -2820,6 +2878,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
             }
+        }
+
+        if (is_batch_unread(batch_in)) {
+            if (!prompt_tail_logged) {
+                prompt_tail_logged = true;
+                SPC_INF("the MTP head reads the first %d and the last %d tokens of a prompt (LLAMA_MTP_PROMPT_TAIL)\n", prompt_first, prompt_tail);
+            }
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0) {
+                    forget_last_row(seq_id);
+                }
+            }
+            return true;
         }
 
         // a new sequence has no previous row - do not reuse the row left by an earlier request
@@ -2879,6 +2950,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 const llama_seq_id seq_id = t.seq_id;
 
+                if (is_left_out(seq_id, t.pos[0])) {
+                    continue;
+                }
+
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
                     ? batch.add(t.id, t.pos[0], seq_id, false)
@@ -2899,7 +2974,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2930,6 +3005,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_end[seq_id] < 0) {
+                continue;
+            }
+
+            if (is_left_out(seq_id, batch_in.tokens[i_batch_end[seq_id]].pos[0] + 1)) {
+                forget_last_row(seq_id);
                 continue;
             }
 
@@ -4674,6 +4754,21 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
     }
+}
+
+void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_end(seq_id, pos_end);
+    }
+}
+
+bool common_speculative_batch_unread(const common_speculative * spec, const common_batch & batch) {
+    return spec != nullptr && std::all_of(spec->impls.begin(), spec->impls.end(),
+            [&](const auto & impl) { return impl->is_batch_unread(batch); });
 }
 
 bool common_speculative_process(common_speculative * spec, const common_batch & batch) {

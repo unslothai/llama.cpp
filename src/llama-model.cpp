@@ -2580,9 +2580,10 @@ const llama_model::llama_draft_head * llama_model::get_draft_head(const ggml_ten
     if (!draft_head_done) {
         draft_head_n_ubatch = n_ubatch;
         ggml_tensor * src = draft_head_source();
-        // a NemoChonk MTP file loaded without its own output.weight drafts with the target's (the graph passes that tensor)
-        if (src == nullptr && w != nullptr && arch == LLM_ARCH_NEMOCHONK && output == nullptr && llama_draft_head_nemochonk() &&
-                hparams.n_layer_nextn > 0) {
+        // an MTP file of Qwen3.5 / 3.6 / 3.8 without an output matrix (or a NemoChonk one loaded without it) drafts with the target's. The
+        // graph asks here for every matrix it multiplies with, so take the one with a row per token: any other would end the search
+        if (src == nullptr && w != nullptr && output == nullptr && hparams.n_layer_nextn > 0 && w->ne[1] == (int64_t) vocab.n_tokens() &&
+                (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || (arch == LLM_ARCH_NEMOCHONK && llama_draft_head_nemochonk()))) {
             src = const_cast<ggml_tensor *>(w);
         }
         if (src == nullptr || src != w) {
@@ -2836,7 +2837,7 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
     // unset: mode 1 for the dense Qwen3.5 / Qwen3.6 / Qwen3.8 models, whose copy (394 MiB at n_embd 5120) does not fit beside a
     // long context on a 24 GB card any more (then every draft reads the full head), and for the NemoChonk head
     // (LLAMA_MTP_DRAFT_HEAD_NEMOCHONK), which is only ever read in place; the copy for the others
-    if (!view_env_set && arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_QWEN35) {
+    if (!view_env_set && arch != LLM_ARCH_NEMOCHONK && arch != LLM_ARCH_QWEN35 && !(arch == LLM_ARCH_QWEN35MOE && output == nullptr)) {
         // Metal: every architecture. Without the rows in place it drafts with the full head (M5 Max: decode 1 to 8% slower)
         if (!llama_draft_head_is_metal(dev)) {
             return false;
@@ -2975,7 +2976,7 @@ bool llama_model::init_draft_head_view(ggml_tensor * src, int32_t n_max, ggml_ba
 int32_t llama_model::draft_head_n_outside(const llama_token * tokens, int32_t n_tokens) const {
     ggml_tensor * src = draft_head_source();
     const llama_draft_head * dh = src ? get_draft_head(src) : nullptr;
-    if (src == nullptr && arch == LLM_ARCH_NEMOCHONK) {
+    if (src == nullptr && (arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE)) {
         // a head built on the target's output.weight (see get_draft_head) has no source of its own here
         std::lock_guard<std::mutex> lock(llama_draft_head_mutex());
         dh = draft_head_done && draft_head.w != nullptr ? &draft_head : nullptr;
@@ -4104,6 +4105,18 @@ llama_model::memory_layers llama_model::get_memory_layers(const llama_memory_par
     return {};
 }
 
+// LLAMA_MTP_KV_WINDOW=N (default 0: off): the K/V cache of a Qwen3.5 / 3.6 / 3.8 MTP head holds N cells for all sequences together
+// instead of the whole context (4 KiB per token on the 4B and 9B). Longer chats keep their first LLAMA_MTP_KV_WINDOW_FIRST=256 and their
+// newest tokens, see llama_kv_cache::set_draft_window(). The target checks every draft, so the text does not depend on it, only the
+// accepted drafts do
+static uint32_t llama_mtp_kv_window(uint32_t n_ubatch) {
+    static const int64_t n = [] {
+        const char * e = getenv("LLAMA_MTP_KV_WINDOW");
+        return e != nullptr ? std::max<int64_t>(0, atoll(e)) : (int64_t) 0;
+    }();
+    return n == 0 || n > UINT32_MAX/2 ? 0 : (uint32_t) GGML_PAD(std::max<int64_t>({ n, 4*(int64_t) n_ubatch, 1024 }), 256);
+}
+
 llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const {
     llama_kv_cache::layer_filter_cb filter = layers.attn;
 
@@ -4141,7 +4154,11 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
 
     GGML_ASSERT(!hparams.is_swa_any());
 
-    return new llama_kv_cache(
+    const bool     mtp_dense = params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE);
+    const uint32_t n_window  = mtp_dense ? llama_mtp_kv_window(cparams.n_ubatch) : 0;
+    const bool     windowed  = n_window > 0 && n_window < cparams.n_ctx_seq;
+
+    auto * res = new llama_kv_cache(
             *this,
             params.no_alloc,
             hparams,
@@ -4150,7 +4167,7 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             !cparams.flash_attn,
             cparams.offload_kqv,
             cparams.kv_unified,
-            cparams.n_ctx_seq,
+            windowed ? n_window : cparams.n_ctx_seq,
             cparams.n_seq_max,
             hparams.n_swa,
             hparams.swa_type,
@@ -4158,6 +4175,17 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             filter,
             nullptr,
             nullptr);
+
+    if (windowed) {
+        static const int n_first = [] {
+            const char * e = getenv("LLAMA_MTP_KV_WINDOW_FIRST");
+            return e != nullptr ? std::max(0, atoi(e)) : 256;
+        }();
+        res->set_draft_window(n_first);
+        LLAMA_LOG_INFO("%s: the MTP head keeps the newest %u of %u tokens (LLAMA_MTP_KV_WINDOW)\n", __func__, n_window, cparams.n_ctx_seq);
+    }
+
+    return res;
 }
 
 llama_model::memory_layers llama_model::get_memory_layers_trunk() const {

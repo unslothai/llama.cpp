@@ -1568,6 +1568,54 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     return updated;
 }
 
+std::vector<uint32_t> llama_kv_cache::draft_window_levels(const llama_kv_cells & cells, const llama_ubatch & ubatch, uint32_t n_tokens) const {
+    const uint32_t n_seq = std::min<uint32_t>(seq_to_stream.size(), LLAMA_MAX_SEQ);
+    std::vector<uint32_t> n_cells[2]; // of the chats at work, of the idle ones
+    std::vector<int>      idle(n_seq, 1);
+    for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+        idle[ubatch.seq_id_unq[s]] = 0;
+    }
+    uint32_t n_busy = 0;
+    for (uint32_t s = 0; s < n_seq; ++s) {
+        idle[s] = idle[s] && (s >= draft_used.size() || draft_clock - draft_used[s] > 64);
+        if (const uint32_t n = cells.seq_n_cells(s)) {
+            n_cells[idle[s]].push_back(n);
+            n_busy += idle[s] ? 0 : n;
+        }
+    }
+
+    // the same bound for all sequences of a kind; one with fewer cells keeps all of them and leaves its room to the others
+    const auto bound = [](std::vector<uint32_t> & n, uint32_t & room) {
+        std::sort(n.begin(), n.end());
+        for (size_t i = 0; i < n.size(); ++i) {
+            const uint32_t level = room / (uint32_t) (n.size() - i);
+            if (n[i] > level) {
+                room = 0;
+                return level;
+            }
+            room -= n[i];
+        }
+        return UINT32_MAX;
+    };
+
+    // idle chats keep what the others leave, at least 1/16 of the cache each: their next message drafts from there
+    const uint32_t size = cells.size();
+    const uint32_t all  = size - std::min(size, n_tokens);
+    uint32_t room = all - std::min(all, n_busy);
+    const uint32_t level_idle = std::max(bound(n_cells[1], room), size/16);
+    room = all;
+    for (const uint32_t n : n_cells[1]) {
+        room -= std::min({ room, n, level_idle });
+    }
+    const uint32_t level_busy = bound(n_cells[0], room);
+
+    std::vector<uint32_t> res(n_seq);
+    for (uint32_t s = 0; s < n_seq; ++s) {
+        res[s] = idle[s] ? level_idle : level_busy;
+    }
+    return res;
+}
+
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
 
     if (debug > 0) {
@@ -1694,6 +1742,25 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
 
+        // [TAG_DRAFT_WINDOW] positions [lo, hi) that each sequence gives up, only when the empty cells are too few for the ubatch
+        std::vector<std::pair<llama_pos, llama_pos>> win_drop;
+        std::vector<uint32_t> win_level;
+
+        const auto win_set = [&]() {
+            win_drop.assign(LLAMA_MAX_SEQ, { 0, 0 });
+            for (uint32_t i = 0; i < win_level.size(); ++i) {
+                if (cells.seq_n_cells(i) > win_level[i]) {
+                    const uint32_t first = std::min(draft_first, win_level[i]/4);
+                    win_drop[i] = { (llama_pos) first, cells.seq_pos_max(i) + 1 - (llama_pos) (win_level[i] - first) };
+                }
+            }
+        };
+
+        if (draft_window && cells.get_used() + n_tokens > cells.size()) {
+            win_level = draft_window_levels(cells, ubatch, n_tokens);
+            win_set();
+        }
+
         uint32_t n_tested = 0;
 
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
@@ -1726,7 +1793,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - mask SWA, the cell must be masked for all of its sequences
                 bool can_use = cells.is_empty(idx);
 
-                if (!can_use && !swa_full && cells.seq_count(idx) == 1) {
+                if (!can_use && !win_drop.empty()) {
+                    // [TAG_DRAFT_WINDOW] all sequences of the cell must give it up
+                    const llama_pos pos_cell = cells.pos_get(idx);
+                    const auto &    seq_set  = cells.seq_get_all(idx);
+
+                    can_use = true;
+                    for (uint32_t i = 0; i < LLAMA_MAX_SEQ && can_use; ++i) {
+                        can_use = !seq_set.test(i) || (pos_cell >= win_drop[i].first && pos_cell < win_drop[i].second);
+                    }
+                } else if (!can_use && !swa_full && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
 
                     // (disabled) causal mask
@@ -1777,6 +1853,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             }
 
             if (n_tested >= cells.size()) {
+                if (!win_drop.empty() && *std::max_element(win_level.begin(), win_level.end()) > 0) {
+                    // several cells of one picture share a position, and cells of the kept part can lie apart: give up more
+                    for (uint32_t & level : win_level) {
+                        level = std::min(level, cells.size()) / 2;
+                    }
+                    win_set();
+                    res.idxs[s].clear();
+                    n_tested = 0;
+                    continue;
+                }
                 //LLAMA_LOG_ERROR("%s: failed to find a slot for %d tokens\n", __func__, n_tokens);
                 return { };
             }
@@ -1884,6 +1970,14 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
+    if (draft_window) {
+        draft_clock++;
+        draft_used.resize(seq_to_stream.size());
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            draft_used[ubatch.seq_id_unq[s]] = draft_clock;
+        }
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
@@ -1947,16 +2041,19 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
         auto & cells = v_cells[seq_to_stream[s]];
 
-        if (cells.seq_pos_min(s) <= seq_pos_max_rm[s]) {
-            LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n",
-                    __func__, cells.seq_pos_min(s), seq_pos_max_rm[s], s);
+        // [TAG_DRAFT_WINDOW] the first tokens of a chat stay
+        const llama_pos p_min = draft_window && seq_pos_max_rm[s] >= (llama_pos) draft_first ?
+                std::max<llama_pos>(cells.seq_pos_min(s), draft_first) : cells.seq_pos_min(s);
+
+        if (cells.seq_pos_min(s) >= 0 && p_min <= seq_pos_max_rm[s]) {
+            LLAMA_LOG_DEBUG("%s: purging positions [%d, %d] of sequence %d from KV cache\n", __func__, p_min, seq_pos_max_rm[s], s);
 
             // [TAG_SWA_PURGE] a trial of prepare(): remember the cells, the ubatches before this one may still attend to them
             if (swa_trial) {
                 swa_purge purge = { seq_to_stream[s], {}, {} };
 
                 for (uint32_t i = 0; i < cells.size(); ++i) {
-                    if (!cells.is_empty(i) && cells.seq_has(i, s) && cells.pos_get(i) <= seq_pos_max_rm[s]) {
+                    if (!cells.is_empty(i) && cells.seq_has(i, s) && cells.pos_get(i) >= p_min && cells.pos_get(i) <= seq_pos_max_rm[s]) {
                         purge.idxs.push_back(i);
                     }
                 }
@@ -1966,7 +2063,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 swa_undo.push_back(std::move(purge));
             }
 
-            seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+            seq_rm(s, p_min, seq_pos_max_rm[s] + 1);
         }
     }
 
