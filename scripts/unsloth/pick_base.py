@@ -9,7 +9,8 @@ the pin merge (a conflict additive_merge.py refuses), reconcile_op_count.py, mer
 at most --depth tags back and never below the base of the last published release, so a fallback can never ship something older than what
 users already have. The compile gate is not tried per candidate: it costs a CPU build each, and it still runs on whatever is picked.
 
-If nothing merges, the newest tag is printed unchanged, so the resolve step's own merge loop fails exactly as it did before this existed.
+If nothing merges and --published-set names the pin set of our newest published release, that release is kept: its base is printed and nothing is built.
+Only the schedule passes --published-set, so a dispatch still fails.
 
 Prints the chosen tag on stdout. Everything else goes to stderr, the job summary ($GITHUB_STEP_SUMMARY) and --note / --report.
 
@@ -69,12 +70,13 @@ def candidates_from_releases(releases: list, first: str, depth: int, cutoff: flo
 
 def published_floor(own: list) -> int | None:
     """Base number of the most recently published release of ours; 0 when there is none yet."""
-    rel = [r for r in own if not r.get("draft") and OWN_TAG_RE.match(r.get("tag_name", ""))
-           and r.get("published_at")]
-    if not rel:
-        return 0
-    last = max(rel, key=lambda r: epoch(r["published_at"]))
-    return int(OWN_TAG_RE.match(last["tag_name"]).group(1))
+    last = newest_published(own)
+    return int(OWN_TAG_RE.match(last).group(1)) if last else 0
+
+
+def newest_published(own: list) -> str | None:
+    rel = [r for r in own if not r.get("draft") and OWN_TAG_RE.match(r.get("tag_name", "")) and r.get("published_at")]
+    return max(rel, key=lambda r: epoch(r["published_at"]))["tag_name"] if rel else None
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -122,21 +124,57 @@ def run_check(script: str, *args: str, cwd: Path) -> tuple[bool, str]:
     return r.returncode == 0, (r.stdout + r.stderr).strip()[-2000:]
 
 
+def start_merge(repo: Path, p: dict, *extra: str) -> bool:
+    return git(repo, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", *extra,
+               "-m", f"Merge {p['repo']}#{p['number']} @ {p['sha']}", p["sha"], check=False).returncode == 0
+
+
+def merge_pin(repo: Path, p: dict) -> bool:
+    """Merge a pin as resolve does; on False the conflicted merge is left for the caller to abort."""
+    if start_merge(repo, p):
+        return True
+    ok, _ = run_check("additive_merge.py", cwd=repo)
+    if ok and not git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip():
+        git(repo, "commit", "-q", "--no-edit")
+        return True
+    return False
+
+
+def refusing_pins(repo: Path, ref: str, pins: list[dict]) -> list[str]:
+    """Every pin that does not merge onto `ref`. Refused pins are forced in, so a pin is judged on its own edits, not on a refused one it contains."""
+    git(repo, "checkout", "-q", "--detach", "--force", ref)
+    out = []
+    for p in pins:
+        if merge_pin(repo, p):
+            continue
+        out.append(f"{p['repo']}#{p['number']}")
+        git(repo, "merge", "--abort", check=False)
+        if not start_merge(repo, p, "-X", "theirs"):
+            left = git(repo, "diff", "--name-only", "--diff-filter=U", "-z").stdout.split("\0")[:-1]
+            if left:
+                git(repo, "rm", "-qf", "--", *left)
+            git(repo, "commit", "-q", "--no-edit")
+    return out
+
+
+def lag(repo: Path, first: str, base: str, upstream: str) -> str:
+    """How far `base` is behind `first`, from the two tag commits: the release list only reaches back a few days."""
+    try:
+        ensure_objects(repo, [(t, t) for t in (first, base)], [], upstream)
+        new, old = (int(git(repo, "log", "-1", "--format=%ct", f"refs/tags/{t}").stdout) for t in (first, base))
+    except (RuntimeError, ValueError):
+        return f"The base {base} is {num(first) - num(base)} builds behind {first} (its age could not be read)"
+    return f"The base {base} is {(new - old) / 86400:.1f} days and {num(first) - num(base)} builds behind {first}"
+
+
 def trial(repo: Path, ref: str, pins: list[dict], prs_json: str, tmp: Path) -> dict | None:
     """Merge every pin onto `ref` the way resolve does, then run its tree checks. None = clean, else what refused."""
     git(repo, "checkout", "-q", "--detach", "--force", ref)  # ref is refs/tags/<name> or a commit
     for p in pins:
-        name = f"{p['repo']}#{p['number']}"
-        r = git(repo, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit",
-                "-m", f"Merge {name} @ {p['sha']}", p["sha"], check=False)
-        if r.returncode == 0:
-            continue
-        ok, _ = run_check("additive_merge.py", cwd=repo)
-        if ok and not git(repo, "diff", "--name-only", "--diff-filter=U").stdout.strip():
-            git(repo, "commit", "-q", "--no-edit")
+        if merge_pin(repo, p):
             continue
         git(repo, "merge", "--abort", check=False)
-        return {"pin": name, "check": "merge", "detail": "does not merge cleanly onto the base + the pins before it"}
+        return {"pin": f"{p['repo']}#{p['number']}", "check": "merge", "detail": "does not merge cleanly onto the base + the pins before it"}
     # resolve reconciles the op counts first and fails the run on a refusal, so it is a refusal here too
     if pins and (repo / "ggml/include/ggml.h").is_file():
         ok, out = run_check("reconcile_op_count.py", "--root", ".", "--base-ref", ref, cwd=repo)
@@ -176,6 +214,13 @@ def describe(chosen: str, first: str, refused: list[dict]) -> str:
     return f"built {chosen} instead of the newest aged tag {first}: {why}"
 
 
+def summary(text: str) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a") as f:
+            f.write(text)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", default=".", type=Path, help="work tree to trial-merge in; restored afterwards")
@@ -188,6 +233,8 @@ def main() -> int:
     ap.add_argument("--cutoff", type=float, help="aging window: only older tags published at or before this epoch")
     ap.add_argument("--published", type=Path, help="our releases JSON; the newest one's base is the floor. "
                                                    "Missing or unreadable = floor unknown = no fallback")
+    ap.add_argument("--published-set", default="", metavar="HASH", help="if every candidate refuses and our newest published release is "
+                                                                       "b####-mix-HASH, print its base instead of failing (needs --published)")
     ap.add_argument("--candidates", nargs="+", metavar="NAME[=REF]", help="explicit candidates, newest first")
     ap.add_argument("--floor", help="explicit floor tag (with --candidates)")
     ap.add_argument("--upstream", default=UPSTREAM, help="where missing tags are fetched from")
@@ -200,6 +247,7 @@ def main() -> int:
     prs_json = json.dumps([{"repo": p["repo"], "number": p["number"], "sha": p["sha"], "url": p.get("url", "")}
                            for p in pins])
 
+    floor = last = None
     if a.candidates:
         cands = [(c.split("=", 1)[0], c.split("=", 1)[-1]) for c in a.candidates]
         floor = num(a.floor) if a.floor else 0
@@ -207,10 +255,10 @@ def main() -> int:
     else:
         if not (a.first and a.releases):
             ap.error("--first and --releases are required without --candidates")
-        floor = None
         if a.depth > 0:
             try:
-                floor = published_floor(json.loads(a.published.read_text()))
+                own = json.loads(a.published.read_text())
+                floor, last = published_floor(own), newest_published(own)
             except (OSError, ValueError, TypeError, AttributeError) as e:
                 log(f"::warning::base-tag fallback disabled: could not read the published releases ({e})")
         releases = json.loads(a.releases.read_text())
@@ -233,7 +281,7 @@ def main() -> int:
     shutil.copytree(HERE, helpers, dirs_exist_ok=True)
     HERE = helpers
     refused: list[dict] = []
-    chosen = None
+    chosen, kept, blockers, behind = None, "", [], ""
     try:
         ensure_objects(repo, cands, pins, a.upstream)  # RuntimeError exits non-zero: resolve then builds --first strictly
         for name, ref in cands:
@@ -245,13 +293,31 @@ def main() -> int:
             why["tag"] = name
             refused.append(why)
             log(f"pick_base: {name} refused by {why['pin'] or 'the merged tree'} ({why['check']}): {why['detail']}")
+        if chosen is None and a.published_set and last and last.endswith(f"-mix-{a.published_set}"):
+            kept = last
+            name, ref = cands[0]
+            if refused[0]["check"] == "merge":
+                try:
+                    blockers = refusing_pins(repo, f"refs/tags/{name}" if ref == name else ref, pins)
+                except RuntimeError as e:
+                    log(f"::warning::could not list every refusing pin: {e}")
+        base = kept.split("-mix-")[0] if kept else chosen
+        if base and base != first and all(ref == name for name, ref in cands):
+            behind = lag(repo, first, base, a.upstream)
     finally:
         git(repo, "merge", "--abort", check=False)
         git(repo, "reset", "-q", "--hard", check=False)
         git(repo, "checkout", "-q", "--detach", "--force", orig, check=False)
 
     note = ""
-    if chosen is None:
+    if kept:
+        chosen = kept.split("-mix-")[0]
+        note = (f"nothing new to build: {kept} is already published with this pin set and none of "
+                f"{', '.join(c[0] for c in cands)} takes it. {first} is refused by "
+                f"{', '.join(blockers) or refused[0]['pin'] or 'the merged tree'} ({refused[0]['check']})")
+        log(f"::warning::base-tag fallback: {note}")
+        summary(f"### No new build: the published release stays\n\n{note}.\n\n{behind}. Repin these pins to ship a newer base.\n\n")
+    elif chosen is None:
         chosen = first
         if len(cands) > 1:
             log(f"::warning::base-tag fallback: none of {', '.join(c[0] for c in cands)} merges the pin set; "
@@ -259,15 +325,12 @@ def main() -> int:
     elif chosen != first:
         note = describe(chosen, first, refused)
         log(f"::warning::base-tag fallback: {note}")
-        summary = os.environ.get("GITHUB_STEP_SUMMARY")
-        if summary:
-            with open(summary, "a") as f:
-                f.write(f"### Base-tag fallback\n\n{note}. Repin the refusing pins so the newest tag builds again.\n\n")
+        summary(f"### Base-tag fallback\n\n{note}. {behind + '. ' if behind else ''}Repin the refusing pins so the newest tag builds again.\n\n")
     if a.note:
         a.note.write_text(note)
     if a.report:
         a.report.write_text(json.dumps({"first": first, "chosen": chosen, "floor": floor,
-                                        "candidates": [c[0] for c in cands], "refused": refused,
+                                        "candidates": [c[0] for c in cands], "refused": refused, "kept": kept, "blockers": blockers, "behind": behind,
                                         "note": note}, indent=2))
     print(chosen)
     return 0

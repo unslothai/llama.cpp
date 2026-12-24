@@ -211,7 +211,8 @@ def assert_re(count: str) -> re.Pattern:
 def find_asserts(root: Path, count: str) -> list[tuple[Path, int, int, int, int]]:
     pat = assert_re(count)
     hits = []
-    for p in sorted((root / "ggml").rglob("*")):
+    # tests/test-backend-ops/common.h asserts GGML_OP_COUNT too, so two op pins break it the same way
+    for p in sorted(q for d in ("ggml", "tests") for q in (root / d).rglob("*")):
         if p.suffix not in SCAN_SUFFIXES or not p.is_file():
             continue
         text = p.read_text(encoding="utf-8", errors="surrogateescape")

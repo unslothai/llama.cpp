@@ -19,6 +19,12 @@ on:
     paths:
       - scripts/unsloth/pr-set.json
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'ggml-org base tag b#### to check the pins on (blank = the newest aged tag, as the nightly picks it)'
+        default: ''
+        required: false
+        type: string
 
 permissions:
   # write, not read: the mirror step pushes refs/pins/<sha>. With read it
@@ -56,6 +62,8 @@ jobs:
 
       - name: Resolve base and dry-run the merges
         id: p
+        env:
+          REQ_TAG: ${{ inputs.tag }}
         run: |
           set -uo pipefail
           # Everything below reports through `status`/`details`, so a death
@@ -74,7 +82,10 @@ jobs:
           CUTOFF="$(date -u -d "-${AGE_H} hours" +%s)"
           # Same base tag the nightly resolves: newest aged b#### build.
           # Upstream marks those prerelease since 08-21, so match the tag shape.
-          BASE="$(gh_retry api 'repos/ggml-org/llama.cpp/releases?per_page=100' \
+          # A dispatch can name the tag the release will be built on instead (unsloth-prebuilt.yml -f tag=...).
+          BASE="$REQ_TAG"
+          [[ "$BASE" =~ ^(b[0-9]+)?$ ]] || { echo "refusing non-release tag '$BASE'" >&2; exit 1; }
+          [ -n "$BASE" ] || BASE="$(gh_retry api 'repos/ggml-org/llama.cpp/releases?per_page=100' \
             | jq -r --argjson cutoff "$CUTOFF" '[.[] | select(.draft==false) | select(.tag_name|test("^b[0-9]+$")) | select((.published_at|fromdateiso8601) <= $cutoff)] | max_by(.published_at|fromdateiso8601) | .tag_name')"
           if [ -z "$BASE" ] || [ "$BASE" = "null" ]; then
             echo "::warning::no aged upstream release found; skipping"

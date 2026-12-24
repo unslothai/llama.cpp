@@ -347,7 +347,8 @@ jobs:
             PHASE='base-tag fallback'
             OWN="${RUNNER_TEMP}/own.json"; gh_retry api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > "$OWN" || rm -f "$OWN"
             B="$(python3 "${RUNNER_TEMP}/us/pick_base.py" --first "$BASE" --depth "$FB_N" --releases "$REL" ${CUTOFF:+--cutoff "$CUTOFF"} \
-                   --published "$OWN" --prs-json "$PRS" --note "${RUNNER_TEMP}/fallback.txt")" && BASE="$B" \
+                   --published "$OWN" --prs-json "$PRS" --note "${RUNNER_TEMP}/fallback.txt" \
+                   ${{ github.event_name == 'schedule' && '--published-set "$SETHASH"' || '' }})" && BASE="$B" \
               || echo "::warning::pick_base.py failed; building $BASE with no fallback"
             BASE_FALLBACK="$(cat "${RUNNER_TEMP}/fallback.txt" 2>/dev/null || true)"
             TAG="${BASE}-mix-${SETHASH}"; ! published "$TAG" || EXISTS=true
@@ -1007,6 +1008,29 @@ jobs:
           [ "$checked" -gt 0 ] || { echo "ERROR: no bundles found to verify (expected app-*/llama-*-bin-macos-* in dist/)" >&2; exit 1; }
           [ "$fail" = 0 ] || { echo "ERROR: refusing to publish unbranded binaries" >&2; exit 1; }
           echo "fingerprint verified in $checked bundles"
+
+      # The number comes from the base tag, see the resolve job. A bundle that reports
+      # build 0 or 1 counts as an old build for the programs that read --version.
+      # PROGRAMS are in every bundle of the releases on b13171. The diffusion programs are
+      # built as "best effort", so without this list a build error would only leave them out.
+      # Studio finds two fixes by their text: the MTP draft of NemoChonk and the looped layers of Inkling 2.
+      - name: Verify the build number and the programs in every bundle
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          SHA: ${{ needs.resolve.outputs.commit }}
+          PROGRAMS: >-
+            ggml-rpc-server llama llama-batched-bench llama-bench llama-cli llama-completion
+            llama-diffusion-cli llama-diffusion-gemma-visual-server llama-fit-params llama-gemma3-cli
+            llama-gguf-split llama-imatrix llama-llava-cli llama-minicpmv-cli llama-mtmd-cli
+            llama-mtmd-debug llama-perplexity llama-quantize llama-qwen2vl-cli llama-results
+            llama-server llama-tokenize llama-tts
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          number="${TAG#b}"
+          python3 tooling/scripts/unsloth/check_build_number.py --number "${number%%-*}" --commit "${SHA:0:7}" --programs "$PROGRAMS" \
+            --text "NemoChonk MTP draft context keeps its indexer cache" --text LLAMA_MOE_CACHE_LOOP_COPY \
+            dist/app-*.tar.gz dist/app-*.zip dist/llama-*-bin-macos-*.tar.gz
 
       # Ship the stamped source tree as release assets so the installer's
       # source-build fallback reproduces the same fingerprinted binary. The resolve
@@ -1671,8 +1695,8 @@ jobs:
         with:
           status: ${{ needs.resolve.outputs.base_fallback != '' && 'failure' || 'success' }}
           key: llama-prebuilt-base-fallback
-          title: 'Nightly llama.cpp prebuilt fell back to an older base tag'
-          headline: 'resolve fell back to an older base tag: the newest aged tag refuses a pin.'
+          title: 'Nightly llama.cpp prebuilt: the newest base tag refuses a pin'
+          headline: 'resolve built an older base tag, or kept the published release: the newest aged tag refuses a pin.'
           details: ${{ needs.resolve.outputs.base_fallback && format('{0}. Repin the refusing pins (see the run summary) so the newest tag builds again.', needs.resolve.outputs.base_fallback) || '' }}
           token: ${{ github.token }}
 
