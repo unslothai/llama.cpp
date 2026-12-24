@@ -1843,6 +1843,12 @@ private:
     // the checkpoint created at the start of that batch then bounds a rollback to the size of the rest
     int ckpt_tail_fuse = 512;
 
+    // env: LLAMA_SERVER_CKPT_MIN_SPAN=END[,USER] (default 0 = off)
+    // no cut of the prompt for a checkpoint that lies at most END (near the end of the prompt) or USER (at a user message) tokens
+    // past the point a later request can restart from without it, see server_ckpt_span
+    server_ckpt_span ckpt_span;
+    int64_t n_ckpt_span_skip = 0;
+
     // env: LLAMA_SERVER_CKPT_INCALL (default 0 = off)
     // the prompt tokens past a checkpoint break (the last user message start, 4 + n_ubatch and 4 tokens before the end) stay
     // in the same llama_decode call: the break becomes a ubatch cut (llama_set_batch_cuts), so every ubatch boundary stays
@@ -2562,6 +2568,11 @@ private:
             if (LLAMA_SERVER_CKPT_TAIL_FUSE) {
                 ckpt_tail_fuse = std::max(0, atoi(LLAMA_SERVER_CKPT_TAIL_FUSE));
                 SRV_WRN("LLAMA_SERVER_CKPT_TAIL_FUSE = %d\n", ckpt_tail_fuse);
+            }
+
+            ckpt_span = server_ckpt_span::parse(getenv("LLAMA_SERVER_CKPT_MIN_SPAN"));
+            if (ckpt_span.enabled()) {
+                SRV_WRN("LLAMA_SERVER_CKPT_MIN_SPAN = %d,%d\n", ckpt_span.n_end, ckpt_span.n_user);
             }
 
             const char * LLAMA_SERVER_CKPT_INCALL = getenv("LLAMA_SERVER_CKPT_INCALL");
@@ -7609,6 +7620,28 @@ private:
                         return true;
                     };
 
+                    // LLAMA_SERVER_CKPT_MIN_SPAN: the restart point the cuts below are measured from. With LLAMA_SERVER_CKPT_INCALL the
+                    // breaks keep their places, they are no batches of their own there
+                    const bool span_on = ckpt_span.enabled() && do_checkpoint && !incall;
+                    const server_ckpt_restart span_from = !span_on ? server_ckpt_restart { 0, false } :
+                        slot.prompt.ckpt_restart(slot.prompt.n_tokens(),
+                            !has_mtmd && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) >= 0, ckpt_span.n_user);
+                    bool span_need_start = false; // a cut was left out because of the checkpoint at the start of this batch
+
+                    auto span_skip = [&](int32_t n_min) {
+                        if (!span_on || slot.prompt.n_tokens() - span_from.n_tokens > n_min) {
+                            return false;
+                        }
+                        span_need_start = span_need_start || span_from.at_start;
+                        const int64_t k = ++n_ckpt_span_skip;
+                        // logged at powers of two
+                        if ((k & (k - 1)) == 0) {
+                            SLT_INF(slot, "no checkpoint cut at n_tokens = %d, %d past the last restart point (LLAMA_SERVER_CKPT_MIN_SPAN, skip %" PRId64 ")\n",
+                                    slot.prompt.n_tokens(), (int) (slot.prompt.n_tokens() - span_from.n_tokens), k);
+                        }
+                        return true;
+                    };
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < n_input_tokens && batch.size() < n_batch) {
                         // get next token to process
@@ -7675,7 +7708,8 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if ((pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) &&
+                                    !span_skip(ckpt_span.n_user)) {
                                 break;
                             }
                         }
@@ -7691,7 +7725,7 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
-                                if (n_input_tokens == slot.prompt.n_tokens() + n_last) {
+                                if (n_input_tokens == slot.prompt.n_tokens() + n_last && !span_skip(ckpt_span.n_end)) {
                                     // LLAMA_SERVER_LM_TAIL_MERGE: keep the rest up to 4 tokens before the end in this batch
                                     // (it fits: n_last = offset tokens remain) and split it as the two calls would have
                                     if (lm_tail_merge && lm_tail_merge_spec && offset == 4 + n_ubatch && n_last == offset &&
@@ -7788,9 +7822,14 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !span_need_start) {
                             do_checkpoint = false;
                         }
+                    }
+
+                    // LLAMA_SERVER_CKPT_MIN_SPAN: the state at the start of this batch is (almost) the last checkpoint
+                    if (span_on && !span_from.at_start) {
+                        do_checkpoint = false;
                     }
 
                     if (incall && (incall_start != incall_first || incall_final_decided)) {
@@ -7818,7 +7857,7 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || span_need_start ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 

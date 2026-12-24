@@ -22,6 +22,26 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+// which context checkpoints of a prompt are worth a pass of their own over the weights
+// a checkpoint saves a later request the tokens between it and the restart point before it. A few tokens more in a batch that
+// runs anyway cost less than a batch of their own now, plus the copy of the state
+// env: LLAMA_SERVER_CKPT_MIN_SPAN=END[,USER] (default 0 = off: cut at every point)
+struct server_ckpt_span {
+    int32_t n_end  = 0; // near the end of the prompt: only the next turn or a retry can use the checkpoint
+    int32_t n_user = 8; // at a user message: every new chat with the same system prompt uses it
+
+    bool enabled() const {
+        return n_end > 0;
+    }
+
+    static server_ckpt_span parse(const char * value);
+};
+
+struct server_ckpt_restart {
+    int64_t n_tokens; // a later request restarts from here at best if no further checkpoint is created
+    bool    at_start; // that checkpoint does not exist yet: it has to be created at the start of the current batch
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -64,6 +84,11 @@ struct server_prompt {
     // pos_min: min position of the live state
     // n_past == 0 without a checkpoint means that nothing can be reused
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+
+    // n_start: prompt tokens before the current batch
+    // can_start: the memory holds a state that a checkpoint at n_start can save
+    // n_min: a checkpoint at n_start is not worth it this close to the last one
+    server_ckpt_restart ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
