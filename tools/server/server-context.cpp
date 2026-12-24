@@ -11,6 +11,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-host-ram.h"
 #include "server-park-pool.h"
 #include "server-stream.h"
 
@@ -3014,8 +3015,15 @@ private:
             prompt_cache->keep = it_next != prompt_cache->states.cend() ? &*it_next : nullptr;
         }
 
+        // the entry the task restores also stays when the system is short of RAM
+        const auto lora_next = get_task_lora(task);
+        prompt_cache->next_tokens = &task.tokens;
+        prompt_cache->next_lora   = &lora_next;
+
         slot.prompt_save(*prompt_cache);
 
+        prompt_cache->next_tokens = nullptr;
+        prompt_cache->next_lora   = nullptr;
         prompt_cache->keep = nullptr;
 
         const auto lora = get_task_lora(task);
@@ -4175,12 +4183,57 @@ private:
         SLT_INF(slot, "generation checkpoint at n_tokens = %" PRId64 " took %.2f ms\n", n_tokens, (ggml_time_us() - t_start) / 1000.0);
     }
 
+    // drops the oldest cached prompts if the system is short of RAM (server-host-ram.h) with `need` bytes more
+    void relieve_ram(size_t need) {
+        if (!prompt_cache || prompt_cache->states.empty()) {
+            return;
+        }
+        if (const int64_t missing = server_host_ram_missing(need); missing > 0) {
+            prompt_cache->release_ram(missing);
+        }
+    }
+
+    // the largest checkpoint so far, the size expected for the next one
+    size_t ckpt_size_max = 0;
+
+    // RAM for one more checkpoint. if the system runs short of it, the oldest cached prompts go first, then the oldest checkpoints of this slot
+    // but the newest one. false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
+    bool make_checkpoint_room(server_slot & slot) {
+        const int64_t missing = server_host_ram_missing(ckpt_size_max);
+        if (missing <= 0) {
+            return true;
+        }
+
+        size_t freed = prompt_cache ? prompt_cache->release_ram(missing) : common_state_trim();
+
+        auto & ckpts = slot.prompt.checkpoints;
+        const size_t n_ckpts = ckpts.size();
+        while (freed < (size_t) missing && ckpts.size() > 1) {
+            freed += ckpts.front().use_count() == 1 ? ckpts.front()->size() : 0;
+            ckpts.erase(ckpts.begin());
+        }
+        if (ckpts.size() < n_ckpts) {
+            common_state_trim(); // the freed checkpoints are kept for reuse otherwise
+        }
+
+        const bool fits = freed >= (size_t) missing;
+        if (!fits || ckpts.size() < n_ckpts) {
+            SLT_WRN(slot, "the system is short of RAM: dropped the %zu oldest of %zu context checkpoints%s (LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
+                    n_ckpts - ckpts.size(), n_ckpts, fits ? "" : " and made no new one");
+        }
+        return fits;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
             const uint8_t * data_tgt = nullptr, size_t size_tgt = 0,
-            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) {
+            const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) try {
         const int id_task = slot.task->id;
+
+        if (!make_checkpoint_room(slot)) {
+            return;
+        }
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
@@ -4263,6 +4316,7 @@ private:
             common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
         }
         trace.report("checkpoint", cur.size());
+        ckpt_size_max = std::max(ckpt_size_max, cur.size());
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4270,6 +4324,8 @@ private:
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
                 cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+    } catch (const std::bad_alloc & e) {
+        SLT_WRN(slot, "no memory for a context checkpoint: %s\n", e.what());
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -4562,6 +4618,9 @@ private:
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
+                    } else {
+                        // nothing is saved here, but another program can have taken the RAM since the last request
+                        relieve_ram(0);
                     }
 
                     const auto donor = find_donor(*slot, task);
@@ -5806,6 +5865,11 @@ private:
         // claims shared cells must give them back, or the scheduler would keep choosing victims that free nothing.
         int32_t n_expect = -1;
         const int32_t n_used_before = preempt_kv_mem() ? llama_memory_n_cells_used(preempt_kv_mem(), &slot.id, 1, &n_expect) : -1;
+
+        // the cached prompts make room for the parked state. a park is never refused for want of RAM here: a request could end with an error
+        if (!recompute && prompt_cache && !prompt_cache->states.empty()) {
+            relieve_ram(slot.preempt_state_extra());
+        }
 
         // [TAG_PREEMPT] Budget checks do not guarantee the allocation; preempt_save() unwinds on failure, so fall back to a recompute park.
         if (!recompute && !slot.preempt_save()) {

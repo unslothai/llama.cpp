@@ -5,6 +5,7 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#include "server-host-ram.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -785,6 +786,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // the limit above was set at launch, look at the RAM that is left now
+    if (!make_ram_room(prompt, state_size_tgt + state_size_dft)) {
+        return nullptr;
+    }
+
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
 
@@ -817,6 +823,70 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     return &states.back();
+}
+
+// RAM that comes back with a state: its checkpoints can still belong to a slot
+static size_t server_prompt_cache_state_held(const server_prompt_cache_state & state) {
+    size_t res = state.data.size();
+    for (const auto & ckpt : state.prompt.checkpoints) {
+        res += ckpt.use_count() == 1 ? ckpt->size() : 0;
+    }
+    return res;
+}
+
+size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cache_state * stay) {
+    size_t res = common_state_trim();
+    size_t n_dropped = 0;
+    for (auto it = states.begin(); it != states.end() && res < n_bytes; ) {
+        if (&*it == stay) {
+            ++it;
+            continue;
+        }
+        res += server_prompt_cache_state_held(*it);
+        save_to_disk(*it);
+        it = states.erase(it);
+        n_dropped++;
+    }
+    if (n_dropped > 0) {
+        common_state_trim(); // the freed states are kept for reuse otherwise
+        SRV_WRN(" - the system is short of RAM: dropped the %zu oldest cached prompts, %zu left (%.3f MiB given back, LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
+                n_dropped, states.size(), res / (1024.0 * 1024.0));
+    }
+    return res;
+}
+
+bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t need) {
+    const int64_t missing = server_host_ram_missing(need);
+    if (missing <= 0) {
+        return true;
+    }
+
+    const server_prompt_cache_state * stay = keep;
+    if (stay == nullptr && next_tokens != nullptr && next_lora != nullptr) {
+        int   lcp    = 0;
+        float f_keep = -1.0f;
+        const auto it = find_better(prompt, *next_tokens, *next_lora, lcp, f_keep);
+        stay = it != states.cend() ? &*it : nullptr;
+    }
+
+    size_t held = common_state_trim();
+    const size_t trimmed = held;
+    for (const auto & state : states) {
+        held += &state == stay ? 0 : server_prompt_cache_state_held(state);
+    }
+
+    const bool fits = (size_t) missing <= held;
+
+    // without room for the new state, give back only what the system is short of already
+    const size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+    if (target > trimmed) {
+        release_ram(target - trimmed, stay);
+    }
+    if (!fits) {
+        SRV_WRN(" - prompt not cached: the system is short of RAM, %.3f MiB more are needed (LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
+                (missing - (int64_t) held) / (1024.0 * 1024.0));
+    }
+    return fits;
 }
 
 void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
