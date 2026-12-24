@@ -65,6 +65,9 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+
+    // bytes of the host output buffers and how often they were allocated (tests)
+    size_t output_buf_size(uint32_t * n_allocs = nullptr) const;
     void synchronize_sampling();
 
     const llama_model   & get_model()   const;
@@ -289,6 +292,9 @@ private:
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
     uint32_t output_reserve(int32_t n_outputs, bool sampled_ids = false, bool sampled_probs = false);
+
+    // the rows for the logits, probabilities and candidates of backend samplers, once a graph returns them
+    bool output_reserve_sampling(const llm_graph_result * res);
 
     void output_reorder();
 
@@ -994,6 +1000,10 @@ private:
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
+
+    // host buffer for the logits, probabilities and candidates of backend samplers
+    ggml_backend_buffer_ptr buf_sampling;
+    uint32_t                n_output_allocs = 0;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
     ggml_context_ptr        ctx_layer_inp_dev;
