@@ -326,11 +326,9 @@ class OfferTest(unittest.TestCase):
                 self.setUp()
                 self.p.whisper("w22", OLD, TREE_OLD, "2026-12-24T15:00:00Z", prerelease=True)
 
-                def once(change=change):
-                    self.p.on_download = lambda: None
-                    change()
-
-                self.p.on_download = once
+                # The second download is the whisper.cpp manifest, after both pages were read.
+                steps = iter([lambda: None, change])
+                self.p.on_download = lambda steps=steps: next(steps)()
                 self.assertEqual(self.go(), 0)
                 self.assertEqual(self.p.edits, [])
 
