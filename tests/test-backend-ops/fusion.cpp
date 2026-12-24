@@ -7164,6 +7164,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+    // Set GGML_VK_SITU to 0 and 1 for the same extended cases in both arms.
+    if (std::getenv("GGML_VK_SITU")) {
+        // 3, 12, 32, 63: decode / verify widths that stay unfused (GGML_VK_SITU_MIN_T, default 64); 64 = first fused width
+        for (int64_t n_tokens : { 3, 12, 31, 32, 63, 64, 154, 512 }) {
+            test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
+        }
+        test_cases.emplace_back(new test_situ({1152, 8, 33}, 2.0f, 10.0f));
+        test_cases.emplace_back(new test_situ({1152, 8, 65}, 2.0f, 10.0f));
+    }
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {

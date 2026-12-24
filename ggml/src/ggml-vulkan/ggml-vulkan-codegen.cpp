@@ -1460,6 +1460,9 @@ static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cg
 // Epilogues leave alone the nodes that start some hand-written fusions, e.g. the MoE routing after
 // the router's sigmoid. When planning, only those fusions' nodes and edges are checked.
 static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
+    if (ggml_vk_situ_keeps(ctx, cgraph, i)) {
+        return false;
+    }
     // On Intel Arc, a generated ADD_ID can hurt load scheduling in the MoE mat-vec loop.
     if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
         return false;

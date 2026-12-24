@@ -5250,6 +5250,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 pending_kvg_data, "main", 6, sizeof(uint32_t), {64, 1, 1}, {}, 1);
     }
 
+    static const bool situ = [] {
+        const char * e = getenv("GGML_VK_SITU");
+        return e && e[0] == '1' && !e[1] && !getenv("GGML_VK_DISABLE_MOE_FUSION");
+    }();
+    if (situ && device->vendor_id == VK_VENDOR_ID_AMD && device->uma && vk_instance.device_indices.size() == 1) {
+        ggml_vk_create_pipeline(device, device->pipeline_situ, "situ_f32", situ_f32_len, situ_f32_data,
+                "main", 2, sizeof(vk_op_push_constants), {128, 1, 1}, {}, 1);
+    }
+
     static const bool hc_post_norm = [] {
         const char * e = getenv("GGML_VK_HC_POST_NORM");
         return e && e[0] == '1' && !e[1];
@@ -16913,6 +16922,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_SCALE:
+        if (ctx->fused_situ) {
+            auto ** nd = cgraph->nodes + node_idx;
+            const vk_op_push_constants pc = { uint32_t(src0->ne[0]), uint32_t(src0->ne[1] * src0->ne[2]),
+                ggml_get_op_params_f32(nd[0], 0), ggml_get_op_params_f32(nd[2], 0),
+                ggml_get_op_params_f32(nd[6], 0), ggml_get_op_params_f32(nd[8], 0) };
+            auto pipe = ctx->device->pipeline_situ;
+            ggml_pipeline_request_descriptor_sets(ctx, pipe, 1);
+            ggml_vk_dispatch_pipeline(ctx, compute_ctx, pipe,
+                    { ggml_vk_tensor_subbuffer(ctx, src0->view_src), ggml_vk_tensor_subbuffer(ctx, nd[9]) },
+                    pc, { pc.KX, pc.KY, 1 });
+            break;
+        }
         if (ctx->fused_hc_post_gate) {
             ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
@@ -19775,9 +19796,108 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+// Smallest token count (ne[2]) the fused SiTU takes. Default 64: above every
+// decode / verify batch a Studio plan builds (slots x (draft max + 1) <= 4 x 8 = 32)
+// and equal to the drafter's prompt ubatch (--spec-draft-n-ubatch 64), so decode
+// and speculative verify keep the stock unfused graph. Values above 512 never
+// match (diagnostic: pipeline created, no graph fused). Read once per process.
+static int64_t ggml_vk_situ_min_tokens() {
+    static const int64_t min_t = [] {
+        const char * e = getenv("GGML_VK_SITU_MIN_T");
+        const long long v = e && e[0] ? atoll(e) : 64;
+        return (int64_t) (v < 1 ? 1 : v);
+    }();
+    return min_t;
+}
+
+// Packed Inkling SiTU. The up view is metadata over an external input, so
+// validate it separately from the nine arithmetic ops. Only the last MUL writes.
+static bool ggml_vk_situ_nodes(const ggml_cgraph * g, int i) {
+    if (i + 9 >= g->n_nodes || g->nodes[i]->op != GGML_OP_SCALE) {
+        return false;
+    }
+    auto ** nd = g->nodes + i;
+    const auto * gate = nd[0]->src[0];
+    const auto * up = nd[5];
+    if (!gate || gate->op != GGML_OP_VIEW || up->op != GGML_OP_VIEW ||
+        gate->ne[0] != 1152 || gate->ne[1] != 8 || gate->ne[2] < ggml_vk_situ_min_tokens() || gate->ne[2] > 512 || gate->ne[3] != 1 ||
+        gate->type != GGML_TYPE_F32 || gate->view_offs != 0 || up->view_offs != 1152*sizeof(float) ||
+        (up->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(g, i + 5) != 1) {
+        return false;
+    }
+    const auto * gu = gate->view_src;
+    if (!gu || gu != gate->src[0] || gu != up->src[0] || gu != up->view_src || gu->type != GGML_TYPE_F32 ||
+        gu->ne[0] != 2304 || gu->ne[1] != 8 || gu->ne[2] != gate->ne[2] || gu->ne[3] != 1 || !ggml_is_contiguous(gu)) {
+        return false;
+    }
+    for (int d = 0; d < 3; ++d) {
+        if (gate->nb[d] != gu->nb[d] || up->nb[d] != gu->nb[d]) {
+            return false;
+        }
+    }
+    static constexpr ggml_op ops[] = {
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL,
+        GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
+    };
+    const int idx[] = { i, i+1, i+2, i+3, i+4, i+6, i+7, i+8, i+9 };
+    const int out = i + 9;
+    if (!ggml_can_fuse_subgraph_ext(g, idx, 9, ops, &out, 1)) {
+        return false;
+    }
+    for (int k = 0; k <= 9; ++k) {
+        const auto * t = nd[k];
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, t) ||
+            (k != 5 && (t->view_src || !ggml_is_contiguous(t))) ||
+            (t->op == GGML_OP_SCALE && ggml_get_op_params_f32(t, 1) != 0.0f)) {
+            return false;
+        }
+    }
+    return ggml_get_unary_op(nd[1]) == GGML_UNARY_OP_TANH && ggml_get_unary_op(nd[3]) == GGML_UNARY_OP_SIGMOID &&
+           ggml_get_unary_op(nd[7]) == GGML_UNARY_OP_TANH &&
+           nd[1]->src[0] == nd[0] && nd[2]->src[0] == nd[1] && nd[3]->src[0] == gate &&
+           nd[4]->src[0] == nd[2] && nd[4]->src[1] == nd[3] &&
+           nd[6]->src[0] == up && nd[7]->src[0] == nd[6] && nd[8]->src[0] == nd[7] &&
+           nd[9]->src[0] == nd[4] && nd[9]->src[1] == nd[8];
+}
+
+static bool ggml_vk_can_fuse_situ(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i) {
+    if (!ctx->device->pipeline_situ || !ggml_vk_situ_nodes(g, i)) {
+        return false;
+    }
+    const auto * gu = g->nodes[i]->src[0]->view_src;
+    const auto * out = g->nodes[i + 9];
+    auto valid = [&](const ggml_tensor * t) {
+        return t->buffer && ggml_backend_buffer_is_vk(t->buffer) && get_misalign_bytes(ctx, t) == 0;
+    };
+    return valid(gu) && valid(out) && !ggml_vk_tensors_overlap(gu, out, false);
+}
+
+// True if the node lies in a chain that the fused SiTU takes as a whole. A generated epilogue on the MUL_MAT_ID before the chain, or on
+// a TANH or SIGMOID inside it, would pull its nodes apart when the graph is ordered.
+bool ggml_vk_situ_keeps(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx) {
+    bool inside = false;
+    for (int first = std::max(0, node_idx - 9); ctx->device->pipeline_situ && !ctx->device->disable_fusion && first <= node_idx; ++first) {
+        inside = inside || ggml_vk_situ_nodes(cgraph, first);
+    }
+    return inside;
+}
+
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    {
+        // one line at the first graph of the process, so that a log shows whether the switch took effect
+        static bool situ_logged = false;
+        if (!situ_logged && getenv("GGML_VK_SITU")) {
+            situ_logged = true;
+            GGML_LOG_INFO("ggml_vulkan: GGML_VK_SITU=%s -> fused SiTU %s on %s (amd=%d uma=%d devices=%zu min_t=%lld)\n", getenv("GGML_VK_SITU"),
+                    ctx->device->pipeline_situ ? "enabled" : "off", ctx->device->name.c_str(),
+                    ctx->device->vendor_id == VK_VENDOR_ID_AMD ? 1 : 0, ctx->device->uma ? 1 : 0, vk_instance.device_indices.size(),
+                    (long long) ggml_vk_situ_min_tokens());
+        }
+    }
 
     if (ctx->device->device_lost) {
         return GGML_STATUS_FAILED;
@@ -20001,6 +20121,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_hc_up_pre = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_situ = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         const char *fusion_string {};
@@ -20092,6 +20213,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_NORM";
                 std::fill_n(op_srcs_fused_elementwise, 5, false);
+            } else if (ggml_vk_can_fuse_situ(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 9;
+                ctx->fused_situ = true;
+                fusion_string = "SITU";
+                std::fill_n(op_srcs_fused_elementwise, 10, false);
             } else if (ggml_vk_can_fuse_hc_post_gate(cgraph, i)) {
                 ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
@@ -20296,6 +20422,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_up_pre = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_situ = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
@@ -20509,7 +20636,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     for (int i = 0; i < graph->n_nodes; ++i) {
         vk_moe_fusion fusion;
         vk_moe_down_sum ds;
-        const int n = ggml_vk_moe_pattern(graph, i, fusion, ds);
+        // Protect the internal up view in both reorder passes. The chain's
+        // allocation dependencies keep the packed input live through MUL.
+        const int n = ctx->device->pipeline_situ && !ctx->device->disable_fusion && ggml_vk_situ_nodes(graph, i)
+                    ? 9 : ggml_vk_moe_pattern(graph, i, fusion, ds);
         if (n > 0) {
             moe_chain[i] = n;
             std::fill(in_moe_chain.begin() + i, in_moe_chain.begin() + i + n + 1, true);

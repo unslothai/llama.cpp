@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+#include "unary_ops.glsl"
+
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Params {
+    uint width;
+    uint rows;
+    float gate_in;
+    float gate_out;
+    float up_in;
+    float up_out;
+} p;
+layout(binding = 0, std430) readonly buffer GateUp { float gu[]; };
+layout(binding = 1, std430) writeonly buffer Result { float result[]; };
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    if (x >= p.width || row >= p.rows) {
+        return;
+    }
+    uint i = 2 * p.width * row + x;
+    float g = gu[i];
+    float u = gu[i + p.width];
+    // Keep the SCALE and MUL boundaries and the stock Vulkan nonlinearities.
+    precise float gate = op_tanh(g * p.gate_in + 0.0) * p.gate_out + 0.0;
+    precise float act = gate * op_sigmoid(g);
+    precise float up = op_tanh(u * p.up_in + 0.0) * p.up_out + 0.0;
+    precise float out_val = act * up;
+    result[row * p.width + x] = out_val;
+}
