@@ -219,8 +219,11 @@ public:
     // map the lent memory again and upload the evicted experts (async on the cache's backend); false if some memory could not be
     // mapped (it stays lent, its slots unused, and is retried)
     bool prompt_return();
+    // the same, but a window stays lent while mapping it would leave less than reserve bytes free on its device
+    bool prompt_return(size_t reserve);
     bool prompt_lendable() const;
     bool prompt_loaned() const; // some slots are lent
+    size_t idle_fill(size_t max_bytes); // between requests: experts for the slots that a prompt loan gave back empty
     size_t prompt_lent() const;
 
     // borrowing: each device caches its last layers in the part of its compute buffer that only the large ubatches use

@@ -210,6 +210,17 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// LLAMA_PROMPT_ONE_PASS_MIN=<tokens> (or auto) is the switch of the one-pass prompts of the server: while it is set, a setting of theirs that the
+// environment leaves out takes the value they were measured with
+static const char * llama_one_pass_env(const char * name, const char * measured) {
+    const char * e = getenv(name);
+    if (e != nullptr) {
+        return e;
+    }
+    const char * LLAMA_PROMPT_ONE_PASS_MIN = getenv("LLAMA_PROMPT_ONE_PASS_MIN");
+    return LLAMA_PROMPT_ONE_PASS_MIN != nullptr && (strcmp(LLAMA_PROMPT_ONE_PASS_MIN, "auto") == 0 || atoi(LLAMA_PROMPT_ONE_PASS_MIN) > 0) ? measured : nullptr;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -635,6 +646,10 @@ llama_context::llama_context(
         if (getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX") != nullptr) {
             lm_whole_max = atof(getenv("LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX"));
         }
+        // LLAMA_MOE_PROMPT_PIPELINE=<n>: see lm_pipe_depth
+        if (const char * e = llama_one_pass_env("LLAMA_MOE_PROMPT_PIPELINE", "4")) {
+            lm_pipe_depth = lm_server && lm_union_ok && lm_sync_ok ? std::clamp(atoi(e), 0, 8) : 0;
+        }
         // a batch of one full ubatch and a shorter one (e.g. -b 2048 -ub 1536, where a larger n_batch would move the ubatch
         // boundaries): the two share one routed-union copy in a sync group, never more bytes than copied one by one;
         // whole copies are not used for such a pair. Opt-in (LLAMA_MOE_LAYER_MAJOR_PARTIAL=1): on a 12 GB card fitted to 512 MiB
@@ -644,6 +659,10 @@ llama_context::llama_context(
         lm_prompt_lend = getenv("LLAMA_MOE_PROMPT_LEND") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND")) != 0;
         if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_FRAC")) {
             lm_prompt_lend_frac = std::clamp(atof(e), 0.0, 0.5);
+        }
+        // the larger margin: with 32 MiB the main group of a 12 GB plan left 83 MiB of the card free, without one-pass prompts 207
+        if (const char * e = llama_one_pass_env("LLAMA_MOE_PROMPT_LEND_MARGIN_MIB", "224")) {
+            lm_prompt_lend_margin = (size_t) std::max(0, atoi(e)) << 20;
         }
         if (const char * e = getenv("LLAMA_MOE_PROMPT_LEND_MARGIN_MIB")) {
             lm_prompt_lend_margin = (size_t) std::max(0, atoi(e)) << 20;
@@ -2564,8 +2583,82 @@ static bool llama_h_nextn_overlap_enabled() {
     return enabled;
 }
 
+int64_t llama_context::h_nextn_rows_base() const {
+    static const bool enabled = [] {
+        const char * e = llama_one_pass_env("LLAMA_MTP_HROWS_LEND", "1");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const int64_t n_batch = cparams.n_batch;
+    if (!enabled || !lm_prompt_lend || !moe_cache || !moe_cache->prompt_lendable()) {
+        return n_batch;
+    }
+    return std::min<int64_t>(n_batch, std::max<int64_t>({ 2*(int64_t) cparams.n_ubatch, 2048, (int64_t) lm_window_max }));
+}
+
+bool llama_context::h_nextn_dev_fit(int64_t n_tokens) {
+    if (h_nextn_dev == nullptr) {
+        return true;
+    }
+    const int64_t n_extra = cparams.n_seq_max;
+    const int64_t n_rows  = h_nextn_dev->ne[1] - n_extra;
+    const int64_t n_base  = h_nextn_rows_base();
+    if (n_tokens <= n_rows && !(h_nextn_grown && n_tokens <= n_base)) {
+        return true;
+    }
+    // the rows of the last batch were read, or copied to the host, before this decode
+    synchronize();
+    if (ev_h_nextn_read_recorded) {
+        ggml_backend_event_synchronize(ev_h_nextn_read.get());
+    }
+    ggml_backend_synchronize(h_nextn_backend);
+
+    auto alloc = [&](int64_t n) {
+        h_nextn_dev = nullptr;
+        buf_h_nextn_dev.reset();
+        ctx_h_nextn_dev.reset(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+        ggml_tensor * t = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), n + n_extra);
+        ggml_set_name(t, "h_nextn_dev");
+        buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+        h_nextn_dev = buf_h_nextn_dev ? t : nullptr;
+        return h_nextn_dev != nullptr;
+    };
+    const bool   grow = n_tokens > n_base;
+    const size_t row  = h_nextn_dev->nb[1];
+    size_t lent = 0;
+    if (grow) {
+        // LLAMA_MTP_HROWS_RESERVE_MIB: what stays free beside the grown rows (64 left 72 MiB at the lowest point on a 12 GB card)
+        static const size_t reserve = [] {
+            const char * e = getenv("LLAMA_MTP_HROWS_RESERVE_MIB");
+            return (size_t) std::max(0, e != nullptr ? atoi(e) : 256) << 20;
+        }();
+        const size_t need    = (size_t) (n_tokens - n_rows)*row + reserve;
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(h_nextn_dev_dev, &free, &total);
+        if (free < need) {
+            lent = moe_cache->prompt_lend(h_nextn_backend, need - free, lm_prompt_lend_frac);
+        }
+    }
+    if (!alloc(grow ? n_tokens : n_base)) {
+        LLAMA_LOG_ERROR("%s: no memory for the h_nextn rows of %" PRId64 " tokens\n", __func__, n_tokens);
+        if (!alloc(n_base)) {
+            GGML_ABORT("the h_nextn buffer cannot be allocated again");
+        }
+        h_nextn_grown = false;
+        return n_tokens <= n_base;
+    }
+    h_nextn_grown = grow;
+    if (lm_verbose) {
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(h_nextn_dev_dev, &free, &total);
+        LLAMA_LOG_INFO("%s: %" PRId64 " -> %" PRId64 " h_nextn rows (%.2f MiB), MoE cache lent %.2f MiB, %.2f MiB free (LLAMA_MTP_HROWS_LEND)\n", __func__, n_rows,
+            grow ? n_tokens : n_base, (size_t) (h_nextn_dev->ne[1])*row/1048576.0, lent/1048576.0, free/1048576.0);
+    }
+    return true;
+}
+
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
+    h_nextn_grown = false;
 
     auto reset = [&]() {
         h_nextn_dev     = nullptr;
@@ -2610,12 +2703,19 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     // the rows are n_embd_nextn floats wide (4x n_embd_out for Qwen4): at n_embd_out 480 MiB passed as 120 and a 12 GB card ran out of
     // memory after a second 8K prompt. The call after this one counts the same rows at most as wide, so it finds nothing left to cap
+    const bool rows_grow = h_nextn_rows_base() < (int64_t) cparams.n_batch; // the buffer does not follow n_batch: nothing to cap
+    if (!rows_grow)
     lm_batch_cap(llama_lm_h_nextn_row_bytes(model.hparams), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
+    if (!rows_grow)
     lm_batch_cap((size_t) model.hparams.n_embd_out()*sizeof(float), cparams.n_seq_max, h_nextn_dev_dev, "the MTP h_nextn rows");
 
     ctx_h_nextn_dev.reset(ggml_init(params));
 
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    if (rows_grow) {
+        h_nextn_dev->ne[1] = h_nextn_rows_base() + cparams.n_seq_max;
+        h_nextn_dev->nb[2] = h_nextn_dev->nb[3] = h_nextn_dev->nb[1]*h_nextn_dev->ne[1];
+    }
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
     GGML_ASSERT(h_nextn_dev->nb[1] == llama_lm_h_nextn_row_bytes(model.hparams) && "the n_batch cap must count the rows at their width");
 
@@ -3279,6 +3379,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first
     if (moe_cache && ubatch.n_tokens <= llama_moe_cache::n_small_max && moe_cache->prompt_loaned()) {
+        // the grown h_nextn rows are read after this decode: until then keep room for the CUDA graphs of the small ubatches
+        if (h_nextn_grown) {
+            moe_cache->prompt_return((size_t) 192 << 20);
+        } else
         moe_cache->prompt_return();
     }
 
@@ -3375,6 +3479,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_set_eval_callback(sched.get(), cut_eval_cb, this);
         } else {
             cut_snaps[cut_arm_snap].data.clear();
+            cut_snaps[cut_arm_snap].raw.clear();
             cut_snaps[cut_arm_snap].regions.clear();
         }
     }
@@ -3901,7 +4006,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             {
                 // LLAMA_BATCH_CUTS_BALANCE (off by default and with "0", the split stays bit-identical; "1" with layer-major prompts, "2" also
                 // without them, for tests): the first piece does not end in a ubatch too short for the layer-major group (halves instead)
-                static const int balance_env = getenv("LLAMA_BATCH_CUTS_BALANCE") ? atoi(getenv("LLAMA_BATCH_CUTS_BALANCE")) : 0;
+                static const char * balance_str = llama_one_pass_env("LLAMA_BATCH_CUTS_BALANCE", "1"); // on with one-pass prompts
+                static const int balance_env = balance_str ? atoi(balance_str) : 0;
                 const bool balance = balance_env == 2 || (balance_env == 1 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX);
                 const uint32_t n_min = balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1,
                     std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0;
@@ -3943,6 +4049,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             return -1;
         }
         balloc->set_cuts(cuts);
+        {
+            // a ubatch of a few tokens before a cut ends the group of a one-pass prompt, and the ubatches behind it upload every uncached expert
+            // again: the piece ends in halves instead (LLAMA_BATCH_CUTS_BALANCE, see set_ubatch_cut_min_piece)
+            static const char * balance_str = llama_one_pass_env("LLAMA_BATCH_CUTS_BALANCE", "1");
+            const bool balance = balance_str != nullptr && atoi(balance_str) != 0 && lm_enabled && moe_cache && prefetch_min_batch != INT64_MAX;
+            balloc->set_ubatch_cut_min_piece(balance ? (uint32_t) std::max<int64_t>(llama_moe_cache::n_small_max + 1, std::min<int64_t>(prefetch_min_batch, cparams.n_ubatch)) : 0);
+        }
         cut_snaps.resize(cuts.size());
         for (size_t i = 0; i < cuts.size(); ++i) {
             cut_snaps[i].idx = cuts[i];
@@ -4171,6 +4284,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else {
             state_src->synchronize();
         }
+    }
+    if (!h_nextn_dev_fit(n_tokens_all)) {
+        return -2;
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
@@ -4468,6 +4584,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
                 cut_ask.clear();
                 cs.ok = !cs.data.empty() && cut_filled(cs);
+                cs.ok = cs.ok || (!cs.raw.empty() && cut_filled(cs));
                 cut_arm_snap = -1;
                 if (cs.ok) {
                     LLAMA_LOG_DEBUG("%s: the state at batch cut %d was copied from the graph\n", __func__, cs.idx);
@@ -4695,7 +4812,35 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
+    // a prompt decoded in a window (llama_set_prompt_window) neither borrows nor pipelines; these two stand for the members below
+    const bool lm_prompt_lend = this->lm_prompt_lend && lm_window == 0;
+    // LLAMA_MOE_PROMPT_LEND_FLOOR_MIB: the device memory a group must leave free, checked when its graph is allocated, on the growth the
+    // scheduler measures (the ask before it is an estimate). CUDA took up to 152 MiB more than that growth. A windowed prompt has it only
+    // where nothing but the pools' reserve is kept free (cards below 15 GiB): there a group of 2 left 131 MiB
+    static const char * lm_floor_env = llama_one_pass_env("LLAMA_MOE_PROMPT_LEND_FLOOR_MIB", "400");
+    const size_t lm_one_pass_floor = lm_floor_env != nullptr && this->lm_prompt_lend && (lm_window == 0 || lm_grow_floor <= lm_pool_reserve) ?
+        (size_t) std::max(0, atoi(lm_floor_env)) << 20 : 0;
+    // LLAMA_MOE_PROMPT_LEND_SHORT=1 (default off): a windowed prompt whose group does not fit borrows the measured difference once instead of
+    // splitting the group. Not measured yet
+    static const bool lm_lend_short = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0;
+    const bool lm_lend_topup = lm_prompt_lend || (this->lm_prompt_lend && lm_lend_short);
+    int        lm_ub_max      = this->lm_ub_max;
+    // LLAMA_MOE_LAYER_MAJOR_SMALL=<n> (default 0 = off): up to n short ubatches of a prompt (more than llama_moe_cache::n_small_max
+    // tokens, fewer than the prefetch takes) join the group and read its expert copies. Such a piece ends at a checkpoint cut when the
+    // prompt length leaves a small remainder: on its own it is a sweep over all layers and ends the group, so the ubatches after it
+    // upload the uncached experts again. The ubatches up to n_small_max tokens stay outside: they read the cache, their missing
+    // experts are computed on the CPU, which rounds differently, and in a group they took longer (5060 Ti, PCIe 3: 8K prompt 2107 -> 1674 tok/s)
+    static const char * lm_small_env = llama_one_pass_env("LLAMA_MOE_LAYER_MAJOR_SMALL", "4");
+    const int lm_small_max = lm_window > 0 || lm_small_env == nullptr ? 0 : std::clamp(atoi(lm_small_env), 0, 8);
+    int       n_small      = 0; // short members of this group: they need little memory and do not count for the group's size
+    auto joins_small = [&](const llama_ubatch & ub) {
+        return n_small < lm_small_max && prefetch_min_batch != INT64_MAX && ub.n_tokens > llama_moe_cache::n_small_max &&
+            (int64_t) ub.n_tokens < prefetch_min_batch && ub.n_seqs_unq == 1;
+    };
     auto eligible = [&](const llama_ubatch & ub) {
+        if (joins_small(ub)) {
+            return true;
+        }
         return ub.n_tokens > llama_moe_cache::n_small_max && (int64_t) ub.n_tokens >= prefetch_min_batch && ub.n_seqs_unq == 1;
     };
     // as in decode(): the device buffer replaces the host extraction of the h_nextn rows
@@ -4753,8 +4898,18 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     // the members whose extra device memory (staging slots, graph results) fits next to what is free now; a group that would run
     // the device out of memory mid-graph is not started (LLAMA_MOE_LAYER_MAJOR_GUARD=0 disables the check)
     int ub_max = lm_ub_max;
+    if (lm_window > 0 && cparams.n_ubatch > 0) {
+        ub_max = std::max(1, std::min<int>(ub_max, (int) ((lm_window + cparams.n_ubatch - 1)/cparams.n_ubatch)));
+    }
     bool lm_lent_group = false;
     bool lm_topup_done = false; // one prompt-loan top-up per group (run_range)
+    // LLAMA_MOE_PROMPT_TOPUPS=<n> (default 1): more of them, as the graph of the retry can need a little more than the refused one, and
+    // a split uploads the uncached experts once more
+    static const int lm_topup_max = []() {
+        const char * e = llama_one_pass_env("LLAMA_MOE_PROMPT_TOPUPS", "3");
+        return e != nullptr ? std::clamp(atoi(e), 1, 8) : 1;
+    }();
+    int  lm_topup_n = 0;
     // LLAMA_MOE_LAYER_MAJOR_LEND_RETRY: "1" on, any other value off, unset = on with the adaptive grow floor (#705 v2). That floor
     // asks the pre-group fit for the growth only, so the up-front idle lend no longer fires and a group whose real growth
     // exceeds the estimate was split ("split at 2", "0 lends so far" on 16 GB); the retry lends once before splitting
@@ -4773,6 +4928,30 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         const char * e = getenv("LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH");
         return e == nullptr || atoi(e) != 0;
     }();
+    // a pipelined group (LLAMA_MOE_PROMPT_PIPELINE) raises the scheduler's staging depth for itself only
+    bool lm_pipe = false;
+    int  lm_pipe_slots = 0; // its staging slots, fewer once the memory beside the measured graph is short
+    struct lm_depth_guard {
+        ggml_backend_sched_t sched;
+        const bool & on;
+        ~lm_depth_guard() {
+            if (on) {
+                ggml_backend_sched_set_prefetch_depth(sched, 0);
+                ggml_backend_sched_set_prefetch_hold (sched, false);
+            }
+        }
+    } lm_depth_restore { sched.get(), lm_pipe };
+    // LLAMA_MOE_PROMPT_BY_MEMBER=1 (default off): the graph of a pipelined group runs the pieces of a layer member by member. In the usual order the
+    // up products of all the members wait for the down experts: 160 MiB per 1024 tokens of NemoChonk (10 experts x 4096 x F32), so a 24 GB card
+    // held no group of 16 with more than one staging slot, and with one slot the uploads do not overlap the products. By member, the slots hold the
+    // experts of a whole layer until its last product, so only slots for two layers upload all of the next one meanwhile: with fewer wanted
+    // (LLAMA_MOE_PROMPT_PIPELINE=4 and a layer of gate, up and down) the usual order is faster. Short memory may still take the slots down to one
+    // more than a layer needs
+    static const bool lm_by_member_env = getenv("LLAMA_MOE_PROMPT_BY_MEMBER") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_BY_MEMBER")) != 0;
+    int lm_layer_pieces = 1; // the most expert tensors that one layer uploads, known once the group's order is
+    auto lm_by_member = [&]() {
+        return lm_by_member_env && lm_pipe && lm_layer_pieces > 1 && lm_pipe_depth >= 2*lm_layer_pieces && lm_pipe_slots > lm_layer_pieces;
+    };
     // the guard sized the group to the free memory: the scheduler's alloc limit then only keeps the pool margin free
     const bool lm_guarded = lm_guard && lm_largest_host > 0;
     if (lm_guarded) {
@@ -4797,6 +4976,15 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         };
         size_t free_min = measure_free();
         const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
+        const double frac0 = lm_cached_frac();
+        lm_pipe = lm_pipe_depth > 0 && lm_window == 0 && frac0 >= 0.0 && frac0 < 0.98;
+        lm_pipe_slots = lm_pipe ? ggml_backend_sched_set_prefetch_depth(sched.get(), lm_pipe_depth) : 0;
+        const std::string depth_pipe = std::to_string(lm_pipe_slots);
+        if (lm_pipe) {
+            GGML_SCHED_PREFETCH_DEPTH = depth_pipe.c_str();
+        }
+        // the cached share from which the routed union is copied when its split starts; never for a pipelined group
+        double lm_whole_max = lm_pipe ? 2.0 : this->lm_whole_max;
         const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
         // prefetch mode: the copies use the scheduler's staging slots and are uploaded while the previous layer computes;
         // sync mode: no staging slots, each copy is made when its split starts (as on the usual path) but once for the group,
@@ -4874,9 +5062,22 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // the ubatches that the group can hold with in-call checkpoint cuts: it ends before a ubatch too short to join. The loan covers no more
+        int ub_max_cuts = ub_max;
+        if (!cut_snaps.empty()) {
+            std::vector<int64_t> ends;
+            for (const auto & cs : cut_snaps) {
+                ends.push_back((int64_t) cs.idx);
+            }
+            const int k = llama_lm_cut_members(ends, n_tokens_prev, n_tokens_all, cparams.n_ubatch, prefetch_min_batch, llama_moe_cache::n_small_max, lm_small_max);
+            ub_max_cuts = std::max(1, std::min(ub_max, k));
+        }
         // still smaller than the largest group the batch allows: the MoE cache lends slots for the prompt (LLAMA_MOE_PROMPT_LEND),
         // sized to that group's need in the mode the choice below takes for it; the memory comes back before decode
         if (lm_prompt_lend && moe_cache && moe_cache->prompt_lendable()) {
+            const int ub_max = ub_max_cuts;
+            // a pipelined group needs its staging slots: a group that only fits without them still borrows
+            int k_sync = lm_pipe ? 0 : k_sync_fit;
             const int64_t n_left = (n_tokens_all - n_tokens_prev + (int64_t) cparams.n_ubatch - 1)/(int64_t) cparams.n_ubatch;
             const int k_t = (int) std::min<int64_t>(ub_max, n_left);
             if (k_t >= 2 && std::max(k_pf, k_sync) < k_t && free_min != SIZE_MAX) {
@@ -4920,11 +5121,17 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        k_sync = k_sync_fit; // as after the loan above
         // sync mode with the routed union never copies more than the ubatches one by one: two members suffice;
         // whole sync copies (no union) move about the bytes of two routed copies, so they need three or more
         const int k_sync_min = lm_union_ok ? 2 : 3;
         // a large MoE cache: the whole copies upload every host expert, the union only the uncached ones it routes
         const double frac = lm_cached_frac();
+        // a smaller group uploads the uncached experts once more: without the memory for the whole group the pipeline steps back
+        const int64_t k_all = std::min<int64_t>(ub_max_cuts, (n_tokens_all - n_tokens_prev + (int64_t) cparams.n_ubatch - 1)/(int64_t) cparams.n_ubatch);
+        if (lm_pipe && k_pf < k_all && k_sync > k_pf) {
+            lm_whole_max = -1.0;
+        }
         const bool prefer_sync = lm_union_ok && k_sync >= 2 && frac >= lm_whole_max;
         const int k_min = std::min(3, ub_max);
         if (!prefer_sync && (k_pf >= k_min || (k_pf >= 2 && k_sync < k_sync_min))) {
@@ -4940,6 +5147,16 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 LLAMA_LOG_INFO("%s: a group of 2 without staging needs %.2f MiB\n", __func__, need(2, false)/1048576.0);
             }
             return 0;
+        }
+        if (lm_pipe && lm_sync_mode) {
+            ggml_backend_sched_set_prefetch_depth(sched.get(), 0);
+            lm_pipe = false;
+            if (lm_verbose) {
+                LLAMA_LOG_INFO("%s: prompt pipeline: no memory for %zu staging slots beside a group of %" PRId64 "\n", __func__, depth, k_all);
+            }
+        }
+        if (lm_pipe) {
+            lm_pipe_n++;
         }
         // the group's allocation headroom: the fixed floor, or what stays free after its planned growth (need = growth + pool)
         lm_grow_headroom = llama_lm_grow_headroom(free_min, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_grow_floor, lm_pool_reserve,
@@ -5022,6 +5239,14 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     int64_t cut_after = -1;
     more = true;
     // ub_max <= lm_ub_max: the group size chosen above for the free memory
+    // a short ubatch that joins the group makes room for itself
+    auto room_small = [&]() {
+        if (joins_small(mctx->get_ubatch())) {
+            ub_max++;
+            lm_ub_max++;
+        }
+    };
+    room_small();
     while ((int) group.size() < lm_ub_max) {
         if ((int) group.size() >= ub_max) {
             break;
@@ -5076,6 +5301,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             return gf;
         };
         ggml_cgraph * gf = build_member();
+        n_small += joins_small(ub);
         t_build_us += ggml_time_us() - tb0;
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to build the graph of ubatch %zu\n", __func__, k);
@@ -5204,6 +5430,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             } else {
                 // a region this member does not write: the group ends here and the state is saved after it
                 cut_snaps[cut_next].data.clear();
+                cut_snaps[cut_next].raw.clear();
                 cut_snaps[cut_next].regions.clear();
                 cut_after = (int64_t) cut_next;
                 cut_stop  = true;
@@ -5215,6 +5442,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             more = false;
             break;
         }
+        room_small();
         // its narrowed last layer takes the MoE cache lookup, whose host slot maps every graph shares
         if (n_out > 0) {
             break;
@@ -5365,10 +5593,27 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 group[a].ub->n_tokens == 2048 && group[a + 1].ub->n_tokens == 2048 && cw[a] == cw[a + 1];
         int mixed = 0;
         std::vector<size_t> next(group.size(), 0);
-        for (size_t s = 0; s < n_pieces; ++s) {
-            for (size_t k = a; k < b; ++k) {
+        // the pieces of the expert tensors of one layer
+        auto same_layer = [&](size_t s, size_t t) {
+            const char * x = order[s] ? order[s]->name : "";
+            const char * y = order[t] ? order[t]->name : "";
+            int ix = -1, iy = -2;
+            return strstr(x, "_exps") != nullptr && strstr(y, "_exps") != nullptr && sscanf(x, "blk.%d.", &ix) == 1 && sscanf(y, "blk.%d.", &iy) == 1 && ix == iy;
+        };
+        for (size_t s = 1, n = 1; lm_by_member_env && s < n_pieces; ++s) {
+            n = same_layer(s - 1, s) ? n + 1 : 1;
+            lm_layer_pieces = std::max(lm_layer_pieces, (int) n);
+        }
+        const bool by_member = lm_by_member();
+        for (size_t s = 0, s_end; s < n_pieces; s = s_end) {
+            s_end = s + 1;
+            while (by_member && s_end < n_pieces && same_layer(s, s_end)) {
+                s_end++;
+            }
+            for (size_t k = a; k < b; ++k)
+            for (size_t s_k = s; s_k < s_end; ++s_k) {
                 const size_t j = next[k];
-                if (j >= slot[k].size() || slot[k][j] != s) {
+                if (j >= slot[k].size() || slot[k][j] != s_k) {
                     continue;
                 }
                 ggml_cgraph * gf = group[k].gf;
@@ -5764,11 +6009,23 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
                 ggml_backend_sched_set_alloc_headroom(sched.get(), lm_grow_headroom);
             }
+            if (lm_one_pass_floor > 0) {
+                ggml_backend_sched_set_alloc_headroom(sched.get(), std::max(lm_one_pass_floor, lm_floor_adaptive && lm_grow_floor > lm_pool_reserve ? lm_grow_headroom : std::max(lm_pool_reserve, lm_grow_floor)));
+            }
         }
         if (lend_grow > 0) {
             ggml_backend_sched_raise_alloc_limit(sched.get(), lm_grow_max + lend_grow);
         }
+        const bool by_member = lm_by_member();
+        if (by_member) {
+            static std::atomic<bool> logged { false };
+            if (lm_verbose || !logged.exchange(true)) {
+                LLAMA_LOG_INFO("decode_layer_major: a group of %zu ubatches runs each layer member by member, %d staging slots (LLAMA_MOE_PROMPT_BY_MEMBER=1)\n", b - a, lm_pipe_slots);
+            }
+        }
+        ggml_backend_sched_set_prefetch_hold(sched.get(), by_member);
         ggml_status st = run(g);
+        ggml_backend_sched_set_prefetch_hold(sched.get(), false);
         ggml_backend_sched_set_alloc_headroom(sched.get(), SIZE_MAX);
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
         ggml_backend_sched_set_alloc_limit_staging(sched.get(), false);
@@ -5824,12 +6081,20 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH: the growth of the first range of a group (the buffers still at their size before
         // it) is kept for the up-front ask of later groups; the second ask covers the measured growth and the staging slots still to
         // allocate, above the merged graph cap too, and a covered range runs with the alloc limit raised to its growth
+        // LLAMA_MOE_PROMPT_LEND_NET_GROWTH=1: without the buffers of a usual graph, when these were lent or freed before the group: the ask counts
+        // them on its own, and a loan that counts them twice evicts experts that the prompt then uploads
+        static const char * lm_net_growth = llama_one_pass_env("LLAMA_MOE_PROMPT_LEND_NET_GROWTH", "1");
+        const size_t buf_usual = lm_net_growth != nullptr && atoi(lm_net_growth) != 0 ? (lm_buf_seen > 0 ? lm_buf_seen : lm_buf_normal) : 0;
+        const size_t over_net  = over - std::min(over, buf_usual > buf_before ? buf_usual - buf_before : 0);
         if (lm_lend_from_growth && over > 0 && n_sub == 0 && a == 0 && b - a >= 2) {
+            const size_t over = over_net;
             const llama_ubatch & ub_last = *group[b - 1].ub;
             lm_growth_learned.add(!lm_sync_mode, (int64_t) ub_last.pos[ub_last.n_tokens - 1] + 1, llama_lm_member_growth(over, b - a));
         }
+        const bool lm_prompt_lend = lm_lend_topup;
         if (lm_lend_from_growth && lm_prompt_lend && !lm_topup_done && moe_cache && moe_cache->prompt_lendable()) {
             lm_topup_done = true;
+            lm_topup_done = ++lm_topup_n >= lm_topup_max;
             size_t fm = SIZE_MAX;
             for (auto & bk : backend_ptrs) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(bk);
@@ -5844,6 +6109,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             if (lm_guarded) {
                 headroom = lm_grow_floor > lm_pool_reserve ? (lm_floor_adaptive ? lm_grow_headroom : lm_grow_floor) : lm_pool_reserve;
             }
+            headroom = std::max(headroom, lm_one_pass_floor);
+            // the growth is measured here: beside the one-pass floor a smaller margin (rounding, the graph capture of CUDA) is enough
+            const size_t lm_prompt_lend_margin = lm_one_pass_floor > 0 ? std::min(this->lm_prompt_lend_margin, (size_t) 64 << 20) : this->lm_prompt_lend_margin;
             const size_t ask  = fm != SIZE_MAX ? llama_lm_topup_ask(over, pending, headroom, fm, lm_prompt_lend_margin) : SIZE_MAX;
             size_t       lent = 0;
             if (ask != SIZE_MAX && ask > 0) {
@@ -5868,12 +6136,33 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
                 return run_range(a, b);
             }
+            if (lm_verbose && lm_pipe && lm_one_pass_floor > 0) {
+                LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB plus %.2f MiB "
+                    "of staging slots (%.2f MiB free): MoE cache lent %.2f of %.2f MiB asked, the loan share is spent "
+                    "(LLAMA_MOE_PROMPT_LEND_FRAC)\n", a, b, over/1048576.0, pending/1048576.0, fm == SIZE_MAX ? -1.0 : fm/1048576.0,
+                    lent/1048576.0, ask == SIZE_MAX ? -1.0 : ask/1048576.0);
+            } else
             if (lm_verbose) {
                 LLAMA_LOG_INFO("decode_layer_major: the graph of ubatches [%zu, %zu) would grow the compute buffers by %.2f MiB plus %.2f MiB "
                     "of staging slots (%.2f MiB free): MoE cache lent %.2f of %.2f MiB asked, the loan share is spent "
                     "(LLAMA_MOE_PROMPT_LEND_FRAC)%s\n", a, b, over/1048576.0, pending/1048576.0, fm == SIZE_MAX ? -1.0 : fm/1048576.0,
                     lent/1048576.0, ask == SIZE_MAX ? -1.0 : ask/1048576.0, pending > 0 ? ", retried without counting the staging slots" : "");
             }
+            if (pending > 0 && lm_pipe && lm_one_pass_floor > 0 && fm != SIZE_MAX) {
+                // a one-pass prompt keeps counting them: with the loan share spent the upload pipeline runs with fewer slots. Without the count
+                // the graph and its slots together went below the floor (12 GB, 16K tokens: cudaMalloc failed and the prompt lost the pipeline;
+                // Inkling-2 on 16 GB, 2.7 GiB of slots: the pool of a product found no memory and aborted). One slot and still not covered: split
+                const int d = llama_lm_pipe_depth_fit(lm_pipe_slots, over, pending, headroom, fm + lent);
+                // by member, slots for one layer only do not overlap: two groups that upload the experts twice beside the products are faster
+                if (d < lm_pipe_slots && (!by_member || d > lm_layer_pieces)) {
+                    if (lm_verbose) {
+                        LLAMA_LOG_INFO("decode_layer_major: prompt pipeline: %d of %d staging slots fit beside the graph of ubatches [%zu, %zu)\n", d, lm_pipe_slots, a, b);
+                    }
+                    lm_pipe_slots = ggml_backend_sched_set_prefetch_depth(sched.get(), d);
+                    lm_grow_lim   = llama_lm_topup_limit(over, lm_grow_max, true);
+                    return run_range(a, b);
+                }
+            } else
             if (pending > 0) {
                 // not covered: as before this switch, the scheduler alone decides about the staging slots
                 lm_staging_acct = false;
@@ -5885,6 +6174,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // and splitting copies the routed union once per piece); the growth is learned as on a split
         if (lm_prompt_lend && !lm_topup_done && over <= lm_grow_max && moe_cache && moe_cache->prompt_lendable()) {
             lm_topup_done = true;
+            lm_topup_done = ++lm_topup_n >= lm_topup_max;
             size_t fm = SIZE_MAX;
             for (auto & bk : backend_ptrs) {
                 ggml_backend_dev_t dev = ggml_backend_get_device(bk);
@@ -8275,9 +8565,37 @@ private:
     std::vector<llama_context::cut_region> & regions;
 };
 
+// the same into cut_snap::raw: one allocation of the final size, without zeros below the bytes that the graph copies (the snapshot is
+// used only when every region was copied)
+class llama_io_write_record_raw : public llama_io_write_i {
+public:
+    explicit llama_io_write_record_raw(llama_context::cut_snap & cs) : cs(cs) {}
+
+    void write(const void * src, size_t size) override {
+        const size_t n = cs.raw.size();
+        cs.raw.resize(n + size);
+        if (size > 0) {
+            memcpy(cs.raw.data() + n, src, size);
+        }
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        cs.regions.push_back({ tensor, offset, size, cs.raw.size(), false });
+        cs.raw.resize(cs.raw.size() + size);
+    }
+
+    size_t n_bytes() override {
+        return cs.raw.size();
+    }
+
+private:
+    llama_context::cut_snap & cs;
+};
+
 void llama_context::cut_take(cut_snap & cs) {
     cs.ok = false;
     cs.data.clear();
+    cs.raw.clear();
     cs.regions.clear();
     cs.pos_min = memory->seq_pos_min(cut_seq);
     cs.pos_max = memory->seq_pos_max(cut_seq);
@@ -8298,6 +8616,23 @@ void llama_context::cut_record(cut_snap & cs) {
     cs.regions.clear();
     cs.pos_min = memory->seq_pos_min(cut_seq);
     cs.pos_max = memory->seq_pos_max(cut_seq);
+    cs.raw.clear();
+    // LLAMA_CKPT_CUT_FAST=1
+    static const char * fast = llama_one_pass_env("LLAMA_CKPT_CUT_FAST", "1");
+    if (fast != nullptr && atoi(fast) != 0) {
+        cs.raw.reserve(state_seq_get_size(cut_seq, cut_flags));
+        llama_io_write_record_raw io(cs);
+        try {
+            io.write(&io_magic, sizeof(io_magic));
+            io.write(&cut_seq, sizeof(cut_seq));
+            state_seq_write_data(io, cut_seq, cut_flags);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("%s: error recording the state at batch cut %d: %s\n", __func__, cs.idx, err.what());
+            cs.raw.clear();
+            cs.regions.clear();
+        }
+        return;
+    }
     llama_io_write_record io(cs.data, cs.regions);
     try {
         // as state_seq_get_data
@@ -8313,6 +8648,7 @@ void llama_context::cut_record(cut_snap & cs) {
 
 bool llama_context::cut_arm(size_t si, ggml_cgraph * gf) {
     auto & cs = cut_snaps[si];
+    if (cs.raw.empty())
     if (cs.data.empty()) {
         return false;
     }
@@ -8364,6 +8700,9 @@ bool llama_context::cut_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
             auto & cs = lctx->cut_snaps[si];
             auto & r  = cs.regions[ri];
             if (!r.done) {
+                if (!cs.raw.empty()) {
+                    ggml_backend_tensor_get(r.t, cs.raw.data() + r.dst, r.offset, r.size);
+                } else
                 ggml_backend_tensor_get(r.t, cs.data.data() + r.dst, r.offset, r.size);
                 r.done = true;
             }
@@ -9893,6 +10232,12 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
             }
             LLAMA_LOG_WARN("%s: KV lend: a MoE cache of %.2f MiB leaves only %.2f MiB of device memory free, %.2f MiB are kept\n", __func__,
                 size/1048576.0, free_now/1048576.0, free_keep/1048576.0);
+            // a one-pass prompt holds up to 512 MiB of h_nextn rows here: often a few MiB are missing, not a quarter of the cache
+            const size_t step = free_keep - free_now + (64u << 20);
+            if (lm_prompt_lend && step < size/4) {
+                size -= step;
+                continue;
+            }
         } catch (const std::exception & err) {
             LLAMA_LOG_WARN("%s: KV lend: no memory for %s next to a MoE cache of %.2f MiB: %s\n", __func__, what, size/1048576.0, err.what());
             sched_need_reserve = true;
@@ -10481,6 +10826,19 @@ void llama_set_ubatch_cut(llama_context * ctx, llama_seq_id seq_id, llama_pos po
 
 bool llama_layer_major_prompts(const llama_context * ctx) {
     return ctx->layer_major_prompts();
+}
+
+size_t llama_context::moe_cache_idle_fill(size_t max_bytes) {
+    std::lock_guard<std::mutex> lock(compute_mtx);
+    return moe_cache ? moe_cache->idle_fill(max_bytes) : 0;
+}
+
+size_t llama_moe_cache_idle_fill(llama_context * ctx, size_t max_bytes) {
+    return ctx->moe_cache_idle_fill(max_bytes);
+}
+
+void llama_set_prompt_window(llama_context * ctx, int32_t n_batch) {
+    ctx->set_prompt_window(n_batch);
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
@@ -11083,9 +11441,15 @@ bool llama_get_batch_cut_state(llama_context * ctx, int32_t i, const uint8_t ** 
     const auto & cs = ctx->cut_snaps[i];
     if (data) {
         *data = cs.data.data();
+        if (!cs.raw.empty()) {
+            *data = cs.raw.data();
+        }
     }
     if (size) {
         *size = cs.data.size();
+        if (!cs.raw.empty()) {
+            *size = cs.raw.size();
+        }
     }
     if (pos_min) {
         *pos_min = cs.pos_min;

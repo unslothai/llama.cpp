@@ -408,6 +408,12 @@ extern "C" {
     // a reserve that leaves less than `headroom` bytes free on a device with a staging arena drops the host weight prefetch (0 = never),
     // default GGML_SCHED_PREFETCH_HEADROOM_MIB (512): for users whose memory measurement does not count the staging
     GGML_API void                       ggml_backend_sched_set_prefetch_headroom(ggml_backend_sched_t sched, size_t headroom);
+    // staging slots per backend of the host weight prefetch (GGML_SCHED_PREFETCH_DEPTH) from the next allocated graph on: a copy is issued up to
+    // depth - 1 splits before the split that reads it. depth 0: back to the initial value. Returns the depth in use
+    GGML_API int                        ggml_backend_sched_set_prefetch_depth(ggml_backend_sched_t sched, int depth);
+    // on: from the next allocated graph on, a prefetched copy that later splits read too keeps its staging slot until the last of them, as long as the
+    // slots suffice. off (default): such a copy is held by the graph allocator and made when its split starts
+    GGML_API void                       ggml_backend_sched_set_prefetch_hold(ggml_backend_sched_t sched, bool hold);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);

@@ -423,6 +423,8 @@ struct server_slot {
     // the current task restored a context checkpoint, i.e. the client did not resend the cached tokens verbatim
     bool ckpt_restored = false;
 
+    bool one_pass = true; // LLAMA_PROMPT_ONE_PASS_MIN: this request's prompt is decoded in one pass
+
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
 
@@ -1856,6 +1858,15 @@ private:
     // where the separate call put it, libllama saves the state at the cut inside the call, and the checkpoint is created
     // from it after the decode with the n_tokens, positions and bytes the separate call would have given it
     bool ckpt_incall = false;
+
+    // env: LLAMA_PROMPT_ONE_PASS_MIN=<tokens> (default 0 = off), for LLAMA_SERVER_CKPT_INCALL=1, LLAMA_MOE_PROMPT_LEND=1 and a large
+    // LLAMA_MOE_LAYER_MAJOR_BATCH: a prompt with at least that many uncached tokens is read in one pass over the layers, a shorter one
+    // as without these settings (llama_set_prompt_window): one or two groups of the default n_batch read it, and the memory a larger
+    // group borrows costs expert uploads that it does not win back. auto: the default n_batch plus one ubatch. Below that a length that
+    // leaves a short ubatch before a checkpoint cut lost up to 15% (Qwen4-35B-A3B, PCIe 3, plans for 16 GB: 5120, and 12 GB: 4608 tokens)
+    int32_t one_pass_min    = 0;
+    int32_t n_batch_default = 0; // the n_batch without LLAMA_MOE_LAYER_MAJOR_BATCH
+    bool    batch_one_pass  = false; // the batch being built holds a prompt of at least one_pass_min tokens
     struct ckpt_incall_cut {
         int32_t idx;      // batch index
         int64_t n_tokens; // prompt position of the cut, the n_tokens of its checkpoint
@@ -2107,7 +2118,15 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        const int32_t n_batch_arg = params_base.n_batch;
+
         llama_init = common_init_from_params(params_base);
+
+        // as common_fit_apply_lm_batch does without LLAMA_MOE_LAYER_MAJOR_BATCH: the largest multiple up to 4096
+        n_batch_default = n_batch_arg;
+        if (n_batch_arg > 0 && params_base.n_ubatch > 0 && 4096 - 4096 % n_batch_arg >= std::max(n_batch_arg, 2*params_base.n_ubatch)) {
+            n_batch_default = 4096 - 4096 % n_batch_arg;
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -2585,6 +2604,18 @@ private:
             if (ckpt_incall && !llama_supports_batch_cuts(ctx_tgt)) {
                 ckpt_incall = false;
                 SRV_WRN("%s", "LLAMA_SERVER_CKPT_INCALL: off, the model's graph depends on where a call ends (llama_supports_batch_cuts)\n");
+            }
+
+            const char * LLAMA_PROMPT_ONE_PASS_MIN = getenv("LLAMA_PROMPT_ONE_PASS_MIN");
+            one_pass_min = LLAMA_PROMPT_ONE_PASS_MIN ? std::max(0, atoi(LLAMA_PROMPT_ONE_PASS_MIN)) : 0;
+            if (LLAMA_PROMPT_ONE_PASS_MIN && strcmp(LLAMA_PROMPT_ONE_PASS_MIN, "auto") == 0) {
+                // one ubatch more than the default batch leaves the prompt's last pieces outside the group: slower than today
+                one_pass_min = n_batch_default + 2*(int32_t) llama_n_ubatch(ctx_tgt);
+            }
+            if (one_pass_min > 0) {
+                // the h_nextn rows that stay allocated cover the default batches
+                llama_set_prompt_window(ctx_tgt, n_batch_default);
+                SRV_WRN("LLAMA_PROMPT_ONE_PASS_MIN = %d: shorter prompts keep n_batch %d and the separate checkpoint calls\n", one_pass_min, n_batch_default);
             }
 
             const char * LLAMA_SERVER_LM_TAIL_MERGE = getenv("LLAMA_SERVER_LM_TAIL_MERGE");
@@ -6489,6 +6520,12 @@ private:
 
                 metrics_flush_idle();
 
+                // one-pass prompts leave slots of the expert cache empty: fill them now, a few ms at a time, until a request comes
+                if (one_pass_min > 0 && ctx_tgt != nullptr) {
+                    while (!queue_tasks.has_queued() && llama_moe_cache_idle_fill(ctx_tgt, (size_t) 32 << 20) > 0) {
+                    }
+                }
+
                 return; // skip further processing
 
             } else {
@@ -7025,6 +7062,9 @@ private:
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
         const int32_t n_lookahead_max = llama_model_lookahead_n_tokens(model_tgt);
+
+        const int32_t n_batch_full = n_batch;
+        batch_one_pass = false;
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -7588,6 +7628,15 @@ private:
                             slot.n_lookahead = n_end;
                         }
                     }
+
+                    // LLAMA_PROMPT_ONE_PASS_MIN: decided once per request, from the tokens that are not cached
+                    if (one_pass_min > 0 && slot.prompt.n_tokens() <= (int32_t) slot.stats.n_prompt_cached) {
+                        slot.one_pass = n_input_tokens - slot.prompt.n_tokens() >= one_pass_min;
+                    }
+                    const bool    one_pass    = one_pass_min == 0 || slot.one_pass;
+                    const int32_t n_batch     = one_pass ? n_batch_full : std::min(n_batch_full, n_batch_default);
+                    const bool    ckpt_incall = this->ckpt_incall && one_pass;
+                    batch_one_pass |= one_pass;
 
                     // a short rest of the prompt (a typical chat turn) goes in one batch: the checkpoint splits below would
                     // add one or two passes over all weights for a few tokens each. the checkpoint created at the start of
@@ -8436,6 +8485,9 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         // the speculative context processes the batch in the same yield; its outputs are read at the end of
         // post_decode(), so the draft decode overlaps with the sampling of the target outputs
+        if (one_pass_min > 0) {
+            llama_set_prompt_window(ctx_tgt, batch_one_pass ? 0 : n_batch_default);
+        }
         // LLAMA_SERVER_CKPT_INCALL=1: the cuts inside this view (a retry with a smaller n_batch may end a view at one)
         std::vector<int32_t> incall_cuts;
         if (ckpt_incall_slot >= 0) {

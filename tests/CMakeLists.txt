@@ -151,6 +151,9 @@ if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test
     llama_build_and_test(test-kv-lend-locks.cpp)
     # a KV growth that keeps the MoE cache (LLAMA_KV_LEND_KEEP)
     llama_build_and_test(test-kv-lend-keep.cpp)
+    # its own process, because LLAMA_MOE_PROMPT_LEND is read once
+    llama_test(test-kv-lend-keep NAME test-kv-lend-keep-idle)
+    set_tests_properties(test-kv-lend-keep-idle PROPERTIES ENVIRONMENT "LLAMA_TEST_ONLY=idle")
 endif()
 
 llama_test(test-tokenizer-0 NAME test-tokenizer-0-bert-bge        LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-bert-bge.gguf)
@@ -514,6 +517,7 @@ target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/gg
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
+llama_build_and_test(test-moe-prompt-by-member.cpp)
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)

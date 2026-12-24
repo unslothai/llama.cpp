@@ -637,6 +637,16 @@ extern "C" {
 
     // true when prompts are decoded layer-major (one sweep over the host MoE experts for the ubatches of a batch) [EXPERIMENTAL]
     LLAMA_API bool llama_layer_major_prompts(const struct llama_context * ctx);
+
+    // Decode the next batches as a context with this n_batch and without the one-pass prompt settings (LLAMA_MOE_PROMPT_LEND,
+    // LLAMA_MOE_PROMPT_PIPELINE, LLAMA_MOE_LAYER_MAJOR_SMALL) would: for a prompt too short to win back what a larger group
+    // borrows from the MoE cache. The caller keeps its batches at n_batch tokens. 0: no window [EXPERIMENTAL]
+    LLAMA_API void llama_set_prompt_window(struct llama_context * ctx, int32_t n_batch);
+
+    // Between requests: upload experts, at most about max_bytes, into the MoE cache slots that a one-pass prompt left empty. Returns the bytes
+    // uploaded, 0 when there is nothing left to do [EXPERIMENTAL]
+    LLAMA_API size_t llama_moe_cache_idle_fill(struct llama_context * ctx, size_t max_bytes);
+
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

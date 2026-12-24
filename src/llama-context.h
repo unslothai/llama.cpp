@@ -309,6 +309,10 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
+    // LLAMA_MTP_HROWS_LEND=1: the buffer holds h_nextn_rows_base() rows and grows for a longer batch only, in memory that the MoE cache
+    // lends for the prompt; false if it cannot hold n_tokens rows
+    int64_t h_nextn_rows_base() const;
+    bool h_nextn_dev_fit(int64_t n_tokens);
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
@@ -349,6 +353,24 @@ public:
         ubatch_cut_pos = pos >= 0 ? pos    : -1;
     }
     bool layer_major_prompts() const { return lm_enabled; }
+
+    // llama_moe_cache_idle_fill
+    size_t moe_cache_idle_fill(size_t max_bytes);
+
+    // llama_set_prompt_window
+    void set_prompt_window(int32_t n_batch) {
+        // the growth learned from the small groups of a windowed prompt does not hold for a one-pass group, and the other way round:
+        // each kind keeps its own (a group of 2 whose graph did not fit gave 777 MiB per member, a group of 6 needs 149)
+        if ((n_batch > 0) != (lm_window > 0)) {
+            std::swap(lm_learned_pm,     lm_learned_other.pm);
+            std::swap(lm_learned_pos,    lm_learned_other.pos);
+            std::swap(lm_refused_min,    lm_learned_other.refused_min);
+            std::swap(lm_refused_pos,    lm_learned_other.refused_pos);
+            std::swap(lm_growth_learned, lm_learned_other.growth);
+        }
+        lm_window     = std::max(0, n_batch);
+        lm_window_max = std::max(lm_window_max, lm_window);
+    }
 
 private:
     // see kv_lend_on(), llama-context.cpp "KV-tail lending"
@@ -775,6 +797,8 @@ private:
     // (llama_moe_cache::prompt_lend). _FRAC: at most this share of each cache group's slots (0.25); _MARGIN_MIB: asked beyond the
     // group's need (32)
     bool    lm_prompt_lend        = false;
+    int32_t lm_window             = 0; // llama_set_prompt_window: the batches are decoded as with this n_batch, 0 = off
+    int32_t lm_window_max         = 0; // the largest window set so far: the h_nextn rows that stay allocated cover it
     double  lm_prompt_lend_frac   = 0.25;
     size_t  lm_prompt_lend_margin = 32u << 20;
     int64_t lm_n_prompt_lend      = 0;
@@ -794,6 +818,10 @@ private:
     // the staging slots (whole copies, prefetched) are used only while the MoE cache holds less than this fraction of the host experts,
     // else a sync group copies the routed union, the cached experts on the device (LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX)
     double lm_whole_max  = 0.25;
+    // LLAMA_MOE_PROMPT_PIPELINE=<staging slots>: layer-major prompt groups upload every expert outside the MoE cache on the
+    // scheduler's copy queue, in layer order and that many tensors ahead, without waiting for the router (0: off)
+    int     lm_pipe_depth  = 0;
+    int64_t lm_pipe_n      = 0;    // groups that ran this way
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
@@ -806,6 +834,7 @@ private:
     llama_lm_auto_off lm_off_state;
     // growth per member measured on the first range of earlier groups (LLAMA_MOE_PROMPT_LEND_SIZE_FROM_GROWTH, llama-lm-lend-size.h)
     llama_lm_growth_learned lm_growth_learned;
+    llama_lm_learned lm_learned_other; // the same of the other kind of prompt (see set_prompt_window)
     // a merged graph is being allocated or computed: expert copies hold every expert
     bool lm_merged_active = false;
     // fewest ubatches of a merged graph refused for its compute buffer growth, and the end position of the batch that refused it
@@ -835,12 +864,19 @@ public:
         size_t        dst;    // offset in cut_snap::data
         bool          done;
     };
+    // bytes that a graph fills later: resize leaves them as they are
+    struct cut_alloc : std::allocator<uint8_t> {
+        template <typename U> struct rebind { using other = cut_alloc; };
+        template <typename U> void construct(U * p) noexcept { ::new ((void *) p) U; }
+        template <typename U, typename... A> void construct(U * p, A &&... args) { ::new ((void *) p) U(std::forward<A>(args)...); }
+    };
     struct cut_snap {
         int32_t   idx;         // batch index of the cut
         bool      ok = false;  // data holds the state at the cut
         llama_pos pos_min = -1;
         llama_pos pos_max = -1;
         std::vector<uint8_t>    data;
+        std::vector<uint8_t, cut_alloc> raw; // the same bytes in place of data (LLAMA_CKPT_CUT_FAST=1)
         std::vector<cut_region> regions; // tensor bytes copied by a graph callback (layer-major groups)
     };
     std::vector<int32_t>  cut_req;           // for the next decode
@@ -973,6 +1009,7 @@ private:
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
+    bool                    h_nextn_grown = false; // see h_nextn_dev_fit()
 
     std::vector<uint8_t> draft_head_full_seq; // [n_seq_max] seqs drafting with the full head, see llama_set_draft_head_full()
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;

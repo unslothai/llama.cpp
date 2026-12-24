@@ -193,6 +193,25 @@ int main() {
         ok = ok && good;
         printf("%d MiB free, empty pool: %s, NMSE %.3g %s\n", free_mib, n_eager > 0 ? "no capture" : "captured", worst, good ? "ok" : "FAIL");
     }
+
+    // memory that a prompt borrows looks free, but a graph captured into it would keep its part: no capture until it is given back
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const auto lend_alloc = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_buffer_alloc");
+    const auto lend_note  = (void (*)(ggml_backend_buffer_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_prompt_lent");
+    if (ggml_backend_buffer_t buf = lend_alloc != nullptr && lend_note != nullptr ? lend_alloc(ggml_backend_dev_buffer_type(dev), 64u << 20, 0) : nullptr) {
+        for (bool lent : { true, false }) {
+            n_eager = 0;
+            lend_note(buf, lent ? 32u << 20 : 0);
+            set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE", "0"); // a try to capture is refused and reported
+            ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+            const double worst = nmse(run(backend, 1, false));
+            ggml_backend_free(backend);
+            const bool good = worst < 1e-7 && (n_eager > 0) == !lent;
+            ok = ok && good;
+            printf("%s: %s, NMSE %.3g %s\n", lent ? "32 MiB lent to a prompt" : "given back", n_eager > 0 ? "a capture was tried" : "no try to capture", worst, good ? "ok" : "FAIL");
+        }
+        ggml_backend_buffer_free(buf);
+    }
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }

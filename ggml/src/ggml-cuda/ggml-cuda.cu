@@ -145,6 +145,10 @@ static int ggml_cuda_get_physical_device(int device) {
 // device memory that the pools of temporary buffers hold, all backends of a device together (see ggml_cuda_graph_capture_fits)
 static std::atomic<int64_t> ggml_cuda_pool_held[GGML_CUDA_MAX_DEVICES];
 
+// device memory that a prompt borrows from the MoE cache and gives back before the first generated token (ggml_backend_prompt_lent).
+// CUDA reports it as free meanwhile, but the executable of a graph captured in that time would hold its part of it for good
+static std::atomic<int64_t> ggml_cuda_prompt_lent[GGML_CUDA_MAX_DEVICES];
+
 // this is faster on Windows
 // probably because the Windows CUDA libraries forget to make this check before invoking the drivers
 void ggml_cuda_set_device(int device) {
@@ -1910,6 +1914,7 @@ struct ggml_cuda_lendable_mem {
 #endif
     std::vector<uint8_t> mapped; // [n_chunk]
     size_t n_unmapped = 0;
+    int64_t prompt_lent = 0; // see ggml_backend_cuda_prompt_lent
 };
 
 #ifdef GGML_CUDA_LENDABLE_AVAILABLE
@@ -2003,6 +2008,7 @@ static CUresult ggml_cuda_lendable_map(ggml_cuda_lendable_mem * mem, size_t c, b
 #endif // GGML_CUDA_LENDABLE_AVAILABLE
 
 static void ggml_cuda_lendable_mem_free(ggml_cuda_lendable_mem * mem) {
+    ggml_cuda_prompt_lent[mem->phys] -= mem->prompt_lent;
 #ifdef GGML_CUDA_LENDABLE_AVAILABLE
     if (mem->va) {
         ggml_cuda_set_device(mem->device);
@@ -2126,6 +2132,15 @@ static size_t ggml_backend_cuda_lendable_decommit(ggml_backend_buffer_t buffer, 
     GGML_UNUSED_VARS(buffer, offset, size);
     return 0;
 #endif // GGML_CUDA_LENDABLE_AVAILABLE
+}
+
+// the owner tells how much of the buffer's unmapped memory a prompt borrows at the moment, 0 when the prompt gave it back
+static void ggml_backend_cuda_prompt_lent(ggml_backend_buffer_t buffer, size_t bytes) {
+    ggml_cuda_lendable_mem * mem = ggml_cuda_lendable_of(buffer);
+    if (mem != nullptr) {
+        ggml_cuda_prompt_lent[mem->phys] += (int64_t) bytes - mem->prompt_lent;
+        mem->prompt_lent = (int64_t) bytes;
+    }
 }
 
 // map every unmapped chunk that meets [offset, offset + size) again, filled with zeros; returns the bytes of the range still
@@ -3709,10 +3724,12 @@ static int ggml_cuda_graph_stable_seen(ggml_cuda_graph::stable_state & st, uint6
 // free device memory needed to keep an executable (GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB, default the larger of 1024 MiB and 4% of the device)
 static bool ggml_cuda_graph_stable_memory_ok() {
     size_t free_b = 0, total = 0;
-    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
+    free_b -= std::min(free_b, (size_t) std::max<int64_t>(0, ggml_cuda_prompt_lent[device].load()));
     static const int64_t min_mb = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB");
         return env != nullptr ? (int64_t) atoll(env) : (int64_t) -1;
@@ -4018,6 +4035,9 @@ static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, 
 static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, int n_nodes) {
     if (!ggml_cuda_graph_oom_fallback()) {
         return true;
+    }
+    if (ggml_cuda_prompt_lent[ggml_cuda_get_physical_device(cuda_ctx->device)].load() > 0) {
+        return false; // what looks free is lent: the graph runs without a capture until the prompt has given it back
     }
     if (graph->oom_time != 0 && ggml_time_us() - graph->oom_time < GGML_CUDA_GRAPH_OOM_WAIT_US) {
         return false;
@@ -6885,6 +6905,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_lendable_recommit") == 0) {
         return (void *)ggml_backend_cuda_lendable_recommit;
+    }
+    if (strcmp(name, "ggml_backend_prompt_lent") == 0) {
+        return (void *)ggml_backend_cuda_prompt_lent;
     }
     if (strcmp(name, "ggml_backend_kv_resident_buffer_type") == 0) {
         return (void *)ggml_backend_cuda_kv_resident_buffer_type;
