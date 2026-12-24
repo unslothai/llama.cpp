@@ -197,6 +197,58 @@ def test_metrics_timings_on_prompt_progress():
     assert prompt_ms > 0
 
 
+def read_progress(prompts: list, n_predict: int = 1) -> dict:
+    """stream several prompts at once: the reported counts of each, and its tokens"""
+    counts = [[] for _ in prompts]
+    tokens = [[] for _ in prompts]
+    for chunk in server.make_stream_request("POST", "/completion", data={
+        "prompt": prompts, "n_predict": n_predict, "temperature": 0.0, "return_tokens": True,
+        "stream": True, "return_progress": True, "timings_per_token": True,
+    }):
+        index = chunk["index"]
+        if "prompt_progress" in chunk:
+            progress = chunk["prompt_progress"]
+            assert progress["total"] == len(prompts[index])
+            assert progress["processed"] == progress["cache"] + chunk["timings"]["prompt_n"]
+            counts[index].append(progress["processed"])
+        else:
+            tokens[index] += chunk.get("tokens", [])
+    return {"counts": counts, "tokens": tokens}
+
+
+def assert_progress(prompts: list, counts: list):
+    for prompt, seen in zip(prompts, counts):
+        assert all(a < b for a, b in zip(seen, seen[1:])), seen  # every event reports more than the one before
+        assert seen[-1] == len(prompt)
+
+
+def test_prompt_progress_on_kv_retry():
+    global server
+    server.n_ctx = 256
+    server.n_slots = 4
+    server.kv_unified = True
+    server.n_batch = server.n_ubatch = 180
+    server.start()
+
+    # after 180 rows only 76 cells are left: the batch of 40 + 80 rows is decoded in views of 45,
+    # so the second prompt is listed in full while 5 of its rows are decoded
+    prompts = [[10] * 220, [20] * 80]
+    assert_progress(prompts, read_progress(prompts)["counts"])
+
+
+def test_prompt_progress_behind_a_long_prompt():
+    global server
+    server.n_ctx = 2048
+    server.n_slots = 4
+    server.kv_unified = True
+    server.n_batch = server.n_ubatch = 64
+    server.start()
+
+    # the last prompt takes the first slot once that is free and fills whole batches, in which the others have no rows
+    prompts = [[10 + i] * n for i, n in enumerate((40, 600, 170, 130, 900))]
+    assert_progress(prompts, read_progress(prompts)["counts"])
+
+
 def test_metrics_slots_idle_after_completion():
     global server
     server.server_slots = True
