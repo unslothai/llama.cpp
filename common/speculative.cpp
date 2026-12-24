@@ -2119,6 +2119,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int32_t> adapt_last;  // tokens drafted in the last round (0: none)
     std::vector<int32_t> adapt_age;   // rounds since the length last changed
 
+    // LLAMA_DFLASH2_SEND_MAX=N: draft the whole trained block, hand the target at most N of its tokens (0: all).
+    // The first tokens of a longer block are better, and a short verify batch keeps the kernels of a 4-row batch.
+    int32_t send_max = 0;
+
     void adapt_reset(llama_seq_id seq_id) {
         // optimistic prior (p = 0.9, weight of ~10 positions): every request starts at n_max
         adapt_acc [seq_id] = 9.0f;
@@ -2165,6 +2169,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (this->params.adaptive) {
             LOG_INF("%s: adaptive draft length %s (n in [2, %d], cost %.3f, dwell %d)\n",
                     __func__, adapt ? "on" : "off (LLAMA_DFLASH2_ADAPT=0 or n_max <= 2)", this->params.n_max, adapt_cost, adapt_dwell);
+        }
+
+        if (const char * env = getenv("LLAMA_DFLASH2_SEND_MAX")) {
+            send_max = std::max(0, atoi(env));
+            LOG_WRN("%s: LLAMA_DFLASH2_SEND_MAX=%d: blocks of %d tokens, at most %d go to the target\n", __func__,
+                    send_max, this->params.n_max, send_max > 0 ? std::min(send_max, this->params.n_max) : this->params.n_max);
         }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
@@ -2312,6 +2322,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (send_max > 0 && (int32_t) result.size() >= send_max) {
+                    break;
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
