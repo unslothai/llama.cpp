@@ -3729,6 +3729,25 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist)
             .run();
 
+        // a channel that is closed without a name, also when the reply is cut right there
+        for (auto format : { COMMON_REASONING_FORMAT_AUTO, COMMON_REASONING_FORMAT_NONE }) {
+            tst.test("<|channel><channel|>").reasoning_format(format).expect(simple_assist_msg("")).run();
+
+            tst.test("<|channel><channel|>Hello, world!\nWhat's up?").reasoning_format(format).expect(message_assist).run();
+
+            tst.test("<|channel><channel|>Hello, world!\nWhat's up?")
+                .reasoning_format(format)
+                .tools({ get_time_tool })
+                .expect(message_assist)
+                .run();
+        }
+
+        tst.test("<|channel><channel|><|tool_call>call:get_time{city:<|\"|>London<|\"|>}<tool_call|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ get_time_tool })
+            .expect(message_with_tool_calls("get_time", R"({"city": "London"})"))
+            .run();
+
         // Continuation tests
         tst.test("world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
