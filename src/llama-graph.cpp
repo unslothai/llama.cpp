@@ -5883,6 +5883,13 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+// LLAMA_LOGITS_ONCE: the sampler chains read the logits in place (see build_sampling). Not set: only on CUDA, where it is timed,
+// 0: never, 1: on every device
+static bool llama_logits_once(ggml_backend_dev_t dev) {
+    const char * e = getenv("LLAMA_LOGITS_ONCE");
+    return e != nullptr ? atoi(e) != 0 : dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") == 0;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;
@@ -5910,8 +5917,21 @@ void llm_graph_context::build_sampling() const {
     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    // the chains without a row of the ubatch need a valid input, even with no output at all. A padded copy of all rows has a
+    // spare one, but holds the logits twice: 4 slots x 65 draft rows x 1 MiB with a 250K vocabulary. With llama_logits_once the
+    // spare row is one row of zeros. Its chains are not selected, so it takes its place in the graph but is not computed. Both
+    // are outputs, so no later chain finds them overwritten when the graph was planned for other active chains
+    const bool    once     = llama_logits_once(model.dev_output());
+    ggml_tensor * logits_t = once ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    ggml_tensor * idle_t   = logits_t;
+    if (once) {
+        idle_t = ggml_pad(ctx0, ggml_view_2d(ctx0, logits_t, logits_t->ne[0], 0, logits_t->nb[1], 0), 0, 1, 0, 0);
+        ggml_set_name(idle_t, "logits_idle");
+        ggml_set_output(logits_t);
+        ggml_set_output(idle_t);
+        outs[1] = idle_t;
+        ggml_build_forward_select(gf, outs.data(), outs.size(), 0);
+    }
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
@@ -5922,7 +5942,7 @@ void llm_graph_context::build_sampling() const {
     static const std::vector<uint32_t> no_rows;
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
-    // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+    // whatever rows the ubatch outputs: a chain without a row works on the spare (or first) row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
@@ -5932,7 +5952,8 @@ void llm_graph_context::build_sampling() const {
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
 
-            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
+            ggml_tensor * logits_src = active ? logits_t : idle_t;
+            ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_src, logits_src->ne[0], row * logits_src->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
             struct llama_sampler_data data = {
