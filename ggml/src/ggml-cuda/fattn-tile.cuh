@@ -435,9 +435,24 @@ static __host__ int ggml_cuda_fattn_tile_get_occupancy(
     return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols, cc) >> 10) & ((1 << 4) - 1);
 }
 
-static constexpr __device__ int ggml_cuda_fattn_tile_get_occupancy(
-        const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols) {
-    return (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 10) & ((1 << 4) - 1);
+// RDNA2 has 1024 vector registers per SIMD and lane, RDNA3 and RDNA4 up to 1536: the 8 waves of the table leave 128 registers to a kernel
+// there, not 192. The prompt kernel of head size 128 with a relative bias (8 columns) then keeps 59 of its values in memory and reads them
+// back in its main loop. So this kernel runs at most this many waves on RDNA2; 4 leave 256 registers, the most that a kernel can address.
+// Fewer waves also change how many blocks the launcher splits the K/V cells into. Only this kernel gained from it, so no other one changes.
+#ifndef FATTN_TILE_RDNA2_WAVES
+#define FATTN_TILE_RDNA2_WAVES 4
+#endif
+
+// its own name: in __launch_bounds__ clang for HIP takes the __host__ function above when both have as many arguments
+static constexpr __device__ int ggml_cuda_fattn_tile_get_waves(
+        const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols, const bool bias_indexed) {
+    const int occupancy = (ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols) >> 10) & ((1 << 4) - 1);
+#if defined(GGML_USE_HIP) && defined(RDNA2)
+    return bias_indexed && DKQ == 128 && ncols == 8 && occupancy > FATTN_TILE_RDNA2_WAVES ? FATTN_TILE_RDNA2_WAVES : occupancy;
+#else
+    GGML_UNUSED(bias_indexed);
+    return occupancy;
+#endif // defined(GGML_USE_HIP) && defined(RDNA2)
 }
 
 static __host__ int ggml_cuda_fattn_tile_get_nbatch_fa(
@@ -848,7 +863,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
 }
 
 template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, ggml_type type_K, ggml_type type_V, bool use_kv_rows, bool use_sparse = false> // D == head size
-__launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_occupancy(type_K, type_V, DKQ, DV, ncols1*ncols2))
+__launch_bounds__(ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_tile_get_waves(type_K, type_V, DKQ, DV, ncols1*ncols2, bias_indexed))
 static __global__ void flash_attn_tile(
         const float2 * Q_ptr,
         const char   * K_ptr,
