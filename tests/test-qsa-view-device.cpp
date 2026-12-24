@@ -3,7 +3,7 @@
 // The sparse attention indexer of a qwen4exp model must stay on the device in writing steps, whatever the KV cache type is.
 // Small ubatches read the pooled keys in place through a view of the cache (kpool_access::view_pooled). A device that cannot
 // score that view (Vulkan with a quantized cache: its offset is not aligned) has to get the gathered keys instead, else the
-// scheduler moves the op to the CPU in every sparse layer. LLAMA_QSA_VIEW_CHECK=0 shows that: this test then fails on Vulkan.
+// scheduler moves the op to the CPU in every sparse layer. That needs LLAMA_QSA_VIEW_CHECK=1: without it this test fails on Vulkan.
 //
 // usage: test-qsa-view-device <qwen4exp model.gguf> [n_seq]
 // The model needs an indexer key length the device supports (128 on Vulkan). A software driver works as well:

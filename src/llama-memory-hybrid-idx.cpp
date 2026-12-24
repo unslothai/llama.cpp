@@ -788,14 +788,14 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::view_pooled(int64_t
 }
 
 // The scheduler places the scoring by what the device accepts: a refused view would move it to the CPU in every QSA layer of
-// every small ubatch, with a copy of the keys and two more graph splits each. LLAMA_QSA_VIEW_CHECK=0 skips the question.
+// every small ubatch, with a copy of the keys and two more graph splits each. Asked only with LLAMA_QSA_VIEW_CHECK=1.
 bool llama_memory_hybrid_idx::kpool_view_supported() const {
     if (kpool_view_ok >= 0) {
         return kpool_view_ok != 0;
     }
     static const bool check = [] {
         const char * env = getenv("LLAMA_QSA_VIEW_CHECK");
-        return env == nullptr || atoi(env) != 0;
+        return env != nullptr && atoi(env) != 0;
     }();
     kpool_view_ok = 1;
     if (!check || mem_idx == nullptr || get_kpool() == 0) {
