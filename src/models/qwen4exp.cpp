@@ -1809,9 +1809,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // K/V in a file: finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
     // else these nodes would stand between the rope of k and its store, which the CUDA backend runs as one kernel
-    // LLAMA_QSA_SELECT_LATE=0: always, as before
+    // Only with LLAMA_QSA_SELECT_LATE=1: the late selection makes the compute buffer larger, and next to an expert cache that is memory
+    // for experts: Qwen4 35B wrote 1 to 2% slower after a 16K prompt on an RTX 4090 and an RTX 3090.
     static const char * LLAMA_QSA_SELECT_LATE = getenv("LLAMA_QSA_SELECT_LATE");
-    const bool late = LLAMA_QSA_SELECT_LATE == nullptr || atoi(LLAMA_QSA_SELECT_LATE) != 0;
+    const bool late = LLAMA_QSA_SELECT_LATE != nullptr && atoi(LLAMA_QSA_SELECT_LATE) != 0;
     if (sel_rows && (!late || !cparams.kv_offload_dir.empty())) {
         ggml_build_forward_expand(gf, sel_rows);
         ggml_build_forward_expand(gf, sel);
