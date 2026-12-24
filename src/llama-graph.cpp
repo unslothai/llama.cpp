@@ -4290,6 +4290,41 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+void llm_graph_context::build_attn_store_kv(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+                int   il) const {
+    GGML_ASSERT(!cparams.training);
+
+    if (inp->self_k_rot[il]) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+
+    build_attn_scale_kv_inputs(ctx0, inp->mctx, k_cur, v_cur, il);
+
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, k_cur, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, v_cur, inp->get_v_idxs(), il));
+}
+
+bool llm_graph_context::mtp_kv_only() const {
+    const auto is_on = [](const char * name) {
+        const char * e = getenv(name);
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    };
+    static const bool on = is_on("LLAMA_MTP_KV_ONLY") && is_on("LLAMA_MTP_KV_ONLY_Q35");
+
+    return on && n_outputs == 0 && !cparams.training && !cparams.embeddings &&
+        (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked) && !cparams.embeddings_nextn_dev &&
+        h_nextn_dev == nullptr && cparams.cb_eval == nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
