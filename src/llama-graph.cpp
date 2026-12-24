@@ -4745,6 +4745,13 @@ static ggml_tensor * build_attn_iswa_impl(
     const bool    use_kv_max = swa_kv_max && is_swa && !kv_rows && !use_kv_cur && cparams.causal_attn && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD &&
         hparams.n_pos_per_embd() == 1 && gctx.n_tokens <= 16 && int64_t(hparams.n_swa) < int64_t(mctx_cur->get_n_kv());
     const int64_t n_kv_max   = use_kv_max ? hparams.n_swa : 0;
+    if (use_kv_max) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: LLAMA_SWA_KV_MAX active: a query of the sliding window reads at most %d of %d cells\n", __func__, (int) hparams.n_swa, (int) mctx_cur->get_n_kv());
+        }
+    }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));

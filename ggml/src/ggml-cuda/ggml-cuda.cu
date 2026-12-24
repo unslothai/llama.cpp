@@ -44,6 +44,7 @@
 #include "ggml-cuda/mm.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/mmvq-wide.h"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq-f32.cuh"
 #include "ggml-cuda/mmvq.cuh"
@@ -3385,7 +3386,8 @@ static bool ggml_cuda_mmvq_multi_candidate(const ggml_backend_cuda_context * ctx
     return !ggml_cuda_op_mul_mat_use_fwht(node) &&
         !ggml_cuda_should_use_mmvf(src0, src1->type, node->type, cc, warp_size, ne11, /*mul_mat_id =*/ false) &&
         !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) &&
-        !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) && ggml_cuda_should_use_mmvq(src0->type, cc, ne11) &&
+        !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc) &&
+        (ggml_cuda_should_use_mmvq(src0->type, cc, ne11) || ggml_cuda_mmvq_wide_applies(src0, src1, node, cc)) &&
         (ne11 > 1 || ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(src0->type, src0->ne[0], src0->ne[1], cc));
 }
 

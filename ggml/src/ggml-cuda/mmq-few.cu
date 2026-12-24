@@ -8,6 +8,7 @@
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "mmvq.cuh"
+#include "mmvq-wide.h"
 #include "quantize.cuh"
 #include "quantize-unpack.cuh"
 
@@ -1734,6 +1735,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     }
     // F8_E4M3: few-row converts src1 to F16, F32 and BF16 requests do not allow that
     if (src0->type == GGML_TYPE_F8_E4M3 && (prec_requested == GGML_PREC_F32 || prec_requested == GGML_PREC_BF16)) {
+        return false;
+    }
+    if (!ids && ggml_cuda_mmvq_wide_applies(src0, src1, dst, cc)) {
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
