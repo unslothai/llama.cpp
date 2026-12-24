@@ -1233,17 +1233,26 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
     if (n_new_g > n_new) {
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            // in place the entry overwrites the whole row, so the cell must hold no token: its raw key can still be needed
-            while (pad_cell < n_cells && (is_rep[pad_cell] ||
-                        (inplace && !mem->get_mem_idx()->get_cells((llama_seq_id) (pad_cell/kv_size)).is_empty(pad_cell%kv_size)))) {
-                ++pad_cell;
+        // in place the entry overwrites the whole row, so the cell must hold no token: its raw key can still be needed. The
+        // search goes on where the last one ended: from cell 0 it would pass every used cell again on every decode
+        const bool pad_any = !inplace || st.n_new_g == 0; // no free cell: the entry is not read, see n_new_g
+        auto pad_taken = [&](int64_t c) {
+            return is_rep[c] || (inplace && !mem->get_mem_idx()->get_cells((llama_seq_id) (c/kv_size)).is_empty(c%kv_size));
+        };
+
+        // LLAMA_QSA_POOL_PAD_RESUME=0 starts at cell 0 every time (same result, slower with a full cache)
+        static const bool resume = [] {
+            const char * e = std::getenv("LLAMA_QSA_POOL_PAD_RESUME");
+            return e == nullptr || std::strcmp(e, "0") != 0;
+        }();
+
+        int64_t pad_cell = pad_any || !resume ? 0 : mem->kpool_pad_next % n_cells;
+        for (uint32_t i = n_new; i < n_new_g; ++i, pad_cell = (pad_cell + 1) % n_cells) {
+            for (int64_t n = 0; n < n_cells && !(inplace && pad_any) && pad_taken(pad_cell); ++n) {
+                pad_cell = (pad_cell + 1) % n_cells;
             }
-            if (inplace && pad_cell == n_cells && st.n_new_g == 0) {
-                pad_cell = 0; // not read, see n_new_g
-            }
-            GGML_ASSERT(pad_cell < n_cells);
+            GGML_ASSERT((inplace && pad_any) || !pad_taken(pad_cell));
+            mem->kpool_pad_next = pad_cell;
             for (uint32_t k = 0; k < kpool; ++k) {
                 nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
             }
