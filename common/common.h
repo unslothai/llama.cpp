@@ -1196,6 +1196,9 @@ struct common_memory {
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const;
     void seq_cp (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) const;
+
+    // like seq_rm, but returns false if a context refuses; the sequence is then only good for a full removal
+    bool try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
 };
 
 //
