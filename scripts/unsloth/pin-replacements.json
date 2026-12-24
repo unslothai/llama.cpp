@@ -304,6 +304,18 @@
       "replaces": "unslothai#405",
       "lines": 1,
       "why": "the softmax takes the whole layer table and the row is read from its result, the values are the same; a view of one row is not aligned for Vulkan on Intel under Windows"
+    },
+    {
+      "pin": "unslothai#924",
+      "replaces": "unslothai#913",
+      "lines": 12,
+      "why": "takes the kernel part of #912 back, which #913 and the pins after it carry in their history"
+    },
+    {
+      "pin": "unslothai#925",
+      "replaces": "unslothai#918",
+      "lines": 5,
+      "why": "the smaller SWA KV cache is no longer the default on CUDA; LLAMA_SWA_KV_MAX=1 still turns it on"
     }
   ]
 }
