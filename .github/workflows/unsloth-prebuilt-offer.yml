@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+name: Unsloth prebuilt offer
+
+# Last step of a release. unsloth-prebuilt.yml publishes as a pre-release, which Studio
+# does not install or offer as an update. This waits until whisper.cpp has published
+# bundles for it and then makes it the latest release, so no install ends up without
+# dictation. A line `hold: <reason>` in the release notes, or the repository variable
+# RELEASE_HOLD, keeps a release back on purpose. See scripts/unsloth/offer_release.py.
+
+on:
+  # lint:workflow_triggers-allow-workflow_run
+  # Justified: checks out the default branch only, reads nothing from the triggering run,
+  # and decides from the two public release lists alone.
+  workflow_run:
+    workflows: ['Unsloth prebuilt (full release)']
+    types: [completed]
+  # Picks up a release whose waiting run was lost or timed out.
+  schedule:
+    - cron: '47 * * * *'
+  workflow_dispatch:
+    inputs:
+      offer_without_whisper:
+        description: 'Offer the waiting release now, even though dictation has no partner for it'
+        default: false
+        required: false
+        type: boolean
+
+permissions:
+  contents: write   # clear the pre-release mark
+
+concurrency:
+  # A dispatch must not queue behind a run that waits for hours.
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}
+
+jobs:
+  offer:
+    name: Offer once whisper.cpp pairs
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 350
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Wait for the whisper.cpp partner, then offer the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Already needs contents:write there, which is also what editing a release takes.
+          WHISPER_TOKEN: ${{ secrets.WHISPER_DISPATCH_TOKEN }}
+          RELEASE_HOLD: ${{ vars.RELEASE_HOLD }}
+          FORCE: ${{ inputs.offer_without_whisper == true }}
+        run: |
+          set -euo pipefail
+          args=(--wait-minutes 330)
+          [ "$FORCE" != "true" ] || args+=(--force)
+          python3 scripts/unsloth/offer_release.py "${args[@]}"
