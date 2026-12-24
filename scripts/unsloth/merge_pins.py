@@ -3,11 +3,8 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Fetch every pinned commit and merge the pins, in order, onto the checked-out base tag.
 
-One fetch per repository brings all pins at once. A pin that is gone from its repository makes the whole fetch fail, so then
-each pin is fetched on its own, with our refs/pins mirror as the second source: that is the
-only copy left once an author force-pushes the reviewed commit out of the PR.
-
-The merges stay one after the other. A later pin sees the tree the earlier ones made.
+One pin that is gone from its repository fails the fetch of them all. Then each is fetched on its own, with our refs/pins mirror
+as the second source: the only copy left once an author force-pushes the reviewed commit out of the PR.
 """
 
 from __future__ import annotations
@@ -70,10 +67,7 @@ def fetch(pins: list[dict]) -> None:
 
 
 def index_history(pins: list[dict], base: str) -> None:
-    """Write a commit-graph, so that looking for a merge base does not read every commit since the fork.
-
-    It only makes git faster, so a failure is not one of ours.
-    """
+    """Write a commit-graph. It only makes merge bases faster, so a failure is ignored."""
     tips = [p["sha"] for p in pins]
     tips.append(git("rev-parse", f"{base}^{{commit}}", capture_output=True, text=True, check=True).stdout.strip())
     git("commit-graph", "write", "--stdin-commits", "--no-progress", input="\n".join(tips) + "\n", text=True)
@@ -81,13 +75,11 @@ def index_history(pins: list[dict], base: str) -> None:
 
 def merge(pin: dict, base: str) -> None:
     sha, name = pin["sha"], f"{pin['repo']}#{pin['number']}"
-    # diff3 so additive_merge.py can see the merge base and refuse anything that is not a pure add/add.
+    # diff3 shows additive_merge.py the merge base.
     if git(*BOT, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", "--no-stat",
            "-m", f"Merge {name} @ {sha}", sha).returncode == 0:
         return
-    # The recurring conflict is two PRs adding a line to the same architecture table, where the answer is always
-    # "keep both". additive_merge.py resolves only that and refuses when either side edited existing text, so a
-    # real disagreement still fails here rather than being papered over.
+    # additive_merge.py keeps both sides of a pure add/add and refuses anything else, so a real disagreement still fails.
     if subprocess.run([sys.executable, str(Path(__file__).with_name("additive_merge.py"))]).returncode == 0:
         left = git("diff", "--name-only", "--diff-filter=U", capture_output=True, text=True, check=True).stdout
         if not left.strip():

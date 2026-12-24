@@ -6,10 +6,8 @@
   read_pins.py meta  [--pr-set FILE] --out PRS.json    what the resolve step builds: [{repo, number, sha, title}] in listed order
   read_pins.py lint  [--pr-set FILE]                   the same checks for the lint: reports every bad entry, not only the first
 
-`meta` and `lint` used to ask the REST API twice per pin, one pin after another. With 310 pins that took 4 minutes, and with
-357 pins it is more than 600 of the 1000 calls an hour that all runs of a repository share. One GraphQL query answers for 50
-pins, so 357 pins take 8 queries. A pin the query cannot answer for (a pull request that does not exist, a commit older than
-the last 100 of a long pull request) is asked for over REST as before, so a refusal still names the entry and the reason.
+GraphQL, because REST takes two calls per pin of the 1000 an hour that all runs of a repository share. A pin it cannot answer
+for (no such pull request, a commit older than the last 100) is asked for over REST, so a refusal names the entry and the reason.
 
 The rules a pin has to meet are in the comments of the resolve step in unsloth-prebuilt.yml.
 """

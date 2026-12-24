@@ -115,11 +115,7 @@ def git(args: list[str], cwd: Path | None = None, check: bool = True) -> str:
 
 
 class Objects:
-    """Two long-lived `git cat-file` processes that answer every object read.
-
-    One `git show` process per question was 120,000 processes for 310 pins, 6 of 7 of them for a
-    file that had been read before.
-    """
+    """Two long-lived `git cat-file` processes that answer every object read."""
 
     def __init__(self, cwd: Path):
         self.cwd = cwd
@@ -185,11 +181,7 @@ def text_at(sha: str, path: str, cwd: Path) -> str:
 
 
 class Lines:
-    """`line in Lines(text)` is `line in text`, for lines without a newline.
-
-    Most lines asked for are whole lines of the file, which a set answers at once. A line it
-    does not have can still be part of a longer line, so only then is the text searched.
-    """
+    """`line in Lines(text)` is `line in text` for a line without a newline; the set only answers most of them faster."""
 
     def __init__(self, text: str):
         self.text = text
@@ -249,8 +241,7 @@ def load_pins(pr_set: Path) -> list[dict]:
 
 
 def _op_assert_spans(text: str) -> list[range]:
-    # Blanking only writes spaces, newlines and S, so a text without the names has no assert to
-    # find. Blanking those texts too was 80% of the run time.
+    # Blanking cannot create these names, so without them there is no assert to find.
     if "static_assert" not in text or not any(count in text for count, _, _ in FAMILIES):
         return []
     joined = blank_comments_and_strings(text)
@@ -305,7 +296,6 @@ def tracked(line: str) -> str:
     return line if len(line) >= MIN_LINE and not TRIVIAL_RE.match(line) else ""
 
 
-# Pins that are built on each other add the same lines over and over.
 @functools.lru_cache(maxsize=1 << 19)
 def line_facts(text: str) -> tuple[str, tuple[str, ...] | None]:
     """(the line a pin that adds `text` is owed, the feature names in its code; None if it is all comment)."""
@@ -521,11 +511,7 @@ class Graph:
             self.inside[sha], self.forks[sha] = inside, forks
 
     def fork(self, sha: str) -> str | None:
-        """The merge base with the base tag, if it can only be one commit.
-
-        Every commit that `sha` and the base share is reached over one of the forks, so a
-        single fork is the merge base. With more than one, git has to choose.
-        """
+        """The merge base with the base tag if there is a single fork; with more than one, git has to choose."""
         forks = self.forks.get(sha, 0)
         return self.fork_names[forks.bit_length() - 1] if forks and forks & (forks - 1) == 0 else None
 
@@ -730,9 +716,7 @@ def judge_all(pins: list[dict], root: Path, cwd: Path, args: argparse.Namespace)
     if args.jobs < 2 or len(pins) < 2:
         yield from map(job, range(len(pins)))
         return
-    # fork, so the workers have GRAPH. An executor and not a Pool: if a worker is killed it
-    # raises, where a Pool waits for ever. Last pins first: they are built on the pins before
-    # them, so they are the largest, and a large one at the end would run alone.
+    # fork, so the workers have GRAPH. Not a Pool: that waits for ever if a worker is killed. Last pins first: they are the largest.
     with ProcessPoolExecutor(min(args.jobs, len(pins)), multiprocessing.get_context("fork")) as pool:
         futures = [pool.submit(job, i) for i in reversed(range(len(pins)))]
         for f in reversed(futures):
