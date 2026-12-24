@@ -3681,8 +3681,8 @@ struct llama_moe_cache::impl {
         if (tensors.empty()) {
             return false;
         }
-        const uint64_t avail  = llama_moe_cache_available_memory();
-        const uint64_t margin = std::max<uint64_t>(UINT64_C(2) << 30, need/16);
+        const uint64_t avail  = map_fit_enabled() ? map_fit_avail() : llama_moe_cache_available_memory();
+        const uint64_t margin = std::max<uint64_t>((map_fit_enabled() ? UINT64_C(4) : UINT64_C(2)) << 30, need/16);
         if (avail > 0 && need + margin > avail) {
             LLAMA_LOG_WARN("%s: %s: %.0f MiB of memory-mapped host experts do not fit in the %.0f MiB of system memory available (less a %.0f MiB margin), not copied\n",
                 __func__, ggml_backend_name(backend), need/1048576.0, avail/1048576.0, margin/1048576.0);
@@ -3698,6 +3698,45 @@ struct llama_moe_cache::impl {
         LLAMA_LOG_INFO("%s: %s: the memory-mapped host experts of %zu layers cannot be mapped for the device lookup, copied %.0f MiB of them into host memory in %.1f s (LLAMA_MOE_CACHE_MATERIALIZE=0 to disable)\n",
             __func__, ggml_backend_name(backend), g.layers.size(), need/1048576.0, (ggml_time_us() - t_start)/1e6);
         return true;
+    }
+
+    static bool map_fit_enabled() {
+        const char * env = getenv("LLAMA_MOE_CACHE_MAP_FIT");
+        return env != nullptr && atoi(env) != 0;
+    }
+
+    // 0 if unknown, else at least 1
+    static uint64_t map_fit_avail() {
+        const uint64_t avail  = llama_moe_cache_available_memory();
+        const uint64_t locked = llama_moe_cache_locked_file_bytes();
+        return avail == 0 ? 0 : avail > locked ? avail - locked : 1;
+    }
+
+    // mapping page-locks the whole buffer: pages of a model file that do not fit in the free memory push out the other programs
+    // (or get them killed), so they stay pageable and the lookups run on the host. LLAMA_MOE_CACHE_MAP_FIT=1 turns the check on
+    // it leaves 4 GiB: the server takes about 2.8 GiB more after this (Qwen4 with a projector, two 8K prompts)
+    static bool map_fits(ggml_backend_buffer_t buf) {
+        if (!map_fit_enabled() || !llama_moe_cache_is_mapped_file(buf)) {
+            return true;
+        }
+        const uint64_t need = ggml_backend_buffer_get_size(buf);
+        {
+            // locked by another context of the model: one more reference takes no RAM
+            auto & locked = llama_moe_cache_locked_files::get();
+            std::lock_guard<std::mutex> lock(locked.mutex);
+            const auto it = locked.ranges.find(ggml_backend_buffer_get_base(buf));
+            if (it != locked.ranges.end() && it->second.first >= need) {
+                return true;
+            }
+        }
+        const uint64_t avail  = map_fit_avail();
+        const uint64_t margin = std::max<uint64_t>(UINT64_C(4) << 30, need/16);
+        if (avail == 0 || need + margin <= avail) {
+            return true;
+        }
+        LLAMA_LOG_WARN("%s: %.0f MiB of memory-mapped host experts do not fit in the %.0f MiB of system memory available (less a %.0f MiB margin), not page-locked (LLAMA_MOE_CACHE_MAP_FIT=0 to lock them)\n",
+            __func__, need/1048576.0, avail/1048576.0, margin/1048576.0);
+        return false;
     }
 
     void init_device_lookup(const llama_model & model) {
@@ -3744,7 +3783,7 @@ struct llama_moe_cache::impl {
                         if (it == dev_base.end()) {
                             void * base = ggml_backend_buffer_get_base(t->buffer);
                             bool registered = false;
-                            void * dev_ptr = host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered);
+                            void * dev_ptr = map_fits(t->buffer) ? host_map(dev, base, ggml_backend_buffer_get_size(t->buffer), &registered) : nullptr;
                             if (registered) {
                                 mapped.emplace_back(host_unmap, base);
                                 added.emplace_back(dev, t->buffer);
