@@ -818,6 +818,9 @@ static bool test_prompt_copies(const llama_model_params & mp) {
     const char * env     = getenv("LLAMA_MOE_CACHE_LOOP_COPY");
     const bool loop_copy = env != nullptr && atoi(env) != 0;
 
+    const char * env_stage  = getenv("LLAMA_MOE_PROMPT_STAGE_LOOP");
+    const bool   stage_loop = env_stage != nullptr && atoi(env_stage) != 0;
+
     // experts of 4 + 2 MiB: single experts are large enough to be copied without the batched call
     const uint32_t n_expert = 8;
     const uint32_t n_ff     = 8192;
@@ -875,6 +878,17 @@ static bool test_prompt_copies(const llama_model_params & mp) {
             n_slots, names[mode], n_diff, ref.size(), uploaded/1024.0/1024.0, n_calls);
         if (n_diff != 0) {
             fprintf(stderr, "FAIL: the cached experts change the logits\n");
+            ok = false;
+        }
+        // LLAMA_MOE_PROMPT_STAGE_LOOP=1: with batched uploads the down experts are staged while the product before them runs
+        double n_staged = 0.0;
+        for (size_t q = g_log.find("routed prompt up used "); q != std::string::npos; q = g_log.find("routed prompt up used ", q + 1)) {
+            n_staged += atof(g_log.c_str() + q + strlen("routed prompt up used "));
+        }
+        const bool stage = stage_loop && mode == MOCK_REGIONS_ALL;
+        printf("test-moe-cache-loop-logits: %.1f MiB of down experts staged (LLAMA_MOE_PROMPT_STAGE_LOOP=%d)\n", n_staged, stage_loop);
+        if (stage != (n_staged > 0.0)) {
+            fprintf(stderr, "FAIL: expected %s staged experts\n", stage ? "some" : "no");
             ok = false;
         }
         // 2 expert tensors per visit
