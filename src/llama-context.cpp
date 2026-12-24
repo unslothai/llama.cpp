@@ -19,6 +19,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-prompt-cpu.h"
 #include "llama-lm-floor.h"
 #include "llama-lm-reserve.h"
 #include "llama-ext.h"
@@ -3297,7 +3298,7 @@ void llama_context::logits_dev_preserve() {
     }
 }
 
-static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tensor * ids) {
+static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tensor * ids, bool prompt_cpu) {
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->buffer != nullptr);
     std::vector<int32_t> ids_data;
     std::vector<int32_t> counts;
@@ -3305,6 +3306,9 @@ static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tens
     ggml_backend_tensor_get(ids, ids_data.data(), 0, ggml_nbytes(ids));
     counts.assign(w->ne[2], 0);
     for (const int32_t id : ids_data) {
+        if (id == -1 && prompt_cpu) {
+            continue; // on the CPU
+        }
         GGML_ASSERT(id >= 0 && id < w->ne[2]);
         counts[id]++;
     }
@@ -3324,7 +3328,7 @@ void llama_context::compute_bufs_park(bool to_host) {
             ggml_backend_sched_synchronize(sched.get());
             synced = true;
         }
-        moe_cache_ids_counts[w] = moe_ids_count(w, ids);
+        moe_cache_ids_counts[w] = moe_ids_count(w, ids, moe_cache->prompt_cpu() != nullptr);
         ids = nullptr;
     }
 }
@@ -4695,9 +4699,14 @@ bool llama_context::lm_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
         std::vector<int32_t> ids_data(ggml_nelements(ids));
         ggml_backend_tensor_get(ids, ids_data.data(), 0, ggml_nbytes(ids));
         std::vector<int32_t> counts(n_expert, 0);
+        // LLAMA_MOE_PROMPT_CPU: the experts of the CPU are -1 here and not in the staged copy
+        const llama_moe_prompt_cpu * pc = lctx->moe_cache->prompt_cpu();
+        const std::vector<int32_t> * left = pc != nullptr ? pc->left_out(L.w_first) : nullptr;
         for (const int32_t id : ids_data) {
-            GGML_ASSERT(id >= 0 && id < n_expert);
-            counts[id]++;
+            GGML_ASSERT(id >= (left != nullptr ? -1 : 0) && id < n_expert);
+            if (id >= 0) {
+                counts[id]++;
+            }
         }
         lctx->moe_cache->set_seed_counts(L.w_first, counts);
         // copies issued later seed in sched_copy_experts
@@ -4709,7 +4718,11 @@ bool llama_context::lm_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
             const std::vector<int32_t> * c = lctx->moe_cache->get_seed_counts(w);
             if (c != nullptr && !c->empty()) {
                 lctx->lm_seeded.insert(w);
-                lctx->moe_cache->seed(st->second.first, w, st->second.second, *c, std::vector<bool>(w->ne[2], true));
+                std::vector<bool> staged(w->ne[2], true);
+                for (int64_t e = 0; left != nullptr && e < w->ne[2]; ++e) {
+                    staged[e] = (*left)[e] == 0;
+                }
+                lctx->moe_cache->seed(st->second.first, w, st->second.second, *c, staged);
             }
         }
     }
@@ -4719,10 +4732,7 @@ bool llama_context::lm_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-double llama_context::lm_cached_frac() const {
-    if (!moe_cache) {
-        return -1.0;
-    }
+uint64_t llama_context::lm_host_experts() const {
     uint64_t host = 0;
     for (const auto & layer : model.layers) {
         for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
@@ -4731,6 +4741,14 @@ double llama_context::lm_cached_frac() const {
             }
         }
     }
+    return host;
+}
+
+double llama_context::lm_cached_frac() const {
+    if (!moe_cache) {
+        return -1.0;
+    }
+    const uint64_t host = lm_host_experts();
     if (host == 0) {
         return -1.0;
     }
@@ -4812,13 +4830,22 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
 
+    // LLAMA_MOE_PROMPT_CPU: a prompt up to this length is one group that shares its experts with the CPU, windowed or not: it borrows the memory of the group,
+    // and each expert is uploaded or computed once
+    llama_moe_prompt_cpu * lm_share = moe_cache ? moe_cache->prompt_cpu() : nullptr;
+    if (lm_share != nullptr) {
+        const double frac = lm_cached_frac();
+        if (frac < 0.0 || !lm_sync_ok || !lm_union_ok || n_tokens_all - n_tokens_prev > lm_share->max_tokens((1.0 - std::min(frac, 1.0))*lm_host_experts())) {
+            lm_share = nullptr;
+        }
+    }
     // a prompt decoded in a window (llama_set_prompt_window) neither borrows nor pipelines; these two stand for the members below
-    const bool lm_prompt_lend = this->lm_prompt_lend && lm_window == 0;
+    const bool lm_prompt_lend = this->lm_prompt_lend && (lm_window == 0 || lm_share != nullptr);
     // LLAMA_MOE_PROMPT_LEND_FLOOR_MIB: the device memory a group must leave free, checked when its graph is allocated, on the growth the
     // scheduler measures (the ask before it is an estimate). CUDA took up to 152 MiB more than that growth. A windowed prompt has it only
     // where nothing but the pools' reserve is kept free (cards below 15 GiB): there a group of 2 left 131 MiB
     static const char * lm_floor_env = llama_one_pass_env("LLAMA_MOE_PROMPT_LEND_FLOOR_MIB", "400");
-    const size_t lm_one_pass_floor = lm_floor_env != nullptr && this->lm_prompt_lend && (lm_window == 0 || lm_grow_floor <= lm_pool_reserve) ?
+    const size_t lm_one_pass_floor = lm_floor_env != nullptr && this->lm_prompt_lend && (lm_window == 0 || lm_share != nullptr || lm_grow_floor <= lm_pool_reserve) ?
         (size_t) std::max(0, atoi(lm_floor_env)) << 20 : 0;
     // LLAMA_MOE_PROMPT_LEND_SHORT=1 (default off): a windowed prompt whose group does not fit borrows the measured difference once instead of
     // splitting the group. Not measured yet
@@ -4977,14 +5004,14 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         size_t free_min = measure_free();
         const char * GGML_SCHED_PREFETCH_DEPTH = getenv("GGML_SCHED_PREFETCH_DEPTH");
         const double frac0 = lm_cached_frac();
-        lm_pipe = lm_pipe_depth > 0 && lm_window == 0 && frac0 >= 0.0 && frac0 < 0.98;
+        lm_pipe = lm_pipe_depth > 0 && lm_window == 0 && lm_share == nullptr && frac0 >= 0.0 && frac0 < 0.98;
         lm_pipe_slots = lm_pipe ? ggml_backend_sched_set_prefetch_depth(sched.get(), lm_pipe_depth) : 0;
         const std::string depth_pipe = std::to_string(lm_pipe_slots);
         if (lm_pipe) {
             GGML_SCHED_PREFETCH_DEPTH = depth_pipe.c_str();
         }
         // the cached share from which the routed union is copied when its split starts; never for a pipelined group
-        double lm_whole_max = lm_pipe ? 2.0 : this->lm_whole_max;
+        double lm_whole_max = lm_pipe ? 2.0 : lm_share != nullptr ? -1.0 : this->lm_whole_max;
         const size_t depth = (size_t) std::max(1, GGML_SCHED_PREFETCH_DEPTH ? atoi(GGML_SCHED_PREFETCH_DEPTH) : 2);
         // prefetch mode: the copies use the scheduler's staging slots and are uploaded while the previous layer computes;
         // sync mode: no staging slots, each copy is made when its split starts (as on the usual path) but once for the group,
@@ -5228,6 +5255,20 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 
     // pageable: the scheduler copies user inputs synchronously, and pinning per prompt costs more than it saves
     ggml_backend_buffer_type_t inp_buft = ggml_backend_cpu_buffer_type();
+
+    // the rows of the CPU for the tokens of the whole group
+    struct lm_rows_guard {
+        llama_moe_prompt_cpu * pc;
+        int64_t n_ubatch;
+        ~lm_rows_guard() {
+            if (pc != nullptr) {
+                pc->set_rows(n_ubatch);
+            }
+        }
+    } lm_rows_restore { lm_share, (int64_t) cparams.n_ubatch };
+    if (lm_share != nullptr) {
+        lm_share->set_rows(std::min<int64_t>(n_tokens_all - n_tokens_prev, (int64_t) (ub_max + lm_small_max)*cparams.n_ubatch));
+    }
 
     lm_arena_used = 0;
     lm_arena_old.clear();
@@ -5866,6 +5907,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     auto run = [&](ggml_cgraph * g) {
         prefetch_n_tokens = n_tokens_max;
         lm_staged.clear();
+        if (const llama_moe_prompt_cpu * pc = moe_cache->prompt_cpu()) {
+            pc->pin(sched.get(), g);
+        }
         ggml_backend_sched_set_reuse_weight_copies(sched.get(), true);
         const bool ok = ggml_backend_sched_alloc_graph(sched.get(), g);
         ggml_backend_sched_set_reuse_weight_copies(sched.get(), false);
@@ -7284,8 +7328,23 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.early = nullptr;
         return true;
     }
+    llama_moe_prompt_cpu * pc = lctx->moe_cache ? lctx->moe_cache->prompt_cpu() : nullptr;
+    if (pc != nullptr && pc->is_input(src)) {
+        // nothing to save where every expert is copied, routed or not
+        const ggml_tensor * w = pc->map_weight(src);
+        const bool routed = w != nullptr && ggml_backend_sched_get_n_copies(lctx->sched.get()) <= 1 && (lctx->lm_merged_active ?
+            lctx->lm_sync_mode && lctx->lm_union_ids.count(w) > 0 && !lctx->lm_union_ids.at(w).empty() :
+            !lctx->sched_copy_all_experts(w, pc->map_ids(dst, graph)));
+        // the experts that the cache admits from this copy are still uploaded, so that it holds the same experts afterwards
+        const auto seed = lctx->lm_merged_active ? (lctx->lm_seed_active ? llama_moe_prompt_cpu::SEED_LAST : llama_moe_prompt_cpu::SEED_NONE) :
+            lctx->moe_cache_seed ? llama_moe_prompt_cpu::SEED_LAST : lctx->moe_cache_seed_prev ? llama_moe_prompt_cpu::SEED_COUNTS : llama_moe_prompt_cpu::SEED_NONE;
+        return pc->copy(*lctx->moe_cache, backend, src, dst, graph, routed, seed);
+    }
     if (!sched_copy_experts_impl(backend, src, dst, graph, user_data, nullptr)) {
         return false;
+    }
+    if (pc != nullptr) {
+        pc->wait_input();
     }
     static const bool enabled = [] {
         const char * s = getenv("LLAMA_MOE_PROMPT_DOWN_DMA");
@@ -7406,6 +7465,9 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
         return all;
     }();
 
+    // LLAMA_MOE_PROMPT_CPU: the ids of the experts that the CPU computes are -1, they are not copied
+    const std::vector<int32_t> * left = lctx->moe_cache && lctx->moe_cache->prompt_cpu() != nullptr ? lctx->moe_cache->prompt_cpu()->left_out(src) : nullptr;
+
     if (union_ids != nullptr) {
         size_t n_total = 0;
         for (const ggml_tensor * t : *union_ids) {
@@ -7436,6 +7498,9 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
             for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
                 for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
                     const int32_t id = st.ids_data[off + i1*t->nb[1]/sizeof(int32_t) + i0*t->nb[0]/sizeof(int32_t)];
+                    if (id == -1 && left != nullptr) {
+                        continue; // on the CPU
+                    }
                     GGML_ASSERT(id >= 0 && id < n_expert);
                     st.used[id] = true;
                     st.counts[id]++;
@@ -7467,6 +7532,9 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
             for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
                 for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                     const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    if (id == -1 && left != nullptr) {
+                        continue; // on the CPU
+                    }
                     GGML_ASSERT(id >= 0 && id < n_expert);
                     st.used[id] = true;
                     st.counts[id]++;
@@ -7677,7 +7745,7 @@ void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_
     if (read_ids) {
         ggml_backend_sched_synchronize(sched.get());
         for (const auto & [w, ids] : moe_cache_ids) {
-            const std::vector<int32_t> counts = ids != nullptr ? moe_ids_count(w, ids) : moe_cache_ids_counts.at(w);
+            const std::vector<int32_t> counts = ids != nullptr ? moe_ids_count(w, ids, moe_cache->prompt_cpu() != nullptr) : moe_cache_ids_counts.at(w);
             moe_cache->set_seed_counts(w, counts);
         }
         moe_cache_seed_cur = true;

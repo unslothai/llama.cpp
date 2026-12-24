@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-prompt-cpu.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
@@ -3367,12 +3368,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
+    const llama_moe_cache_build_experts_t build_experts_fn = [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+        return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
+    };
+
+    // LLAMA_MOE_PROMPT_CPU: the experts that a large ubatch leaves to the CPU, zero in the experts of the device
+    llama_moe_prompt_cpu * prompt_cpu = moe_cache != nullptr && cache.slots == nullptr && !down_exps_b && !post_exp_norm ? moe_cache->prompt_cpu() : nullptr;
+    ggml_tensor * prompt_ids = prompt_cpu != nullptr ?
+        prompt_cpu->build_ids(*this, *moe_cache, cache_layer, selected_experts, cur, weights, build_experts_fn, &build_experts) : nullptr;
+
     ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
-                [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
-                    return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+        build_experts(cur, selected_experts, prompt_ids, prompt_ids == nullptr) :
+        moe_cache->build_experts(*this, cache, cur, selected_experts, build_experts_fn, &build_experts);
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -3430,6 +3437,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (prompt_ids != nullptr) {
+        moe_out = prompt_cpu->build_out(*this, *moe_cache, il, prompt_ids, moe_out);
     }
 
     cb(moe_out, "ffn_moe_out", il);

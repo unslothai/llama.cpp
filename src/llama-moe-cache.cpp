@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
+#include "llama-moe-prompt-cpu.h"
 #include "llama-moe-cache-lend.h"
 #include "llama-moe-inkling.h"
 #include "llama-moe-early-scope.h"
@@ -5113,6 +5114,16 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the most experts of layer il that a seed admits
+    static size_t seed_max(const group & g, int32_t il) {
+        const size_t n = g.n_slots / g.layers.size();
+        if (n > 0) {
+            return n;
+        }
+        const size_t pos = std::find(g.layers.begin(), g.layers.end(), il) - g.layers.begin();
+        return pos < (size_t) g.n_slots ? 1 : 0;
+    }
+
     void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
         const binding * pb = find_binding_backend(w, backend);
         if (pb == nullptr) {
@@ -5131,11 +5142,7 @@ struct llama_moe_cache::impl {
 
             moe_cache_lru & lru = g.lru;
             const int32_t n_expert = lru.n_expert;
-            size_t n_seed = g.n_slots / g.layers.size();
-            if (n_seed == 0) {
-                const size_t pos = std::find(g.layers.begin(), g.layers.end(), b.il) - g.layers.begin();
-                n_seed = pos < (size_t) g.n_slots ? 1 : 0;
-            }
+            const size_t n_seed = seed_max(g, b.il);
             GGML_ASSERT((int32_t) counts.size() == n_expert && (int32_t) staged.size() == n_expert);
             seed_ids.clear();
             for (int32_t e = 0; e < n_expert; ++e) {
@@ -6924,9 +6931,38 @@ struct llama_moe_cache::impl {
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type, bool can_resize) :
     pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, ctx_type, can_resize)) {
+    // the part of the experts in host memory that the slots of the devices can hold
+    double host = 0.0, cached = 0.0;
+    for (const auto & layer : model.layers) {
+        for (const ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
+            host += t != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer) ? (double) ggml_nbytes(t) : 0.0;
+        }
+    }
+    for (const auto & [buft, n] : memory_breakdown()) {
+        cached += ggml_backend_buft_is_host(buft) ? 0.0 : (double) n;
+    }
+    pc = llama_moe_prompt_cpu::create(host > 0.0 ? cached/host : 0.0);
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
+
+ggml_tensor * llama_moe_prompt_cpu_copy_graph(ggml_context * ctx, ggml_tensor * t, std::unordered_map<const ggml_tensor *, ggml_tensor *> & map) {
+    return llama_moe_cache_copy_graph(ctx, t, map);
+}
+
+size_t llama_moe_cache::n_seed(const ggml_tensor * w) const {
+    size_t res = 0;
+    for (const auto & l : pimpl->layers) {
+        if (l.ig >= 0 && std::find(l.experts.begin(), l.experts.end(), w) != l.experts.end()) {
+            res = std::max(res, impl::seed_max(pimpl->groups[l.ig], (int32_t) (&l - pimpl->layers.data())));
+        }
+    }
+    return res;
+}
+
+llama_moe_prompt_cpu * llama_moe_cache::prompt_cpu() const {
+    return pc.get();
+}
 
 ggml_backend_t llama_moe_cache::backend(int32_t il) const {
     return pimpl->backend(il);
@@ -7111,7 +7147,7 @@ void llama_moe_cache::set_matmul_backend(const llm_graph_context & g, ggml_tenso
 }
 
 bool llama_moe_cache::is_slot_map(const ggml_tensor * t) const {
-    return pimpl->layer_of.find(t) != pimpl->layer_of.end();
+    return pimpl->layer_of.find(t) != pimpl->layer_of.end() || (pc && pc->is_input(t));
 }
 
 ggml_tensor * llama_moe_cache::build_seed_ids(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {

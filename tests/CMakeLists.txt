@@ -530,6 +530,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-moe-host-pool calls the CPU backend
 llama_build_and_test(test-moe-host-pool.cpp LINK ggml)
 target_include_directories(test-moe-host-pool PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 endif()
+llama_build_and_test(test-moe-prompt-cpu.cpp)
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-cpu-limit.cpp LABEL "main behavior")

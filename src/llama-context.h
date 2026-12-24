@@ -822,6 +822,7 @@ private:
     // scheduler's copy queue, in layer order and that many tensors ahead, without waiting for the router (0: off)
     int     lm_pipe_depth  = 0;
     int64_t lm_pipe_n      = 0;    // groups that ran this way
+    uint64_t lm_host_experts() const; // bytes of the experts in host memory
     double lm_cached_frac() const; // share of the host expert bytes in the MoE cache, -1 without host experts
     std::vector<llm_graph_result_ptr>    lm_res;
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
