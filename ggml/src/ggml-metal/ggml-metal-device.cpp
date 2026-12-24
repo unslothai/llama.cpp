@@ -2,6 +2,7 @@
 #include "ggml-metal-common.h"
 
 #include "ggml-metal-impl.h"
+#include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
 
 #include "ggml-impl.h"
@@ -24,6 +25,7 @@ ggml_metal_device_t ggml_metal_device_get(int device, int n_devices) {
     static std::vector<ggml_metal_device_ptr> devs;
 
     devs.emplace_back(ggml_metal_device_init(device, n_devices));
+    ggml_metal_fa_gqa_matrix_set_default(ggml_metal_device_get_props(devs.back().get())->has_tensor);
 
     return devs.back().get();
 }
@@ -2175,7 +2177,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_b
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
         int32_t nqptg,
-        int32_t ncpsg) {
+        int32_t ncpsg,
+        bool    part) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
     GGML_UNUSED(op);
 
@@ -2185,10 +2188,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_b
     snprintf(base, 256, "kernel_%s",
             "flash_attn_ext_blk");
 
-    snprintf(name, 256, "%s_nqptg=%d_ncpsg=%d",
+    snprintf(name, 256, "%s_nqptg=%d_ncpsg=%d%s",
             base,
             nqptg,
-            ncpsg);
+            ncpsg,
+            part ? "_part" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2205,6 +2209,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_b
         //ggml_metal_cv_set_int32(cv, nwg,  FC_FLASH_ATTN_EXT_BLK + 23);
         ggml_metal_cv_set_int32(cv, nqptg, FC_FLASH_ATTN_EXT_BLK + 24);
         ggml_metal_cv_set_int32(cv, ncpsg, FC_FLASH_ATTN_EXT_BLK + 25);
+        ggml_metal_cv_set_bool (cv, part,  FC_FLASH_ATTN_EXT_BLK + 26);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2227,6 +2232,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
         int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
+    int32_t gqa_nwg  = 1;
+    bool    has_rows = false;
+    const int32_t gqa_fold = ggml_metal_op_flash_attn_ext_gqa(op, op->src[0]->ne[0] >= 512 ? OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE : OP_FLASH_ATTN_EXT_TENSOR_NQPSG, &gqa_nwg, &has_rows);
+
     // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
     const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
@@ -2241,6 +2250,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
     snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d_rel=%d_rt=%d", base, has_mask, has_sinks, has_bias, has_scap, has_kvpad, has_rel, rel_type);
     snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
+    if (gqa_fold > 1) {
+        snprintf(name + strlen(name), 256 - strlen(name), "_gqa=%d_gwg=%d_rows=%d", gqa_fold, gqa_nwg, has_rows);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2255,6 +2267,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_t
 
         ggml_metal_cv_set_int32(cv, rel_type, FC_FLASH_ATTN_EXT_TENSOR + 6);
         ggml_metal_cv_set_bool (cv, has_ib,   FC_FLASH_ATTN_EXT_TENSOR + 7);
+        ggml_metal_cv_set_int32(cv, gqa_fold, FC_FLASH_ATTN_EXT_TENSOR + 8);
+        ggml_metal_cv_set_int32(cv, gqa_nwg,  FC_FLASH_ATTN_EXT_TENSOR + 9);
+        ggml_metal_cv_set_bool (cv, has_rows, FC_FLASH_ATTN_EXT_TENSOR + 10);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2280,6 +2295,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         int32_t rel_type) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
+    int32_t gqa_nwg  = 1;
+    bool    has_rows = false;
+    const int32_t gqa_fold = ggml_metal_op_flash_attn_ext_gqa(op, OP_FLASH_ATTN_EXT_NQPSG, &gqa_nwg, &has_rows);
+
     // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
     const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
@@ -2298,7 +2317,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     }
 
     // do bounds checks for the mask?
-    const bool bc_mask = op->src[3] && (op->src[3]->ne[1] % 8 != 0);
+    const bool bc_mask = op->src[3] && ((op->src[3]->ne[1] * gqa_fold) % 8 != 0);
 
     snprintf(base, 256, "kernel_%s_%s_dk%d_dv%d",
             "flash_attn_ext",
@@ -2320,6 +2339,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
             has_rel,
             rel_type);
     snprintf(name + strlen(name), 256 - strlen(name), "_ib=%d", has_ib);
+    if (gqa_fold > 1) {
+        snprintf(name + strlen(name), 256 - strlen(name), "_gqa=%d_gwg=%d_rows=%d", gqa_fold, gqa_nwg, has_rows);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2339,6 +2361,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_int32(cv, ns20, FC_FLASH_ATTN_EXT + 21);
         ggml_metal_cv_set_int32(cv, nsg,  FC_FLASH_ATTN_EXT + 22);
         ggml_metal_cv_set_int32(cv, rel_type, FC_FLASH_ATTN_EXT + 23);
+        ggml_metal_cv_set_int32(cv, gqa_fold, FC_FLASH_ATTN_EXT + 24);
+        ggml_metal_cv_set_int32(cv, gqa_nwg,  FC_FLASH_ATTN_EXT + 25);
+        ggml_metal_cv_set_bool (cv, has_rows, FC_FLASH_ATTN_EXT + 26);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2365,6 +2390,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_r
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_rows_chunk(ggml_metal_library_t lib) {
+    const char * name = "kernel_flash_attn_ext_rows_chunk";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
     return res;
