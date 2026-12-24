@@ -3729,6 +3729,36 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect(message_assist)
             .run();
 
+        // channel tokens that do not frame a thought are dropped, the text around them stays
+        for (auto format : { COMMON_REASONING_FORMAT_AUTO, COMMON_REASONING_FORMAT_NONE }) {
+            for (const auto & tools : { std::vector<common_chat_tool>{}, std::vector<common_chat_tool>{ get_time_tool } }) {
+                auto check = [&](const std::string & output, const std::string & content) {
+                    tst.test(output).reasoning_format(format).tools(tools).expect(simple_assist_msg(content)).run();
+                };
+                check("<|channel> ability: 100%", " ability: 100%");
+                check("<|channel> ability", " ability");
+                check("<|channel> finalmente thought:", " finalmente thought:");
+                check("<|channel>Thought\n\n*   *Context:* none", "Thought\n\n*   *Context:* none");
+                check("<|channel>analysis\nWell.<channel|>Hello", "analysis\nWell.Hello");
+                check("<|channel>though", "");
+                check("<|channel>though is no word", "though is no word");
+                check("Hello<channel|> world", "Hello world");
+                check("Hello<|channel><channel|> world<|channel>!", "Hello world!");
+            }
+        }
+
+        tst.test("<|channel> ability: 100%<|channel>thought\nHm<channel|>Hello")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ get_time_tool })
+            .expect(simple_assist_msg(" ability: 100%Hello", "Hm"))
+            .run();
+
+        tst.test("<|channel> ability<|tool_call>call:get_time{city:<|\"|>London<|\"|>}<tool_call|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ get_time_tool })
+            .expect(simple_assist_msg(" ability", "", "get_time", R"({"city": "London"})"))
+            .run();
+
         // a channel that is closed without a name, also when the reply is cut right there
         for (auto format : { COMMON_REASONING_FORMAT_AUTO, COMMON_REASONING_FORMAT_NONE }) {
             tst.test("<|channel><channel|>").reasoning_format(format).expect(simple_assist_msg("")).run();
@@ -10355,6 +10385,84 @@ static void test_qwen4_chat_session() {
     }
 }
 
+// Output the format of the template does not describe: the text arrives, streamed and whole, and no broken tool call does
+static void test_chat_session_unparsed_output() {
+    LOG_DBG("%s\n", __func__);
+
+    auto check = [](const std::string & path, const common_chat_templates_inputs & inputs, const std::string & output, bool stream) {
+        auto tmpls = read_templates(path);
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        common_chat_msg     prev = session.msg();
+        common_chat_msg     sent = prev;
+        auto add = [&](const common_chat_msg & msg) {
+            for (const auto & diff : common_chat_msg_diff::compute_diffs(prev, msg)) {
+                sent.content           += diff.content_delta;
+                sent.reasoning_content += diff.reasoning_content_delta;
+            }
+            prev = msg;
+        };
+        for (size_t i = 0; stream && i < output.size(); i++) {
+            add(session.feed(common_chat_input(output.substr(i, 1))));
+        }
+        add(session.finish(common_chat_input(stream ? "" : output)));
+        assert_equals(session.msg().content, sent.content);
+        assert_equals(session.msg().reasoning_content, sent.reasoning_content);
+        return session.msg();
+    };
+
+    common_chat_templates_inputs plain;
+    plain.messages         = { message_user };
+    plain.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    common_chat_templates_inputs with_tool = plain;
+    with_tool.tools = { get_time_tool };
+
+    const std::string gemma4 = "models/templates/google-gemma-4-31B-it.jinja";
+    for (bool stream : { false, true }) {
+        // a tool that does not exist
+        assert_msg_equals(simple_assist_msg("Let me look.call:get_tides{city:1}"),
+                          check(gemma4, with_tool, "Let me look.<|tool_call>call:get_tides{city:1}<tool_call|>", stream));
+        assert_msg_equals(simple_assist_msg("call:get_tides{city:1}"),
+                          check(gemma4, with_tool, "<|tool_call>call:get_tides{city:1}<tool_call|>", stream));
+        // a reply that is cut inside the start of a call has no text to show
+        assert_equals(true, check(gemma4, with_tool, "<|tool_call>call:get_ti", stream).empty());
+        // a complete call in front of text that does not belong there stays
+        auto msg = check(gemma4, with_tool, "<|tool_call>call:get_time{city:<|\"|>Rome<|\"|>}<tool_call|><|channel>oh", stream);
+        assert_equals(size_t(1), msg.tool_calls.size());
+        assert_equals(std::string(R"({"city":"Rome"})"), msg.tool_calls[0].arguments);
+        // invalid UTF-8 in the unparsed text
+        assert_equals(std::string("call:x\xEF\xBF\xBD!"), check(gemma4, with_tool, "<|tool_call>call:x\xFF!", stream).content);
+    }
+
+    // a call that breaks after its name: plain text in a whole reply, an error once a client got its start
+    const std::string broken = "<|tool_call>call:get_time{town:<|\"|>Rome<|\"|>}<tool_call|>";
+    assert_equals(size_t(0), check(gemma4, with_tool, broken, false).tool_calls.size());
+    assert_contains(check(gemma4, with_tool, broken, false).content, "Rome");
+    std::string error;
+    try {
+        check(gemma4, with_tool, broken, true);
+    } catch (const std::runtime_error & e) {
+        error = e.what();
+    }
+    assert_contains(error, "does not match the expected peg-gemma4 format");
+
+    // the same for the other formats: every special token of the template in front of plain text
+    for (const auto * path : { "models/templates/google-gemma-4-31B-it.jinja", "models/templates/openai-gpt-oss-120b.jinja",
+                               "models/templates/Qwen4-35B-A3B.jinja" }) {
+        for (const auto & inputs : { plain, with_tool }) {
+            auto tmpls = read_templates(path);
+            for (const auto & marker : common_chat_templates_apply(tmpls.get(), inputs).preserved_tokens) {
+                const std::string text = " ability: 100% of it.";
+                for (bool stream : { false, true }) {
+                    auto msg = check(path, inputs, marker + text, stream);
+                    if ((msg.content + msg.reasoning_content).find(text.substr(1)) == std::string::npos) {
+                        throw std::runtime_error(std::string("text lost: ") + path + " " + marker + (stream ? " stream" : " whole"));
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10705,6 +10813,7 @@ int main(int argc, char ** argv) {
         test_tool_choice_prompt_hints();
         test_chat_session();
         test_qwen4_chat_session();
+        test_chat_session_unparsed_output();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

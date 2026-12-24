@@ -2043,10 +2043,14 @@ common_chat_msg common_chat_parse(const common_chat_input &         input,
     return common_chat_peg_parse(params.parser, input, is_partial, params);
 }
 
-common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
-                                      const common_chat_input &         input,
-                                      bool                              is_partial,
-                                      const common_chat_parser_params & params) {
+// Parses into msg. n_covered is set to the end of the input (without the generation prompt) whose text is in msg:
+// reasoning, content and complete tool calls.
+static common_peg_parse_result chat_peg_parse(const common_peg_arena &          src_parser,
+                                              const common_chat_input &         input,
+                                              bool                              is_partial,
+                                              const common_chat_parser_params & params,
+                                              common_chat_msg &                 msg,
+                                              size_t *                          n_covered = nullptr) {
     // both branches must be lvalues, a temporary here would copy the arena on every call
     static const common_peg_arena content_only =
         build_chat_peg_parser([](common_chat_peg_builder & p) { return p.content(p.rest()) + p.end(); });
@@ -2072,37 +2076,22 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     common_peg_parse_context ctx(std::move(effective_input.text), std::move(effective_input.tokens), flags);
     auto result = parser.parse(ctx);
 
-    if (result.fail()) {
-        // During partial parsing, return partial results if any AST nodes were captured
-        // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
-        if (is_partial && result.end > 0) {
-            // Try to extract any partial results from what was successfully parsed
-            common_chat_msg msg;
-            msg.role = "assistant";
-            std::unique_ptr<common_chat_peg_mapper> mapper;
-            if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
-                mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
-            } else if (params.format == COMMON_CHAT_FORMAT_PEG_MINIMAX_M3) {
-                mapper = std::make_unique<common_chat_peg_minimax_m3_mapper>(msg);
-            } else {
-                mapper = std::make_unique<common_chat_peg_mapper>(msg);
-            }
-            mapper->from_ast(ctx.ast, result);
-
-            if (ctx.is_debug()) {
-                fprintf(stderr, "\nAST for partial parse (fail):\n%s\n", ctx.ast.dump().c_str());
-                fflush(stderr);
-            }
-            return msg;
-        }
-        LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
-        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), ctx.input.c_str());
-        throw std::runtime_error(std::string("The model produced output that does not match the expected ") + common_chat_format_name(params.format) + " format");
+    msg      = {};
+    msg.role = "assistant";
+    if (n_covered) {
+        *n_covered = 0;
     }
 
-    common_chat_msg msg;
-    msg.role = "assistant";
+    if (result.fail() && !(is_partial && result.end > 0)) {
+        if (!is_partial) {
+            LOG_WRN("%s: unparsed %s output: %s\n", __func__, common_chat_format_name(params.format), ctx.input.substr(result.end).c_str());
+        }
+        LOG_DBG("%s: full %s output triggering error:\n=== BEGIN ===\n%s\n=== END ===\n", __func__, common_chat_format_name(params.format), ctx.input.c_str());
+        return result;
+    }
 
+    // During partial parsing, return partial results if any AST nodes were captured
+    // This allows streaming to work correctly for formats like FUNC_MARKDOWN_CODE_BLOCK
     std::unique_ptr<common_chat_peg_mapper> mapper;
     if (params.format == COMMON_CHAT_FORMAT_PEG_GEMMA4) {
         mapper = std::make_unique<common_chat_peg_gemma4_mapper>(msg);
@@ -2113,13 +2102,41 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
     }
     mapper->from_ast(ctx.ast, result);
 
+    if (n_covered) {
+        size_t end = 0;
+        ctx.ast.visit(result, [&](const common_peg_ast_node & node) {
+            if (node.tag == common_chat_peg_builder::REASONING || node.tag == common_chat_peg_builder::CONTENT ||
+                (node.tag == common_chat_peg_builder::TOOL && !node.is_partial)) {
+                end = std::max(end, node.end);
+            }
+        });
+        const size_t n_prompt = params.generation_prompt.size();
+        *n_covered = end > n_prompt ? std::min(end - n_prompt, input.size()) : 0;
+    }
+
     if (ctx.is_debug()) {
-        fprintf(stderr, "\nAST for %s parse:\n%s\n", is_partial ? "partial" : "full", ctx.ast.dump().c_str());
+        fprintf(stderr, "\nAST for %s parse%s:\n%s\n", is_partial ? "partial" : "full", result.fail() ? " (fail)" : "", ctx.ast.dump().c_str());
         fflush(stderr);
     }
 
     if (!is_partial) {
         LOG_DBG("Parsed message: %s\n", common_chat_msgs_to_json_oaicompat({ msg }).at(0).dump().c_str());
+    }
+    return result;
+}
+
+static std::string chat_parse_error(const common_chat_parser_params & params) {
+    return std::string("The model produced output that does not match the expected ") + common_chat_format_name(params.format) + " format";
+}
+
+common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_parser,
+                                      const common_chat_input &         input,
+                                      bool                              is_partial,
+                                      const common_chat_parser_params & params) {
+    common_chat_msg msg;
+    const auto result = chat_peg_parse(src_parser, input, is_partial, params, msg);
+    if (result.fail() && !(is_partial && result.end > 0)) {
+        throw std::runtime_error(chat_parse_error(params));
     }
     return msg;
 }
@@ -2187,6 +2204,15 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
     thinking_ends          = std::move(applied.thinking_end_tags);
     media_marker_text      = params.media_marker;
 
+    // A longer marker first, it may start with a shorter one. Some templates preserve plain words or ">", those stay text
+    markers = applied.preserved_tokens;
+    markers.insert(markers.end(), thinking_ends.begin(), thinking_ends.end());
+    markers.push_back(thinking_start);
+    markers.erase(std::remove_if(markers.begin(), markers.end(), [](const std::string & m) {
+        return m.size() < 3 || (m[0] != '<' && m[0] != '[');
+    }), markers.end());
+    std::stable_sort(markers.begin(), markers.end(), [](const std::string & a, const std::string & b) { return a.size() > b.size(); });
+
     parser_params.format            = applied.format;
     parser_params.debug             = params.debug;
     parser_params.parser            = std::move(applied.parser);
@@ -2216,7 +2242,11 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     if (inputs.continue_final_message != COMMON_CHAT_CONTINUATION_NONE && !params.echo) {
         // start from the prefill so it is not emitted as part of the first delta
-        result = common_chat_parse(input, true, parser_params);
+        try {
+            result = common_chat_parse(input, true, parser_params);
+        } catch (const std::exception & e) {
+            LOG_WRN("%s: the prefill does not parse: %s\n", __func__, e.what());
+        }
     }
 }
 
@@ -2236,12 +2266,122 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     sampling.grammar_triggers.insert(sampling.grammar_triggers.end(), grammar_triggers.begin(), grammar_triggers.end());
 }
 
+// whether next only adds to prev, a client that has prev can be sent the difference
+static bool chat_msg_extends(const common_chat_msg & prev, const common_chat_msg & next) {
+    try {
+        common_chat_msg_diff::compute_diffs(prev, next);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+static bool chat_tool_call_complete(const common_chat_tool_call & call) {
+    try {
+        return !call.name.empty() && json::parse(call.arguments).is_object();
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+std::string common_chat_session::strip_markers(std::string text) const {
+    // a marker that was cut off at the end
+    size_t n_cut = 0;
+    for (const auto & marker : markers) {
+        for (size_t n = std::min(marker.size() - 1, text.size()); n >= 3 && n > n_cut; n--) {
+            if (text.compare(text.size() - n, n, marker, 0, n) == 0) {
+                n_cut = n;
+            }
+        }
+    }
+    text.resize(text.size() - n_cut);
+
+    for (const auto & marker : markers) {
+        string_replace_all(text, marker, "");
+    }
+    return text;
+}
+
+// The message for a reply the template's format does not describe: what parses at its start, then the rest as plain content.
+// A tool call only counts when it is complete, the text of a broken one is content.
+common_chat_msg common_chat_session::finish_unparsed() const {
+    common_chat_msg msg;
+    size_t          covered = 0;
+
+    auto parses = [&](size_t n) {
+        try {
+            return !chat_peg_parse(parser_params.parser, input.substr(0, n), true, parser_params, msg, &covered).fail();
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+
+    // ends of the prefixes to try, a token stays whole
+    std::vector<size_t> ends = { n_parsed };
+    const bool has_tokens = std::any_of(input.tokens.begin(), input.tokens.end(), [](llama_token t) { return t != LLAMA_TOKEN_NULL; });
+    for (size_t n = n_parsed + 1; n <= input.size(); n++) {
+        if (n == input.size() || !has_tokens || input.tokens[n] != LLAMA_TOKEN_NULL) {
+            ends.push_back(n);
+        }
+    }
+
+    // the longest prefix that parses, output that failed once does not parse again when more is added
+    size_t lo = 0;
+    size_t hi = ends.size();
+    if (parses(ends.back())) {
+        lo = ends.size() - 1;
+    } else {
+        while (hi - lo > 1) {
+            const size_t mid = lo + (hi - lo) / 2;
+            (parses(ends[mid]) ? lo : hi) = mid;
+        }
+        if (!parses(ends[lo])) {
+            msg     = {};
+            covered = 0;
+        }
+    }
+    msg.role = "assistant";
+
+    if (!result.empty() && (msg.content.size() < result.content.size() || !chat_msg_extends(result, msg))) {
+        msg     = result;
+        covered = n_covered;
+    }
+
+    while (!msg.tool_calls.empty() && !chat_tool_call_complete(msg.tool_calls.back())) {
+        if (msg.tool_calls.size() <= result.tool_calls.size()) {
+            // this call was already sent in part, it can be neither completed nor taken back
+            LOG_WRN("%s: broken tool call '%s'\n", __func__, msg.tool_calls.back().name.c_str());
+            throw std::runtime_error(chat_parse_error(parser_params));
+        }
+        msg.tool_calls.pop_back();
+    }
+
+    auto rest = common_chat_input(strip_markers(input.text.substr(covered)));
+    if (rest.text.find_first_not_of(" \t\r\n") != std::string::npos) {
+        // the content parser replaces invalid UTF-8
+        msg.content += common_chat_peg_parse(common_peg_arena(), rest, false, common_chat_parser_params()).content;
+    }
+    return msg;
+}
+
 const common_chat_msg & common_chat_session::feed(const common_chat_input & chunk) {
     GGML_ASSERT(!finished && "feed() after finish()");
     input.append(chunk);
-    auto msg = common_chat_parse(input, true, parser_params);
-    if (!msg.empty()) {
-        result = std::move(msg);
+
+    common_chat_msg msg;
+    size_t          covered = 0;
+    try {
+        if (chat_peg_parse(parser_params.parser, input, true, parser_params, msg, &covered).fail()) {
+            return result;
+        }
+    } catch (const std::exception & e) {
+        LOG_DBG("%s: %s\n", __func__, e.what());
+        return result;
+    }
+    n_parsed = input.size();
+    if (!msg.empty() && chat_msg_extends(result, msg)) {
+        result    = std::move(msg);
+        n_covered = covered;
     }
     return result;
 }
@@ -2250,7 +2390,32 @@ const common_chat_msg & common_chat_session::finish(const common_chat_input & ch
     GGML_ASSERT(!finished && "finish() called twice");
     finished = true;
     input.append(chunk);
-    auto msg = common_chat_parse(input, false, parser_params);
+
+    common_chat_msg msg;
+    bool            parsed = false;
+    bool            cut    = false; // ends inside the template's own structure, e.g. the name of a tool, there is no text to show
+    try {
+        const auto parse = chat_peg_parse(parser_params.parser, input, false, parser_params, msg);
+        // text left over at the end is fine behind a tool call, elsewhere the parser did not know what it is
+        const bool all = parse.end >= parser_params.generation_prompt.size() + input.size();
+        parsed = !parse.fail() && (all || !parse.success() || !msg.tool_calls.empty());
+        if (msg.empty() && parse.need_more_input()) {
+            // any other text would not parse there, unless the parser only waits for a marker and skips what comes before it
+            common_chat_input probe = input;
+            probe.append(common_chat_input("\n?"));
+            common_chat_msg   unused;
+            cut = !chat_peg_parse(parser_params.parser, probe, false, parser_params, unused).need_more_input();
+        }
+    } catch (const std::exception & e) {
+        LOG_DBG("%s: %s\n", __func__, e.what());
+    }
+    // a parser may also skip what it does not know, a reply that is empty for that reason is not parsed either
+    if (!parsed || (msg.empty() && !cut) || !chat_msg_extends(result, msg)) {
+        if (!parsed) {
+            LOG_WRN("%s: the output does not match the %s format, its unparsed part is passed on as content\n", __func__, common_chat_format_name(parser_params.format));
+        }
+        msg = finish_unparsed();
+    }
     if (!msg.empty()) {
         result = std::move(msg);
     }
