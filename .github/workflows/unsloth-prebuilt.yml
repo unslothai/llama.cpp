@@ -554,24 +554,6 @@ jobs:
             exit 1
           fi
 
-      # The gap this closes, observed 09-03: ggml-org#27754 merged with zero conflicts and did not compile, because upstream had added a parameter to
-      # build_attn_mha and the pin's new build_attn_sparse still called the old signature. Nothing before this point can see that, and without it the release
-      # dies in the CUDA leg after the 38-job fan-out. CPU only: a cold `llama` build took 59s at -j4 with no ccache, against 20-60 minutes for a CUDA build.
-      # mtmd is in the gate because `llama` alone is not enough: observed 09-04, ggml-org#25731 built `llama` clean while tools/mtmd did not compile at all,
-      # upstream having made mtmd_image_preprocessor::preprocess const while the pin's Inkling subclass stayed non-const, so it overrode nothing and the
-      # vision and audio towers were abstract. Every vision pin lands in mtmd, so a gate that skips it cannot see the whole class.
-      - name: Compile gate (CPU, llama and mtmd targets)
-        if: ${{ env.MERGED_PINS == '1' }}
-        run: |
-          set -euo pipefail
-          cmake -B "${RUNNER_TEMP}/gate" -DCMAKE_BUILD_TYPE=Release \
-            -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_CURL=OFF > /dev/null
-          if ! cmake --build "${RUNNER_TEMP}/gate" --target llama mtmd -j "$(nproc)" ; then
-            echo "::error::the pinned PRs merged cleanly and the merged tree does not compile; fix or drop the pin rather than letting the build matrix find this" >&2
-            exit 1
-          fi
-
       # The stamped source tree (every build): every build child extracts this
       # instead of cloning, and assemble ships it as the release's source-tarball
       # asset, so a source build reproduces the same fingerprinted binary. Only
@@ -585,6 +567,50 @@ jobs:
           path: ${{ runner.temp }}/llama.cpp-source-${{ steps.m.outputs.tag }}.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  # The gap this closes, observed 09-03: ggml-org#27754 merged with zero conflicts and did not compile, because upstream had added a parameter to
+  # build_attn_mha and the pin's new build_attn_sparse still called the old signature. Nothing before this point can see that, and without it the
+  # release dies in the CUDA leg, 20-60 minutes in. CPU only: a cold `llama` build took 59s at -j4 with no ccache.
+  # mtmd is in the gate because `llama` alone is not enough: observed 09-04, ggml-org#25731 built `llama` clean while tools/mtmd did not compile at all,
+  # upstream having made mtmd_image_preprocessor::preprocess const while the pin's Inkling subclass stayed non-const, so it overrode nothing and the
+  # vision and audio towers were abstract. Every vision pin lands in mtmd, so a gate that skips it cannot see the whole class.
+  # Its own job beside the build matrix, not a step of resolve before it: it takes 1.5 minutes and every build waited for it. A failure still stops the
+  # release, because assemble's "Wait for the build matrix" lists this job and publishes only if every job of the run succeeded.
+  compile-gate:
+    name: Compile gate
+    needs: resolve
+    if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Download source @ ${{ needs.resolve.outputs.tag }}
+        id: src
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53  # v6.0.0
+        continue-on-error: true
+        with:
+          name: ${{ needs.resolve.outputs.source_artifact }}
+          path: srcpkg
+      - name: Download source (retry)
+        if: steps.src.outcome == 'failure'
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53  # v6.0.0
+        with:
+          name: ${{ needs.resolve.outputs.source_artifact }}
+          path: srcpkg
+      - name: Build the llama and mtmd targets (CPU)
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          tar -xzf "srcpkg/llama.cpp-source-${TAG}.tar.gz" -C src --strip-components=1
+          cmake -S src -B gate -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_CURL=OFF > /dev/null
+          if ! cmake --build gate --target llama mtmd -j "$(nproc)" ; then
+            echo "::error::the pinned PRs merged cleanly and the merged tree does not compile; fix or drop the pin rather than letting the build matrix find this" >&2
+            exit 1
+          fi
 
   build-cuda:
     name: CUDA
@@ -748,7 +774,7 @@ jobs:
           # job list as "<caller job name> / <called job name>", e.g.
           # "CUDA / x64/cuda12-legacy". One prefix per build child; every one of
           # them must be represented or we are not looking at a complete run.
-          PREFIXES=('CUDA / ' 'CUDA Windows / ' 'CUDA Windows ARM64 / ' 'ROCm / ' 'macOS / ' 'CPU / ' 'Vulkan / ')
+          PREFIXES=('Compile gate' 'CUDA / ' 'CUDA Windows / ' 'CUDA Windows ARM64 / ' 'ROCm / ' 'macOS / ' 'CPU / ' 'Vulkan / ')
           SELF='Assemble metadata + publish'
           # Finalize waits for this job, so counting it would deadlock; ALERT and PRUNE are jobs it absorbed.
           RECLAIM='Finalize: prune, reclaim, report'
