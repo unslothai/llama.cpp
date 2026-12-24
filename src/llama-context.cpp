@@ -22,6 +22,7 @@
 #include "llama-moe-prompt-cpu.h"
 #include "llama-lm-floor.h"
 #include "llama-lm-reserve.h"
+#include "llama-swa-rows.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -557,6 +558,19 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
         }
+
+        // the cache of one sequence holds its window and room for a micro-batch, and most of that room is cells the window has left behind.
+        // The mask hides them, but the attention still reads them. A step of a few tokens lists the cells inside the window instead, as a
+        // unified cache does. LLAMA_SWA_KV_MAX=0: off, 1: on, not set: on where it was timed (llama-swa-rows.h). (On ROCm, which has no row
+        // list kernel for the window layers, the same switch bounds the cells of the masked attention, see build_attn_iswa_impl.)
+        std::vector<std::string> swa_regs;
+        for (const auto & dev : model.devices) {
+            ggml_backend_reg_t reg = dev.dev != nullptr ? ggml_backend_dev_backend_reg(dev.dev) : nullptr;
+            swa_regs.emplace_back(reg != nullptr ? ggml_backend_reg_name(reg) : "");
+        }
+        cparams.swa_rows = !LLAMA_KV_ROWS_DISABLE && llama_swa_rows_wanted(getenv("LLAMA_SWA_KV_MAX"), swa_regs) &&
+            cparams.n_seq_max == 1 && !cparams.kv_unified && hparams.n_swa > 0 && hparams.swa_type == LLAMA_SWA_TYPE_STANDARD;
+        cparams.auto_fkvr = cparams.auto_fkvr || cparams.swa_rows;
 
         // the banded op and the kq_b fallback index the KQ mask by cell, not by kv_rows
         if (model.arch == LLM_ARCH_INKLING) {
@@ -1289,6 +1303,10 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                     kv_rows_active = true;
                 }
             }
+        }
+        cparams.swa_rows = cparams.swa_rows && cparams.fused_kv_rows;
+        if (cparams.swa_rows) {
+            LLAMA_LOG_INFO("%s: a step of a few tokens reads only the cells inside the sliding window (LLAMA_SWA_KV_MAX=0 turns it off)\n", func);
         }
         cparams.auto_fkvr = false;
     }

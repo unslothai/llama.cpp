@@ -241,6 +241,7 @@ public:
     void set_swa_full(bool full);
 
     uint32_t get_n_stream() const;
+    uint32_t get_n_swa()    const { return n_swa; }
 
     bool get_has_shift() const;
 
@@ -602,6 +603,10 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
+
+    // the row list of a sliding-window cache of one sequence, for a step of n_tokens: 0 = none, because the cells of the window are not
+    // fewer than the ones a masked attention reads, or because the step is a prompt
+    uint32_t get_n_kv_rows_window(uint32_t n_tokens) const;
     uint32_t get_size() const;
 
     ggml_type type_k() const;

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -1066,6 +1067,73 @@ private:
     const bool full;
 };
 
+// one sequence whose chat has wrapped the ring of the sliding window: a step of a few tokens lists the cells inside the window. The logits
+// must be the ones of the whole ring with a mask (LLAMA_SWA_KV_MAX=0)
+struct case_swa_window_rows : ctx_test {
+    const char * name() const override { return "swa_window_rows"; }
+
+    const char * description() const override {
+        return "a short step after the ring of the sliding window wrapped reads the same cells as with the mask";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        const int32_t n_swa = llama_model_n_swa(mr.model);
+        return n_swa > 0 && n_swa <= 256 ? "" : "requires a sliding window of at most 256";
+    }
+
+    static void set_env(const char * value) {
+#if defined(_WIN32)
+        _putenv_s("LLAMA_SWA_KV_MAX", value);
+#else
+        setenv("LLAMA_SWA_KV_MAX", value, 1);
+#endif
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        // the ring holds the window and one micro-batch, so most of it is cells behind the window
+        ctx_opts opts;
+        opts.n_ctx     = 2048;
+        opts.n_batch   = 512;
+        opts.n_ubatch  = 512;
+        opts.n_seq_max = 1;
+        opts.kv_unified = 0; // a unified cache reads row lists anyway
+
+        std::vector<std::vector<float>> logits[2];
+        for (const int on : { 0, 1 }) {
+            set_env(on ? "1" : "0");
+            llama_context_ptr ctx = mr.ctx(opts);
+            set_env("1");
+            CTX_REQUIRE(ctx, "failed to create the context");
+
+            llama_pos pos = 0;
+            // before the ring is full, right at the wrap, and far behind it
+            for (const int n : { 200, 1, 3, 500, 1, 2, 60, 1, 16, 4, 512, 1, 3, 1, 17, 1 }) {
+                common_batch batch(ctx.get());
+                for (int i = 0; i < n; ++i, ++pos) {
+                    batch.add(gen_token(n_vocab, 0, pos), pos, 0, true);
+                }
+                CTX_REQUIRE(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0, "decode failed");
+                for (int i = n > 17 ? n - 1 : 0; i < n; ++i) {
+                    const float * l = llama_get_logits_ith(ctx.get(), i);
+                    CTX_REQUIRE(l != nullptr, "missing logits");
+                    logits[on].emplace_back(l, l + n_vocab);
+                }
+            }
+        }
+
+        float worst = 0.0f;
+        for (size_t i = 0; i < logits[0].size(); ++i) {
+            worst = std::max(worst, (float) compare_logits(logits[0][i].data(), logits[1][i].data(), n_vocab).nmse());
+        }
+        TLOG_INF("%s: %zu rows, worst nmse %g\n", __func__, logits[0].size(), worst);
+        CTX_REQUIRE(worst <= NMSE_THRESHOLD, "the window rows changed the logits: nmse " + std::to_string(worst));
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -1086,6 +1154,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_skipped_rows>());
     cases.push_back(std::make_unique<case_swa_draft_beside_prompt>(false));
     cases.push_back(std::make_unique<case_swa_draft_beside_prompt>(true));
+    cases.push_back(std::make_unique<case_swa_window_rows>());
 
     return cases;
 }
