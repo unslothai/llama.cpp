@@ -930,6 +930,37 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(104, true, 0, 109);
         t.assert_true("recurrent, checkpoint", res.ckpt && res.ckpt->pos_max == 50);
     });
+
+    t.test("checkpoint span", [&](testing & t) {
+        const auto off = server_ckpt_span::parse(nullptr);
+        t.assert_true("not set: off", !off.enabled());
+        t.assert_true("0: off", !server_ckpt_span::parse("0").enabled());
+        const auto one = server_ckpt_span::parse("64");
+        t.assert_true("END only", one.enabled() && one.n_end == 64 && one.n_user == 8);
+        const auto two = server_ckpt_span::parse("96,0");
+        t.assert_true("END,USER", two.n_end == 96 && two.n_user == 0);
+
+        // a new chat: no state yet, everything is measured from the start of the prompt
+        auto res = make_prompt({}).ckpt_restart(0, false, 8);
+        t.assert_true("new chat", res.n_tokens == 0 && !res.at_start);
+
+        // the batch starts 60 tokens past the last checkpoint: it gets one of its own, the cuts are measured from there
+        const auto prompt = make_prompt({{11, 11}, {39, 39}});
+        res = prompt.ckpt_restart(100, true, 8);
+        t.assert_true("start of the batch", res.n_tokens == 100 && res.at_start);
+
+        // no state to save there (an image chunk before it): the last checkpoint counts
+        res = prompt.ckpt_restart(100, false, 8);
+        t.assert_true("start without a checkpoint", res.n_tokens == 40 && !res.at_start);
+
+        // right at, close to, or (one token back after a sliding-window restore) before the last checkpoint
+        for (const int64_t n_start : { 40, 48, 39 }) {
+            res = prompt.ckpt_restart(n_start, true, 8);
+            t.assert_true("near the last checkpoint", res.n_tokens == 40 && !res.at_start);
+        }
+        res = prompt.ckpt_restart(49, true, 8);
+        t.assert_true("past the span", res.n_tokens == 49 && res.at_start);
+    });
 }
 
 static void test_lora_helpers(testing & t) {
