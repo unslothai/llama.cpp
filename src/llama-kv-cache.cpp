@@ -4247,6 +4247,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
                 if (idx >= cells.size() || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
+                    // nothing was taken: with the layout left set, the caller would wipe the cells of the sequence that holds them
+                    sinfo.clear();
                     return false;
                 }
             }
