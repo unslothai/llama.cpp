@@ -74,6 +74,7 @@ struct llama_kv_rows_slice {
 // meta information about KV cells that can be part of multiple sequences at the same time
 // TODO: add unit tests
 class llama_kv_cells {
+    friend struct llama_kv_row_pack;
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 

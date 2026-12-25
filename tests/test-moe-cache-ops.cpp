@@ -20,6 +20,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum test_result {
@@ -280,6 +281,26 @@ struct cache_ref {
 struct host_memory {
     ggml_backend_buffer_ptr buf;
     std::vector<uint8_t>    vec;
+
+    // HIP with GGML_HIP_CPU_EXPERTS=1: host calls need the coherent memory of the backend, which does not call the function for a count of 0
+    void * coherent = nullptr;
+    void (*coherent_free)(void *) = nullptr;
+
+    ~host_memory() {
+        if (coherent != nullptr) {
+            coherent_free(coherent);
+        }
+    }
+
+    uint8_t * alloc_calls(ggml_backend_dev_t dev, size_t size) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        auto alloc_fn = (void * (*)(ggml_backend_dev_t, size_t, void **)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_alloc_coherent");
+        coherent_free = (void (*)(void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_free_coherent");
+        if (alloc_fn != nullptr && coherent_free != nullptr) {
+            coherent = alloc_fn(dev, size, nullptr);
+        }
+        return coherent != nullptr ? (uint8_t *) coherent : alloc(dev, size);
+    }
 
     uint8_t * alloc(ggml_backend_dev_t dev, size_t size) {
         ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
@@ -700,6 +721,7 @@ struct host_call {
 
     int     n_calls = 0;
     int32_t count   = -1;
+    std::thread::id thread; // that called the function
     std::vector<int32_t> cond;
     std::vector<int32_t> a;
     std::vector<float>   b;
@@ -713,6 +735,7 @@ static size_t pad64(size_t n) {
 static void host_fn(void * user) {
     host_call & hc = *(host_call *) user;
     hc.n_calls++;
+    hc.thread = std::this_thread::get_id();
     memcpy(&hc.count, hc.host, sizeof(hc.count));
     if (hc.count == 0) {
         return;
@@ -785,7 +808,7 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
     }
 
     host_memory host;
-    uint8_t * host_data = host.alloc(dev, size);
+    uint8_t * host_data = host.alloc_calls(dev, size);
     memset(host_data, 0, size);
 
     // false if the device cannot read and write the memory
@@ -836,16 +859,34 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
             set_tensor(rounds[r].x,    x[r]);
             calls[r].n_calls = 0;
             calls[r].count   = -1;
+            calls[r].thread  = std::thread::id();
         }
 
-        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        // a read into pageable memory right after the graph was queued: this thread calls the functions while it waits
+        std::vector<float> last(n_b);
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get_async(backend, rounds[n_rounds - 1].other, last.data(), 0, last.size()*sizeof(float));
+        ggml_backend_synchronize(backend);
+
+        const char * mailbox_env = getenv("GGML_CUDA_HOST_MAILBOX");
+        if (mailbox_env != nullptr && atoi(mailbox_env) == 0 && host.coherent == nullptr &&
+                std::none_of(calls.begin(), calls.end(), [](const host_call & hc) { return hc.thread == std::this_thread::get_id(); })) {
+            err = "run " + std::to_string(run) + ": no function was called by the thread that waits for the backend";
+            return TEST_FAIL;
+        }
 
         for (int r = 0; r < n_rounds && ok; r++) {
             const host_call & hc = calls[r];
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
             const int32_t count = (int32_t) std::count_if(cond[r].begin(), cond[r].end(), [](int32_t v) { return v >= 0; });
-            if (hc.n_calls != 1 || hc.count != count) {
+            const char * mailbox = getenv("GGML_CUDA_HOST_MAILBOX");
+            if ((mailbox == nullptr || atoi(mailbox) > 0) && host.coherent == nullptr && count == 0 && hc.n_calls == 0) {
+                calls[r].n_calls = 1; // the mailbox does not call the function for nothing
+                calls[r].count   = 0;
+            }
+            const bool called = count > 0 || host.coherent == nullptr;
+            if (hc.n_calls != (called ? 1 : 0) || hc.count != (called ? count : -1)) {
                 err = at + "the function was called " + std::to_string(hc.n_calls) + " times, with the count " + std::to_string(hc.count) + " instead of " + std::to_string(count);
                 return TEST_FAIL;
             }
@@ -917,7 +958,32 @@ static gguf_context_ptr borrow_model_meta() {
     return meta;
 }
 
-static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
+// the cache is made and filled in other orders with these: the borrowed layers and the results have to stay right
+enum borrow_mode {
+    BORROW_PLAIN,
+    BORROW_WARM,    // LLAMA_MOE_CACHE_WARM: the cache is filled at load
+    BORROW_KV_LEND, // LLAMA_KV_LEND: the cache is made again at load and at each growth of the KV cache
+};
+
+static void test_set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    if (*value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void set_borrow_env(borrow_mode mode) {
+    test_set_env("LLAMA_MOE_CACHE_WARM",     mode == BORROW_WARM    ? "1"   : "");
+    test_set_env("LLAMA_MOE_CACHE_WARM_MIN", mode == BORROW_WARM    ? "0"   : "");
+    test_set_env("LLAMA_KV_LEND",            mode == BORROW_KV_LEND ? "256" : "");
+}
+
+static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow_mode mode) {
     gguf_context_ptr meta = borrow_model_meta();
     ggml_backend_dev_t cpu[] = { nullptr };
     llama_model_params mp = llama_model_default_params();
@@ -938,13 +1004,16 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     llama_context_params cp = llama_context_default_params();
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
-    cp.n_ctx           = 256;
+    cp.n_ctx           = mode == BORROW_KV_LEND ? 1024 : 256;
     cp.n_ubatch        = 64;
+    set_borrow_env(BORROW_PLAIN);
     llama_context_ptr ctx_cpu(llama_init_from_model(model_cpu.get(), cp));
 
     // the layer that stays in the regular cache has 20 slots, enough for ubatches of 9 tokens
     cp.moe_cache_size = 6144*1024;
+    set_borrow_env(mode);
     llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    set_borrow_env(BORROW_PLAIN);
     if (!ctx_cpu || !ctx) {
         err = "failed to create context";
         return TEST_FAIL;
@@ -982,14 +1051,18 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
 
     // 70 splits into 64 + 6, 33 overwrites the banks even when 32 tokens fit
     // the shift before the 9 runs a graph without the banks after lookups within the graph, then the 9 fills the banks and looks up the cache on the host
-    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
-    const size_t i_shift = std::size(chunks) - 2;
+    // KV lending: the KV cache grows past its first 256 cells in the prompts of 64, and the small ubatches after it need the banks again
+    std::vector<uint32_t> chunks = { 70, 1, 1, 1, 8, 33, 8, 1, 9, 1 };
+    const size_t i_shift = chunks.size() - 2;
+    if (mode == BORROW_KV_LEND) {
+        chunks.insert(chunks.end(), { 64, 64, 1, 8, 1, 64, 1, 1 });
+    }
     const int shift = 3;
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
     int pos    = 0;
     int n_fill = 0;
     bool kept = false;
-    for (size_t c = 0; c < std::size(chunks); ++c) {
+    for (size_t c = 0; c < chunks.size(); ++c) {
         const uint32_t n = chunks[c];
         if (c == i_shift) {
             llama_memory_seq_add(llama_get_memory(ctx_cpu.get()), 0, 0, -1, shift);
@@ -1019,7 +1092,7 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
             kept = small;
         }
         const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
-        if (info.n_layers == 0 || info.n_fill != n_fill) {
+        if (info.n_layers == 0 || (mode != BORROW_KV_LEND && info.n_fill != n_fill)) {
             err = "at position " + std::to_string(pos) + ": borrowed " + std::to_string(info.n_layers) + " layers, expected " +
                 std::to_string(n_fill) + " fills, got " + std::to_string(info.n_fill);
             return TEST_FAIL;
@@ -1044,6 +1117,109 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
             return TEST_FAIL;
         }
         pos += n;
+    }
+    return TEST_OK;
+}
+
+// a layer-major prompt group of another context frees the compute buffer of an idle one (lm_lend_idle). The next small ubatch of that one
+// allocates it again, often at the same address and size: its banks have to be filled again, the results are those of a run that never lent
+static test_result test_borrow_idle(ggml_backend_dev_t dev, std::string & err) {
+    gguf_context_ptr meta = borrow_model_meta();
+    ggml_backend_dev_t devs[] = { dev, nullptr };
+    const llama_model_tensor_buft_override overrides[] = { llm_ffn_exps_cpu_override(), { nullptr, nullptr } };
+    llama_model_params mp = llama_model_default_params();
+    mp.devices               = devs;
+    mp.tensor_buft_overrides = overrides;
+    mp.load_mtp              = true; // the model has an MTP layer, a skipped tensor has no buffer type
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_borrow_tensor, nullptr, mp));
+    if (!model) {
+        err = "failed to create model";
+        return TEST_FAIL;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_threads       = 4;
+    cp.n_threads_batch = 4;
+    cp.n_ctx           = 256;
+    cp.n_ubatch        = 64;
+    set_borrow_env(BORROW_PLAIN);
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t chunks[] = { 70, 1, 1, 1, 8, 1, 1, 33, 1, 1 };
+
+    std::vector<float> ref;
+    int n_same_addr = 0;
+    for (const bool lend : { false, true }) {
+        llama_context_params cp_ctx = cp;
+        cp_ctx.moe_cache_size = 6144*1024;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp_ctx));
+        llama_context_ptr other(llama_init_from_model(model.get(), cp));
+        if (!ctx || !other) {
+            err = "failed to create context";
+            return TEST_FAIL;
+        }
+        if (llama_test_get_moe_cache_borrow_info(ctx.get(), dev).n_tokens == 0) {
+            return TEST_NOT_SUPPORTED;
+        }
+
+        std::vector<float> out;
+        int pos = 0;
+        for (size_t c = 0; c < std::size(chunks); ++c) {
+            // not before the first small ubatch: the buffer has no banks yet
+            const bool lent = lend && c > 1;
+            if (lent) {
+                const size_t freed = llama_test_lend_idle(other.get());
+                if (freed == 0) {
+                    err = "the idle context lent nothing";
+                    return TEST_FAIL;
+                }
+                // what the other context would leave in that memory
+                ggml_backend_buffer_ptr junk(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), freed));
+                if (!junk) {
+                    err = "failed to allocate the freed memory";
+                    return TEST_FAIL;
+                }
+                ggml_backend_buffer_clear(junk.get(), 0x3f);
+            }
+            const auto before = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+            common_batch batch(ctx.get());
+            for (uint32_t i = 0; i < chunks[c]; ++i) {
+                batch.add((pos + i) % n_vocab, pos + i, 0, true);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                err = "failed to decode at position " + std::to_string(pos);
+                return TEST_FAIL;
+            }
+            const auto info = llama_test_get_moe_cache_borrow_info(ctx.get(), dev);
+            if (info.n_layers == 0) {
+                err = "no borrowed layers";
+                return TEST_FAIL;
+            }
+            const size_t n_out = out.size();
+            for (uint32_t i = 0; i < chunks[c]; ++i) {
+                const float * logits = llama_get_logits_ith(ctx.get(), i);
+                if (!logits) {
+                    err = "missing logits at position " + std::to_string(pos + i);
+                    return TEST_FAIL;
+                }
+                out.insert(out.end(), logits, logits + n_vocab);
+            }
+            if (lent && chunks[c] <= info.n_tokens && info.n_fill == before.n_fill) {
+                n_same_addr++; // the banks were taken as still valid
+            }
+            if (lend && memcmp(out.data() + n_out, ref.data() + n_out, (out.size() - n_out)*sizeof(float)) != 0) {
+                err = "at position " + std::to_string(pos) + ": the logits differ from the run without lending (" + std::to_string(n_same_addr) + " stale fills)";
+                return TEST_FAIL;
+            }
+            pos += chunks[c];
+        }
+        if (!lend) {
+            ref = std::move(out);
+        }
+    }
+    if (n_same_addr > 0) {
+        err = "the banks were not filled again " + std::to_string(n_same_addr) + " times";
+        return TEST_FAIL;
     }
     return TEST_OK;
 }
@@ -1092,13 +1268,16 @@ static bool copies_host_experts(ggml_backend_dev_t dev) {
     return ggml_backend_dev_offload_op(dev, &probe);
 }
 
-static test_case borrow_case() {
-    return { "borrow", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
-        return test_borrow(dev, err);
+static test_case borrow_case(borrow_mode mode) {
+    const char * names[] = { "borrow", "borrow: filled at load", "borrow: KV lending" };
+    return { names[mode], [mode](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+        return test_borrow(dev, err, mode);
     } };
 }
 
-int main(void) {
+// an argument runs only the tests whose name contains it
+int main(int argc, char ** argv) {
+    const std::string filter = argc > 1 ? argv[1] : "";
     ggml_backend_load_all();
     llama_backend_init();
     if (!getenv("LLAMA_TEST_VERBOSE")) {
@@ -1154,12 +1333,20 @@ int main(void) {
         const auto type = ggml_backend_dev_type(dev);
         if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) &&
                 ggml_backend_buft_get_max_size(ggml_backend_dev_buffer_type(dev)) == SIZE_MAX && copies_host_experts(dev)) {
-            tests.push_back(borrow_case());
+            for (borrow_mode mode : { BORROW_PLAIN, BORROW_WARM, BORROW_KV_LEND }) {
+                tests.push_back(borrow_case(mode));
+            }
+            tests.push_back({ "borrow: idle buffer lent", [](ggml_backend_t, ggml_backend_dev_t dev, std::string & err) {
+                return test_borrow_idle(dev, err);
+            } });
         }
 
         printf("%s (%s)\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
         int n_skip = 0;
         for (const test_case & test : tests) {
+            if (test.name.find(filter) == std::string::npos) {
+                continue;
+            }
             std::string err;
             switch (test.run(backend.get(), dev, err)) {
                 case TEST_OK:

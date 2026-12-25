@@ -12,6 +12,39 @@
 #include <string>
 #include <vector>
 
+// Host token-only draw for a chain of empty stages followed by dist.
+// LLAMA_TOKEN_NULL declines before consuming RNG. Does not accept the token.
+LLAMA_API llama_token llama_sampler_chain_draw_raw(llama_sampler * smpl, const float * logits, int32_t n);
+
+// LLAMA_LOGITS_BSUM=1 (default off): the same token as llama_sampler_chain_draw_raw with the same uniform, decided from the
+// device's sums of exp(logit - hi) over blocks of 64 (llama_get_logits_bsum_ith) plus the 64 logits of one block. The block
+// sums may differ from the host's sequential double sums of expf by up to rel_err of the row total; a draw that lands
+// within 2 * rel_err * total of any running sum it could be confused with reads the whole row (get_row) and repeats
+// draw_raw's sums with the uniform already drawn. LLAMA_TOKEN_NULL declines before consuming RNG.
+// *path: 1 decided from the block sums, 2 decided from the whole row.
+typedef bool          (*llama_logits_part_fn)(void * ud, int32_t j0, int32_t n, float * dst);
+typedef const float * (*llama_logits_row_fn) (void * ud);
+LLAMA_API llama_token llama_sampler_chain_draw_raw_bsum(llama_sampler * smpl, int32_t n, float hi, const float * bsum,
+        int32_t nb, double rel_err, llama_logits_part_fn get_part, llama_logits_row_fn get_row, void * ud, int32_t * path);
+
+// LLAMA_LOGITS_BSUM=1: for row i of the last decode that kept its rows on the device (llama_set_logits_topk), the row max
+// and the ceil(n_vocab/64) sums of expf(logit - max) over consecutive blocks of 64 (the last one may be shorter), computed
+// on the device; returns the block count, or 0 when they are not available or the row is not finite
+LLAMA_API int32_t llama_get_logits_bsum_ith(llama_context * ctx, int32_t i, float * hi, const float ** bsum);
+
+// logits [j0, j0 + n) of output row i, from the host copy if the row was fetched, else straight from the device
+LLAMA_API bool llama_get_logits_part_ith(llama_context * ctx, int32_t i, int32_t j0, int32_t n, float * dst);
+
+// LLAMA_LOGITS_BSUM=1: whether the host chain of seq_id draws from the block sums (llama_get_logits_bsum_ith). Set once
+// when the chain is set up (a request starts), never per step: only graphs with an output row of a flagged sequence
+// compute the block sums, so a sequence never flagged (the default) decodes exactly as with LLAMA_LOGITS_BSUM unset.
+// Ids outside [0, n_seq_max) are ignored. No effect unless LLAMA_LOGITS_BSUM=1 and llama_set_logits_topk is on.
+LLAMA_API void llama_set_logits_bsum_seq(llama_context * ctx, llama_seq_id seq_id, bool want);
+
+// true when llama_sampler_chain_draw_raw / _draw_raw_bsum would draw for this chain (a chain of empty stages ending in
+// dist, not initialised as a backend sampler); false for every other sampler or chain
+LLAMA_API bool llama_sampler_chain_draw_raw_ok(const llama_sampler * smpl);
+
 //
 // llama architecture queries
 //
@@ -125,6 +158,7 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+    bool prefer_loop_experts = false; // single-device fit can prioritize repeatedly visited expert banks
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
@@ -134,13 +168,36 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// the bytes of the model's weights in host buffer types that no placement moves (also of a no_alloc measurement): input = the
+// input-layer tensors (token_embd, per_layer_token_embd, ...) not read lazily, lazy = the tensors read on demand from a mapping
+// (TENSOR_READ_LAZY, never resident)
+LLAMA_API void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
 LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
+// LLAMA_LAZY_LOOKAHEAD: how many prompt tokens ahead to read the rows of a lazily read table in the background
+// 0 if off, or if the model has no such table
+LLAMA_API size_t llama_model_lookahead_n_tokens(const struct llama_model * model);
+
+// start reading the rows of tokens[n_prev, n_tokens), the next tokens of sequence seq_id from position pos on, does not wait
+// the n_prev tokens before them (at most 2 are used) select rows too, LLAMA_TOKEN_NULL = an image token
+LLAMA_API void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev);
+
+// LLAMA_LAZY_READ_ONCE: read the whole lazily read table once in the background if the RAM has room for it, does not wait
+// call it when everything else is allocated. Does nothing if it is off, or if the model has no such table
+LLAMA_API void llama_model_lookahead_read_once(const struct llama_model * model);
+
+// the prompt of the sequence ended or was cancelled: do not read the rest
+LLAMA_API void llama_model_lookahead_clear(const struct llama_model * model, llama_seq_id seq_id);
+
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+
+// smallest MoE cache size that caches every layer with all of its experts in host memory, 0 if no layer would be cached
+LLAMA_API size_t llama_model_moe_cache_min_size(const struct llama_model * model);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
@@ -168,6 +225,14 @@ struct llama_test_moe_cache_borrow_info {
 };
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// LLAMA_KV_LEND: the cells the KV holds while it cannot grow to the size of the context for want of device memory, 0 if nothing is wrong
+// llama_decode returns 1 (no memory slot) for the batches that do not fit in them
+LLAMA_API uint32_t llama_kv_lend_stuck_cells(const struct llama_context * ctx);
+
+// free the compute buffers of the idle contexts on the devices of this one, as a layer-major prompt group that does not fit does
+// returns the freed size. Useful for testing purposes.
+LLAMA_API size_t llama_test_lend_idle(struct llama_context * ctx);
 
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
@@ -217,6 +282,17 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Run a pending scheduler reserve now instead of on the next decode, e.g. so that the memory breakdown of an
+// allocation-free context reflects flags that change the graph shape
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
+// device holding the output layer of the model (where the speculative decoder keeps its layer-input buffer), nullptr for the CPU
+LLAMA_API ggml_backend_dev_t llama_model_get_dev_output(const struct llama_model * model);
+
+// bytes of the weights read on demand from a mapping (TENSOR_READ_LAZY, e.g. a per-layer embedding table with --lazy-mode on,
+// or auto and larger than 4 GiB), also of a no_alloc load: they sit in a host buffer type but are never resident
+LLAMA_API size_t llama_model_lazy_bytes(const struct llama_model * model);
+
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
@@ -244,3 +320,31 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+LLAMA_API bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev);
+
+// copies the CPU_Mapped tensors into one new anonymous host buffer and points them at it; the caller owns the buffer, nullptr if none was moved
+// used by the MoE cache when the device lookup cannot map memory-mapped experts (hipHostRegister on a read-only file mapping)
+LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_tensor ** tensors, size_t n_tensors);
+
+// MemAvailable capped by the cgroup v1/v2 limits of this process and its ancestors, non-shmem page cache counted as reclaimable; 0 if unknown, at least 1 if known (1 when exhausted)
+LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
+
+LLAMA_API uint64_t llama_moe_cache_available_memory(void);
+
+// bytes of memory-mapped files that a device driver holds locked in RAM for this process (experts registered for the device lookup or for faster
+// uploads): the system cannot drop these pages, but Linux and llama_moe_cache_available_memory() still count them as available
+LLAMA_API uint64_t llama_moe_cache_locked_file_bytes(void);
+
+//
+// MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
+//
+
+// whether the env opt-in is set (read once per process)
+LLAMA_API bool llama_mtp_verify_kv_requested();
+
+// process-wide gate under the opt-in; --fit turns it off when the move would cost a target layer
+LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
+
+// opt-in set and allowed
+LLAMA_API bool llama_mtp_verify_kv_enabled();

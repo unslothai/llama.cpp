@@ -1,7 +1,13 @@
+#include "llama-impl.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
+#include "ggml-alloc.h"
+#include "../ggml/src/ggml-backend-impl.h"
+
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -203,6 +209,141 @@ int main() {
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
     }
 
+    // a sequence that is dropped with its data is wiped one run of adjacent cells at a time, a device waits for every call
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        for (const bool v_trans : { false, true }) {
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    v_trans, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            // the two sequences take turns with 4 cells each
+            for (llama_pos p = 0; p < 32; p++) {
+                llama_token    token     = 1;
+                llama_pos      pos       = p % 4 + 4*(p/8);
+                int32_t        n_seq_id  = 1;
+                llama_seq_id   seq_id    = p/4 % 2;
+                llama_seq_id * seq_ids   = &seq_id;
+
+                llama_ubatch ubatch = {};
+                ubatch.n_tokens     = 1;
+                ubatch.n_seq_tokens = 1;
+                ubatch.n_seqs       = 1;
+                ubatch.n_seqs_unq   = 1;
+                ubatch.n_pos        = 1;
+                ubatch.token        = &token;
+                ubatch.pos          = &pos;
+                ubatch.n_seq_id     = &n_seq_id;
+                ubatch.seq_id       = &seq_ids;
+                ubatch.seq_id_unq   = &seq_id;
+
+                const auto sinfo = kv.find_slot(ubatch, false);
+                GGML_ASSERT(!sinfo.empty() && sinfo.head() == (uint32_t) p);
+                kv.apply_ubatch(sinfo, ubatch);
+            }
+
+            ggml_tensor * k = kv.get_k_storage(0);
+            ggml_backend_tensor_memset(k, 1, 0, ggml_nbytes(k));
+
+            static int n_calls;
+            static void (*memset_tensor)(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t);
+            n_calls       = 0;
+            memset_tensor = k->buffer->iface.memset_tensor;
+            k->buffer->iface.memset_tensor = [](ggml_backend_buffer_t buffer, ggml_tensor * t, uint8_t value, size_t offset, size_t size) {
+                n_calls++;
+                memset_tensor(buffer, t, value, offset, size);
+            };
+
+            kv.state_clear(1);
+            k->buffer->iface.memset_tensor = memset_tensor;
+
+            std::vector<uint8_t> data(ggml_nbytes(k));
+            ggml_backend_tensor_get(k, data.data(), 0, data.size());
+            const size_t row = data.size()/32;
+            for (size_t i = 0; i < data.size(); i++) {
+                GGML_ASSERT(data[i] == (i/row/4 % 2 == 1 ? 0 : 1));
+            }
+            GGML_ASSERT(kv.seq_pos_max(0) == 15 && kv.seq_pos_max(1) == -1);
+
+            const int n_runs = 4;
+            GGML_ASSERT(n_calls == n_runs + n_runs*(v_trans ? (int) model->hparams.n_embd_v_gqa(0) : 1));
+        }
+    }
+
+    // a restore into the layout of another cache that finds one of the cells taken leaves the data of the sequence that holds it alone
+    {
+        struct io_mem : llama_io_write_i, llama_io_read_i {
+            std::vector<uint8_t> data;
+            size_t pos = 0;
+            void write(const void * src, size_t size) override { data.insert(data.end(), (const uint8_t *) src, (const uint8_t *) src + size); }
+            void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+                std::vector<uint8_t> tmp(size);
+                ggml_backend_tensor_get(t, tmp.data(), offset, size);
+                write(tmp.data(), size);
+            }
+            void read(void * dst, size_t size) override { memcpy(dst, data.data() + pos, size); pos += size; }
+            void read_tensor(ggml_tensor * t, size_t offset, size_t size) override { ggml_backend_tensor_set(t, data.data() + pos, offset, size); pos += size; }
+            size_t n_bytes() override { return data.size(); }
+        } io;
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // sequence 0 in the cells 0 to 3, sequence 1 in the cells 4 to 7
+        llama_kv_cache::slot_info_vec_t sinfos(1);
+        for (llama_pos p = 0; p < 8; p++) {
+            llama_token    token    = 1;
+            llama_pos      pos      = p % 4;
+            int32_t        n_seq_id = 1;
+            llama_seq_id   seq_id   = p/4;
+            llama_seq_id * seq_ids  = &seq_id;
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_ids;
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty() && sinfo.head() == (uint32_t) p);
+            kv.apply_ubatch(sinfo, ubatch);
+            if (p == 4) {
+                sinfos[0] = sinfo;
+            } else if (p > 4) {
+                sinfos[0].idxs[0].push_back(p);
+            }
+        }
+
+        ggml_tensor * k = kv.get_k_storage(0);
+        ggml_backend_tensor_memset(k, 1, 0, ggml_nbytes(k));
+
+        kv.state_write(io, 0);
+
+        bool failed = false;
+        try {
+            kv.state_read_sinfo(io, 0, 0, nullptr, &sinfos);
+        } catch (const std::exception &) {
+            failed = true;
+        }
+        GGML_ASSERT(failed);
+        GGML_ASSERT(kv.seq_pos_max(0) == -1 && kv.seq_pos_max(1) == 3);
+
+        const size_t row = ggml_nbytes(k)/32;
+        std::vector<uint8_t> data(4*row);
+        ggml_backend_tensor_get(k, data.data(), 4*row, data.size());
+        GGML_ASSERT(std::all_of(data.begin(), data.end(), [](uint8_t x) { return x == 1; }));
+    }
+
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they
     // are masked for all of their sequences, otherwise they stay occupied forever
     // ref: https://github.com/ggml-org/llama.cpp/issues/32258
@@ -268,6 +409,105 @@ int main() {
             GGML_ASSERT(kv.seq_pos_max(0) == pos && kv.seq_pos_max(1) == pos);
             GGML_ASSERT(kv.seq_pos_min(0) == kv.seq_pos_min(1));
             GGML_ASSERT(kv.seq_pos_max(0) - kv.seq_pos_min(0) + 1 >= (llama_pos) n_swa);
+        }
+    }
+
+    // llama_mul_mat_hadamard must keep the same op (CONT vs RESHAPE) for n_tokens > 1 and n_tokens == 1
+    // so strided or permuted views do not trigger unexpected reallocations or ggml_gallocr assertions
+    {
+        const int64_t n_head_dim = 64;
+
+        auto build_hadamard_view_graph = [&](ggml_context * ctx, int64_t n_head, int64_t n_tokens, bool fused_qkv, ggml_tensor * rot) {
+            ggml_tensor * cur = nullptr;
+            if (fused_qkv) {
+                const int64_t n_embd = n_head_dim * n_head;
+                ggml_tensor * qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd * 3, n_tokens);
+                cur = ggml_view_3d(ctx, qkv, n_head_dim, n_head, n_tokens,
+                        ggml_row_size(qkv->type, n_head_dim), qkv->nb[1], 0);
+            } else {
+                cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head_dim, n_head, n_tokens);
+            }
+
+            ggml_tensor * out = llama_mul_mat_hadamard(ctx, cur, rot);
+            ggml_cgraph * gf  = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out);
+            return std::pair<ggml_cgraph *, ggml_tensor *>{ gf, out };
+        };
+
+        for (const int64_t n_head : { int64_t{4}, int64_t{1} }) {
+            for (const bool fused_qkv : { true, false }) {
+                const ggml_op expected_op = fused_qkv ? GGML_OP_CONT : GGML_OP_RESHAPE;
+
+                ggml_init_params params = { 64 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context_ptr ctx_pp(ggml_init(params));
+                ggml_context_ptr ctx_tg(ggml_init(params));
+
+                ggml_tensor * rot_pp = ggml_new_tensor_2d(ctx_pp.get(), GGML_TYPE_F32, n_head_dim, n_head_dim);
+                ggml_tensor * rot_tg = ggml_new_tensor_2d(ctx_tg.get(), GGML_TYPE_F32, n_head_dim, n_head_dim);
+
+                auto [gf_pp, out_pp] = build_hadamard_view_graph(ctx_pp.get(), n_head, 4, fused_qkv, rot_pp);
+                auto [gf_tg, out_tg] = build_hadamard_view_graph(ctx_tg.get(), n_head, 1, fused_qkv, rot_tg);
+
+                // out = reshape_4d(mul_mat(rot, cont_2d_or_reshape_2d(cur)))
+                GGML_ASSERT(out_pp->src[0]->src[1]->op == expected_op);
+                GGML_ASSERT(out_tg->src[0]->src[1]->op == expected_op);
+
+                ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+                GGML_ASSERT(ggml_gallocr_reserve(galloc, gf_pp));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf_pp));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, gf_tg));
+                ggml_gallocr_free(galloc);
+            }
+        }
+
+        // permuted views and singleton-stride edge views must pick the same op for n_tokens > 1 and n_tokens == 1
+        {
+            auto hadamard_input_op = [&](auto make_tensor) {
+                ggml_init_params params = { 64 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr ctx(ggml_init(params));
+                ggml_tensor * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_head_dim, n_head_dim);
+                ggml_tensor * cur = make_tensor(ctx.get());
+                return llama_mul_mat_hadamard(ctx.get(), cur, rot)->src[0]->src[1]->op;
+            };
+
+            auto assert_invariant = [&](auto make_tensor) {
+                GGML_ASSERT(hadamard_input_op([&](ggml_context * ctx) { return make_tensor(ctx, 4); }) ==
+                            hadamard_input_op([&](ggml_context * ctx) { return make_tensor(ctx, 1); }));
+            };
+
+            // [hd, T, nh] -> [hd, nh, T] where T == 1 appears contiguous to ggml_is_contiguous()
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                return ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head_dim, n_tokens, 4), 0, 2, 1, 3);
+            });
+            // [hd, nh, T] -> [hd, T, nh] for GQA and MQA
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                return ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head_dim, 4, n_tokens), 0, 2, 1, 3);
+            });
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                return ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head_dim, 1, n_tokens), 0, 2, 1, 3);
+            });
+            // view wrapping a permuted MQA tensor (op == GGML_OP_NONE with view_src != nullptr and nb[2] < next_nb when n_tokens > 1)
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                ggml_tensor * p = ggml_permute(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head_dim, 1, n_tokens), 0, 2, 1, 3);
+                return ggml_view_tensor(ctx, p);
+            });
+            // 3D view with singleton outer dim and nb[2] == nb[1]
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head_dim, n_tokens);
+                return ggml_view_3d(ctx, base, n_head_dim, n_tokens, 1, base->nb[1], base->nb[1], 0);
+            });
+            // reshaped contiguous projection (separate Q/K/V) must keep zero-copy RESHAPE
+            for (const int64_t n_tokens : { int64_t{4}, int64_t{1} }) {
+                GGML_ASSERT(hadamard_input_op([&](ggml_context * ctx) {
+                    ggml_tensor * proj = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head_dim * 4, n_tokens);
+                    return ggml_reshape_3d(ctx, proj, n_head_dim, 4, n_tokens);
+                }) == GGML_OP_RESHAPE);
+            }
+            // view whose fixed outer stride matches the packed stride only at the larger token count
+            assert_invariant([&](ggml_context * ctx, int64_t n_tokens) {
+                ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head_dim, 4);
+                return ggml_view_3d(ctx, base, n_head_dim, n_tokens, 1, base->nb[1], base->nb[1] * 4, 0);
+            });
         }
     }
 

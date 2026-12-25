@@ -1,6 +1,13 @@
 #include "models.h"
+#include "llama-kv-resident-dsa.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-moe-cache.h"
 #include "llama-memory-recurrent.h"
+
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <utility>
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -199,6 +206,8 @@ llama_model::memory_layers llama_model_nemochonk::get_memory_layers(const llama_
         res.recr = [](uint32_t)        { return false; };
         if (res.idx) {
             res.idx = [this](uint32_t il) { return il >= hparams.n_layer(); };
+            // also the marker Unsloth Studio reads from libllama to keep the MTP drafter of NemoChonk
+            LLAMA_LOG_DEBUG("%s: NemoChonk MTP draft context keeps its indexer cache\n", __func__);
         }
     }
 
@@ -249,12 +258,37 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    // LLAMA_NEMOCHONK_MOE_PREFETCH=1: in the shortcut layers whose experts are looked up on the device within the graph,
+    // build the router and the cache lookup from the shortcut before the token mixer, so the fills of the missed experts
+    // overlap the mixer; the routing reads the same shortcut tensor, only the order of the graph changes
+    static const bool moe_prefetch = [] {
+        const char * env = getenv("LLAMA_NEMOCHONK_MOE_PREFETCH");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    int n_prefetch_cand = 0;
+    int n_prefetch      = 0;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        if (moe_prefetch && l.ffn_norm && shortcut) {
+            n_prefetch_cand++;
+            if (moe_cache != nullptr && moe_cache->can_prefetch(*this, il)) {
+                n_prefetch++;
+                auto mixer = [&]() -> ggml_tensor * {
+                    auto * mixed = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+                    write(l.hc_attn_mix, l.hc_attn_write, mixed);
+                    return read(l.hc_ffn_read, l.ffn_norm, il);
+                };
+                cur = build_moe_prefetch(shortcut, il, mixer);
+                write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+                cb(streams, "l_out", il);
+                continue;
+            }
+        }
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -276,6 +310,22 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+    }
+    if (model.no_alloc()) {
+        // a memory probe (e.g. common_fit_params), which also mutes the logs
+    } else if (moe_prefetch) {
+        // once per distinct count (e.g. prompt vs generation ubatches), not per graph
+        static std::mutex mtx;
+        static std::set<std::pair<int, int>> logged;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (logged.insert({ n_prefetch, n_prefetch_cand }).second) {
+            // a warning so that it shows at the default verbosity of the tools (libllama info needs -lv 4), the user opted in
+            LLAMA_LOG_WARN("nemochonk: MoE prefetch hoisted %d/%d layers (n_tokens = %d)%s\n", n_prefetch, n_prefetch_cand, (int) n_tokens,
+                    moe_cache == nullptr ? ", no MoE cache" : "");
+        }
+    } else {
+        static std::once_flag once;
+        std::call_once(once, [] { LLAMA_LOG_INFO("nemochonk: MoE prefetch off (LLAMA_NEMOCHONK_MOE_PREFETCH=1 enables)\n"); });
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }
@@ -313,7 +363,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     auto * top_k = build_indexer_top_k(inp, x, il);
-    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
+    int64_t n_kv_max = 0;
+    if (top_k && cparams.kv_resident > 0 && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && llama_kv_resident_dsa_enabled()) {
+        // windowed K/V: gather the selected rows for a few queries, a prompt ubatch keeps the dense path
+        n_kv_max = llama_kv_resident_dsa_n_kv_max(hparams.indexer_top_k, n_tokens, inp->get_attn()->self_attn_mask.raw->ne[0]);
+    }
+    return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k, n_kv_max);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
@@ -338,6 +393,45 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             l.ffn_down_shexp, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe_prefetch(ggml_tensor * routed, int il, const std::function<ggml_tensor *()> & mixer) {
+    const auto & l = model.layers[il];
+    ggml_tensor * x      = nullptr;
+    ggml_tensor * shared = nullptr;
+    auto build_mixer = [&]() {
+        x = mixer();
+        ggml_build_forward_expand(gf, x);
+        // the shared FFN before the routed experts consume the filled slots
+        shared = build_ffn(x,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        ggml_build_forward_expand(gf, shared);
+    };
+    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    moe_after_lookup = build_mixer;
+    latent = build_moe_ffn(latent,
+            l.ffn_gate_inp,
+            l.ffn_up_exps,
+            nullptr,
+            l.ffn_down_exps,
+            l.ffn_exp_probs_b,
+            hparams.n_expert, hparams.n_expert_used(il),
+            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+            hparams.expert_weights_scale,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits);
+    if (moe_after_lookup) {
+        // build_moe_ffn did not reach the lookup
+        moe_after_lookup = nullptr;
+        build_mixer();
+    }
+    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 

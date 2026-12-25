@@ -65,17 +65,27 @@ shared FLOAT_TYPE sumsh[BLOCK_SIZE];
 
 void rms_norm(uint num_iters) {
     const uint ncols     = p.ne00;
+#ifdef ROW_LOOP
+    const uint nrows     = p.ne01;
+#else
     const uint nrows     = gl_NumWorkGroups.x;
+#endif
     const uint nchannels = p.ne02;
     const uint nsamples  = p.ne03;
 
+#ifndef ROW_LOOP
     const uint row       = gl_WorkGroupID.x;
+#endif
     const uint tid       = gl_LocalInvocationID.x;
 
     const uint stride_row       = p.nb01;
     const uint stride_channel   = p.nb02;
     const uint stride_sample    = p.nb03;
 
+#ifdef ROW_LOOP
+    // grid.x is clamped as well, iterate over the excess rows
+    for (uint row = gl_WorkGroupID.x; row < nrows; row += gl_NumWorkGroups.x)
+#endif
     // grid.y/z are clamped to the device workgroup limit, iterate over the excess channels/samples
     for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
         for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {

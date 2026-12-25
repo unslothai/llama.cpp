@@ -680,6 +680,28 @@ static bool in_place_lost(const ggml_cgraph * cgraph, const vk_epilogue & ep, co
     return false;
 }
 
+// GGML_VK_HC_DOWN_SILU and GGML_VK_GDN_BETA_GATE used to turn on two hand-written fusions of a Qwen4 mat-vec, which the
+// generated epilogues now cover without a switch. The names stay as off switches: 0 keeps the chain on its separate
+// kernels, 1 or unset fuses it. Unsloth Studio also looks for both names before it sets any Qwen4 switch of this backend.
+static bool qwen4_epilogue_disabled(const ggml_tensor * anchor, const vk_epilogue & ep) {
+    auto is_zero = [](const char * v) { return v && v[0] == '0' && !v[1]; };
+    static const bool hc_down_off  = is_zero(getenv("GGML_VK_HC_DOWN_SILU"));
+    static const bool gdn_beta_off = is_zero(getenv("GGML_VK_GDN_BETA_GATE"));
+    if ((!hc_down_off && !gdn_beta_off) || anchor->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    auto has = [&ep](ggml_unary_op op) {
+        return std::any_of(ep.steps.begin(), ep.steps.end(),
+            [op](const vk_epilogue_step & t) { return t.op == GGML_OP_UNARY && t.unary_op == op; });
+    };
+    // the down projection of the hyper-connections: [lo, inject] = SCALE(MUL_MAT), then SILU(lo)
+    if (hc_down_off && ep.n_trunk > 0 && ep.steps[0].op == GGML_OP_SCALE && has(GGML_UNARY_OP_SILU)) {
+        return true;
+    }
+    // the [beta, alpha] projection of the gated delta net: SIGMOID(beta) and SOFTPLUS(alpha + dt)*a
+    return gdn_beta_off && has(GGML_UNARY_OP_SIGMOID) && has(GGML_UNARY_OP_SOFTPLUS);
+}
+
 bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, const vk_epilogue_rules & rules,
                                    vk_epilogue & ep, std::vector<int> & nodes) {
     ep.clear();
@@ -712,6 +734,11 @@ bool ggml_vk_codegen_find_epilogue(const ggml_cgraph * cgraph, int anchor_idx, c
     const bool computes = std::any_of(ep.steps.begin(), ep.steps.end(),
         [](const vk_epilogue_step & t) { return t.op != GGML_OP_RESHAPE && t.op != GGML_OP_VIEW; });
     if (!ok || !computes || in_place_lost(cgraph, ep, nodes, rules.plan)) {
+        ep.clear();
+        nodes.clear();
+        return false;
+    }
+    if (qwen4_epilogue_disabled(anchor, ep)) {
         ep.clear();
         nodes.clear();
         return false;
@@ -966,10 +993,15 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
     if (last && last->op == GGML_OP_SET_ROWS) {
         // Row c1 of x goes to the row of dst given by rows[c1, c2 % rows->ne[1], c3 % rows->ne[2]].
         const ggml_tensor * rows = ep.tensors[last->index].tensor;
-        c << in << "const uint row = uint(" << load_index(ep, last->index,
-                 coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0)) + " + " +
-                 coordinate(2, last->ne) + " % " + u32(rows->ne[1]) + " * " + u32(element_stride(rows, 1)) + " + " +
-                 coordinate(3, last->ne) + " % " + u32(rows->ne[2]) + " * " + u32(element_stride(rows, 2))) << ");\n";
+        // A dimension of size 1 is left out. It adds nothing, but its stride can be the number of tokens,
+        // and then every prompt length would compile its own pipeline.
+        std::string row_offset = coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0));
+        for (int d = 1; d <= 2; ++d) {
+            if (rows->ne[d] > 1) {
+                row_offset += " + " + coordinate(d + 1, last->ne) + " % " + u32(rows->ne[d]) + " * " + u32(element_stride(rows, d));
+            }
+        }
+        c << in << "const uint row = uint(" << load_index(ep, last->index, row_offset) << ");\n";
         dst_offset = coordinate(0, last->ne) + " * " + u32(element_stride(dst, 0)) + " + row * " + u32(element_stride(dst, 1)) + " + " +
                      coordinate(2, last->ne) + " * " + u32(element_stride(dst, 2)) + " + " + coordinate(3, last->ne) + " * " + u32(element_stride(dst, 3));
     }
@@ -986,9 +1018,12 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
         }
         const std::string c_x = coord[dim];
         coord[dim] = last->x_is_src1 ? "(" + c_x + " + " + u32(n_other) + ")" : c_x;
+        const int64_t n_pass = (n_other + n - 1) / n;
+        // With one pass k is 0, and the code doesn't depend on n (e.g. the number of tokens).
+        const std::string step = n_pass > 1 ? " + k * " + u32(n) : "";
         c << in << element(ep, out, offset_of(dst, coord)) << " = " << glsl_type(dst->type) << "(x);\n" <<
-             in << "for (uint k = 0u; k < " << u32((n_other + n - 1) / n) << "; ++k) {\n" <<
-             in << "    const uint c = " << c_x << " + k * " << u32(n) << ";\n" <<
+             in << "for (uint k = 0u; k < " << u32(n_pass) << "; ++k) {\n" <<
+             in << "    const uint c = " << c_x << step << ";\n" <<
              in << "    if (c < " << u32(n_other) << ") {\n";
         coord[dim] = "c";
         const std::string src = element(ep, last->operand, offset_of(other, coord));
@@ -1425,8 +1460,14 @@ static int64_t ggml_vk_epilogue_row_size(const vk_device & device, const ggml_cg
 // Epilogues leave alone the nodes that start some hand-written fusions, e.g. the MoE routing after
 // the router's sigmoid. When planning, only those fusions' nodes and edges are checked.
 static bool ggml_vk_epilogue_node_ok(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i, bool plan = false) {
+    if (ggml_vk_situ_keeps(ctx, cgraph, i)) {
+        return false;
+    }
     // On Intel Arc, a generated ADD_ID can hurt load scheduling in the MoE mat-vec loop.
     if (cgraph->nodes[i]->op == GGML_OP_ADD_ID && ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+        return false;
+    }
+    if (ggml_vk_qk_rms_keeps(ctx, cgraph, i, plan)) {
         return false;
     }
     if (plan) {

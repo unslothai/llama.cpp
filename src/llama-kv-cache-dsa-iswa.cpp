@@ -75,6 +75,7 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+    kv_swa->set_swa_full(swa_full);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
@@ -135,6 +136,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_bre
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 
+    uint32_t n_rows_last = 0; // see llama_kv_cache::split_again
+
     // first try simple split
     do {
         if (!unified) {
@@ -177,13 +180,18 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        n_rows_last = kv_swa->split_again();
+        if (n_rows_last > 0) {
+            break;
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
 
     // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    while (true) {
+        balloc.split_reset(0, n_rows_last);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -218,9 +226,16 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        if (n_rows_last == 0) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                continue;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    }
 
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

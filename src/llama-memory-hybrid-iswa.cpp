@@ -29,7 +29,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                     bool   swa_moves) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache_iswa(
         model,
@@ -48,7 +49,8 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        swa_moves
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -66,8 +68,16 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
     )) {}
 
 llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
-    do {
-        balloc.split_reset();
+    // [TAG_RECURRENT_ROLLBACK_MOVES]
+    // the second split has one sequence set per ubatch, only for a batch that would lose rollback snapshots
+    uint32_t n_seqs_max = 0;
+
+    // [TAG_SWA_KEEP_DRAFT]
+    // set for the split with the drafts last, only for a batch that would lose window cells
+    uint32_t n_rows_last = 0;
+
+    while (true) {
+        balloc.split_reset(n_seqs_max, n_rows_last);
 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
@@ -109,6 +119,11 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
+        if (n_seqs_max == 0 && mem_recr->split_again()) {
+            n_seqs_max = 1;
+            continue;
+        }
+
         // prepare the attention cache (iswa version returns both base and swa slot infos)
         auto sinfos_base = mem_attn->get_base()->prepare(ubatches);
         if (sinfos_base.empty()) {
@@ -122,9 +137,18 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
             return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
+        if (!embd_all && n_rows_last == 0) {
+            n_rows_last = mem_attn->get_swa()->split_again();
+            if (n_rows_last > 0) {
+                // with the drafts last the recurrent cells can fit without the second split
+                n_seqs_max = 0;
+                continue;
+            }
+        }
+
         return std::make_unique<llama_memory_hybrid_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
-    } while(false);
+    }
 
     return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

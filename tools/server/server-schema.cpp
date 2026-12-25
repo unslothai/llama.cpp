@@ -2,6 +2,8 @@
 
 #include "json-schema-to-grammar.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <unordered_set>
 
 namespace server_schema {
@@ -138,6 +140,9 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
 
     add((new field_num("presence_penalty", params.sampling.penalty_present))
         ->set_desc("Repeat alpha presence penalty (0 = disabled)"));
+
+    add((new field_bool("penalize_prompt", params.sampling.penalize_prompt))
+        ->set_desc("Whether prompt tokens count towards the repeat, presence, frequency and DRY penalties. When false, only generated tokens are penalized"));
 
     add((new field_num("dry_multiplier", params.sampling.dry_multiplier))
         ->set_desc("Set the DRY (Don't Repeat Yourself) repetition penalty multiplier (0 = disabled)"));
@@ -405,6 +410,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             GGML_ASSERT(ctx.vocab != nullptr);
             ctx.params.sampling.logit_bias.clear();
             const auto & logit_bias = data.at("logit_bias");
+            // Check the original ID before narrowing it to llama_token. A stray
+            // ID differing by 2^32 must not change the bias of a valid token.
+            static const bool check_ids = [] {
+                const char * env = std::getenv("LLAMA_SERVER_CHECK_BIAS_IDS");
+                return env == nullptr || std::strcmp(env, "0") != 0;
+            }();
             const int n_vocab = llama_vocab_n_tokens(ctx.vocab);
             auto parse_bias = [](const json & v, float & bias) -> bool {
                 if (v.is_number())                        { bias = v.get<float>(); return true; }
@@ -417,6 +428,11 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     float bias;
                     if (!parse_bias(el[1], bias)) continue;
                     if (el[0].is_number_integer()) {
+                        // JSON integers can be signed or unsigned. Negative IDs
+                        // also fall outside the vocabulary when read as uint64_t.
+                        if (check_ids && el[0].get<uint64_t>() >= static_cast<uint64_t>(n_vocab)) {
+                            continue;
+                        }
                         llama_token tok = el[0].get<llama_token>();
                         if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
                     } else if (el[0].is_string()) {
@@ -429,8 +445,13 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
                     float bias;
                     if (!parse_bias(el.value(), bias)) continue;
                     char * end;
-                    llama_token tok = strtol(el.key().c_str(), &end, 10);
+                    const char * key = el.key().c_str();
+                    const long id = std::strtol(key, &end, 10);
                     if (*end == 0) {
+                        if (check_ids && (end == key || id < 0 || id >= n_vocab)) {
+                            continue;
+                        }
+                        const llama_token tok = static_cast<llama_token>(id);
                         if (tok >= 0 && tok < n_vocab) ctx.params.sampling.logit_bias.push_back({tok, bias});
                     } else {
                         for (auto t : common_tokenize(ctx.vocab, el.key(), false))

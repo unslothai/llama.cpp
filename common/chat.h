@@ -360,6 +360,8 @@ struct common_chat_params {
     std::vector<std::string>            additional_stops;
     common_peg_arena                    parser;
     common_chat_msg_delimiters          message_delimiters;
+    // tokenize the prompt per part, template text joined into the input (common_chat_session)
+    bool                                join_text_parts      = false;
 };
 
 struct common_chat_input {
@@ -479,11 +481,19 @@ class common_chat_session {
 
     bool has_template() const { return templated; }
 
+    bool tokenize_by_part() const { return by_part; }
+
+    // Output that does not parse is held back until finish(), which passes its text on as content.
+    // Neither takes back what an earlier call returned. finish() only throws for a tool call that was
+    // already returned in part and that the output does not complete.
     const common_chat_msg & feed(const common_chat_input & chunk);
 
     const common_chat_msg & finish(const common_chat_input & chunk = {});
 
   private:
+    common_chat_msg finish_unparsed() const;
+    std::string     strip_markers(std::string text) const;
+
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
     bool                                grammar_lazy = false;
@@ -494,13 +504,17 @@ class common_chat_session {
     std::string                         thinking_start;
     std::vector<std::string>            thinking_ends;
     std::string                         media_marker_text;
+    std::vector<std::string>            markers; // template tokens, not part of the text of a reply
 
     common_chat_parser_params  parser_params;
     common_chat_msg_delimiters delimiters;
     common_chat_input          input;
     common_chat_msg            result;
+    size_t                     n_parsed  = 0; // input that parsed so far
+    size_t                     n_covered = 0; // input whose text is in result
     bool                       templated = false;
     bool                       finished  = false;
+    bool                       by_part   = false;
 };
 
 // used by arg and server

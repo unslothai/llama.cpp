@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chat.h"
+#include "json-schema.h"
 #include "peg-parser.h"
 
 #include <map>
@@ -120,6 +121,11 @@ class common_chat_peg_builder : public common_peg_parser_builder {
     // Use for schema-declared string types - won't be treated as potential JSON container
     common_peg_parser tool_arg_string_value(const common_peg_parser & p) { return tag(TOOL_ARG_STRING_VALUE, p); }
     common_peg_parser tool_arg_json_value(const common_peg_parser & p) { return tag(TOOL_ARG_VALUE, p); }
+
+    // The JSON values a raw argument of a union with string may hold, everything else is the string.
+    // 2.5 is no value of a union of string and integer, 2.0 is one: JSON schema counts it as an integer.
+    // LLAMA_CHAT_UNION_INTEGER=0 takes any number there.
+    common_peg_parser json_value_of(const common_chat_schema::type_set & types);
 
 
     // Matches every parser exactly once, in any order.

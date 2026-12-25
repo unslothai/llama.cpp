@@ -1,13 +1,274 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "dsv4-hc.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
 #include <climits>
 #include <cstdint>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "mmq-pipe.cuh"
+#include "mmq-pipe-id.cuh"
+
+// Pipelined Q8_0 product for prompt-sized dense MUL_MATs (mmq-pipe.cuh). GGML_CUDA_MMQ_PIPE=0 disables it,
+// GGML_CUDA_MMQ_PIPE_MIN_COLS=<n> sets the smallest token count it takes (default 128).
+static int ggml_cuda_mmq_pipe_min_cols() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE");
+        if (e != nullptr && atoi(e) == 0) {
+            return -1;
+        }
+        const char * m = getenv("GGML_CUDA_MMQ_PIPE_MIN_COLS");
+        return m != nullptr ? std::max(1, atoi(m)) : 128;
+    }();
+    return v;
+}
+
+// Leave a product to MMQ when the whole tiles of the pipelined kernel would keep too much of the card
+// idle: 2112 rows (Gemma-4) only fit the slow 64 x 64 tile, and 1,120 tokens make 2.25 waves of tiles on 128 SMs. Off by default: short prompts of Qwen4
+// give other replies with it. GGML_CUDA_MMQ_PIPE_EST=1 turns it on. The margin (1.15) is about the error of the estimate: a close call keeps the pipelined kernel.
+static bool ggml_cuda_mmq_pipe_estimate() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE_EST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
+template <typename C>
+static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaStream_t stream) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!attr_set[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(mmqp::mul_mat_q8_0_pipe<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        attr_set[id] = true;
+    }
+    const int ntiles = (p.nrows / C::BM) * ((p.ncols + C::BN - 1) / C::BN);
+    mmqp::mul_mat_q8_0_pipe<C><<<ntiles, C::NT, C::SMEM, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
+    // the kernel writes FP32 only
+    if (args.type_x != GGML_TYPE_Q8_0 || args.type_dst != GGML_TYPE_F32) {
+        return false;
+    }
+    const int min_cols = ggml_cuda_mmq_pipe_min_cols();
+    if (min_cols < 0 || args.ncols_dst < min_cols) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_info().devices[id].smpbo < (size_t) mmqp::cfg_128x64::SMEM) {
+        return false;
+    }
+    const ggml_cuda_mm_fusion_args_device & f = args.fusion;
+    if (args.ids_dst || args.tile_spec || f.gate || f.x_bias || f.gate_bias || f.x_scale || f.shared_up || f.shared_dst) {
+        return false;
+    }
+    if (args.nchannels_x != 1 || args.nchannels_y != 1 || args.nsamples_x != 1 || args.nsamples_y != 1) {
+        return false;
+    }
+    if (args.ncols_x % 256 != 0 || args.stride_row_x % 8 != 0 || args.nrows_x % 64 != 0 ||
+            (uintptr_t) args.x % 16 != 0 || (uintptr_t) args.y % 16 != 0 ||
+            args.nrows_x > INT_MAX/2 || args.ncols_dst > INT_MAX/2 || args.ncols_x > INT_MAX/2) {
+        return false;
+    }
+
+    mmqp::args p;
+    p.x              = args.x;
+    p.y              = (const char *) args.y;
+    p.dst            = (float *) args.dst;
+    p.stride_row_x   = args.stride_row_x;
+    p.stride_col_dst = args.nrows_dst;
+    p.nrows          = (int) args.nrows_x;
+    p.ncols          = (int) args.ncols_dst;
+    p.ncols_y        = (int) args.ncols_y;
+    p.K              = (int) args.ncols_x;
+
+    // pick the tile by estimated time (waves x work / relative throughput)
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const float c128x128 = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x128>(p.nrows, p.ncols, p.K, nsm, 1.00f) : 1e30f;
+    const float c128x64  = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x64> (p.nrows, p.ncols, p.K, nsm, 0.80f) : 1e30f;
+    const float c64x64   =                      mmqp::cost<mmqp::cfg_64x64>  (p.nrows, p.ncols, p.K, nsm, 0.62f);
+
+    if (ggml_cuda_mmq_pipe_estimate() && std::min(c128x128, std::min(c128x64, c64x64)) > 1.15f*mmqp::cost_mmq(p.nrows, p.ncols, p.K, nsm)) {
+        static bool logged_mmq = false;
+        if (!logged_mmq) {
+            GGML_LOG_INFO("ggml_cuda: a Q8_0 product of %d rows x %d tokens (K %d) stays on MMQ on %d SMs (GGML_CUDA_MMQ_PIPE_EST)\n", p.nrows, p.ncols, p.K, nsm);
+            logged_mmq = true;
+        }
+        return false;
+    }
+
+    static bool logged = false;
+    if (!logged) {
+        GGML_LOG_INFO("ggml_cuda: pipelined Q8_0 MMQ product on (GGML_CUDA_MMQ_PIPE=0 disables)\n");
+        logged = true;
+    }
+    if (c128x128 <= c128x64 && c128x128 <= c64x64) {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x128>(p, id, stream);
+    } else if (c128x64 <= c64x64) {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x64>(p, id, stream);
+    } else {
+        ggml_cuda_mmq_pipe_launch<mmqp::cfg_64x64>(p, id, stream);
+    }
+    return true;
+}
+
+// Pipelined MUL_MAT_ID (MoE expert) product for Q4_K / Q5_K / Q6_K / IQ4_XS / IQ4_NL (mmq-pipe-id.cuh). GGML_CUDA_MMQ_PIPE_ID=0 disables it,
+// GGML_CUDA_MMQ_PIPE_ID_MIN_ROWS=<n> sets the smallest number of routed rows (tokens x experts used) it takes (default 512).
+// It takes products with K >= GGML_CUDA_MMQ_PIPE_ID_MIN_K (default 1024) and MMQ tiles of at most GGML_CUDA_MMQ_PIPE_ID_MAX_J
+// columns (default 32): on an RTX 5090 the gate / up products (K 2048, 16-32 rows per expert) run 1.2-1.5x faster, while the
+// down products (K 512) and 64-column tiles are 0.86-1.03x of MMQ.
+static int ggml_cuda_mmq_pipe_id_env(const char * name, const int def) {
+    const char * e = getenv(name);
+    return e != nullptr ? atoi(e) : def;
+}
+
+static int ggml_cuda_mmq_pipe_id_min_rows() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE_ID");
+        if (e != nullptr && atoi(e) == 0) {
+            return -1;
+        }
+        const char * m = getenv("GGML_CUDA_MMQ_PIPE_ID_MIN_ROWS");
+        return m != nullptr ? std::max(1, atoi(m)) : 512;
+    }();
+    return v;
+}
+
+template <typename C, int MINB>
+static void ggml_cuda_mmq_pipe_id_launch(const mmqp::id_args & p, const int id, cudaStream_t stream) {
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!attr_set[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(mmqp::mul_mat_id_kq_pipe<C, MINB>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        attr_set[id] = true;
+    }
+    const int64_t nblocks = (int64_t) p.ntj * (p.nrows / C::BM);
+    GGML_ASSERT(nblocks <= INT_MAX);
+    mmqp::mul_mat_id_kq_pipe<C, MINB><<<(int) nblocks, C::NT, C::SMEM, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// 64-row tiles with 2 stages up to 32 columns per tile (several CTAs per SM keep the weight stream going),
+// 128-row tiles for 64 columns
+template <mmqp::kq T>
+static bool ggml_cuda_mmq_pipe_id_dispatch(const mmqp::id_args & p, const int J, const int id, cudaStream_t stream) {
+    if (J <= 32) {
+        if (p.nrows % 64 != 0) {
+            return false;
+        }
+        if (J <= 16) {
+            ggml_cuda_mmq_pipe_id_launch<mmqp::idcfg<T, 64, 16, 4, 2>, 2>(p, id, stream);
+        } else {
+            ggml_cuda_mmq_pipe_id_launch<mmqp::idcfg<T, 64, 32, 4, 2>, 2>(p, id, stream);
+        }
+        return true;
+    }
+    if (J <= 64 && p.nrows % 128 == 0) {
+        ggml_cuda_mmq_pipe_id_launch<mmqp::idcfg<T, 128, 64, 8, 0>, 1>(p, id, stream);
+        return true;
+    }
+    return false;
+}
+
+static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream) {
+    const bool iq3 = args.type_x == GGML_TYPE_IQ3_XXS || args.type_x == GGML_TYPE_IQ3_S;
+    const bool iq2 = args.type_x == GGML_TYPE_IQ2_XXS || args.type_x == GGML_TYPE_IQ2_XS || args.type_x == GGML_TYPE_IQ2_S;
+    if (args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K && args.type_x != GGML_TYPE_Q6_K &&
+            args.type_x != GGML_TYPE_IQ4_XS && args.type_x != GGML_TYPE_IQ4_NL && !iq3 && !iq2) {
+        return false;
+    }
+    // GGML_CUDA_MMQ_PIPE_ID_IQ3=1 (default off): also IQ3_XXS and IQ3_S; GGML_CUDA_MMQ_PIPE_ID_IQ2=1 (default off): also IQ2_XXS, IQ2_XS and IQ2_S
+    static const bool iq3_on = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_IQ3", 0) == 1;
+    static const bool iq2_on = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_IQ2", 0) == 1;
+    if ((iq3 && !iq3_on) || (iq2 && !iq2_on)) {
+        return false;
+    }
+    if (args.ids_dst == nullptr || args.tile_spec == nullptr || args.type_dst != GGML_TYPE_F32) { // the kernel writes FP32 only
+        return false;
+    }
+    const int min_rows = ggml_cuda_mmq_pipe_id_min_rows();
+    static const int min_k = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_MIN_K", 1024);
+    static const int max_j = std::min(64, ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_MAX_J", 32));
+    if (min_rows < 0 || args.ncols_dst < min_rows || args.ncols_x < min_k || args.J_best > max_j) {
+        return false;
+    }
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || cc < GGML_CUDA_CC_AMPERE || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
+            ggml_cuda_info().devices[id].smpbo < (iq3 || iq2 ? 99*1024 : 96*1024)) {
+        return false;
+    }
+    const ggml_cuda_mm_fusion_args_device & f = args.fusion;
+    if (f.gate || f.x_bias || f.gate_bias || f.x_scale || f.shared_up || f.shared_dst) {
+        return false;
+    }
+    // with more experts than routed rows the plan has one tile per column (decode-sized batches): MMQ
+    if (ggml_cuda_mm_ids_tiles_by_col(args.nchannels_x, args.ncols_dst, args.J_best)) {
+        return false;
+    }
+    if (args.nsamples_x != 1 || args.nsamples_y != 1 || args.nchannels_y != 1) {
+        return false;
+    }
+    const size_t ts = ggml_type_size(args.type_x);
+    if (args.ncols_x % 256 != 0 || (uintptr_t) args.x % 16 != 0 || (uintptr_t) args.y % 16 != 0 ||
+            args.nrows_x > INT_MAX/2 || args.ncols_dst > INT_MAX/2 || args.ncols_x > INT_MAX/2 || args.ntj > INT_MAX/2) {
+        return false;
+    }
+    static_assert(sizeof(mmqp::id_tile_spec) == sizeof(ggml_cuda_mm_id_tile_spec), "tile spec layout");
+
+    mmqp::id_args p;
+    p.x               = args.x;
+    p.y               = (const char *) args.y;
+    p.ids_dst         = args.ids_dst;
+    p.tile_spec       = (const mmqp::id_tile_spec *) args.tile_spec;
+    p.dst             = (float *) args.dst;
+    p.stride_row_x    = args.stride_row_x*(int64_t) ts;
+    p.stride_expert_x = args.stride_channel_x*(int64_t) ts;
+    p.stride_col_dst  = args.nrows_dst;
+    p.nrows           = (int) args.nrows_x;
+    p.ncols_y         = (int) args.ncols_y;
+    p.K               = (int) args.ncols_x;
+    p.ntj             = (int) args.ntj;
+
+    bool ok = false;
+    switch (args.type_x) {
+        case GGML_TYPE_Q4_K: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::q4_K>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_Q5_K: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::q5_K>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_Q6_K:   ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::q6_K>  (p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ4_XS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq4_xs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ4_NL: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq4_nl>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ3_XXS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq3_xxs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ3_S: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq3_s>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_XXS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_xxs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_XS: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_xs>(p, args.J_best, id, stream); break;
+        case GGML_TYPE_IQ2_S: ok = ggml_cuda_mmq_pipe_id_dispatch<mmqp::kq::iq2_s>(p, args.J_best, id, stream); break;
+        default: break;
+    }
+    if (ok) {
+        static bool logged = false;
+        if (!logged) {
+            GGML_LOG_INFO("ggml_cuda: pipelined MUL_MAT_ID expert product on (GGML_CUDA_MMQ_PIPE_ID=0 disables)\n");
+            logged = true;
+        }
+    }
+    return ok;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_try(args, stream)) {
+        return;
+    }
+    if (prec_src1 == GGML_PREC_Q8 && ggml_cuda_mmq_pipe_id_try(args, stream)) {
+        return;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);
@@ -56,6 +317,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_IQ1_S:
             mul_mat_q_case<GGML_TYPE_IQ1_S, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_IQ1_M:
+            mul_mat_q_case<GGML_TYPE_IQ1_M, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_IQ2_XXS:
             mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -70,6 +334,15 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_IQ3_S:
             mul_mat_q_case<GGML_TYPE_IQ3_S, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ1_XS:
+            mul_mat_q_case<GGML_TYPE_IQ1_XS, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ1_XXS:
+            mul_mat_q_case<GGML_TYPE_IQ1_XXS, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_IQ1_XXXS:
+            mul_mat_q_case<GGML_TYPE_IQ1_XXXS, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_IQ4_XS:
             mul_mat_q_case<GGML_TYPE_IQ4_XS, GGML_PREC_Q8>(ctx, args, stream);
@@ -175,9 +448,34 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
+size_t ggml_cuda_mul_mat_q_src1_q8_1_size(
+        const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const int     cc          = ggml_cuda_info().devices[device].cc;
+    const size_t  smpbo       = ggml_cuda_info().devices[device].smpbo;
+    const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const bool    fallback    = ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(dst, 1), cc);
+    GGML_ASSERT(prec_src1 == GGML_PREC_Q8);
+
+    int nthreads_best = 0;
+    const int J_best = ggml_cuda_mmq_get_J_best(src0->type, src1->ne[1], fallback, cc, smpbo, prec_src1, &nthreads_best);
+    GGML_ASSERT(J_best > 0);
+
+    const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
+    const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
+        * src1_load_chunk_size;
+    return (size_t) src1->ne[3] * src1->ne[2] * src1->ne[1] * ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + src1_q8_1_padding;
+}
+
 void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    ggml_cuda_mul_mat_q_ext(ctx, src0, src1, ids, dst, fusion, nullptr);
+}
+
+void ggml_cuda_mul_mat_q_ext(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, const char * src1_q8_1_ext) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -274,6 +572,20 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+
+        // Tuning aid: GGML_CUDA_MMQ_MOE_J=<n> uses the narrowest tile width >= n for MUL_MAT_ID.
+        static const int J_env = [] {
+            const char * e = getenv("GGML_CUDA_MMQ_MOE_J");
+            return e ? atoi(e) : 0;
+        }();
+        if (ids && J_env > 0) {
+            int nthreads_env = 0;
+            const int J_sel = ggml_cuda_mmq_get_J_best(src0->type, J_env, fallback, cc, smpbo, prec_src1, &nthreads_env);
+            if (J_sel > 0) {
+                J_best        = J_sel;
+                nthreads_best = nthreads_env;
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 
@@ -283,17 +595,35 @@ void ggml_cuda_mul_mat_q(
     const size_t src1_q8_1_padding = ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
         * src1_load_chunk_size;
 
+    // src1 already quantized to q8_1 MMQ blocks by a fused producer (GGML_CUDA_HC_PROMPT_FUSE), see ggml_cuda_mul_mat_q_src1_q8_1_size
+    if (src1_q8_1_ext != nullptr) {
+        GGML_ASSERT(!ids && !use_native_fp4);
+        const int64_t s12_q8 = ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+        const mmq_args args = {
+            src0_d, src0->type, (const int *) src1_q8_1_ext, nullptr, nullptr, dst_d, dst->type, nullptr,
+            ne00, ne01, ne1, s01, ne11, s1,
+            ne02, ne12, s02, s12_q8, s2,
+            ne03, ne13, s03, ne12*s12_q8, s3,
+            (int) ((ne1 + J_best - 1) / J_best), J_best, fusion_device};
+        ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+        return;
+    }
+
     if (!ids) {
         const int ntj = (ne1 + J_best - 1) / J_best;
 
         const size_t nbytes_src1_q8_1 = ne13*ne12 * ne11*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
-        ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_src1_q8_1);
+        bool src1_q8_1_cached = false;
+        void * src1_q8_1_reuse = use_native_fp4 ? nullptr :
+            ggml_cuda_src1_cache_get(ctx, src1, 1 + ggml_cuda_mmq_q8_1_ds_layout_id(src0->type), nbytes_src1_q8_1, &src1_q8_1_cached);
+        ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());
+        char * src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_src1_q8_1);
         ggml_cuda_pool_alloc<float> src1_scale(ctx.pool());
         if (src0->type == GGML_TYPE_NVFP4 && use_native_fp4) {
             src1_scale.alloc(ne13*ne12*ne11 + J_best-1); // Needs to be padded for unconditional memory access.
         }
 
-        {
+        if (!src1_q8_1_cached) {
             const int64_t s11 = src1->nb[1] / ts_src1;
             const int64_t s12 = src1->nb[2] / ts_src1;
             const int64_t s13 = src1->nb[3] / ts_src1;
@@ -301,11 +631,11 @@ void ggml_cuda_mul_mat_q(
                 static constexpr size_t align_float8 = 32;
                 const bool use_aligned_float8 = ggml_cuda_is_aligned(src1, align_float8);
                 static_assert(sizeof(block_fp4_mmq) == 4 * sizeof(block_q8_1));
-                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_fp4_cuda(src1->data, src1->type, nullptr, src1_q8_1, src1_scale.ptr, src0->type, use_aligned_float8, ne10, s11, s12, s13, ne10_padded,
                                         ne11, ne12, ne13, stream);
 
             } else {
-                quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded,
+                quantize_mmq_q8_1_cuda(src1->data, src1->type, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded,
                                        ne11, ne12, ne13, stream);
             }
             CUDA_CHECK(cudaGetLastError());
@@ -318,7 +648,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d, dst->type,
+            src0_d, src0->type, (const int *) src1_q8_1, nullptr, nullptr, dst_d, dst->type,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
@@ -351,7 +681,7 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
     }
@@ -432,11 +762,15 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q6_K:
 // -------------------------------------------------
         case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ1_XS:
+        case GGML_TYPE_IQ1_XXS:
+        case GGML_TYPE_IQ1_XXXS:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ4_NL:
 // -------------------------------------------------
@@ -494,7 +828,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
     }
 
     if (turing_mma_available(cc)) {
-        return true;
+        // For dense IQ1_M, dequantization + cuBLAS is faster for large batch sizes:
+        if (type != GGML_TYPE_IQ1_M || n_experts > 0 || ne11 < 128) {
+            return true;
+        }
     }
 
     if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
@@ -544,6 +881,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             switch (type) {
                 case GGML_TYPE_Q6_K:
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
+                case GGML_TYPE_IQ1_M:
                 case GGML_TYPE_IQ2_XS:
                 case GGML_TYPE_IQ2_S:
                     return GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc) || ne11 <= 128;

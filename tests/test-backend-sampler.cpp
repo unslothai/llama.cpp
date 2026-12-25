@@ -29,6 +29,7 @@ struct test_args {
 
 struct test_params {
     llama_model_ptr model;
+    bool on_cpu = false; // --device cpu
 };
 
 static llama_model_ptr load_model(const test_args & args) {
@@ -88,7 +89,9 @@ struct test_context {
             int32_t n_seq_max = -1,
             uint32_t n_outputs_max = 0,
             uint32_t n_ubatch = 0,
-            uint32_t n_outputs_max_per_seq = 1) {
+            uint32_t n_outputs_max_per_seq = 1,
+            ggml_backend_sched_eval_callback cb_eval = nullptr,
+            void * cb_eval_user_data = nullptr) {
         auto * model = params.model.get();
 
         GGML_ASSERT(model);
@@ -105,6 +108,8 @@ struct test_context {
         cparams.samplers = configs.data();
         cparams.n_samplers = configs.size();
         cparams.kv_unified = true;
+        cparams.cb_eval = cb_eval;
+        cparams.cb_eval_user_data = cb_eval_user_data;
 
         // If n_seq_max is not specified, calculate it from configs
         if (n_seq_max < 0) {
@@ -2060,6 +2065,104 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+// the chains without a row of the batch need a valid input: a spare row that nobody computes, not a second copy of all rows (a
+// server that verifies long drafts has 4 x 65 of them, 1 MiB each with a 250K vocabulary). LLAMA_LOGITS_ONCE: nullptr = the
+// default, on CUDA only
+static void test_multi_output_rows_once_impl(const test_params & params, const char * once, bool expect_once) {
+#ifdef _WIN32
+    _putenv_s("LLAMA_LOGITS_ONCE", once ? once : "");
+#else
+    once ? setenv("LLAMA_LOGITS_ONCE", once, 1) : unsetenv("LLAMA_LOGITS_ONCE");
+#endif
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(params.model.get()));
+
+    struct watch_state {
+        int32_t n_vocab;
+        int64_t n_rows_copied = 0; // most rows of logits that one graph copies
+        bool    seen          = false; // the callback saw a chain at work
+    } watch { n_vocab };
+
+    const auto cb_eval = [](ggml_tensor * t, bool ask, void * user_data) -> bool {
+        auto * w = (watch_state *) user_data;
+        w->seen = w->seen || (ask && t->op == GGML_OP_ARGMAX);
+        // asked for every node of the graph, also for those that are not computed
+        if (ask && t->op == GGML_OP_PAD && t->ne[0] == w->n_vocab && (t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            w->n_rows_copied = std::max(w->n_rows_copied, t->ne[1]);
+        }
+        return false;
+    };
+
+    const int n_seq = 4;
+    std::vector<llama_sampler_ptr> chains;
+    std::vector<llama_sampler_seq_config> configs;
+    for (int i = 0; i < n_seq; ++i) {
+        chains.emplace_back(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chains.back().get(), llama_sampler_init_greedy());
+        configs.push_back({ i, chains.back().get() });
+    }
+    test_context test_ctx(params, configs, n_seq, n_seq*9, 0, 9, cb_eval, &watch);
+
+    std::vector<llama_sampler_seq_config> no_configs;
+    test_context reference_ctx(params, no_configs, n_seq, n_seq*9);
+
+    // rows with an output per sequence and step: many against none, then the other way round, no output at all, one
+    // sequence missing. A chain that reads a row another graph has overwritten picks a wrong token in one of them
+    const int steps[][4] = { { 9, 0, 1, 2 }, { 0, 9, 2, 1 }, { 0, 0, 0, 0 }, { 1, 1, 9, 1 }, { 3, 3, 3, 3 }, { 9, 9, 9, 9 }, { 1, 1, 1, 1 } };
+    int pos[4] = { 0, 0, 0, 0 };
+    int n_checked = 0;
+    for (const auto & step : steps) {
+        const auto make_batch = [&](llama_context * ctx) {
+            common_batch batch(ctx);
+            for (int s = 0; s < n_seq; ++s) {
+                const int n = std::max(1, step[s]); // a sequence without an output still decodes a token
+                for (int i = 0; i < n; ++i) {
+                    const llama_token token = (llama_token) ((int64_t) (pos[s] + i + 1)*(s + 3)*977 % std::min(n_vocab, 20000));
+                    batch.add(token, pos[s] + i, s, step[s] > 0);
+                }
+            }
+            return batch;
+        };
+        common_batch batch     = make_batch(test_ctx.ctx.get());
+        common_batch batch_ref = make_batch(reference_ctx.ctx.get());
+        GGML_ASSERT(llama_process(test_ctx.ctx.get(),      LLAMA_PROCESS_TYPE_DECODE, batch.get())     == 0);
+        GGML_ASSERT(llama_process(reference_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_ref.get()) == 0);
+        for (int i = 0; i < batch.size(); ++i) {
+            if (!batch.tokens[i].output) {
+                continue;
+            }
+            const float * logits = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+            const llama_token token = llama_get_sampled_token_ith(test_ctx.ctx.get(), i);
+            GGML_ASSERT(token >= 0 && token < n_vocab);
+            GGML_ASSERT(logits[token] == *std::max_element(logits, logits + n_vocab));
+            n_checked++;
+        }
+        for (int s = 0; s < n_seq; ++s) {
+            pos[s] += std::max(1, step[s]);
+        }
+    }
+
+    printf("LLAMA_LOGITS_ONCE %s: rows checked: %d, most rows copied by a graph: %d\n", once ? once : "not set", n_checked, (int) watch.n_rows_copied);
+    GGML_ASSERT(n_checked == 88);
+    GGML_ASSERT(watch.seen);
+    if (expect_once) {
+        GGML_ASSERT(watch.n_rows_copied == 0 && "the logits are held twice");
+    } else {
+        GGML_ASSERT(watch.n_rows_copied == 37 && "not the padded copy of all rows");
+    }
+}
+
+static void test_multi_output_rows_once(const test_params & params) {
+    // the default is CUDA only: a run on the CPU or on a Radeon card shows that nothing changes there
+    ggml_backend_dev_t gpu = params.on_cpu ? nullptr : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    const bool is_cuda = gpu != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(gpu)), "CUDA") == 0;
+
+    test_multi_output_rows_once_impl(params, "1",     true);
+    test_multi_output_rows_once_impl(params, "0",     false);
+    test_multi_output_rows_once_impl(params, nullptr, is_cuda);
+
+    printf("backend multi-output rows once test PASSED\n");
+}
+
 struct backend_test_case {
     std::string name;
     void (*fn)(const test_params &);
@@ -2092,6 +2195,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
+    { "test_multi_output_rows_once",              test_multi_output_rows_once,           true },
 };
 
 // TODO: add usage, examples
@@ -2231,7 +2335,8 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     test_params params = {
-        /*.model =*/ load_model(args),
+        /*.model  =*/ load_model(args),
+        /*.on_cpu =*/ args.device == "cpu",
     };
 
     const std::vector<const backend_test_case *> tests = collect_tests_to_run(args.test);

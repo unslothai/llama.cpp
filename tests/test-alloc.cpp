@@ -3,9 +3,14 @@
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-impl.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <random>
+#include <string>
 #include <vector>
 
 //
@@ -16,6 +21,7 @@ uint8_t * const alloc_base = (uint8_t *) 16;
 struct dummy_backend_context {
     size_t max_buffer_size = 64;
     size_t alignment       = 8;
+    size_t alloc_limit     = SIZE_MAX;
 
     ggml_backend_buffer_i              buffer_interface;
     ggml_backend_device                device;
@@ -44,6 +50,9 @@ static const char * dummy_backend_buffer_type_get_name(ggml_backend_buffer_type_
 
 static ggml_backend_buffer_t dummy_backend_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     dummy_backend_context * ctx    = (dummy_backend_context *) buft->context;
+    if (size > ctx->alloc_limit) {
+        return nullptr;
+    }
     ggml_backend_buffer_t & buffer = ctx->buffers.emplace_back();
     buffer                         = ggml_backend_buffer_init(buft, ctx->buffer_interface, ctx, size);
     ctx->peak                      = std::max(ctx->peak, ctx->allocated_total());
@@ -453,8 +462,19 @@ static void test_view_inplace() {
     GGML_ASSERT(backend.context->allocated_total() <= 24);
 }
 
-// Check that a split GLU reuses the memory of its gate input
-static void test_glu_inplace() {
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// Check that a split GLU reuses the memory of its gate input with GGML_ALLOC_GLU_INPLACE=1, and has its own memory otherwise
+static void test_glu_inplace(bool inplace) {
+    set_env("GGML_ALLOC_GLU_INPLACE", inplace ? "1" : "0");
+    GGML_ASSERT(ggml_op_can_inplace(GGML_OP_GLU) == inplace);
+
     dummy_backend backend      = dummy_backend_init(64);
     auto [ctx, graph, ctx_ptr] = make_context();
 
@@ -463,14 +483,15 @@ static void test_glu_inplace() {
     x[1] = make_input_1d(ctx, 4);               // chunk 0, [16, 32)
     x[2] = ggml_scale(ctx, x[0], 2.0f);         // reuse (inplace scale)
     x[3] = ggml_scale(ctx, x[1], 2.0f);         // reuse (inplace scale)
-    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse (inplace glu)
+    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse only if in place
     assign_names(ctx);
 
     ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
     check_all_allocated(graph);
     check_no_overlap(graph);
     check_max_size(ctx);
-    GGML_ASSERT(backend.context->allocated_total() <= 32);
+    GGML_ASSERT(backend.context->allocated_total() == (inplace ? 32 : 48));
+    set_env("GGML_ALLOC_GLU_INPLACE", "0");
 }
 
 static void test_reuse_and_free() {
@@ -695,6 +716,733 @@ static void test_reallocation() {
     }
 }
 
+// a reserve that fails to allocate its buffer must not leave assignments into the freed buffer for the next alloc_graph
+static void test_failed_reserve() {
+    dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+    ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+
+    auto build = [](ggml_context * ctx, ggml_cgraph * graph, size_t size) {
+        ggml_tensor * x0 = make_input_with_size(ctx, size);
+        ggml_tensor * x1 = make_input_with_size(ctx, size);
+        ggml_tensor * x2 = ggml_add(ctx, x0, x1);
+        ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+        assign_names(ctx);
+        ggml_set_output(x3);
+        ggml_build_forward_expand(graph, x3);
+    };
+    const int ids[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 16);
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids, ids));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+    }
+    {
+        backend_a.context->alloc_limit = 64;
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 64);
+        GGML_ASSERT(!ggml_gallocr_reserve_n(galloc.get(), graph, ids, ids));
+        GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), graph));
+
+        backend_a.context->alloc_limit = SIZE_MAX;
+        GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids, ids));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+    }
+}
+
+// GGML_ALLOC_PLANS: several kinds of graphs take turns, and one tensor grows as a K/V mask does
+
+// a node must not be written over a tensor that it or a later node still reads, unless it takes the place of a source it may take
+static void check_lifetimes(ggml_cgraph * graph) {
+    std::vector<ggml_tensor *> all;
+    for (int i = 0; i < graph->n_leafs; ++i) {
+        all.push_back(graph->leafs[i]);
+    }
+    const int n_leafs = (int) all.size();
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        all.push_back(graph->nodes[i]);
+    }
+    std::vector<int> last(all.size(), -1);
+    auto index = [&](ggml_tensor * t) { return int(std::find(all.begin(), all.end(), get_view_source(t)) - all.begin()); };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        for (ggml_tensor * src : graph->nodes[i]->src) {
+            if (src) {
+                last.at(index(src)) = i;
+            }
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * node = graph->nodes[i];
+        if (node->view_src) {
+            continue;
+        }
+        for (int j = 0; j < n_leafs + i; ++j) {
+            ggml_tensor * t = all[j];
+            const bool read = last[j] >= i || (t->flags & GGML_TENSOR_FLAG_OUTPUT);
+            if (t->view_src || !read || !memory_overlap(node, t)) {
+                continue;
+            }
+            bool in_place = last[j] == i && !(t->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_op_can_inplace(node->op) && t->data == node->data;
+            for (ggml_tensor * src : node->src) {
+                in_place = in_place && (!src || get_view_source(src) != t || (ggml_are_same_layout(src, node) && src->data == node->data));
+            }
+            GGML_ASSERT(in_place);
+        }
+    }
+}
+
+struct plan_run {
+    int    reserves = 0;
+    size_t buffers  = 0;
+};
+
+static plan_run run_kept_plans(bool keep, unsigned seed, int headroom) {
+    dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+    ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_set_keep_plans(galloc.get(), keep);
+
+    plan_run r;
+    int kind_prev = -1;
+
+    // kind: the shape of the graph, n: the tokens of the step, m: the cells of the mask
+    auto step = [&](int kind, int n, int m, bool only_reserve) {
+        ggml_init_params params = { 512*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr ctx_ptr(ggml_init(params));
+        ggml_context * ctx   = ctx_ptr.get();
+        ggml_cgraph *  graph = ggml_new_graph(ctx);
+
+        std::mt19937 rng(seed + kind);
+        auto rnd = [&](size_t k) { return size_t(rng() % k); };
+
+        ggml_tensor * mask = make_input_1d(ctx, m);
+        std::vector<ggml_tensor *> t = { make_input_1d(ctx, n) };
+        for (int i = 0; i < 24 + kind; ++i) {
+            ggml_tensor * a = t[rnd(t.size())];
+            ggml_tensor * b = t[t.size() - 1 - rnd(std::min<size_t>(t.size(), 3))];
+            switch (rnd(6)) {
+                case 0:  t.push_back(ggml_scale(ctx, b, 2.0f)); break;
+                case 1:  t.push_back(ggml_mul(ctx, b, a)); break;
+                case 2:  t.push_back(ggml_view_1d(ctx, b, n, 0)); break;
+                case 3:  t.push_back(ggml_add(ctx, ggml_dup(ctx, a), b)); break;
+                case 4:  t.push_back(ggml_add(ctx, b, ggml_mean(ctx, ggml_scale(ctx, mask, 0.5f)))); break;
+                default: t.push_back(ggml_sqr(ctx, a)); break;
+            }
+        }
+        ggml_tensor * out = ggml_add(ctx, t.back(), t[t.size()/2]);
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        std::vector<int> ids_n;
+        std::vector<int> ids_l;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            ids_n.push_back(rnd(8) == 0);
+        }
+        for (int i = 0; i < graph->n_leafs; ++i) {
+            ids_l.push_back(rnd(4) == 0);
+        }
+
+        if (only_reserve) {
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids_n.data(), ids_l.data()));
+            kind_prev = kind;
+            return;
+        }
+        // as ggml_backend_sched_alloc_splits does: with one plan it reserves again when nodes changed their backend, here with every other kind
+        bool moved = false;
+        bool ok = keep ? ggml_gallocr_use_plan(galloc.get(), graph, ids_n.data(), ids_l.data(), &moved) : kind == kind_prev;
+        ok = ok && ggml_gallocr_alloc_graph(galloc.get(), graph);
+        if (!ok) {
+            r.reserves++;
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids_n.data(), ids_l.data()));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        }
+        kind_prev = kind;
+        check_all_allocated(graph);
+        check_lifetimes(graph);
+        for (ggml_tensor * x = ggml_get_first_tensor(ctx); x; x = ggml_get_next_tensor(ctx, x)) {
+            if (x->buffer) {
+                const uint8_t * end = (uint8_t *) ggml_backend_buffer_get_base(x->buffer) + ggml_backend_buffer_get_size(x->buffer);
+                GGML_ASSERT((uint8_t *) x->data + ggml_nbytes(x) <= end);
+            }
+        }
+    };
+
+    step(0, 64, 256 + headroom, true); // the largest prompt step
+    for (int round = 0; round < 3; ++round) {
+        step(1, 1, 8, false);
+        for (int m = 16; m <= 256; m += 16) {
+            step(0, 64, m, false);
+        }
+        step(0, 24, 256, false);
+        step(2, 4, 256, false);
+        for (int m = 256; m <= 320; m += 8) {
+            step(1, 1, m/2, false);
+        }
+    }
+    r.buffers = backend_a.context->allocated_total() + backend_b.context->allocated_total();
+    return r;
+}
+
+static void test_kept_plans() {
+    int on  = 0;
+    int off = 0;
+    for (unsigned seed = 0; seed < 400; ++seed) {
+        for (int headroom : { 0, 64, 4096 }) {
+            const plan_run a = run_kept_plans(false, 10*seed, headroom);
+            const plan_run b = run_kept_plans(true,  10*seed, headroom);
+            GGML_ASSERT(b.reserves <= a.reserves);
+            GGML_ASSERT(b.buffers  <= a.buffers);
+            off += a.reserves;
+            on  += b.reserves;
+        }
+    }
+    printf("%s: %d plans with one plan, %d with kept plans\n", __func__, off, on);
+    GGML_ASSERT(on*4 < off);
+}
+
+// a kept plan must be refused, and the graph planned again, whenever it is not a plan of exactly this graph or does not fit the buffers
+static void test_kept_plans_refuse() {
+    enum change { SAME, SMALLER, WIRING, IN_PLACE, OUTPUT_FLAG, BACKEND, NODE_GREW, LEAF_GREW, UNREAD_LEAF_GREW, BUFFER_SHRANK, RELEASED, SWITCH_OFF };
+    for (change what : { SAME, SMALLER, WIRING, IN_PLACE, OUTPUT_FLAG, BACKEND, NODE_GREW, LEAF_GREW, UNREAD_LEAF_GREW, BUFFER_SHRANK, RELEASED, SWITCH_OFF }) {
+        dummy_backend backend_a = dummy_backend_init(SIZE_MAX);
+        dummy_backend backend_b = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend_a.buffer_type, &backend_b.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+        ggml_gallocr_set_keep_plans(galloc.get(), true);
+
+        // the same number of nodes and leafs in every variant
+        bool used = false;
+        auto step = [&](change c, bool plan) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            const int64_t n = c == SMALLER ? 8 : c == NODE_GREW ? 32 : 16;
+            ggml_tensor * x = make_input_1d(ctx, n);
+            ggml_tensor * m = make_input_1d(ctx, c == LEAF_GREW ? 24 : 4);
+            ggml_tensor * u = make_input_1d(ctx, c == UNREAD_LEAF_GREW ? 64 : 4); // no node reads it
+            ggml_tensor * a = ggml_sqr(ctx, x);
+            ggml_tensor * b = ggml_add(ctx, a, ggml_mean(ctx, m));
+            ggml_tensor * d = ggml_scale(ctx, c == WIRING ? a : b, 2.0f);
+            ggml_tensor * e = ggml_mul(ctx, d, c == IN_PLACE ? x : d);
+            ggml_tensor * f = ggml_add(ctx, e, c == WIRING ? b : a);
+            if (c == OUTPUT_FLAG) {
+                ggml_set_output(b);
+            }
+            ggml_set_output(f);
+            ggml_build_forward_expand(graph, u);
+            ggml_build_forward_expand(graph, f);
+            std::vector<int> ids_n(graph->n_nodes, 0);
+            std::vector<int> ids_l(graph->n_leafs, 0);
+            if (c == BACKEND) {
+                ids_n[2] = 1;
+            }
+            bool moved = false;
+            used = !plan && ggml_gallocr_use_plan(galloc.get(), graph, ids_n.data(), ids_l.data(), &moved);
+            if (!used) {
+                GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids_n.data(), ids_l.data()));
+            }
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            check_lifetimes(graph);
+            for (ggml_tensor * t : { x, m, u, a, b, d, e, f }) {
+                GGML_ASSERT((uint8_t *) t->data + ggml_nbytes(t) <= (uint8_t *) ggml_backend_buffer_get_base(t->buffer) + ggml_backend_buffer_get_size(t->buffer));
+            }
+            for (ggml_tensor * t : { x, m, u }) {
+                for (ggml_tensor * o : { x, m, u }) {
+                    GGML_ASSERT(t == o || !memory_overlap(t, o));
+                }
+            }
+        };
+
+        step(SAME, true);
+        const size_t total = backend_a.context->allocated_total() + backend_b.context->allocated_total();
+        if (what == BUFFER_SHRANK || what == RELEASED) {
+            ggml_gallocr_release(galloc.get());
+            if (what == BUFFER_SHRANK) {
+                const size_t size = backend_a.context->allocated_total();
+                GGML_ASSERT(size == 0);
+                GGML_ASSERT(ggml_gallocr_alloc_released(galloc.get(), 0, 64) && ggml_gallocr_alloc_released(galloc.get(), 1, 64));
+            }
+        }
+        if (what == SWITCH_OFF) {
+            ggml_gallocr_set_keep_plans(galloc.get(), false);
+        }
+        step(what, false);
+        const bool want = what == SAME || what == SMALLER;
+        if (used != want) {
+            fprintf(stderr, "\nchange %d: kept plan used = %d\n", (int) what, (int) used);
+        }
+        GGML_ASSERT(used == want);
+        if (want) {
+            GGML_ASSERT(backend_a.context->allocated_total() + backend_b.context->allocated_total() == total);
+        }
+        // and the plan of the changed graph is there the next time
+        if (what != SWITCH_OFF) {
+            step(what == BUFFER_SHRANK || what == RELEASED ? SAME : what, false);
+            GGML_ASSERT(used);
+        }
+    }
+}
+
+//
+// host weight prefetch on a mock GPU: buffers in host memory (not marked host), graph_compute needs `workspace` free bytes, like the CUDA pool
+//
+
+struct mock_gpu {
+    const char * name = "MockGPU";
+    size_t total     = 0;
+    size_t used      = 0;
+    size_t workspace = 0;
+    int    n_pf_log  = 0;
+    int    n_copy_wait = 0;
+    int    n_realloc_unexpected = 0; // graph reallocations with unchanged backend ids and graph size (GGML_SCHED_DEBUG_REALLOC aborts on them)
+    ggml_backend_t compute = nullptr;
+    ggml_backend_buffer_type buft;
+    ggml_backend_device      dev;
+};
+
+// each mock device keeps its state in its device and buffer type contexts, mock2 is a second device
+static mock_gpu mock;
+static mock_gpu mock2;
+static void (*mock_cpu_free_buffer)(ggml_backend_buffer_t buffer);
+
+static mock_gpu & mock_of(ggml_backend_dev_t dev) { return *(mock_gpu *) dev->context; }
+static mock_gpu & mock_of(ggml_backend_buffer_type_t buft) { return *(mock_gpu *) buft->context; }
+
+static void mock_free_buffer(ggml_backend_buffer_t buffer) {
+    mock_of(buffer->buft).used -= ggml_backend_buffer_get_size(buffer);
+    mock_cpu_free_buffer(buffer);
+}
+
+static ggml_backend_buffer_t mock_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    mock_gpu & mock = mock_of(buft);
+    if (mock.used + size > mock.total) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    if (buffer == nullptr) {
+        return nullptr;
+    }
+    mock_cpu_free_buffer     = buffer->iface.free_buffer;
+    buffer->iface.free_buffer = mock_free_buffer;
+    buffer->buft              = buft;
+    mock.used += ggml_backend_buffer_get_size(buffer);
+    return buffer;
+}
+
+static const char * mock_buft_get_name(ggml_backend_buffer_type_t buft) { return mock_of(buft).name; }
+static size_t mock_buft_get_alignment(ggml_backend_buffer_type_t) { return 64; }
+static bool mock_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+
+static const char * mock_backend_get_name(ggml_backend_t backend) { return mock_of(backend->device).name; }
+
+static void mock_backend_free(ggml_backend_t backend) {
+    ggml_backend_free((ggml_backend_t) backend->context);
+    delete backend;
+}
+
+static void mock_set_tensor_async(ggml_backend_t, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    memcpy((char *) tensor->data + offset, data, size);
+}
+
+static void mock_get_tensor_async(ggml_backend_t, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    memcpy(data, (const char *) tensor->data + offset, size);
+}
+
+static enum ggml_status mock_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    const mock_gpu & mock = mock_of(backend->device);
+    if (mock.total - mock.used < mock.workspace) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+    ggml_backend_t cpu = (ggml_backend_t) backend->context;
+    return cpu->iface.graph_compute(cpu, cgraph);
+}
+
+static void mock_event_record(ggml_backend_t, ggml_backend_event_t) {}
+static void mock_event_wait(ggml_backend_t backend, ggml_backend_event_t) {
+    mock_gpu & mock = mock_of(backend->device);
+    if (backend != mock.compute) {
+        mock.n_copy_wait++;
+    }
+}
+
+// the CPU backend can be a dynamically loaded module (GGML_BACKEND_DL), so resolve it through the registry
+static ggml_backend_t test_cpu_backend_init() {
+    static bool loaded = false;
+    if (!loaded) {
+        ggml_backend_load_all();
+        loaded = true;
+    }
+    return ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+}
+
+static ggml_backend_t mock_backend_init(ggml_backend_dev_t dev, const char *) {
+    static ggml_guid guid = { 0x4d, 0x6f, 0x63, 0x6b };
+    ggml_backend_i iface = {};
+    iface.get_name         = mock_backend_get_name;
+    iface.free             = mock_backend_free;
+    iface.set_tensor_async = mock_set_tensor_async;
+    iface.get_tensor_async = mock_get_tensor_async;
+    iface.graph_compute    = mock_graph_compute;
+    iface.event_record     = mock_event_record;
+    iface.event_wait       = mock_event_wait;
+    return new ggml_backend { &guid, iface, dev, test_cpu_backend_init() };
+}
+
+static const char * mock_dev_get_name(ggml_backend_dev_t dev) { return mock_of(dev).name; }
+static void mock_dev_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    *free  = mock_of(dev).total - mock_of(dev).used;
+    *total = mock_of(dev).total;
+}
+static enum ggml_backend_dev_type mock_dev_get_type(ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; }
+static void mock_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    *props             = {};
+    props->name        = mock_of(dev).name;
+    props->description = mock_of(dev).name;
+    props->type        = GGML_BACKEND_DEVICE_TYPE_GPU;
+    mock_dev_get_memory(dev, &props->memory_free, &props->memory_total);
+    props->caps.async  = true;
+    props->caps.events = true;
+}
+static ggml_backend_buffer_type_t mock_dev_get_buffer_type(ggml_backend_dev_t dev) { return &mock_of(dev).buft; }
+static bool mock_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op != GGML_OP_SCALE; }
+static bool mock_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) { return buft == &mock_of(dev).buft; }
+static bool mock_dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) { return op->op == GGML_OP_MUL_MAT; }
+static ggml_backend_event_t mock_dev_event_new(ggml_backend_dev_t dev) { return new ggml_backend_event { dev, nullptr }; }
+static void mock_dev_event_free(ggml_backend_dev_t, ggml_backend_event_t event) { delete event; }
+static void mock_dev_event_synchronize(ggml_backend_dev_t, ggml_backend_event_t) {}
+
+static ggml_log_callback mock_prev_log;
+static void mock_log(enum ggml_log_level level, const char * text, void * user_data) {
+    for (mock_gpu * m : { &mock, &mock2 }) {
+        char pattern[64];
+        snprintf(pattern, sizeof(pattern), "%s host weight prefetch: depth", m->name);
+        if (strstr(text, pattern) != nullptr) {
+            m->n_pf_log++;
+        }
+    }
+    if (getenv("TEST_ALLOC_VERBOSE") != nullptr) {
+        mock_prev_log(level, text, user_data);
+    }
+}
+
+static void mock_realloc(ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void *) {
+    if (!backend_ids_changed && !graph_size_changed) {
+        mock.n_realloc_unexpected++;
+    }
+}
+
+static enum ggml_backend_sched_prefetch_mode mock_prefetch_none(const ggml_tensor *, const ggml_tensor *, ggml_cgraph *, void *) {
+    return GGML_BACKEND_SCHED_PREFETCH_NONE;
+}
+
+enum mock_alloc {
+    MOCK_ALLOC_DIRECT,
+    MOCK_ALLOC_RESERVE,
+    MOCK_ALLOC_RESERVE_UNPREFETCHED,
+    MOCK_ALLOC_RESERVE_SMALL,
+};
+
+static enum ggml_backend_sched_prefetch_mode mock_prefetch_async(const ggml_tensor *, const ggml_tensor *, ggml_cgraph *, void *) {
+    return GGML_BACKEND_SCHED_PREFETCH_ASYNC;
+}
+
+static void mock_setup(mock_gpu & mock, const char * name, size_t total, size_t workspace) {
+    mock.name      = name;
+    mock.total     = total;
+    mock.used      = 0;
+    mock.workspace = workspace;
+    mock.n_pf_log  = 0;
+    mock.n_copy_wait = 0;
+    mock.buft = { { mock_buft_get_name, mock_buft_alloc_buffer, nullptr, mock_buft_get_alignment, nullptr, nullptr, nullptr, mock_buft_is_host }, &mock.dev, &mock };
+    mock.dev  = {};
+    mock.dev.iface.get_name          = mock_dev_get_name;
+    mock.dev.iface.get_description   = mock_dev_get_name;
+    mock.dev.iface.get_memory        = mock_dev_get_memory;
+    mock.dev.iface.get_type          = mock_dev_get_type;
+    mock.dev.iface.get_props         = mock_dev_get_props;
+    mock.dev.iface.init_backend      = mock_backend_init;
+    mock.dev.iface.get_buffer_type   = mock_dev_get_buffer_type;
+    mock.dev.iface.supports_op       = mock_dev_supports_op;
+    mock.dev.iface.supports_buft     = mock_dev_supports_buft;
+    mock.dev.iface.offload_op        = mock_dev_offload_op;
+    mock.dev.iface.event_new         = mock_dev_event_new;
+    mock.dev.iface.event_free        = mock_dev_event_free;
+    mock.dev.iface.event_synchronize = mock_dev_event_synchronize;
+    mock.dev.context                 = &mock;
+}
+
+// returns the device bytes used after alloc_graph; invalidate: recompute with a changed prefetch callback, which must not use the copy queue
+static size_t run_prefetch_headroom(size_t total, size_t workspace, size_t headroom, bool prefetch, mock_alloc mode, int * n_pf_log, int batch = 4,
+        bool invalidate = false) {
+    mock_setup(mock, "MockGPU", total, workspace);
+
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", prefetch ? "2" : "0");
+#else
+    setenv("GGML_SCHED_PREFETCH", prefetch ? "2" : "0", 1);
+#endif
+    ggml_backend_t gpu = mock_backend_init(&mock.dev, nullptr);
+    mock.compute     = gpu;
+    mock.n_realloc_unexpected = 0;
+    ggml_backend_t cpu = test_cpu_backend_init();
+    ggml_backend_t backends[2] = { gpu, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { &mock.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 256, false, true);
+    ggml_backend_sched_set_prefetch_headroom(sched, headroom);
+    ggml_backend_sched_set_realloc_callback(sched, mock_realloc, nullptr);
+
+    const int n = 512;
+    ggml_init_params wparams = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(wparams);
+    ggml_tensor * w[2];
+    for (auto & t : w) {
+        t = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n, n);
+    }
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> ident(n*n, 0.0f);
+    for (int i = 0; i < n; i++) {
+        ident[i*n + i] = 1.0f;
+    }
+    for (auto & t : w) {
+        ggml_backend_tensor_set(t, ident.data(), 0, ggml_nbytes(t));
+    }
+
+    // extra: one more node, so the graph size differs (a reserve with a smaller batch is not sufficient for a larger one: llama.cpp reserves the largest batch)
+    auto build = [&](ggml_context * ctx, int n_batch, bool extra) {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_batch);
+        ggml_set_input(x);
+        ggml_set_name(x, "x");
+        ggml_tensor * y = ggml_mul_mat(ctx, w[0], x);
+        y = ggml_scale(ctx, y, 2.0f);
+        y = ggml_mul_mat(ctx, w[1], y);
+        if (extra) {
+            y = ggml_neg(ctx, y);
+        }
+        ggml_set_output(y);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y);
+        return gf;
+    };
+    ggml_init_params gparams = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+
+    if (mode != MOCK_ALLOC_DIRECT) {
+        if (mode == MOCK_ALLOC_RESERVE_UNPREFETCHED) {
+            ggml_backend_sched_set_prefetch_callback(sched, mock_prefetch_none, nullptr);
+        }
+        ggml_context * rctx = ggml_init(gparams);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched, mode == MOCK_ALLOC_RESERVE_SMALL ? build(rctx, 4, true) : build(rctx, batch, false)));
+        ggml_free(rctx);
+        ggml_backend_sched_set_prefetch_callback(sched, nullptr, nullptr);
+    }
+
+    ggml_context * ctx = ggml_init(gparams);
+    ggml_cgraph * gf = build(ctx, batch, false);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+    const size_t used = mock.used;
+    if (getenv("TEST_ALLOC_VERBOSE") != nullptr) {
+        fprintf(stderr, "%s: total %zu, prefetch %d, mode %d, batch %d: %zu bytes used\n", __func__, total, (int) prefetch, (int) mode, batch, used);
+    }
+
+    ggml_tensor * x = ggml_get_tensor(ctx, "x");
+    std::vector<float> xv(ggml_nelements(x));
+    for (size_t i = 0; i < xv.size(); i++) {
+        xv[i] = (float) i;
+    }
+    ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+    const enum ggml_status st = ggml_backend_sched_graph_compute(sched, gf);
+    if (st != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "\n%s: graph compute failed with status %d, %zu of %zu bytes used, %zu bytes of workspace needed\n",
+            __func__, (int) st, used, total, workspace);
+    }
+    GGML_ASSERT(st == GGML_STATUS_SUCCESS);
+    ggml_tensor * out = ggml_graph_node(gf, -1);
+    std::vector<float> ov(ggml_nelements(out));
+    ggml_backend_tensor_get(out, ov.data(), 0, ggml_nbytes(out));
+    for (size_t i = 0; i < ov.size(); i++) {
+        GGML_ASSERT(ov[i] == 2.0f*xv[i]);
+    }
+
+    if (invalidate) {
+        GGML_ASSERT(mock.n_copy_wait > 0);
+        ggml_backend_sched_set_prefetch_callback(sched, mock_prefetch_async, nullptr);
+        mock.n_copy_wait = 0;
+        for (size_t i = 0; i < xv.size(); i++) {
+            xv[i] = 3.0f*(float) i;
+        }
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out, ov.data(), 0, ggml_nbytes(out));
+        for (size_t i = 0; i < ov.size(); i++) {
+            GGML_ASSERT(ov[i] == 2.0f*xv[i]);
+        }
+        if (mock.n_copy_wait != 0) {
+            fprintf(stderr, "\n%s: %d copy queue waits after the prefetch was invalidated\n", __func__, mock.n_copy_wait);
+        }
+        GGML_ASSERT(mock.n_copy_wait == 0);
+    }
+
+    if (mock.n_realloc_unexpected != 0) {
+        fprintf(stderr, "\n%s: %d unexpected graph reallocations (mode %d, prefetch %d)\n", __func__, mock.n_realloc_unexpected, (int) mode, (int) prefetch);
+    }
+    GGML_ASSERT(mock.n_realloc_unexpected == 0);
+
+    *n_pf_log = mock.n_pf_log;
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu);
+    mock.compute = nullptr;
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", "");
+#else
+    unsetenv("GGML_SCHED_PREFETCH");
+#endif
+    GGML_ASSERT(mock.used == 0);
+    return used;
+}
+
+// every path that allocates graph buffers with a staging arena must leave the headroom free, else drop the prefetch
+static void test_prefetch_headroom() {
+    ggml_backend_t cpu = test_cpu_backend_init();
+    if (cpu == nullptr) {
+        printf("skipped, no CPU backend ");
+        return;
+    }
+    ggml_backend_free(cpu);
+
+    const size_t MiB = 1024*1024;
+    void * prev_user_data = nullptr;
+    ggml_log_get(&mock_prev_log, &prev_user_data);
+    ggml_log_set(mock_log, prev_user_data);
+    int n_pf_log = 0;
+
+    const size_t used_off = run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, false, MOCK_ALLOC_DIRECT, &n_pf_log);
+    GGML_ASSERT(n_pf_log == 0);
+    const mock_alloc modes[] = { MOCK_ALLOC_DIRECT, MOCK_ALLOC_RESERVE, MOCK_ALLOC_RESERVE_UNPREFETCHED };
+    for (mock_alloc mode : modes) {
+        const size_t used_on = run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true, mode, &n_pf_log);
+        GGML_ASSERT(n_pf_log == 1);
+        GGML_ASSERT(used_on > used_off + MiB/2);
+    }
+
+    for (mock_alloc mode : modes) {
+        GGML_ASSERT(run_prefetch_headroom(4*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, false, mode, &n_pf_log) == used_off);
+        GGML_ASSERT(run_prefetch_headroom(4*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true,  mode, &n_pf_log) == used_off);
+    }
+
+    const size_t used_big = run_prefetch_headroom(6*MiB, 3*MiB + MiB/2, 3*MiB + MiB/2, false, MOCK_ALLOC_RESERVE_SMALL, &n_pf_log, 256);
+    GGML_ASSERT(run_prefetch_headroom(6*MiB, 3*MiB + MiB/2, 3*MiB + MiB/2, true, MOCK_ALLOC_RESERVE_SMALL, &n_pf_log, 256) == used_big);
+    GGML_ASSERT(n_pf_log == 1);
+
+    run_prefetch_headroom(64*MiB, 2*MiB + MiB/2, 2*MiB + MiB/2, true, MOCK_ALLOC_DIRECT, &n_pf_log, 4, true);
+    GGML_ASSERT(n_pf_log == 1);
+
+    ggml_log_set(mock_prev_log, prev_user_data);
+}
+
+// a device without the headroom drops its own prefetch, not the prefetch of the other devices
+static void test_prefetch_headroom_per_device() {
+    ggml_backend_t cpu = test_cpu_backend_init();
+    if (cpu == nullptr) {
+        printf("skipped, no CPU backend ");
+        return;
+    }
+
+    const size_t MiB = 1024*1024;
+    void * prev_user_data = nullptr;
+    ggml_log_get(&mock_prev_log, &prev_user_data);
+    ggml_log_set(mock_log, prev_user_data);
+
+    mock_setup(mock,  "MockGPU",   64*MiB, 2*MiB + MiB/2);
+    mock_setup(mock2, "MockGPU-B",  3*MiB, MiB);
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", "2");
+#else
+    setenv("GGML_SCHED_PREFETCH", "2", 1);
+#endif
+    ggml_backend_t gpu_a = mock_backend_init(&mock.dev, nullptr);
+    ggml_backend_t gpu_b = mock_backend_init(&mock2.dev, nullptr);
+    mock.compute  = gpu_a;
+    mock2.compute = gpu_b;
+    ggml_backend_t backends[3] = { gpu_a, gpu_b, cpu };
+    ggml_backend_buffer_type_t bufts[3] = { &mock.buft, &mock2.buft, ggml_backend_cpu_buffer_type() };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 3, 256, false, true);
+    ggml_backend_sched_set_prefetch_headroom(sched, 2*MiB + MiB/2);
+
+    const int n = 512;
+    ggml_init_params wparams = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx = ggml_init(wparams);
+    ggml_tensor * w[2];
+    for (auto & t : w) {
+        t = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, n, n);
+    }
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, cpu);
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> ident(n*n, 0.0f);
+    for (int i = 0; i < n; i++) {
+        ident[i*n + i] = 1.0f;
+    }
+    for (auto & t : w) {
+        ggml_backend_tensor_set(t, ident.data(), 0, ggml_nbytes(t));
+    }
+
+    ggml_init_params gparams = { 64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(gparams);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 4);
+    ggml_set_input(x);
+    ggml_tensor * y0 = ggml_mul_mat(ctx, w[0], x);
+    ggml_tensor * y1 = ggml_scale(ctx, y0, 2.0f);
+    ggml_tensor * y2 = ggml_mul_mat(ctx, w[1], y1);
+    ggml_set_output(y2);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y2);
+    ggml_backend_sched_set_tensor_backend(sched, y0, gpu_a);
+    ggml_backend_sched_set_tensor_backend(sched, y2, gpu_b);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+
+    std::vector<float> xv(ggml_nelements(x));
+    for (size_t i = 0; i < xv.size(); i++) {
+        xv[i] = (float) i;
+    }
+    ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> ov(ggml_nelements(y2));
+    ggml_backend_tensor_get(y2, ov.data(), 0, ggml_nbytes(y2));
+    for (size_t i = 0; i < ov.size(); i++) {
+        GGML_ASSERT(ov[i] == 2.0f*xv[i]);
+    }
+
+    // the copy queue of a device with its prefetch waits on the events of its compute queue
+    if (mock.n_copy_wait == 0 || mock2.n_copy_wait != 0) {
+        fprintf(stderr, "\n%s: copy queue waits: %d on %s, %d on %s\n", __func__, mock.n_copy_wait, mock.name, mock2.n_copy_wait, mock2.name);
+    }
+    GGML_ASSERT(mock.n_copy_wait > 0);
+    GGML_ASSERT(mock2.n_copy_wait == 0);
+
+    ggml_free(ctx);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(cpu);
+    ggml_backend_free(gpu_a);
+    ggml_backend_free(gpu_b);
+    mock.compute  = nullptr;
+    mock2.compute = nullptr;
+#if defined(_WIN32)
+    _putenv_s("GGML_SCHED_PREFETCH", "");
+#else
+    unsetenv("GGML_SCHED_PREFETCH");
+#endif
+    GGML_ASSERT(mock.used == 0 && mock2.used == 0);
+    ggml_log_set(mock_prev_log, prev_user_data);
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -728,6 +1476,42 @@ static bool graph_reuses_allocation(bool add_alloc_dep) {
 static void test_graph_optimize_alloc_dep() {
     GGML_ASSERT(graph_reuses_allocation(false));
     GGML_ASSERT(!graph_reuses_allocation(true));
+}
+
+static void test_backend_graph_optimize_no_view_reuse(ggml_backend_t /*backend*/, ggml_cgraph * /*graph*/, ggml_backend_graph_optimize_params * params) {
+    params->disable_view_parent_reuse(params->user_data);
+}
+
+// x3 = scale(reshape(x1)): x3 is computed in place over the view parent x1 unless the backend turned that off
+static bool graph_reuses_view_parent(bool disable) {
+    auto [ctx, graph, ctx_ptr] = make_context();
+
+    ggml_tensor * x[4];
+    x[0] = make_input_with_size(ctx, 16);
+    x[1] = ggml_scale(ctx, x[0], 2.0f);
+    x[2] = ggml_reshape_2d(ctx, x[1], 2, 2);
+    x[3] = ggml_scale(ctx, x[2], 2.0f);
+
+    ggml_set_output(x[3]);
+    ggml_build_forward_expand(graph, x[3]);
+
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    if (disable) {
+        backend.context->backend.iface.graph_optimize = test_backend_graph_optimize_no_view_reuse;
+    }
+
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(&backend_ptr, &buft, 1, 8, false, true));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    check_all_allocated(graph);
+
+    return x[1]->data == x[3]->data;
+}
+
+static void test_graph_optimize_no_view_parent_reuse() {
+    GGML_ASSERT(graph_reuses_view_parent(false));
+    GGML_ASSERT(!graph_reuses_view_parent(true));
 }
 
 // scratch tensors requested by test_backend_graph_optimize_scratch
@@ -1299,6 +2083,62 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+// after a release, ggml_gallocr_alloc_released brings the buffer back at a given size (e.g. the first reserve) in one allocation,
+// and a later graph that fits in it is planned without allocating again
+static void test_alloc_released() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX, /*align*/ 4);
+    auto build = [](ggml_context * ctx, ggml_cgraph * graph, size_t size) {
+        ggml_tensor * a = make_input_with_size(ctx, size);
+        ggml_tensor * b = make_input_with_size(ctx, size);
+        ggml_tensor * c = ggml_add(ctx, a, b);
+        assign_names(ctx);
+        ggml_set_output(c);
+        ggml_build_forward_expand(graph, c);
+    };
+    ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new(&backend.buffer_type));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    }
+    const size_t first = ggml_gallocr_get_buffer_size(galloc.get(), 0);
+    GGML_ASSERT(first > 0);
+    // in use: refused
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 64);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+    }
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) > first);
+
+    ggml_gallocr_release(galloc.get());
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == 0);
+    GGML_ASSERT(backend.context->buffers.empty());
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, 0));
+    GGML_ASSERT(ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == first);
+    GGML_ASSERT(backend.context->buffers.size() == 1);
+    ggml_backend_buffer_t buf = backend.context->buffers[0];
+    // allocated again: refused
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc.get(), 0, first));
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        build(ctx, graph, 16);
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        GGML_ASSERT(ggml_graph_node(graph, 0)->buffer == buf);
+    }
+    GGML_ASSERT(backend.context->buffers.size() == 1 && backend.context->buffers[0] == buf);
+    GGML_ASSERT(ggml_gallocr_get_buffer_size(galloc.get(), 0) == first);
+
+    // a buffer type used twice keeps the plain release
+    ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr galloc2 = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_release(galloc2.get());
+    GGML_ASSERT(!ggml_gallocr_alloc_released(galloc2.get(), 0, first));
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1454,6 +2294,304 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// a scheduler that releases the shared buffers: the graphs of the others are no longer allocated, and a plan larger than
+// the buffers allocated since is made again instead of using its old offsets
+static void test_sched_share_buffers_release() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_scale_graph(ctx_a, graph_a, 256);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    const size_t size_a = backend.context->allocated_total();
+
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 16);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(ggml_backend_sched_can_reuse(sched_a.get()));
+
+    ggml_backend_sched_release_buffers(sched_b.get());
+    GGML_ASSERT(backend.context->allocated_total() == 0);
+    GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a.get()));
+
+    // B allocates less than the plan of A needs
+    auto [ctx_b2, graph_b2, ctx_b2_ptr] = make_context();
+    make_scale_graph(ctx_b2, graph_b2, 16);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b2));
+    GGML_ASSERT(backend.context->allocated_total() < size_a);
+
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    ggml_tensor * out_a2 = make_scale_graph(ctx_a2, graph_a2, 256);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    GGML_ASSERT(backend.context->allocated_total() >= size_a);
+    GGML_ASSERT((char *) out_a2->data + ggml_nbytes(out_a2) <=
+        (char *) ggml_backend_buffer_get_base(out_a2->buffer) + ggml_backend_buffer_get_size(out_a2->buffer));
+}
+
+// a graph kept by one scheduler while another one grows the shared buffer: a plan saved after that must not bring the graph back,
+// its tensors point to the freed buffer
+static void test_sched_share_buffers_stale_plan() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    backend.context->backend.iface.graph_compute = [](ggml_backend_t, ggml_cgraph *) { return GGML_STATUS_SUCCESS; };
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    for (bool child_keeps : { false, true }) {
+        ggml_backend_sched_ptr parent = make_sched(backend_ptr, buft);
+        ggml_backend_sched_ptr child  = make_child_sched(parent.get(), backend_ptr, buft);
+        ggml_backend_sched_t sched_a = child_keeps ? child.get()  : parent.get();
+        ggml_backend_sched_t sched_b = child_keeps ? parent.get() : child.get();
+
+        // A keeps a small graph
+        auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+        ggml_tensor * out_a = make_scale_graph(ctx_a, graph_a, 64);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a, graph_a));
+
+        ggml_backend_sched_plan_t plan = ggml_backend_sched_plan_save(sched_a);
+        GGML_ASSERT(plan != nullptr);
+
+        // B grows the shared buffer
+        auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+        make_scale_graph(ctx_b, graph_b, 256);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b, graph_b));
+        GGML_ASSERT(!ggml_backend_sched_can_reuse(sched_a));
+
+        ggml_backend_sched_plan_t plan_late = ggml_backend_sched_plan_save(sched_a);
+
+        // computing the graph would read and write the freed buffer
+        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_a, graph_a) == GGML_STATUS_FAILED);
+        GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched_b, graph_b) == GGML_STATUS_SUCCESS);
+
+        // A allocates another graph in the grown buffer, then selects the kept one again and sets its input
+        auto [ctx_c, graph_c, ctx_c_ptr] = make_context();
+        make_scale_graph(ctx_c, graph_c, 16);
+        ggml_backend_sched_reset(sched_a);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a, graph_c));
+
+        for (ggml_backend_sched_plan_t p : { plan, plan_late }) {
+            ggml_backend_sched_reset(sched_a);
+            if (ggml_backend_sched_plan_restore(sched_a, p) && ggml_backend_sched_can_reuse(sched_a)) {
+                const int32_t data[2] = { 34, 34 };
+                ggml_backend_tensor_set(out_a->src[0], data, 0, sizeof(data));
+                GGML_ABORT("restored a graph in a freed buffer");
+            }
+            ggml_backend_sched_plan_free(p);
+        }
+    }
+}
+
+static void test_sched_keeps_plans() {
+    // read when a scheduler is created
+    const char * env_before = getenv("GGML_ALLOC_PLANS");
+    const std::string before = env_before ? env_before : "";
+#if defined(_WIN32)
+    _putenv_s("GGML_ALLOC_PLANS", "1");
+#else
+    setenv("GGML_ALLOC_PLANS", "1", 1);
+#endif
+
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 256, false, false));
+
+    int n_plans = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) { ++*(int *) data; }, &n_plans);
+
+    // a chain of n_nodes on the last backend, except one node if on_first is set and all if all_first is set;
+    // the last node also reads the first one if keep_first is set
+    const auto alloc = [&](int n_nodes, int64_t size, bool reserve = false, bool on_first = false, bool keep_first = false, bool all_first = false) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x = make_input_1d(ctx, size);
+        ggml_tensor * mid = nullptr;
+        ggml_tensor * first_node = nullptr;
+        for (int i = 0; i < n_nodes; i++) {
+            x = ggml_add(ctx, x, keep_first && i == n_nodes - 1 ? first_node : x);
+            mid = i == n_nodes/2 ? x : mid;
+            first_node = i == 0 ? x : first_node;
+        }
+        ggml_set_output(x);
+        ggml_build_forward_expand(graph, x);
+
+        ggml_backend_sched_reset(sched.get());
+        if (on_first) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), mid, backends[0]);
+        }
+        for (int i = 0; all_first && i < graph->n_leafs; i++) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), graph->leafs[i], backends[0]);
+        }
+        for (int i = 0; all_first && i < graph->n_nodes; i++) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), graph->nodes[i], backends[0]);
+        }
+        if (reserve) {
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+            return;
+        }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const ggml_tensor * t = graph->nodes[i];
+            // the scheduler may move the neighbors of a node along with it: each tensor must lie in the buffer of the backend it was given
+            const bool first = ggml_backend_sched_get_tensor_backend(sched.get(), graph->nodes[i]) == backends[0];
+            GGML_ASSERT(on_first ? t != mid || first : first == all_first);
+            const ggml_backend_buffer_type_t want = first ? bufts[0] : bufts[1];
+            GGML_ASSERT(t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == want);
+            const char * base = (const char *) ggml_backend_buffer_get_base(t->buffer);
+            GGML_ASSERT((const char *) t->data + ggml_nbytes(t) <= base + ggml_backend_buffer_get_size(t->buffer));
+            // nothing may write over the first node before the last node reads it
+            GGML_ASSERT(!keep_first || t == first_node || i == graph->n_nodes - 1 || t->data != first_node->data);
+        }
+    };
+
+    alloc(20, 256, /*reserve =*/ true);
+    alloc(20, 64);
+    GGML_ASSERT(n_plans == 0);
+
+    alloc(3, 8); // the first of its shape
+    GGML_ASSERT(n_plans == 1);
+
+    for (int64_t size : { 64, 96, 128, 256 }) { // each larger than the last one
+        alloc(20, size);
+        alloc(3, 8);
+    }
+    GGML_ASSERT(n_plans == 1);
+
+    alloc(20, 512); // larger than the reserved graph
+    GGML_ASSERT(n_plans == 2);
+    alloc(3, 8);
+    alloc(20, 512);
+    GGML_ASSERT(n_plans == 2);
+
+    // the same shape with a node on the other backend: a plan with that node elsewhere must not be taken
+    alloc(3, 8);
+    for (int i = 0; i < 2; i++) {
+        alloc(20, 128, /*reserve =*/ false, /*on_first =*/ true);
+        alloc(3, 8);
+        alloc(20, 128);
+        alloc(3, 8);
+    }
+    GGML_ASSERT(n_plans == 3); // both plans are kept side by side
+
+    // as many nodes, but connected in another way: in the kept plan a later node writes over the first one
+    for (int i = 0; i < 2; i++) {
+        alloc(20, 128, /*reserve =*/ false, /*on_first =*/ false, /*keep_first =*/ true);
+        alloc(3, 8);
+        alloc(20, 128);
+        alloc(3, 8);
+    }
+    GGML_ASSERT(n_plans == 4);
+
+    // the same graph on the other backend
+    for (int i = 0; i < 2; i++) {
+        alloc(20, 128, /*reserve =*/ false, /*on_first =*/ false, /*keep_first =*/ false, /*all_first =*/ true);
+        alloc(3, 8);
+        alloc(20, 128);
+        alloc(3, 8);
+    }
+    GGML_ASSERT(n_plans == 5);
+
+#if defined(_WIN32)
+    _putenv_s("GGML_ALLOC_PLANS", before.c_str());
+#else
+    if (env_before) {
+        setenv("GGML_ALLOC_PLANS", before.c_str(), 1);
+    } else {
+        unsetenv("GGML_ALLOC_PLANS");
+    }
+#endif
+}
+
+// a plan that was too small for the graph must not stay the base of the next plan once another kept plan fitted: the next reserve can be for another graph
+static void test_kept_plans_base_is_dropped() {
+    dummy_backend backend = dummy_backend_init(SIZE_MAX);
+    dummy_backend other   = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+    ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+    ggml_gallocr_set_keep_plans(galloc.get(), true);
+
+    // n_more: another graph with more nodes
+    const auto step = [&](int64_t n, int64_t m, int n_more, bool reserve) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x = make_input_1d(ctx, n);
+        ggml_tensor * y = make_input_1d(ctx, m);
+        ggml_tensor * a = ggml_sqr(ctx, x);
+        ggml_tensor * b = ggml_sqr(ctx, y);
+        for (int i = 0; i < n_more; i++) {
+            b = ggml_sqr(ctx, b);
+        }
+        ggml_tensor * out = ggml_add(ctx, ggml_mean(ctx, a), ggml_mean(ctx, b));
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+        const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+        bool moved = false;
+        const bool used = !reserve && ggml_gallocr_use_plan(galloc.get(), graph, ids.data(), ids.data(), &moved);
+        if (!used) {
+            GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+        }
+        GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+        check_all_allocated(graph);
+        check_lifetimes(graph);
+        return used;
+    };
+
+    step(64, 4, 0, true);
+    step(4, 64, 0, true);               // a reserve does not look at the kept plans: two plans of one graph, neither has the room of the other
+    GGML_ASSERT(step(64, 4, 0, false)); // looks at the plan of the last graph first, which is too small, then finds the other one
+    step(4, 4, 30, true);               // must not be planned on top of the plan of the smaller graph (reads behind its end)
+}
+
+// graphs with the same sources that need another plan all the same
+static void test_kept_plans_same_sources() {
+    enum change { NONE, OP_NOT_IN_PLACE, VIEW, BROADCAST };
+    for (change what : { NONE, OP_NOT_IN_PLACE, VIEW, BROADCAST }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        dummy_backend other   = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+        ggml_gallocr_set_keep_plans(galloc.get(), true);
+
+        const auto step = [&](change c, bool reserve) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x = make_input_1d(ctx, 16);
+            ggml_tensor * y = make_input_1d(ctx, c == BROADCAST ? 4 : 16);
+            ggml_tensor * a = ggml_sqr(ctx, x);
+            // SQR may take the place of its source, CUMSUM may not
+            ggml_tensor * b = c == OP_NOT_IN_PLACE ? ggml_cumsum(ctx, a) : ggml_sqr(ctx, a);
+            // a node of its own, or a view of b: b is needed until d is computed, not only until e is
+            ggml_tensor * v = c == VIEW ? ggml_scale_inplace(ctx, b, 2.0f) : ggml_scale(ctx, b, 2.0f);
+            ggml_tensor * e = ggml_sqr(ctx, b);
+            ggml_tensor * d = ggml_add(ctx, v, e);
+            // d is read again, so f takes the place of g, but only if g is as large as f
+            ggml_tensor * g = ggml_sqr(ctx, y);
+            ggml_tensor * f = ggml_add(ctx, d, g);
+            ggml_tensor * out = ggml_add(ctx, f, d);
+            ggml_set_output(out);
+            ggml_build_forward_expand(graph, out);
+            const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+            bool moved = false;
+            const bool used = !reserve && ggml_gallocr_use_plan(galloc.get(), graph, ids.data(), ids.data(), &moved);
+            if (!used) {
+                GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+            }
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            check_lifetimes(graph);
+            return used;
+        };
+
+        step(NONE, true);
+        GGML_ASSERT(step(what, false) == (what == NONE));
+        GGML_ASSERT(step(NONE, false));
+        GGML_ASSERT(step(what, false));
+    }
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -1461,7 +2599,9 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
-    run("test_glu_inplace", test_glu_inplace);
+    GGML_ASSERT(!ggml_op_can_inplace(GGML_OP_GLU) || getenv("GGML_ALLOC_GLU_INPLACE"));
+    run("test_glu_inplace(off)", []() { test_glu_inplace(false); });
+    run("test_glu_inplace(on)", []() { test_glu_inplace(true); });
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
@@ -1470,12 +2610,23 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_failed_reserve", test_failed_reserve);
+    run("test_kept_plans", test_kept_plans);
+    run("test_sched_keeps_plans", test_sched_keeps_plans);
+    run("test_kept_plans_base_is_dropped", test_kept_plans_base_is_dropped);
+    run("test_kept_plans_same_sources", test_kept_plans_same_sources);
+    run("test_kept_plans_refuse", test_kept_plans_refuse);
+    run("test_prefetch_headroom", test_prefetch_headroom);
+    run("test_prefetch_headroom_per_device", test_prefetch_headroom_per_device);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
+    run("test_graph_optimize_no_view_parent_reuse", test_graph_optimize_no_view_parent_reuse);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_sched_share_buffers_release", test_sched_share_buffers_release);
+    run("test_sched_share_buffers_stale_plan", test_sched_share_buffers_stale_plan);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
@@ -1495,5 +2646,6 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_alloc_released", test_alloc_released);
     return 0;
 }

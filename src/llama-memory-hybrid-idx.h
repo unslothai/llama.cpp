@@ -85,8 +85,27 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // Whether every device that holds indexer keys can score the pooled ones in place (kpool_access::view_pooled). Vulkan
+    // refuses a view whose offset is not a multiple of its storage buffer alignment, which is the case with a quantized cache.
+    bool kpool_view_supported() const;
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
+
+    // Whether a pooled key replaces the raw key of its pool's last member instead of taking a slot of its own in every row.
+    // A complete pool can then not be pooled again: it stays valid until its last member is removed, and the raw keys of the
+    // other members stay in place, so a cut in the middle of a pool loses nothing.
+    bool get_kpool_inplace() const { return hparams_idx.indexer_kpool > 0 && hparams_idx.indexer_kpool_row == 1; }
+
+    // Cells of the indexer cache that hold no token. The padded pools of the in-place mode write only these.
+    uint32_t kpool_n_free() const;
+
+    // In-place mode, a check only: note that a ubatch writes raw keys into cells, then that it pools members into the last one.
+    // Warns once if a member already gave up its raw key, which needs an edit the caches refuse.
+    void kpool_inplace_raw (size_t cell);
+    void kpool_inplace_pool(const std::array<size_t, 8> & members, uint32_t kpool);
+
+    int64_t kpool_pad_next = 0; // in-place mode: where the search for a cell without a token goes on (global cell)
 
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
@@ -96,6 +115,19 @@ public:
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
+
+    // Storage of the per-ubatch k-pool state, handed from one batch context to the next (off with LLAMA_QSA_KPOOL_REUSE=0).
+    // The generation tags in it never need a clear, but a fresh context zero-fills one tag per cell on every decode.
+    struct kpool_scratch {
+        std::vector<uint32_t> is_new;
+        std::vector<uint32_t> rep_gen;
+        uint32_t generation = 0;
+
+        uint64_t n_take  = 0; // batch contexts that took the scratch
+        uint64_t n_reuse = 0; // of those, the ones that found it already sized
+    };
+
+    kpool_scratch & kpool_scratch_get() { return kpool_scr; }
 
     // Most pools the layout can hold, the graph reserve is made for it.
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
@@ -121,6 +153,14 @@ public:
     const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
+    // KV lend (LLAMA_KV_LEND): a larger copy of this memory takes over what does not follow the cell count as it is: the
+    // recurrent states, the k-pool layout (stream local cell indices, valid while the attention and indexer cells are
+    // copied to the same indices), the k-pool scratch tags and the stale positions
+    void lend_swap_state(llama_memory_hybrid_idx & other);
+
+    // KV lend: the cells were read back packed (state API), so every pool is grouped and pooled again from its raw keys
+    void lend_stale_all() { if (mem_idx) { mem_idx_stale_set(-1, 0); } }
+
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -132,8 +172,15 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
+    mutable int kpool_view_ok = -1; // kpool_view_supported(), asked once: -1 not yet, 0 no, 1 yes
+
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    kpool_scratch kpool_scr;
+
+    std::vector<uint8_t> kpool_done; // in-place mode: per global cell, its row holds a pooled key
+    bool kpool_warned = false;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -157,16 +204,25 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // [n_embd, 1, n_pool] read in place, valid only when kpool_identity()
+        ggml_tensor * view_pooled(int64_t n_pool, int64_t kpool) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
+        friend class llama_memory_hybrid_idx; // kpool_view_supported
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * k_src;
+        int64_t        n_embd_pooled;
     };
+
+    // one sequence whose cells are 0..n-1 in position order: pool p is cells kpool*p .. kpool*p + kpool - 1
+    // false as well where a device cannot score that view, see kpool_view_supported
+    bool kpool_identity() const;
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
@@ -212,7 +268,9 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1 (0 only in the in-place mode, with no free cell).
+    // Most complete pools of any one sequence of the ubatch, so no token sees more. UINT32_MAX in the full-cache context.
+    uint32_t get_n_kpool_seq_max() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
@@ -252,9 +310,15 @@ private:
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
 
+    // Whether kpool_st holds the memory's scratch, given back on destruction (off with LLAMA_QSA_KPOOL_REUSE=0).
+    bool kpool_lent = false;
+
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
 
     // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
     llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
 };
+
+// pin-kvu-qsapool: sequences the k-pool list is reserved for (n_seq_max, or the limited recurrent state rows)
+uint32_t llama_kvu_qsa_pool_seqs(const llama_memory_i * mem, uint32_t n_seq_max);

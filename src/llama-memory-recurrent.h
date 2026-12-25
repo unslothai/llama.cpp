@@ -12,6 +12,14 @@
 // llama_memory_recurrent
 //
 
+// pin-kvu-rsrows: the state rows a recurrent memory of mem_size cells for n_seq_max sequences allocates: the resident
+// sequence cap (llama_kv_seq_resident_cap(), set from llama_context_params.n_seq_resident) when it is smaller, else mem_size.
+// LLAMA_KVU_RSROWS=0 (or LLAMA_KVU_RESIDENT=0) keeps mem_size
+uint32_t llama_kvu_rs_rows(uint32_t mem_size, uint32_t n_seq_max);
+
+// the compute reserve's sequences: a ubatch never holds more sequences than a recurrent memory has rows
+uint32_t llama_kvu_rs_reserve_seqs(const llama_memory_i * mem, uint32_t n_seq_max);
+
 // TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
 //       see the implementation of llama_kv_cache_context_i for an example how to do it
 class llama_memory_recurrent : public llama_memory_i {
@@ -61,7 +69,19 @@ public:
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
 
+    // pin-kvu-rsrows (llama-memory-recurrent-rsrows.cpp): true when the state rows are fewer than the sequences
+    bool rsrows_limited() const;
+
+    // enough free rows for the sequences of the ubatch that do not own one yet (always true when the rows are not limited)
+    bool rsrows_room(const llama_ubatch & ubatch) const;
+
+    // rows no sequence holds
+    uint32_t rsrows_free() const;
+
     bool get_can_shift() const override;
+
+    // [TAG_PREEMPT] one state per sequence
+    bool shares_cells() const override { return false; }
 
     // state write/load
 
@@ -83,6 +103,19 @@ public:
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
+    // [TAG_RECURRENT_ROLLBACK_MOVES]
+    // set by prepare(): a ubatch would move the cell of a sequence that an earlier ubatch of the same batch decoded. Only the final
+    // state of a cell is copied, so its rollback snapshots would be lost and seq_rm would refuse to roll the batch back. The callers
+    // then split the batch again with one sequence set per ubatch, which moves no other cell. The snapshots of a sequence that is not
+    // in the batch are given up as before: its rollback is due before the next batch, and keeping them would split the batches of
+    // the active sequences on both sides of an idle one for ever
+    bool snapshots_lost = false;
+
+    uint32_t n_split_again = 0; // batches split a second time
+
+    // call after prepare() of the first split: true if the batch must be split again
+    bool split_again();
+
     // computed before each graph build
     uint32_t n = 0;
 
@@ -99,6 +132,9 @@ public:
         // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
         // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
         uint32_t rs_max = 0;
+
+        // decoded by the batch that prepare() looks at
+        bool in_batch = false;
 
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
         uint32_t rs_pend = 0;

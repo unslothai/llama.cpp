@@ -5,9 +5,11 @@
 #include "hash/hash.h"
 #include "llama.h"
 #include "log.h"
+#include "server-host-ram.h"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -29,7 +31,12 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a SWA cache that still holds position 0 has evicted nothing: it holds the whole prefix, also when that is shorter than the window
+    // env: LLAMA_SERVER_SWA_LIVE_REUSE (default 1, 0: such a prompt goes back to a checkpoint)
+    const char * env_live = getenv("LLAMA_SERVER_SWA_LIVE_REUSE");
+    const bool   live     = n_swa > 0 && pos_min == 0 && (env_live == nullptr || atoi(env_live) != 0);
+
+    if (pos_min < pos_min_thold || live) {
         return res;
     }
 
@@ -60,6 +67,31 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
     res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
     res.ckpt     = *it;
+
+    return res;
+}
+
+server_ckpt_restart server_prompt::ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const {
+    const int64_t n_last = checkpoints.empty() ? 0 : checkpoints.back()->n_tokens;
+
+    if (can_start && n_start - n_last > n_min) {
+        return { n_start, true };
+    }
+
+    return { n_last, false };
+}
+
+server_ckpt_span server_ckpt_span::parse(const char * value) {
+    server_ckpt_span res;
+    if (value == nullptr) {
+        return res;
+    }
+
+    char * end = nullptr;
+    res.n_end = (int32_t) std::clamp<long>(strtol(value, &end, 10), 0, 4096);
+    if (*end == ',') {
+        res.n_user = (int32_t) std::clamp<long>(strtol(end + 1, nullptr, 10), 0, 4096);
+    }
 
     return res;
 }
@@ -678,6 +710,23 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         checkpoints_size += ckpt->size();
     }
 
+    // LLAMA_SERVER_CACHE_CKPT_TRIM: a hybrid/recurrent slot keeps one checkpoint per turn (tens of MiB each), so its
+    // checkpoints alone can exceed the limit and the whole prompt was not cached: the next request on that slot then
+    // re-processed the full prompt. drop the oldest checkpoints from the cached copy instead; the live slot keeps all
+    // of them. restoring the entry is exact (state at its last token); only a later divergence before the newest kept
+    // checkpoint falls back further.
+    size_t n_ckpt_drop = 0;
+    if (ckpt_trim && limit_size > 0 && state_size_tgt + state_size_dft <= limit_size) {
+        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size_tgt + state_size_dft + checkpoints_size > limit_size; ++it) {
+            checkpoints_size -= (*it)->size();
+            n_ckpt_drop++;
+        }
+        if (n_ckpt_drop > 0) {
+            SRV_WRN(" - dropped the %zu oldest of %zu context checkpoints from the cached copy to fit the cache size limit %.3f MiB\n",
+                    n_ckpt_drop, prompt.checkpoints.size(), limit_size / (1024.0 * 1024.0));
+        }
+    }
+
     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
@@ -700,6 +749,33 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // LLAMA_SERVER_CACHE_KEEP_NEXT: make room without evicting `keep`, the entry the next task restores. the loop
+    // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
+    // prompt does, so it is never a prefix of the saved prompt.
+    if (keep != nullptr && limit_size > 0) {
+        while (!states.empty() && size() + state_size_new > limit_size) {
+            auto it = states.begin();
+            if (&*it == keep) {
+                ++it;
+            }
+            if (it == states.end()) {
+                // only `keep` is left: keep whichever of the two costs more to re-process
+                if (keep->prompt.n_tokens() >= prompt.n_tokens()) {
+                    SRV_WRN(" - not caching this prompt (%d tokens, %.3f MiB): it would evict the cached prompt the next task restores (%d tokens)\n",
+                            prompt.n_tokens(), state_size_new / (1024.0 * 1024.0), keep->prompt.n_tokens());
+                    return nullptr;
+                }
+                it = states.begin();
+                keep = nullptr;
+            }
+
+            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+                    it->size() / (1024.0 * 1024.0));
+
+            states.erase(it);
+        }
+    }
+
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
@@ -708,6 +784,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
             pop_oldest();
         }
+    }
+
+    // the limit above was set at launch, look at the RAM that is left now
+    if (!make_ram_room(prompt, state_size_tgt + state_size_dft)) {
+        return nullptr;
     }
 
     common_state_data state_data_tgt;
@@ -737,7 +818,75 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         },
     });
 
+    for (size_t i = 0; i < n_ckpt_drop; ++i) {
+        states.back().prompt.checkpoints.pop_front();
+    }
+
     return &states.back();
+}
+
+// RAM that comes back with a state: its checkpoints can still belong to a slot
+static size_t server_prompt_cache_state_held(const server_prompt_cache_state & state) {
+    size_t res = state.data.size();
+    for (const auto & ckpt : state.prompt.checkpoints) {
+        res += ckpt.use_count() == 1 ? ckpt->size() : 0;
+    }
+    return res;
+}
+
+size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cache_state * stay) {
+    size_t res = common_state_trim();
+    size_t n_dropped = 0;
+    for (auto it = states.begin(); it != states.end() && res < n_bytes; ) {
+        if (&*it == stay) {
+            ++it;
+            continue;
+        }
+        res += server_prompt_cache_state_held(*it);
+        save_to_disk(*it);
+        it = states.erase(it);
+        n_dropped++;
+    }
+    if (n_dropped > 0) {
+        common_state_trim(); // the freed states are kept for reuse otherwise
+        SRV_WRN(" - the system is short of RAM: dropped the %zu oldest cached prompts, %zu left (%.3f MiB given back, LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
+                n_dropped, states.size(), res / (1024.0 * 1024.0));
+    }
+    return res;
+}
+
+bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t need) {
+    const int64_t missing = server_host_ram_missing(need);
+    if (missing <= 0) {
+        return true;
+    }
+
+    const server_prompt_cache_state * stay = keep;
+    if (stay == nullptr && next_tokens != nullptr && next_lora != nullptr) {
+        int   lcp    = 0;
+        float f_keep = -1.0f;
+        const auto it = find_better(prompt, *next_tokens, *next_lora, lcp, f_keep);
+        stay = it != states.cend() ? &*it : nullptr;
+    }
+
+    size_t held = common_state_trim();
+    const size_t trimmed = held;
+    for (const auto & state : states) {
+        held += &state == stay ? 0 : server_prompt_cache_state_held(state);
+    }
+
+    const bool fits = (size_t) missing <= held;
+
+    // without room for the new state, give back only what the system is short of already
+    const size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+    if (target > trimmed) {
+        release_ram(target - trimmed, stay);
+    }
+    if (!fits) {
+        SRV_WRN(" - prompt not cached: the system is short of RAM, %.3f MiB more are needed (LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
+                (missing - (int64_t) held) / (1024.0 * 1024.0));
+    }
+    return fits;
 }
 
 void server_prompt_cache::save_to_disk(const server_prompt_cache_state & state) {
@@ -832,11 +981,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
+        // the slot keeps its tokens and its K/V, or gets both from the entry: an entry without a state is a failed save
+        if (it_best->data.main.empty()) {
+            SRV_WRN("cached prompt without a state (%d tokens), removing it\n", it_best->prompt.n_tokens());
+            states.erase(it_best);
+            return false;
+        }
+
         const bool has_draft_state = !it_best->data.drft.empty();
         if (has_draft_state != (ctx_dft != nullptr)) {
             SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
             states.erase(it_best);
             return true;
+        }
+
+        // a state without cells reads back as a success and leaves the cells of the sequence alone: remove those of the last chat first
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         }
 
         {
@@ -863,6 +1025,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     return false;
                 }
             }
+        }
+
+        // a model without a K/V cache (BERT) has no cells to restore
+        if (llama_get_memory(ctx_tgt) != nullptr && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) < 0) {
+            SRV_WRN("cached prompt with %d tokens restored no cells, removing it\n", it_best->prompt.n_tokens());
+            states.erase(it_best);
+            return false;
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
