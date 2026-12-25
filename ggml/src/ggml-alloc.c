@@ -18,9 +18,19 @@
 //#define AT_PRINTF(...) GGML_LOG_DEBUG(__VA_ARGS__)
 #define AT_PRINTF(...)
 
+// A GLU that takes over the memory of its gate moves the blocks around it, and the whole plan can get larger: with Qwen4 and
+// experts in RAM one compute buffer of an RTX 4090 grew by 144 MiB. GGML_ALLOC_GLU_INPLACE=1 computes it in place.
+static bool ggml_glu_can_inplace(void) {
+    const char * env = getenv("GGML_ALLOC_GLU_INPLACE");
+    return env != NULL && atoi(env) != 0;
+}
+
 // ops that return true for this function must not use restrict pointers for their backend implementations
 bool ggml_op_can_inplace(enum ggml_op op) {
     switch (op) {
+        case GGML_OP_GLU:
+            return ggml_glu_can_inplace();
+
         case GGML_OP_FILL:
         case GGML_OP_SCALE:
         case GGML_OP_ADD:
@@ -32,7 +42,6 @@ bool ggml_op_can_inplace(enum ggml_op op) {
         case GGML_OP_SQRT:
         case GGML_OP_LOG:
         case GGML_OP_UNARY:
-        case GGML_OP_GLU:
         case GGML_OP_ROPE:
         case GGML_OP_ROPE_BACK:
         case GGML_OP_SILU_BACK:
