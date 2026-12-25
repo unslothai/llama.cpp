@@ -464,6 +464,23 @@ int ggml_backend_cuda_kv_resident_set_hot(ggml_backend_buffer_t buffer, const in
     return (int) incoming.size();
 }
 
+bool ggml_backend_cuda_kv_resident_in_vram(ggml_backend_buffer_t buffer, const void * data, size_t size) {
+    if (buffer == nullptr || size == 0 || buffer->iface.free_buffer != ggml_backend_cuda_kv_resident_buffer_free_buffer) {
+        return false;
+    }
+    const auto * ctx = (const ggml_backend_cuda_kv_resident_buffer_context *) buffer->context;
+    const size_t offs = (size_t) data - (size_t) ctx->va;
+    if ((size_t) data < (size_t) ctx->va || offs + size > ctx->size) {
+        return false;
+    }
+    for (size_t p = offs/ctx->gran; p <= (offs + size - 1)/ctx->gran; ++p) {
+        if (ctx->page_slot[p] < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ggml_backend_cuda_kv_resident_stats(ggml_backend_buffer_t buffer, uint64_t * out) {
     for (int i = 0; i < 5; ++i) {
         out[i] = 0;
@@ -484,6 +501,11 @@ void ggml_backend_cuda_kv_resident_stats(ggml_backend_buffer_t buffer, uint64_t 
 int ggml_backend_cuda_kv_resident_set_hot(ggml_backend_buffer_t buffer, const int32_t * pages, int n_pages) {
     GGML_UNUSED_VARS(buffer, pages, n_pages);
     return -1;
+}
+
+bool ggml_backend_cuda_kv_resident_in_vram(ggml_backend_buffer_t buffer, const void * data, size_t size) {
+    GGML_UNUSED_VARS(buffer, data, size);
+    return false;
 }
 
 void ggml_backend_cuda_kv_resident_stats(ggml_backend_buffer_t buffer, uint64_t * out) {
