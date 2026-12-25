@@ -203,6 +203,9 @@ static const llm_fused_op_probe llm_fused_op_qsa_bit_mask_probe = {
 // the routed prompt up staging of the MoE cache (struct llama_context::prompt_up)
 #include "llama-context-prompt-up.inc"
 
+// its successor with one tensor more ahead (struct llama_context::prompt_chain)
+#include "llama-context-prompt-chain.inc"
+
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -5302,6 +5305,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         return 0;
     }
+    if (chain && chain->single) {
+        chain.reset(); // its memory counts for the group
+    }
     if (n_outputs_all != n_tokens_all) {
         const auto & ub0 = mctx->get_ubatch();
         for (uint32_t i = 0; i < ub0.n_tokens; i++) {
@@ -6818,6 +6824,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     if (lm_verbose) {
         LLAMA_LOG_INFO("%s: compute buffers %.2f -> %.2f MiB\n", __func__, buf_before/1048576.0, buf_after/1048576.0);
         LLAMA_LOG_INFO("%s: %" PRId64 " routed-union copies so far\n", __func__, lm_n_union);
+        if (lm_n_union_kept > 0) {
+            LLAMA_LOG_INFO("%s: %" PRId64 " of them without reading the routing again (LLAMA_MOE_PROMPT_IDS_ONCE)\n", __func__, lm_n_union_kept);
+        }
         LLAMA_LOG_INFO("%s: %" PRId64 " lends so far\n", __func__, lm_n_lent);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
             "compute (queued) %.2f ms%s, %d graphs\n",
@@ -7803,6 +7812,11 @@ ggml_status llama_context::graph_compute(
     if (up_dma && lm_merged_active) {
         up_dma.reset();
     }
+    if (chain && (lm_merged_active || !chain->single)) {
+        chain.reset();
+    }
+    chain_info.last    = nullptr;
+    chain_info.host_of = nullptr;
 
     // set here and not where a scheduler is made: a context can have several, and LLAMA_KV_LEND remakes the cache under a scheduler that stays
     if (moe_cache && moe_cache->early_resident()) {
@@ -7814,6 +7828,9 @@ ggml_status llama_context::graph_compute(
     // could build the next graph. The small ubatch at the end of the prompt, or the first decode, frees it
     if (up_dma && (!up_dma->single || status != GGML_STATUS_SUCCESS || prefetch_n_tokens <= llama_moe_cache::n_small_max)) {
         up_dma.reset();
+    }
+    if (chain && (!chain->single || status != GGML_STATUS_SUCCESS || prefetch_n_tokens <= llama_moe_cache::n_small_max)) {
+        chain.reset();
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -7894,6 +7911,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto & st = lctx->copy_experts;
     if (st.early == dst) {
         st.early = nullptr;
+        prompt_chain::advance(*lctx, backend, src, true);
         return true;
     }
     llama_moe_prompt_cpu * pc = lctx->moe_cache ? lctx->moe_cache->prompt_cpu() : nullptr;
@@ -7957,6 +7975,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
         }
     }
+    prompt_chain::advance(*lctx, backend, src, st.early == nullptr);
     return true;
 }
 
@@ -8049,7 +8068,16 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     // LLAMA_MOE_PROMPT_CPU: the ids of the experts that the CPU computes are -1, they are not copied
     const std::vector<int32_t> * left = lctx->moe_cache && lctx->moe_cache->prompt_cpu() != nullptr ? lctx->moe_cache->prompt_cpu()->left_out(src) : nullptr;
 
-    if (union_ids != nullptr) {
+    // LLAMA_MOE_PROMPT_IDS_ONCE=1: the expert tensors of a layer are read with the same ids, so the up and down copies of a group take the union
+    // of the gate copy. Reading them again waits until the card has done everything that was queued
+    static const bool ids_once = [] {
+        const char * env = getenv("LLAMA_MOE_PROMPT_IDS_ONCE");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (union_ids != nullptr && ids_once && st.union_ids == *union_ids && (int64_t) st.used.size() == n_expert) {
+        lctx->lm_n_union++;
+        lctx->lm_n_union_kept++;
+    } else if (union_ids != nullptr) {
         size_t n_total = 0;
         for (const ggml_tensor * t : *union_ids) {
             GGML_ASSERT(t->type == GGML_TYPE_I32);
@@ -8092,9 +8120,11 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
         st.all = false;
         // the next copy reads its ids again
         st.ids = nullptr;
+        st.union_ids = *union_ids;
         lctx->lm_n_union++;
     } else if (ids != st.ids || (int64_t) st.used.size() != n_expert || (seed && st.counts.empty()) || all != st.all) {
         st.all = all;
+        st.union_ids.clear();
         if (all) {
             st.used.assign(n_expert, true);
             st.counts.clear();
@@ -8130,8 +8160,11 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     // queue. The caller retains the original regions for cache accounting.
     [[maybe_unused]] const auto ggml_backend_tensor_copy_regions_async =
             [&](ggml_backend_t b, auto regions, size_t n) {
-        return prompt_up::submit(*lctx, b, src, regions, n, 0);
+        return prompt_chain::submit(*lctx, b, src, regions, n);
     };
+    if (!st.all && (int64_t) st.counts.size() == n_expert) {
+        prompt_chain::note(*lctx, backend, src, st.counts);
+    }
 
     // Keep routing reads and union selection on the original backend. Move
     // only the transfers and their dependent cache seeds onto the copy queue.
