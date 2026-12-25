@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // KV-tail lending (LLAMA_KV_LEND) and the compute buffers that a draft context shares with its target exclude each other:
 // the lent bytes are measured as if each context had its own buffers (see "KV-tail lending" in llama-context.cpp)
 //
