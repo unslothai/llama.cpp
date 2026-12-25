@@ -159,6 +159,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    uint32_t n_rows_last = 0; // see llama_kv_cache::split_again
+
     // first try simple split
     do {
         if (!unified) {
@@ -200,13 +202,20 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        if (!embd_all) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                break;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
 
     // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    while (true) {
+        balloc.split_reset(0, n_rows_last);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -236,9 +245,16 @@ llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & ba
 
         assert(sinfos_base.size() == sinfos_swa.size());
 
+        if (!embd_all && n_rows_last == 0) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                continue;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_iswa_context>(
                 this, std::move(sinfos_base), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    }
 
     // TODO: if we fail again, we should attempt different splitting strategies
     //       but to do that properly, we first have to refactor the batches to be more flexible

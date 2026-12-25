@@ -1311,7 +1311,85 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+// [TAG_SWA_KEEP_DRAFT] a sequence with more rows in the batch than this is read as a prompt
+// LLAMA_KV_SWA_KEEP_ROWS=0: every row moves the window for good, as before
+static uint32_t swa_n_keep_rows() {
+    static const uint32_t res = [] {
+        const char * env = getenv("LLAMA_KV_SWA_KEEP_ROWS");
+        return env == nullptr ? 128u : (uint32_t) std::max(0, atoi(env));
+    }();
+
+    return res;
+}
+
+uint32_t llama_kv_cache::split_again() {
+    if (!swa_keep_failed) {
+        return 0;
+    }
+
+    n_split_again++;
+    // logged at powers of two
+    if ((n_split_again & (n_split_again - 1)) == 0) {
+        LLAMA_LOG_INFO("%s: batch split again with the drafts last, the window of a sequence would have lost cells (%u batches so far)\n",
+                __func__, n_split_again);
+    }
+
+    return swa_n_keep_rows();
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
+    // [TAG_SWA_KEEP_DRAFT] a drafted row can be taken back after the batch, and the window of its sequence moves back with it. The cells
+    // that only these rows pushed out of the window are needed again then, so a later ubatch of the batch must not take them, e.g. for
+    // the prompt of another sequence. find_slot() measures the window of such a sequence from its first row in the batch
+    // a sequence with more rows than this is read as a prompt, which is never taken back and may reuse its own cells
+    const uint32_t n_keep_rows = swa_n_keep_rows();
+
+    swa_keep_failed = false;
+
+    std::unordered_map<llama_seq_id, std::pair<llama_pos, uint32_t>> rows; // first position and number of rows
+
+    // a single ubatch is placed before any of its rows count, and a symmetric window has no drafts
+    if (n_swa > 0 && (swa_type == LLAMA_SWA_TYPE_STANDARD || swa_type == LLAMA_SWA_TYPE_CHUNKED) && ubatches.size() > 1 && n_keep_rows > 0) {
+        for (const auto & ubatch : ubatches) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                    auto [it, is_new] = rows.try_emplace(ubatch.seq_id[i][s], ubatch.pos[i], 0);
+                    it->second.first = std::min(it->second.first, ubatch.pos[i]);
+                    it->second.second++;
+                }
+            }
+        }
+    }
+
+    slot_info_vec_t res;
+
+    // the cells can be missing when all windows are full. The caller can split the batch again then, see split_again(). Otherwise the
+    // sequences with the most rows give up first, they are likely the end of a prompt
+    for (uint32_t n_rows = n_keep_rows; ; n_rows /= 2) {
+        swa_keep_pos.clear();
+
+        for (const auto & [seq_id, r] : rows) {
+            // the first row of a verified draft always stays
+            if (r.second > 1 && r.second <= n_rows) {
+                swa_keep_pos[seq_id] = r.first;
+            }
+        }
+
+        res = prepare_impl(ubatches);
+
+        if (!res.empty() || swa_keep_pos.empty()) {
+            break;
+        }
+
+        swa_keep_failed = true;
+    }
+
+    swa_keep_pos.clear();
+
+    return res;
+}
+
+llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare_impl(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
 
     struct state_t {
@@ -1575,6 +1653,16 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
     res.resize(n_seqs);
 
+    // the next position of a sequence, which the window is measured from [TAG_SWA_KEEP_DRAFT]
+    const auto swa_pos_next = [&](const llama_kv_cells & cells, llama_seq_id seq_id) {
+        const llama_pos pos_next = cells.seq_pos_max(seq_id) + 1;
+        if (swa_keep_pos.empty()) {
+            return pos_next;
+        }
+        const auto it = swa_keep_pos.find(seq_id);
+        return it == swa_keep_pos.end() ? pos_next : std::min(pos_next, it->second);
+    };
+
     for (uint32_t s = 0; s < n_seqs; ++s) {
         const auto seq_id = ubatch.seq_id_unq[s];
 
@@ -1649,7 +1737,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, swa_pos_next(cells, seq_id_cell))) {
                             can_use = true;
                         }
                     }
@@ -1662,7 +1750,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, swa_pos_next(cells, seq_id_cell))) {
                             can_use = false;
                             break;
                         }

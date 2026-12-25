@@ -1862,6 +1862,9 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         }
     }
 
+    // [TAG_SWA_KEEP_DRAFT] set for the split with the drafts last, only for a batch that would lose window cells
+    uint32_t n_rows_last = 0;
+
     const auto make_context = [&](std::vector<llama_ubatch> ubatches) -> llama_memory_context_ptr {
         // a unified raw cache tags a coupled token with all its sequences, no per-sequence copies
         auto ubatches_raw = raw_per_seq ? dsv4_build_raw_write_ubatches(ubatches) : ubatches;
@@ -1874,6 +1877,13 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         auto sinfos_raw_swa_write = kv_raw->get_swa()->prepare(ubatches_raw);
         if (sinfos_raw_swa_write.empty()) {
             return nullptr;
+        }
+
+        if (!has_coupled && n_rows_last == 0) {
+            n_rows_last = kv_raw->get_swa()->split_again();
+            if (n_rows_last > 0) {
+                return nullptr;
+            }
         }
 
         auto sinfos_raw_swa_read = dsv4_build_raw_read_sinfos(sinfos_raw_swa_write, ubatches);
@@ -1895,8 +1905,10 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
     // Independent sequences can share an equal-length ubatch.
     // Coupled sequence sets still serialize until
     // DSV4 has explicit shared-state handling for compressed streams.
-    do {
-        balloc.split_reset();
+    while (true) {
+        const uint32_t n_rows_last_cur = n_rows_last;
+
+        balloc.split_reset(0, n_rows_last_cur);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -1922,7 +1934,11 @@ llama_memory_context_ptr llama_kv_cache_dsv4::init_batch(
         if (auto ctx = make_context(std::move(ubatches))) {
             return ctx;
         }
-    } while (false);
+
+        if (n_rows_last == n_rows_last_cur) {
+            break;
+        }
+    }
 
     return std::make_unique<llama_kv_cache_dsv4_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

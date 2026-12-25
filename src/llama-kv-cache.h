@@ -308,6 +308,10 @@ public:
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
+    // [TAG_SWA_KEEP_DRAFT] call after prepare() of the first split: the number of rows for split_reset(.., n_rows_last) if the batch must
+    // be split again with the drafts last, so that no ubatch comes after them, else 0
+    uint32_t split_again();
+
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
     // find a slot of kv cells that can hold the ubatch
@@ -435,6 +439,14 @@ private:
 
     bool                   swa_trial = false;
     std::vector<swa_purge> swa_undo;
+
+    // [TAG_SWA_KEEP_DRAFT] first position in the batch of each sequence whose rows can be taken back, only set during prepare()
+    std::unordered_map<llama_seq_id, llama_pos> swa_keep_pos;
+
+    bool     swa_keep_failed = false; // the last prepare() had no room to keep these windows
+    uint32_t n_split_again   = 0;     // batches split a second time
+
+    slot_info_vec_t prepare_impl(const std::vector<llama_ubatch> & ubatches);
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
