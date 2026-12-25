@@ -3963,8 +3963,10 @@ static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int
 
     // measured on M5 Max: the vec kernel is faster on a short cache and where few of the 8 rows of a tile are filled
     const int32_t fold8 = fold_for(OP_FLASH_ATTN_EXT_NQPSG);
+    // half full tiles over a quantized cache: heads of 128 take a third more time than with the vec kernel, heads of 256 a fifth less
+    const bool    half  = ne11 >= 8192 && !(ne00 < 256 && ggml_is_quantized(op->src[1]->type));
     const bool    ok    = ne11 >= 2048 && (
-            ne01 == 1 ? fold8 >= 8 || (fold8 >= 4 && ne11 >= 8192) :
+            ne01 == 1 ? fold8 >= 8 || (fold8 >= 4 && half) :
             ne01 == 2 ? gqa >= 8 :
                         ne01*fold8 >= 6);
 
