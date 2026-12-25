@@ -1883,9 +1883,10 @@ private:
     size_t                       ckpt_incall_done = 0;  // cuts handled after a decode
 
     // several chats at once, see server-step-plan.h
-    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off)
-    server_write_share write_share;
-    server_depth_load  depth_load;
+    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off), LLAMA_SERVER_PROMPT_SHARE (percent, default 0 = off)
+    server_write_share  write_share;
+    server_depth_load   depth_load;
+    server_prompt_share prompt_share;
     int32_t plan_n_writers  = 0;  // chats that write in the current step
     int32_t plan_n_draft    = -1; // tokens each of them drafted, -1: not all the same, or the batch also holds a prompt
     int64_t plan_t_start    = 0;
@@ -2627,11 +2628,15 @@ private:
                 SRV_WRN("LLAMA_PROMPT_ONE_PASS_MIN = %d: shorter prompts keep n_batch %d and the separate checkpoint calls\n", one_pass_min, n_batch_default);
             }
 
-            // both plan the steps of several chats: nothing to do with one slot, or when prompts wait for the writing chats anyway
+            // these plan the steps of several chats: nothing to do with one slot, or when prompts wait for the writing chats anyway
             if (slots.size() > 1 && params_base.cont_batching) {
                 write_share.pct = server_write_share::parse(getenv("LLAMA_SERVER_WRITE_SHARE"));
                 if (write_share.pct > 0) {
                     SRV_WRN("LLAMA_SERVER_WRITE_SHARE = %d: writing chats keep %d%% of the time while a long prompt is read\n", write_share.pct, write_share.pct);
+                }
+                prompt_share.pct = server_prompt_share::parse(getenv("LLAMA_SERVER_PROMPT_SHARE"));
+                if (prompt_share.pct > 0) {
+                    SRV_WRN("LLAMA_SERVER_PROMPT_SHARE = %d: a short prompt goes ahead of a long one, a longer one that waits gets %d%% of the steps\n", prompt_share.pct, prompt_share.pct);
                 }
             }
             if (slots.size() > 1 && spec) {
@@ -6548,6 +6553,11 @@ private:
                             write_share.n_steps[SERVER_STEP_PROMPT], write_share.n_steps[SERVER_STEP_WRITE], write_share.t_write/1000.0);
                     write_share.n_steps[SERVER_STEP_PROMPT] = write_share.n_steps[SERVER_STEP_WRITE] = 0;
                 }
+                if (prompt_share.n_short + prompt_share.n_long > 0) {
+                    SRV_INF("LLAMA_SERVER_PROMPT_SHARE: %" PRId64 " steps for short prompts and %" PRId64 " for longer ones while an earlier prompt was read\n",
+                            prompt_share.n_short, prompt_share.n_long);
+                    prompt_share.n_short = prompt_share.n_long = 0;
+                }
 
                 metrics_flush_idle();
 
@@ -6921,6 +6931,51 @@ private:
         return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
     }
 
+    // LLAMA_SERVER_PROMPT_SHARE (server-step-plan.h): all slots in the order in which the next step adds their prompts. The first n_first
+    // have the step, the others get a part only if those add nothing. Empty: slot order, as without the switch
+    std::vector<server_slot *> plan_prompts(size_t & n_first) {
+        std::vector<server_prompt_share::prompt> prompts;
+        for (auto & slot : slots) {
+            // the KV cache is full and a chat waits to read its tokens again: slot_sched has its own order for that
+            if (slot.state == SLOT_STATE_PREEMPTED) {
+                return {};
+            }
+            if (!slot.is_processing() || (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) ||
+                    slot.preempt_is_out() || preempt_held(slot) || slot.task->type == SERVER_TASK_TYPE_TTS ||
+                    slot.task->type == SERVER_TASK_TYPE_REALTIME || slot.task->type == SERVER_TASK_TYPE_TRANSCRIBE_RT ||
+                    (batch.slot_batched && !batch.slot_batched->can_batch_with(slot))) {
+                continue;
+            }
+            // a slot that has not started yet keeps the prefix its cache shares with the prompt
+            const int64_t n_have = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() :
+                slot.task->params.cache_prompt ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
+            prompts.push_back({ slot.id, slot.task->id, std::max<int64_t>(1, slot.preempt_n_input() - n_have) });
+        }
+
+        // LLAMA_PROMPT_ONE_PASS_MIN: a shorter prompt gets no part of a batch that is larger than this
+        const int32_t n_batch = one_pass_min > 0 ? std::min((int32_t) llama_n_batch(ctx_tgt), n_batch_default) : llama_n_batch(ctx_tgt);
+
+        // the cells of idle slots are freed when they are needed. Without a unified KV cache each slot has its own cells
+        const int64_t n_free = !params_base.kv_unified || prompts.size() < 2 ? INT64_MAX : (int64_t) kv_cells_now() - preempt_kv_used() + preempt_n_idle_cells();
+
+        const std::vector<int32_t> ids = prompt_share.next(prompts, n_batch - batch.size(), llama_n_ubatch(ctx_tgt), n_free);
+        if (ids.empty()) {
+            return {};
+        }
+
+        std::vector<server_slot *> res;
+        for (const int32_t id : ids) {
+            res.push_back(&slots[id]);
+        }
+        n_first = res.size();
+        for (auto & slot : slots) {
+            if (std::find(ids.begin(), ids.end(), slot.id) == ids.end()) {
+                res.push_back(&slot);
+            }
+        }
+        return res;
+    }
+
     void pre_decode() {
         // start populating the batch for this iteration
         batch.clear();
@@ -7171,7 +7226,20 @@ private:
         if ((params_base.cont_batching || batch.size() == 0) && step_kind != SERVER_STEP_WRITE) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
-            iterate(slots, [&](server_slot & slot) {
+            size_t n_first = 0;
+            size_t i_order = 0;
+            std::vector<server_slot *> order;
+            if (prompt_share.pct > 0) {
+                order = plan_prompts(n_first);
+            }
+
+            const auto add_prompt = [&](server_slot & slot) {
+                // this step belongs to other prompts
+                if (n_first > 0 && i_order++ >= n_first && batch.size() > n_rows_writing) {
+                    notice_wait(slot);
+                    return;
+                }
+
                 if (!add_ok || batch.size() >= n_batch) {
                     notice_wait(slot);
                     return; // batch is full, skip remaining slots
@@ -8082,7 +8150,13 @@ private:
                 if (!slot_batched) {
                     slot_batched = &slot;
                 }
-            });
+            };
+
+            if (order.empty()) {
+                iterate(slots, add_prompt);
+            } else {
+                iterate(order, add_prompt);
+            }
         }
 
         if (batch.size() != n_rows_writing) {

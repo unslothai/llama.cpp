@@ -41,6 +41,7 @@ def stream(prompts: list) -> tuple:
 
 
 def test_waiting_prompt_is_told(monkeypatch):
+    monkeypatch.setenv("LLAMA_SERVER_PROMPT_SHARE", "0") # else the short prompt goes ahead
     monkeypatch.setenv("LLAMA_SERVER_WAIT_NOTICE", "0")
     server.start()
     lines, want = stream(PROMPTS)
@@ -62,3 +63,18 @@ def test_prompt_with_a_turn_is_not_told(monkeypatch):
     server.start()
     lines, _ = stream([PROMPTS[1], PROMPTS[1][::-1]])
     assert not [x for x in lines if x[0] == "comment"]
+
+
+def test_long_prompt_is_told_beside_a_prompt_share(monkeypatch):
+    # there is no room for both prompts, so the second one gets no share and waits for the whole first one
+    monkeypatch.setenv("LLAMA_SERVER_PROMPT_SHARE", "25")
+    for notice in ("0", "1"):
+        monkeypatch.setenv("LLAMA_SERVER_WAIT_NOTICE", notice)
+        server.start()
+        lines, tokens = stream([PROMPTS[0], PROMPTS[0][:1400][::-1]])
+        server.stop()
+        assert all(len(t) == 8 for t in tokens)
+        # the first prompt has 47 batches with one progress event each
+        early = lines[:[i for i, x in enumerate(lines) if x == ("data", 0)][30]]
+        assert (("comment", ": preempted 1") in early) == (notice == "1")
+        assert ("data", 1) not in early
