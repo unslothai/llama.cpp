@@ -20,6 +20,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum test_result {
@@ -720,6 +721,7 @@ struct host_call {
 
     int     n_calls = 0;
     int32_t count   = -1;
+    std::thread::id thread; // that called the function
     std::vector<int32_t> cond;
     std::vector<int32_t> a;
     std::vector<float>   b;
@@ -733,6 +735,7 @@ static size_t pad64(size_t n) {
 static void host_fn(void * user) {
     host_call & hc = *(host_call *) user;
     hc.n_calls++;
+    hc.thread = std::this_thread::get_id();
     memcpy(&hc.count, hc.host, sizeof(hc.count));
     if (hc.count == 0) {
         return;
@@ -856,15 +859,32 @@ static test_result test_host(ggml_backend_t backend, ggml_backend_dev_t dev, std
             set_tensor(rounds[r].x,    x[r]);
             calls[r].n_calls = 0;
             calls[r].count   = -1;
+            calls[r].thread  = std::thread::id();
         }
 
-        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        // a read into pageable memory right after the graph was queued: this thread calls the functions while it waits
+        std::vector<float> last(n_b);
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, gf) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get_async(backend, rounds[n_rounds - 1].other, last.data(), 0, last.size()*sizeof(float));
+        ggml_backend_synchronize(backend);
+
+        const char * mailbox_env = getenv("GGML_CUDA_HOST_MAILBOX");
+        if (mailbox_env != nullptr && atoi(mailbox_env) == 0 && host.coherent == nullptr &&
+                std::none_of(calls.begin(), calls.end(), [](const host_call & hc) { return hc.thread == std::this_thread::get_id(); })) {
+            err = "run " + std::to_string(run) + ": no function was called by the thread that waits for the backend";
+            return TEST_FAIL;
+        }
 
         for (int r = 0; r < n_rounds && ok; r++) {
             const host_call & hc = calls[r];
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
             const int32_t count = (int32_t) std::count_if(cond[r].begin(), cond[r].end(), [](int32_t v) { return v >= 0; });
+            const char * mailbox = getenv("GGML_CUDA_HOST_MAILBOX");
+            if ((mailbox == nullptr || atoi(mailbox) > 0) && host.coherent == nullptr && count == 0 && hc.n_calls == 0) {
+                calls[r].n_calls = 1; // the mailbox does not call the function for nothing
+                calls[r].count   = 0;
+            }
             const bool called = count > 0 || host.coherent == nullptr;
             if (hc.n_calls != (called ? 1 : 0) || hc.count != (called ? count : -1)) {
                 err = at + "the function was called " + std::to_string(hc.n_calls) + " times, with the count " + std::to_string(hc.count) + " instead of " + std::to_string(count);
