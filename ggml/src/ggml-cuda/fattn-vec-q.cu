@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #include "common-context.cuh"
 #include "fattn-common.cuh"
 #include "fattn.cuh"
