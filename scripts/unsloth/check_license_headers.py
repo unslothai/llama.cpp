@@ -17,7 +17,8 @@ import sys
 from pathlib import Path
 
 OURS = "SPDX-License-Identifier: AGPL-3.0-only"
-NOTICE = re.compile(rb"^[^\w\n]{0,8}(?:SPDX-|Copyright\b|\(c\) (?:19|20)\d\d).*$", re.M | re.I)
+NOTICE = re.compile(rb"^[^\w\n]{0,8}(?:SPDX-|Copyright\b|\(c\) (?:19|20)\d\d|MIT licen[cs]e|Licensed under|Part of the LLVM Project"
+                    rb"|Permission is hereby granted|Redistributions?\b|The above copyright|(?:THE|THIS) SOFTWARE IS ).*$", re.M | re.I)
 HEAD_LINES = 3  # a script starts with #!, a shader may start with #version
 
 

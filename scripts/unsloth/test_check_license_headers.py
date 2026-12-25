@@ -21,8 +21,8 @@ def check(name, cond, extra=""):
         FAILS.append(name)
 
 
-def run(files, allow=None):
-    """The check on a base with mit.c and plain.c, and a commit on it that writes `files`."""
+def run(files, allow=None, base={}):
+    """The check on `base` with mit.c and plain.c, and a commit on it that writes `files`."""
     with tempfile.TemporaryDirectory(prefix="lic_") as tmp:
         d = Path(tmp) / "r"
         d.mkdir()
@@ -34,7 +34,7 @@ def run(files, allow=None):
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
         subprocess.run([*git, "init", "-q"], check=True)
-        commit({"mit.c": MIT, "plain.c": "int b;\n"})
+        commit({"mit.c": MIT, "plain.c": "int b;\n", **base})
         subprocess.run([*git, "tag", "b1"], check=True)
         commit(files)
         (Path(tmp) / "allow.json").write_text(json.dumps({"files": allow or {}}))
@@ -66,6 +66,9 @@ check("a changed upstream file passes", rc == 0, out)
 
 rc, out = run({"mit.c": MIT.split("\n", 1)[1]})
 check("a lost copyright line fails", rc == 1 and "mit.c is a file of upstream and lost the line: // Copyright (c) 2025 Somebody" in out, out)
+
+rc, out = run({"block.c": "// Copyright (c) 2024 A\nint a;\n"}, base={"block.c": "// Copyright (c) 2024 A\n// Permission is hereby granted, free\nint a;\n"})
+check("a lost license text fails, also when the copyright line stays", rc == 1 and "lost the line: // Permission is hereby" in out, out)
 
 rc, out = run({"plain.c": f"// {OURS}\nint b;\n"})
 check("our header on an upstream file fails", rc == 1 and "plain.c is a file of upstream and keeps" in out, out)

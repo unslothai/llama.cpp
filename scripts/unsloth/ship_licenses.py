@@ -45,7 +45,8 @@ def debian(packages: list[str], share: Path = SHARE) -> list[str]:
             sys.exit(f"ERROR: {f} is missing")
         t = text(f)
         out.append(f"=== {p} (copyright file of the Ubuntu package) ===\n{t}\n")
-        named |= set(re.findall(r"/usr/share/common-licenses/((?:L?GPL|Apache)-[\d.]*\d)", t))
+        links = re.findall(r"/usr/share/common-licenses/((?:L?GPL|Apache)(?:-[\d.]*\d)?)", t)
+        named |= {(share / "common-licenses" / n).resolve().name for n in links}  # GPL -> GPL-3
     return out + [f"=== {n} ===\n{text(share / 'common-licenses' / n)}\n" for n in sorted(named)]
 
 

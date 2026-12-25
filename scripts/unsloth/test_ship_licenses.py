@@ -72,7 +72,12 @@ class ShipLicenses(unittest.TestCase):
         self.write("share/doc/libnuma1/copyright", "On Debian: /usr/share/common-licenses/LGPL-2.1.\n")
         self.write("share/doc/zlib1g/copyright", "zlib\n")
         self.write("share/doc/libomp5-19/copyright", "found in the `/usr/share/common-licenses/Apache-2.0' file.\n")
+        self.write("share/doc/libdrm2/copyright", "See /usr/share/common-licenses/LGPL.\n")
         self.write("share/common-licenses/LGPL-2.1", "LESSER\n")
+        self.write("share/common-licenses/LGPL-3", "LESSER 3\n")
+        if sys.platform != "win32":
+            (self.tmp / "share/common-licenses/LGPL").symlink_to("LGPL-3")
+            self.assertIn("=== LGPL-3 ===\nLESSER 3\n", "".join(lib.debian(["libdrm2"], self.tmp / "share")))
         self.write("share/common-licenses/Apache-2.0", "APACHE\n")
         self.write("share/common-licenses/GPL-3", "not named\n")
         got = "".join(lib.debian(["libnuma1", "zlib1g", "libomp5-19"], self.tmp / "share"))
@@ -81,7 +86,7 @@ class ShipLicenses(unittest.TestCase):
         self.assertIn("zlib\n", got)
         self.assertNotIn("not named", got)
         with self.assertRaises(SystemExit):
-            lib.debian(["libdrm2"], self.tmp / "share")
+            lib.debian(["libelf1"], self.tmp / "share")
 
     def test_every_package_step_ships_them(self):
         workflows = HERE.parents[1] / ".github" / "workflows"
