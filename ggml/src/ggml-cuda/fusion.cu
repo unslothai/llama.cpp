@@ -2718,6 +2718,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                             ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
 
+                        // The router MUL_MAT in front may join this fusion (ggml_cuda_try_fuse_router_topk_moe): its input must not
+                        // share memory with ids or weights, or the router runs as a kernel of its own. The number of rows is not
+                        // checked because the plan of the largest batch is also used for one token.
+                        if (i > 0 && cgraph->nodes[i - 1] == logits && logits->op == GGML_OP_MUL_MAT &&
+                                logits->src[0]->type == GGML_TYPE_F32 && logits->src[1]->type == GGML_TYPE_F32) {
+                            params->add_alloc_dep(params->user_data, logits->src[1], weights);
+                        }
+
                         add_alloc_deps(i, i + ops.size());
                         i += ops.size() - 1;
                     }
