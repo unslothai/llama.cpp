@@ -2743,6 +2743,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
 
+    // 7 draft tokens and the last one, 32 query heads on 2 K/V heads: contiguous, mixed and scattered K/V rows
+    for (int64_t run : { 4096, 100, 0, }) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, 4096, 2304, 8, 1, GGML_TYPE_F16, false, false, false, run));
+    }
+
     // small batches with many query heads per K/V head: the sibling heads can share one matrix tile (GGML_METAL_FA_GQA_MATRIX)
     for (int nr2 : { 2, 4, 6, 8, 16, }) {
         for (int kv : { 256, 2100, 4096, }) {
@@ -3635,6 +3640,12 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // 7 draft tokens and the last one, contiguous and mixed rows
+    for (int kv : { 2304, 4096, 8192, 16384, 32768, }) {
+        for (int run : { kv, 100, }) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 2, 16, kv, kv, 8, 1, GGML_TYPE_F16, false, false, false, run));
+        }
+    }
     // the same through K/V row lists, as llama-server runs it with a unified cache
     for (int kv : { 2048, 4096, 16384, }) {
         for (int nb : { 1, 2, 3, 4, }) {
