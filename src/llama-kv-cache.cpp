@@ -1724,7 +1724,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 //    - mask SWA, the cell must be masked for all of its sequences
                 bool can_use = cells.is_empty(idx);
 
-                if (!can_use && cells.seq_count(idx) == 1) {
+                if (!can_use && !swa_full && cells.seq_count(idx) == 1) {
                     const llama_pos pos_cell = cells.pos_get(idx);
 
                     // (disabled) causal mask
@@ -1741,7 +1741,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             can_use = true;
                         }
                     }
-                } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
+                } else if (!can_use && !swa_full && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
                     const llama_pos pos_cell = cells.pos_get(idx);
                     const auto &    seq_set  = cells.seq_get_all(idx);
 
@@ -2147,6 +2147,14 @@ uint32_t llama_kv_cache::lend_extent() const {
 
 uint32_t llama_kv_cache::get_n_seq_max() const {
     return n_seq_max;
+}
+
+void llama_kv_cache::set_swa_full(bool full) {
+    static const bool keep = [] {
+        const char * env = getenv("LLAMA_SWA_FULL_KEEP");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    swa_full = full && keep;
 }
 
 uint32_t llama_kv_cache::get_n_stream() const {
@@ -3779,6 +3787,9 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    // a checkpoint of the window (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) stays as small as the window
+    const bool keep_all = swa_full && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
 
@@ -3798,7 +3809,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
             // check the cell is not SWA-masked
             if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+                const bool is_masked = !keep_all && llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
 
                 add_cell = !is_masked;
             }
