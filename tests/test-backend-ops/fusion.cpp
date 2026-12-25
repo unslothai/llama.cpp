@@ -2112,6 +2112,72 @@ struct test_hc_readers : public test_case {
     }
 };
 
+// row gathers over the same rows that follow each other (GGML_CUDA_GET_ROWS_JOIN: one kernel), as the pending inputs of the delta-net layers
+struct test_get_rows_join : public test_case {
+    enum kind { PLAIN, CHAIN, SPLIT };
+
+    const int     n_layer;
+    const int64_t n_rows;
+    const kind    k; // CHAIN: a gather reads the one before it, SPLIT: lengths and rows that do not fit are in between
+    std::vector<ggml_tensor *> outs;
+
+    test_get_rows_join(int n_layer, int64_t n_rows, kind k) : n_layer(n_layer), n_rows(n_rows), k(k) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_JOIN";
+    }
+
+    std::string vars() override { return VARS_TO_STR3(n_layer, n_rows, k); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+    double max_nmse_err() override { return 0.0; }
+    size_t max_tensors() override { return 1024; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_cells = 4;
+        outs.clear();
+
+        ggml_tensor * rows  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_tensor * rows2 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows);
+        ggml_set_name(rows,  "rows");
+        ggml_set_name(rows2, "rows2");
+
+        for (int il = 0; il < n_layer; ++il) {
+            for (int64_t ne0 : { 128*16*4, 128*32*4, 32*4*2 }) {
+                const bool odd = k == SPLIT && il % 2 == 1;
+                ggml_tensor * cells = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, odd ? ne0 - 1 : ne0, n_cells);
+                ggml_tensor * x = ggml_get_rows(ctx, cells, k == SPLIT && il % 4 == 2 ? rows2 : rows);
+                ggml_build_forward_expand(gf, x);
+                if (k == CHAIN) {
+                    x = ggml_get_rows(ctx, x, rows);
+                    ggml_build_forward_expand(gf, x);
+                }
+                ggml_set_output(x);
+                outs.push_back(x);
+            }
+        }
+        return outs.back();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                if (ggml_is_view_op(t->op)) {
+                    continue;
+                }
+                std::vector<int32_t> data(t->ne[0]);
+                for (size_t i = 0; i < data.size(); ++i) {
+                    data[i] = (int32_t) ((3*i + (t->name[4] == '2' ? 1 : 2)) % 4);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -7161,6 +7227,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int64_t n_tokens : {1, 4}) {
         test_cases.emplace_back(new test_hc_readers(n_tokens));
     }
+    for (int64_t n_rows : {1, 2, 4}) {
+        for (int n_layer : { 1, 30, 45 }) { // 45 layers need two kernels
+            test_cases.emplace_back(new test_get_rows_join(n_layer, n_rows, test_get_rows_join::PLAIN));
+        }
+        test_cases.emplace_back(new test_get_rows_join(12, n_rows, test_get_rows_join::SPLIT));
+    }
+    test_cases.emplace_back(new test_get_rows_join(4, 4, test_get_rows_join::CHAIN));
     // several batch-1 Q8_0 x F32 mat-vecs over one activation in one launch (CUDA: mmvq-f32 multi)
     for (int64_t k : {2048, 4096}) {
         for (int pattern : {0, 1, 2, 3}) {

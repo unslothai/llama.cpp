@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -717,6 +719,105 @@ struct case_rollback_beside_prompts : ctx_test {
     }
 };
 
+// LLAMA_RS_PENDING_FIRST only moves the gathers of the pending inputs (rs_replay) in front of the first layer: the same bits
+struct case_pending_first : ctx_test {
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return "pending_first"; }
+
+    const char * description() const override {
+        return "the pending inputs gathered before the first layer give the same logits, with rollbacks and two sequences";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        ctx_opts opts;
+        opts.n_ctx      = 384;
+        opts.n_batch    = 64;
+        opts.n_ubatch   = 16;
+        opts.n_rs_seq   = 5;
+        opts.kv_unified = 1;
+        opts.n_seq_max  = 2;
+
+        // read whenever a graph is built, and each context sees one value
+        const auto set_env = [](bool on) {
+#ifdef _WIN32
+            _putenv_s("LLAMA_RS_PENDING_FIRST", on ? "1" : "0");
+#else
+            setenv("LLAMA_RS_PENDING_FIRST", on ? "1" : "0", 1);
+#endif
+        };
+        const char * env_old = std::getenv("LLAMA_RS_PENDING_FIRST");
+        const bool   was_on  = env_old != nullptr && std::atoi(env_old) != 0;
+
+        llama_context_ptr ctx[2];
+        for (int on = 0; on < 2; ++on) {
+            set_env(on);
+            ctx[on] = mr.ctx(opts);
+        }
+
+        // new tokens of both sequences, then the tokens to take back
+        const int steps[][4] = {
+            { 24, 0, 0, 0 }, { 4, 20, 2, 0 }, { 4, 3, 3, 1 }, { 4, 4, 0, 0 }, { 6, 0, 5, 0 }, { 1, 1, 0, 0 }, { 0, 4, 0, 3 }, { 20, 2, 0, 1 }, { 3, 3, 0, 0 },
+        };
+
+        std::string        why;
+        std::vector<float> ref; // the logits without the switch
+        size_t             n_cmp = 0;
+        for (int on = 0; on < 2 && ctx[0] && ctx[1] && llama_n_rs_seq(ctx[0].get()) > 0; ++on) {
+            set_env(on);
+            llama_pos pos[2] = { 0, 0 };
+            int       n_step = 0;
+            for (const auto & s : steps) {
+                n_step++;
+                common_batch batch(ctx[on].get());
+                for (int seq = 0; seq < 2; ++seq) {
+                    for (int i = 0; i < s[seq]; ++i, ++pos[seq]) {
+                        batch.add(gen_token(n_vocab, seq, pos[seq] + 1000*n_step), pos[seq], seq, true);
+                    }
+                }
+                if (llama_process(ctx[on].get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                    why = "step " + std::to_string(n_step) + ": decode failed";
+                    break;
+                }
+                for (int i = 0; i < s[0] + s[1]; ++i) {
+                    const float * logits = llama_get_logits_ith(ctx[on].get(), i);
+                    if (on == 0) {
+                        ref.insert(ref.end(), logits, logits + n_vocab);
+                    } else if (std::memcmp(ref.data() + n_cmp, logits, n_vocab*sizeof(float)) != 0 && why.empty()) {
+                        why = "step " + std::to_string(n_step) + ": the logits of row " + std::to_string(i) + " differ";
+                    }
+                    n_cmp += on*n_vocab;
+                }
+                for (int seq = 0; seq < 2; ++seq) {
+                    pos[seq] -= s[2 + seq];
+                    if (s[2 + seq] > 0 && !llama_memory_seq_rm(llama_get_memory(ctx[on].get()), seq, pos[seq], -1)) {
+                        why = "step " + std::to_string(n_step) + ": the rollback was refused";
+                    }
+                }
+                if (!why.empty()) {
+                    break;
+                }
+            }
+            if (!why.empty()) {
+                break;
+            }
+        }
+        set_env(was_on);
+
+        if (!ctx[0] || !ctx[1]) {
+            return case_result::fail();
+        }
+        if (llama_n_rs_seq(ctx[0].get()) == 0) {
+            return case_result::skip("n_rs_seq is disabled");
+        }
+        CTX_REQUIRE(why.empty(), why);
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -728,6 +829,7 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_shared_seq_reserve>(case_shared_seq_reserve::SHARE_TOKENS_FULL));
     cases.push_back(std::make_unique<case_clear>());
     cases.push_back(std::make_unique<case_rollback_beside_prompts>());
+    cases.push_back(std::make_unique<case_pending_first>());
 
     return cases;
 }

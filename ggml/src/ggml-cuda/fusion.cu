@@ -37,6 +37,7 @@
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
 #include "gdn-conv.cuh"
+#include "getrows.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
@@ -3506,6 +3507,78 @@ static int ggml_cuda_try_fuse_moe_ffn_wmma(ggml_backend_cuda_context * cuda_ctx,
     return j + red.node_count - 1 - i;
 }
 
+// GGML_CUDA_GET_ROWS_JOIN=1: F32 row gathers over the same rows that follow each other run as one kernel. A copy, so the same bits.
+// The recurrent models gather the pending inputs of all their layers this way (LLAMA_RS_PENDING_FIRST=1).
+static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_GET_ROWS_JOIN"); return env != nullptr && atoi(env) != 0; }();
+    if (!enabled || cuda_ctx->curr_stream_no != 0 || !ggml_cuda_get_rows_join_supported(cgraph->nodes[i])) {
+        return 0;
+    }
+
+    struct range {
+        const char * lo;
+        const char * hi;
+        bool overlaps(const range & o) const { return lo < o.hi && o.lo < hi; }
+        void add(const range & o) { lo = std::min(lo, o.lo); hi = std::max(hi, o.hi); }
+    };
+    const auto range_of = [](const ggml_tensor * t) {
+        const char * lo = (const char *) t->data;
+        return range{ lo, lo + ggml_nbytes(t) };
+    };
+
+    ggml_cuda_stream_context & sc = cuda_ctx->stream_context();
+    const ggml_tensor * rows = cgraph->nodes[i]->src[1];
+
+    ggml_tensor * nodes[GGML_CUDA_GET_ROWS_JOIN_MAX] = { cgraph->nodes[i] };
+    range         src[GGML_CUDA_GET_ROWS_JOIN_MAX]   = { range_of(nodes[0]->src[0]) };
+    range         dst[GGML_CUDA_GET_ROWS_JOIN_MAX]   = { range_of(nodes[0]) };
+    range         src_all = src[0];
+    range         dst_all = dst[0];
+
+    int n    = 1;
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && n < GGML_CUDA_GET_ROWS_JOIN_MAX; ++j) {
+        ggml_tensor * node = cgraph->nodes[j];
+        if (sc.fork_at(node) != nullptr) {
+            break;
+        }
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (node->src[1] != rows || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_get_rows_join_supported(node) ||
+                ggml_cuda_internal_async_reads(*cuda_ctx, node)) {
+            break;
+        }
+        // one after the other a gather may read what an earlier one wrote, or write where an earlier one read. In one kernel it may not
+        const range s = range_of(node->src[0]);
+        const range d = range_of(node);
+        const auto  any = [&](const range & r, const range & all, const range * list) {
+            return r.overlaps(all) && std::any_of(list, list + n, [&](const range & o) { return r.overlaps(o); });
+        };
+        if (any(s, dst_all, dst) || any(d, dst_all, dst) || any(d, src_all, src) || d.overlaps(range_of(rows))) {
+            break;
+        }
+        nodes[n] = node;
+        src[n]   = s;
+        dst[n]   = d;
+        src_all.add(s);
+        dst_all.add(d);
+        ++n;
+        last = j;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    ggml_cuda_op_get_rows_join(*cuda_ctx, nodes, n);
+
+    static std::atomic<int> logged{0};
+    if (n > logged.load() && n > logged.exchange(n)) {
+        GGML_LOG_INFO("%s: %d row gathers in one kernel (GGML_CUDA_GET_ROWS_JOIN=1)\n", __func__, n);
+    }
+    return last - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_moe_ffn_wmma(cuda_ctx, cgraph, i)) {
         return n;
@@ -3552,6 +3625,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+        if (int n = ggml_cuda_try_join_get_rows(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
