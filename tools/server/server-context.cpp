@@ -3608,6 +3608,32 @@ private:
         slot.release();
     }
 
+    // removes the rejected draft tokens of a slot from p0 on. A memory can refuse that, for example a recurrent state without a
+    // snapshot at p0: false, the sequence then still holds rejected tokens and must not be continued
+    // LLAMA_SERVER_ROLLBACK_ERROR=0: abort the server for all requests, as before
+    // LLAMA_SERVER_ROLLBACK_REFUSE=N (test knob): the Nth rollback is refused
+    bool spec_rollback(server_slot & slot, llama_pos p0, bool dft_only = false) {
+        static const bool do_abort = getenv("LLAMA_SERVER_ROLLBACK_ERROR") != nullptr && std::strcmp(getenv("LLAMA_SERVER_ROLLBACK_ERROR"), "0") == 0;
+        static int32_t    n_refuse = getenv("LLAMA_SERVER_ROLLBACK_REFUSE") ? atoi(getenv("LLAMA_SERVER_ROLLBACK_REFUSE")) : 0;
+
+        const bool ok = !(n_refuse > 0 && --n_refuse == 0) &&
+            (dft_only ? llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p0, -1) : slot.mem.try_seq_rm(slot.id, p0, -1));
+        if (!ok) {
+            SLT_ERR(slot, "the memory refused to remove the rejected draft tokens from pos %d on\n", p0);
+            if (do_abort) {
+                GGML_ABORT("failed to remove sequence %d with p0=%d\n", slot.id, p0);
+            }
+        }
+        return ok;
+    }
+
+    // ends the request of a slot whose rollback was refused, the other slots go on
+    void slot_reset_rollback(server_slot & slot) {
+        send_error(slot, "a rejected draft could not be removed from the model's memory, so this reply was stopped; please send the request again", ERROR_TYPE_SERVER);
+        slot.prompt_clear();
+        slot.release();
+    }
+
     void send_error(const int id_task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER, const int32_t n_prompt_tokens = 0, const int32_t n_ctx = 0) {
         SRV_ERR("task id = %d, error: %s\n", id_task, error.c_str());
 
@@ -6775,8 +6801,9 @@ private:
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
-                    GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                if (!spec_rollback(slot, ckpt.pos_max + 1, true)) {
+                    slot_reset_rollback(slot);
+                    return;
                 }
             }
 
@@ -6809,6 +6836,12 @@ private:
         });
 
         // update the batch with the sampled/drafted tokens
+        // a request that ended above takes no part in the batch and must not represent it
+        generating.erase(std::remove_if(generating.begin(), generating.end(), [](const server_slot * s) { return s->state != SLOT_STATE_GENERATING; }), generating.end());
+        if (slot_batched && !slot_batched->is_processing()) {
+            slot_batched = generating.empty() ? nullptr : generating.front();
+        }
+
         iterate(generating, [&](server_slot & slot) {
             slot.handle_last_sampled_token(batch);
         });
@@ -8663,7 +8696,10 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
-                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        if (!spec_rollback(slot, ckpt.pos_max + 1)) {
+                            slot_reset_rollback(slot);
+                            return;
+                        }
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
                         if (server_spec_reject_rng_carry()) {
@@ -8729,8 +8765,9 @@ private:
             // at most once per verify batch
             const bool stop_trim = server_spec_stop_trim();
 
-            if (!stop_trim) {
-                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (!stop_trim && !spec_rollback(slot, slot.prompt.tokens.pos_next())) {
+                slot_reset_rollback(slot);
+                return;
             }
 
             for (size_t i = 0; i < ids.size(); ++i) {
@@ -8755,12 +8792,15 @@ private:
                 }();
                 const int32_t n_ahead = spec_limit ? (int32_t) (ids.size() - 1 - i) : 0;
                 if (!process_token(result, slot, n_ahead)) {
-                    if (stop_trim) {
+                    // the reply is complete: a refused rollback only costs its cached prompt
+                    const bool keep_cache = !stop_trim ||
                         spec_stop_trim(slot, n_draft, ids.size() - 1, ids.size() - 1 - i, llama_vocab_is_eog(vocab, ids[i]));
-                    }
 
                     slot.print_timings();
                     send_final_response(slot);
+                    if (!keep_cache) {
+                        slot.prompt_clear();
+                    }
                     slot.release();
 
                     return;
@@ -8769,7 +8809,10 @@ private:
 
             if (stop_trim) {
                 common_speculative_accept(spec.get(), slot.id, ids.size() - 1);
-                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                if (!spec_rollback(slot, slot.prompt.tokens.pos_next())) {
+                    slot_reset_rollback(slot);
+                    return;
+                }
             }
 
             slot.print_timings_tg();
@@ -8794,7 +8837,8 @@ private:
 
     // ids[n_kept - n_drop] of the verify batch stopped the generation: like without a drafter, the cache ends before
     // that token, so a follow-up request continues from the cache instead of evaluating the history again
-    void spec_stop_trim(server_slot & slot, size_t n_draft, size_t n_kept, size_t n_drop, bool stop_eog) {
+    // returns false if the memory refused the rollback, the cache of the slot must then be dropped
+    bool spec_stop_trim(server_slot & slot, size_t n_draft, size_t n_kept, size_t n_drop, bool stop_eog) {
         bool restored = false;
 
         if (n_drop > 0) {
@@ -8819,7 +8863,9 @@ private:
                     GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
-                slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                if (!spec_rollback(slot, ckpt.pos_max + 1)) {
+                    return false;
+                }
                 slot.prompt.tokens.keep_first(ckpt.n_tokens);
                 restored = true;
             } else {
@@ -8834,9 +8880,7 @@ private:
 
         common_speculative_accept(spec.get(), slot.id, n_kept);
 
-        if (!restored) {
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-        }
+        return restored || spec_rollback(slot, slot.prompt.tokens.pos_next());
     }
 
     server_response_reader get_response_reader() {
