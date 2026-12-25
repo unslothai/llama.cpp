@@ -82,6 +82,25 @@ GGML_API bool ggml_gallocr_reserve_n(
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
+// GGML_ALLOC_PLANS=1 (default off): the plans of the last graphs are kept. A step of a few tokens has another graph than a prompt step, or
+// needs more room for one tensor: with a single plan each such change plans the graph again (with a synchronization of the backends), and
+// after it each prompt step that sees more K/V cells once more. A kept plan is used again when the graph has the same operations on the
+// same tensors and fits; otherwise the new plan has the room of both. The buffers never grow for a kept plan.
+// use_plan: true if ggml_gallocr_alloc_graph can follow directly; moved: the tensors of the last graph had other addresses
+GGML_API bool ggml_gallocr_use_plan(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids,
+    bool * moved);
+GGML_API bool ggml_gallocr_has_plan(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids);
+GGML_API bool ggml_gallocr_keeps_plans(ggml_gallocr_t galloc);
+GGML_API void ggml_gallocr_set_keep_plans(ggml_gallocr_t galloc, bool keep);
+
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 // changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
 GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);
