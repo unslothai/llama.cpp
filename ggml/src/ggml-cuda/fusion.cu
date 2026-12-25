@@ -3218,7 +3218,16 @@ static int ggml_cuda_try_fuse_norm_join(ggml_backend_cuda_context * cuda_ctx, gg
 }
 
 // NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
+// GGML_CUDA_MMVQ_GROUP=1 turns the groups on: a group launch takes the table kernels and leaves out the shapes chosen per matrix
+// (GGML_CUDA_MMVQ_WPR, GGML_CUDA_MMVQ_UNROLL and the launches shared by matrices of one type)
 static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_MMVQ_GROUP");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    if (!enabled) {
+        return false;
+    }
     return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
         ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA;
 }
