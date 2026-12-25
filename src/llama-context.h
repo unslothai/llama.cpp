@@ -442,6 +442,7 @@ public:
 
 private:
     uint32_t kv_lend_extent() const;
+    bool     kv_lend_fits(uint64_t n) const;
     bool     kv_lend_grow(uint32_t need, const char * why);
     bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
     bool     kv_lend_rebuild(size_t cache_size);
