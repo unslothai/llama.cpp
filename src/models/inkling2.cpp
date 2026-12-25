@@ -77,6 +77,17 @@ static bool inkling2_rocm_dense(ggml_backend_dev_t dev, int64_t n_tokens) {
         strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") == 0;
 }
 
+// ROCm on RDNA3 and RDNA4 with GGML_HIP_FA_128_BANDED=1: the banded attention has a matrix kernel for prompts with these heads and K/V types, so
+// prompts take it instead of the dense attention, and the full-attention layers need no mask, as on CUDA
+static bool inkling2_rocm_banded(ggml_backend_dev_t dev, ggml_type type_k, ggml_type type_v, int64_t n_embd_head) {
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || strcmp(ggml_backend_reg_name(reg), "ROCm") != 0) {
+        return false;
+    }
+    auto fn = (bool (*)(ggml_backend_dev_t, ggml_type, ggml_type, int64_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_banded_prompts");
+    return fn && fn(dev, type_k, type_v, n_embd_head);
+}
+
 static int inkling2_banded_pos_mode() {
     static const int mode = [] {
         const char * env = getenv("LLAMA_INKLING_BANDED_POS");
@@ -419,7 +430,7 @@ bool llama_model_inkling2::graph::use_banded(int il, bool swa) {
     if (decode_banded && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
         return false;
     }
-    if (inkling2_rocm_dense(dev, n_tokens)) {
+    if (inkling2_rocm_dense(dev, n_tokens) && !inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), hd)) {
         return false;
     }
     for (const auto & [key, ok] : banded_dev_ok) {
@@ -495,7 +506,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
         }
         ggml_backend_dev_t dev = model.dev_layer(il);
         const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
-        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0;
+        causal_devs = strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 || inkling2_rocm_banded(dev, tk, tv, hparams.n_embd_head_k(il));
     }
     // several sequences in a unified cache: the keys of each sequence take the place of the mask, with the positions
     const bool causal_seqs = inp->banded && cparams.n_seq_max > 1 && cparams.kv_unified && inp->banded_pos != 0 &&
@@ -707,7 +718,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             // the causal attention without a mask runs on the CUDA and CPU kernels only
             ggml_backend_dev_t dev = model.dev_layer(il);
             const char * reg = dev ? ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)) : "";
-            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0);
+            const bool causal = !is_swa && banded_causal && (strcmp(reg, "CUDA") == 0 || strcmp(reg, "CPU") == 0 ||
+                inkling2_rocm_banded(dev, cache->type_k(), cache->type_v(), n_embd_head));
             ggml_tensor * m = nullptr;
             if (!causal) {
                 ggml_tensor * mask = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;

@@ -6733,6 +6733,17 @@ static ggml_cuda_memcpy_batch_async_t ggml_cuda_memcpy_batch_async_fn() {
 }
 #endif
 
+// whether a prompt batch of the banded attention runs on a matrix kernel of an AMD device: the model then prefers it to the dense attention
+static bool ggml_backend_cuda_banded_prompts(ggml_backend_dev_t dev, enum ggml_type type_k, enum ggml_type type_v, int64_t n_embd_head) {
+#ifdef GGML_USE_HIP
+    const ggml_backend_cuda_device_context * dev_ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_flash_attn_ext_rdna_128_prompts(dev_ctx->device, type_k, type_v, n_embd_head);
+#else
+    GGML_UNUSED(dev); GGML_UNUSED(type_k); GGML_UNUSED(type_v); GGML_UNUSED(n_embd_head);
+    return false;
+#endif // GGML_USE_HIP
+}
+
 // many small copies in few calls: device copies with one kernel, uploads as one cudaMemcpyBatchAsync (CUDA >= 12.8)
 // Without the batch API (HIP, older CUDA) the uploads are one cudaMemcpyAsync per region, so the MoE cache still serves its cached experts from device memory.
 // GGML_CUDA_COPY_REGIONS_KERNEL=0 puts the device copies in the batch, GGML_CUDA_COPY_BATCH=0 disables both
@@ -6883,6 +6894,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
+    }
+    if (strcmp(name, "ggml_backend_banded_prompts") == 0) {
+        return (void *)ggml_backend_cuda_banded_prompts;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

@@ -2089,6 +2089,12 @@ void ggml_cuda_flash_attn_ext_banded(ggml_backend_cuda_context & ctx, ggml_tenso
         return;
     }
 
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_flash_attn_ext_banded_rdna_128(ctx, dst)) {
+        return;
+    }
+#endif // GGML_USE_HIP
+
     if (sinks && fattn_banded_mma_usable(ctx.device, dst)) {
         fattn_banded_mma_launch(ctx, dst, scale, rel_extent);
         return;
