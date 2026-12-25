@@ -180,6 +180,41 @@ def test_completion_with_required_tool_fast(tool: dict, argument_key: str, strea
 #     do_test_completion_with_required_tool_tiny(server, tool, argument_key, n_predict, stream=stream == CompletionMode.STREAMED)
 
 
+@pytest.mark.parametrize("tools", [None, [TEST_TOOL]])
+def test_gemma4_unnamed_channel(tools: list[dict] | None, tmp_path):
+    # Gemma 4 can open a thinking channel and close it without a name, the answer behind it must not get lost.
+    # The template writes the two tokens here, so the reply starts with them whatever the model does
+    global server
+    template = Path("../../../models/templates/google-gemma-4-31B-it.jinja").read_text(encoding="utf-8")
+    template += "{%- if add_generation_prompt -%}{{- '<|channel><channel|>' -}}{%- endif -%}\n"
+    path_template = tmp_path / "gemma4-unnamed-channel.jinja"
+    path_template.write_text(template, encoding="utf-8")
+    server.jinja = True
+    server.chat_template_file = str(path_template)
+    server.start()
+
+    data = {
+        "max_tokens": 32,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "say hello world"}],
+        "chat_template_kwargs": {"enable_thinking": True},
+        **({"tools": tools} if tools else {}),
+    }
+    res = server.make_request("POST", "/v1/chat/completions", data=data)
+    assert res.status_code == 200, res.body
+    message = res.body["choices"][0]["message"]
+    assert message["content"]
+    assert not message.get("reasoning_content")
+
+    # the stream sends the same text, and not only at the end
+    chunks = list(server.make_stream_request("POST", "/v1/chat/completions", data={**data, "stream": True}))
+    assert not [c for c in chunks if "error" in c]
+    parts = [c["choices"][0]["delta"].get("content") for c in chunks if c.get("choices")]
+    parts = [p for p in parts if p]
+    assert len(parts) > 1
+    assert "".join(parts) == message["content"]
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("tool,argument_key,hf_repo,template_override", [
