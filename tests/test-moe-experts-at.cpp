@@ -8,6 +8,9 @@
 #define TEST_MOE_PROMPT_CHAIN_MAIN test_moe_prompt_chain_main
 #include "test-moe-prompt-chain.cpp"
 #undef main
+#ifdef TEST_MOE_EXPERTS_AT_MAIN // included by another test
+#define main TEST_MOE_EXPERTS_AT_MAIN
+#endif
 
 struct at_state {
     const ggml_tensor *  w    = nullptr;

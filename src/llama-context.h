@@ -741,8 +741,12 @@ private:
         std::vector<std::pair<size_t, size_t>> host; // its byte ranges that are not in the MoE cache
         size_t n_guess = 40u << 20; // bytes to upload before the routing is known
         std::string host_buft; // the memory type that experts are uploaded from, empty: no device for it
+        // LLAMA_MOE_PROMPT_CHAIN_LAYER: the places in the MoE cache for the uploads of the group that is computed
+        const std::vector<llama_moe_cache::stage_place> * places = nullptr;
+        size_t n_host_now = 0, n_host_max = 0; // the most bytes that a group uploaded for one tensor: this group, the group before
     };
     prompt_chain_info chain_info;
+    void lm_chain_places(bool on);
 
     // LLAMA_MOE_EXPERTS_AT (llama-context-experts-at.inc)
     struct experts_at;

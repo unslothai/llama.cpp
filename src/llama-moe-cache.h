@@ -232,6 +232,15 @@ public:
     bool prompt_return(size_t reserve);
     bool prompt_lendable() const;
     bool prompt_loaned() const; // some slots are lent
+    // LLAMA_MOE_PROMPT_CHAIN_LAYER: device memory for the uploads of a prompt, one place of about `bytes` per expert tensor of a layer. It is the
+    // memory of a window of slots (at most max_frac of a group): their experts are evicted and come back with prompt_return(), as after a loan,
+    // but the memory stays mapped, so the free device memory does not change. The same places until then; empty if no group has the slots
+    struct stage_place {
+        ggml_tensor * t;
+        size_t offset;
+        size_t size;
+    };
+    const std::vector<stage_place> & prompt_stage(ggml_backend_t backend, size_t bytes, double max_frac);
     size_t idle_fill(size_t max_bytes); // between requests: experts for the slots that a prompt loan gave back empty
     size_t prompt_lent() const;
 

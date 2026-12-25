@@ -5177,7 +5177,7 @@ void llama_context::lm_release_group_buffers() {
 // LLAMA_MOE_PROMPT_KEEP_FREE_MIB (default 384) free: a draft context computes between two groups
 bool llama_context::lm_keep_wanted() const {
     static const int mode = getenv("LLAMA_MOE_PROMPT_KEEP") != nullptr ? atoi(getenv("LLAMA_MOE_PROMPT_KEEP")) : 0;
-    if (mode == 0 || !moe_cache || (mode == 1 && !moe_cache->prompt_loaned()) || kv_lend.active || sched_child ||
+    if (mode == 0 || !moe_cache || (mode == 1 && moe_cache->prompt_lent() == 0) || kv_lend.active || sched_child ||
             std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; })) {
         return false;
     }
@@ -6475,6 +6475,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         static const bool lend_group_grow = getenv("LLAMA_KV_LEND_GROUP_GROW") == nullptr || atoi(getenv("LLAMA_KV_LEND_GROUP_GROW")) != 0;
         const size_t lend_c_now = kv_lend.active && lend_group_grow ? kv_lend_dev_compute() : 0;
         const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
+        lm_chain_places(lm_sync_mode && lm_union_ok);
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_grow_lim != lm_grow_max) {
@@ -6512,6 +6513,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_set_alloc_limit(sched.get(), false, 0);
         ggml_backend_sched_set_alloc_limit_staging(sched.get(), false);
         lm_merged_active = false;
+        if (chain_info.places != nullptr) {
+            chain_info.places     = nullptr;
+            chain_info.n_host_max = chain_info.n_host_now;
+        }
         if (lend_grow > 0 && st == GGML_STATUS_SUCCESS) {
             const size_t c_group = kv_lend_dev_compute();
             static std::atomic<bool> logged { false };
