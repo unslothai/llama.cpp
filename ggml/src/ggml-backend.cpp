@@ -2348,11 +2348,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 static bool ggml_backend_sched_prefetch_drop_low_headroom(ggml_backend_sched_t sched);
 static bool ggml_backend_sched_prefetch_disable(ggml_backend_sched_t sched, int backend_id = -1);
 
-static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
-    if (sched->callback_realloc != NULL) {
-        sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
-    }
-
+static void ggml_backend_sched_check_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
     if (sched->debug_realloc > 0) {
         // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
         // example: https://github.com/ggml-org/llama.cpp/pull/17143
@@ -2362,6 +2358,17 @@ static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backe
             GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
                     sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
         }
+    }
+}
+
+static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backend_ids_changed, bool graph_size_changed) {
+    if (sched->callback_realloc != NULL) {
+        sched->callback_realloc(sched, &sched->graph, backend_ids_changed, graph_size_changed, sched->callback_realloc_user_data);
+    }
+
+    // with kept plans each new kind of graph gets a plan of its own in the buffers as they are, only a growth of the buffers is checked
+    if (!ggml_gallocr_keeps_plans(sched->galloc)) {
+        ggml_backend_sched_check_realloc(sched, backend_ids_changed, graph_size_changed);
     }
 }
 
@@ -2419,7 +2426,8 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 #endif
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
-        const bool graph_size_changed = sched->prev_graph_size != sched->graph_size || (!keep_plans && ggml_gallocr_is_other_graph(sched->galloc));
+        // (a short step that gets a plan of its own size follows a graph of another ubatch)
+        const bool graph_size_changed = sched->prev_graph_size != sched->graph_size || (keep_plans ? ggml_gallocr_wants_compact(sched->galloc) : ggml_gallocr_is_other_graph(sched->galloc));
 
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation
@@ -2434,7 +2442,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             ggml_backend_synchronize(sched->backends[i]);
         }
 
-        const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        const size_t size_prev = shared || keep_plans ? ggml_backend_sched_get_buffers_size(sched) : 0;
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
@@ -2447,8 +2455,13 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             return false;
         }
 
-        if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
-            ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
+        if ((shared || keep_plans) && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
+            if (shared) {
+                ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
+            }
+            if (keep_plans) {
+                ggml_backend_sched_check_realloc(sched, backend_ids_changed, graph_size_changed);
+            }
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -4521,6 +4534,9 @@ void ggml_backend_sched_set_alloc_limit(ggml_backend_sched_t sched, bool enable,
     GGML_ASSERT(sched);
     sched->alloc_limit_on = enable;
     sched->alloc_limit    = max_grow;
+    // these graphs (prompts read in layer groups) each need more room than the last one: hardly any kept plan fits, and to compare and store
+    // the plans of such large graphs costs more than it saves
+    ggml_gallocr_pause_plans(sched->galloc, enable);
 }
 
 void ggml_backend_sched_set_alloc_headroom(ggml_backend_sched_t sched, size_t headroom) {
