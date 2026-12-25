@@ -2,7 +2,8 @@
   "_doc": [
     "Lines of an earlier pin that a later pin changes on purpose. pin_contract.py accepts a missing line only if",
     "the later pin contains exactly the pinned commit, its own tree lacks the line, and the pair is listed here",
-    "with the right number of lines. A line that several pins carry counts once, for the first of them."
+    "with the right number of lines. A line that several pins carry counts once, for the first of them.",
+    "A whole file that the later pin deletes counts as one line."
   ],
   "replacements": [
     {
