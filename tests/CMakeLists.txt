@@ -567,6 +567,8 @@ target_include_directories(test-cuda-pool-peers PRIVATE ${PROJECT_SOURCE_DIR}/gg
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 llama_build_and_test(test-moe-expert-block.cpp)
+# small kernels of a Qwen4 step on RDNA3 / RDNA4 (GGML_HIP_STEP_FUSE), prints hashes to compare
+llama_build(test-hip-step.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
 llama_build_and_test(test-moe-prompt-by-member.cpp)

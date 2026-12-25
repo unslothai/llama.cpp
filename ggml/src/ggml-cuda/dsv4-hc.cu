@@ -353,9 +353,11 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+#if !defined(GGML_USE_HIP) // not needed there: hc-mix2.cu has the mixer of small steps
     if (weights_scale == nullptr && dsv4_hc_pre_q8_1(ctx, dst)) {
         return;
     }
+#endif // !defined(GGML_USE_HIP)
     // the fused weights chain is F32 only
     GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {

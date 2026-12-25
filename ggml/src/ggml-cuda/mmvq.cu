@@ -6,6 +6,7 @@
 #include "common-math.cuh"
 #include "mmvq.cuh"
 #include "mmvq-wide.h"
+#include "hip-step.h"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -2985,7 +2986,9 @@ static void mul_mat_vec_q_switch_type(
 }
 
 bool ggml_cuda_q8_1_once_enabled() {
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#if defined(GGML_USE_HIP)
+    return ggml_hip_step_part(GGML_HIP_STEP_Q8_1);
+#elif defined(GGML_USE_MUSA)
     return false;
 #else
     static const bool enabled = [] { const char * env = getenv("GGML_CUDA_Q8_1_ONCE"); return env != nullptr && atoi(env) != 0; }();
@@ -3052,7 +3055,11 @@ void * ggml_cuda_q8_1_once_put(ggml_backend_cuda_context & ctx, const ggml_tenso
         once.used += size;
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true)) {
+#if defined(GGML_USE_HIP)
+            GGML_LOG_INFO("%s: the kernel of %s also writes its q8_1 rows (GGML_HIP_STEP_FUSE=1)\n", __func__, out->name);
+#else
             GGML_LOG_INFO("%s: the kernel of %s also writes its q8_1 rows (GGML_CUDA_Q8_1_ONCE=1)\n", __func__, out->name);
+#endif // defined(GGML_USE_HIP)
         }
     }
     return it->second;
@@ -3524,8 +3531,8 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const int n,
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const size_t  nbytes_q8_1 = ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     const bool    hip_multi   = ggml_hip_mmvq_multi_enabled();
-    const void *  src1_q8_1_d = nullptr;
-    if (hip_multi) {
+    const void *  src1_q8_1_d = ggml_cuda_q8_1_once_get(ctx, src1);
+    if (hip_multi && src1_q8_1_d == nullptr) {
         src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     }
     bool   src1_q8_1_cached = src1_q8_1_d != nullptr;
