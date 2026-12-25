@@ -1,4 +1,9 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 #include "fattn-common.cuh"
 
 // nbatch_fa == number of KQ rows to process per iteration
@@ -818,12 +823,12 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -846,7 +851,30 @@ static __global__ void flash_attn_tile(
         NO_DEVICE_CODE;
         return;
     }
+    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed && ncols2 == 1 &&
+            ((DKQ == 64 && ncols1 > 8) || ((DKQ == 96 || DKQ == 128) && ncols1 > 16))) {
+        NO_DEVICE_CODE;
+        return;
+    }
 #endif // AMD_MFMA_AVAILABLE
+#ifdef AMD_WMMA_AVAILABLE
+    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && DKQ == 192 && ncols1 * ncols2 > 16) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // AMD_WMMA_AVAILABLE
+#ifdef VOLTA_MMA_AVAILABLE
+    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && (DKQ == 192 || DKQ == 576) && ncols1 * ncols2 > 16) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // VOLTA_MMA_AVAILABLE
+#ifdef TURING_MMA_AVAILABLE
+    if constexpr ((type_K != GGML_TYPE_F16 || type_V != GGML_TYPE_F16) && !bias_indexed) {
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif // TURING_MMA_AVAILABLE
 
     static_assert(ggml_cuda_fattn_tile_get_config(type_K, type_V, DKQ, DV, ncols1*ncols2) != 0, "kernel config not defined");
 
