@@ -360,6 +360,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     }
     for (llama_device_memory_data & dmd : ret) {
         dmd.compute_shareable = llama_get_compute_shareable(ctx);
+        dmd.encoder_shareable = llama_get_compute_encoder_shareable(ctx);
     }
 
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
@@ -635,6 +636,7 @@ common_device_memory_data_vec common_get_device_memory_data(
         ret[i].moe_borrow_n_tokens = impl[i].moe_borrow_n_tokens;
         ret[i].moe_borrow = impl[i].moe_borrow;
         ret[i].compute_shareable = impl[i].compute_shareable;
+        ret[i].encoder_shareable = impl[i].encoder_shareable;
     }
     return ret;
 }
@@ -836,6 +838,47 @@ int64_t common_fit_backend_overhead(ggml_backend_dev_t dev) {
     return overhead;
 }
 
+static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_encoders; // per device: compute buffer of the projector, counted in the target
+
+bool common_fit_encoder_worth_sharing(int64_t bytes) {
+    static const int64_t min_mib = [] {
+        const char * env = getenv("LLAMA_SHARE_ENCODER_MIN_MIB");
+        return env != nullptr ? int64_t(atoi(env)) : int64_t(96);
+    }();
+    return bytes > 0 && bytes >= min_mib*1024*1024;
+}
+
+void common_fit_set_encoder_compute(ggml_backend_dev_t dev, int64_t bytes) {
+    for (auto & enc : g_fit_encoders) {
+        if (enc.first == dev) {
+            enc.second = bytes;
+            return;
+        }
+    }
+    g_fit_encoders.push_back({ dev, bytes });
+}
+
+// compute: per device, the size of the compute buffers that the encoder can use. The free memory target counts the whole projector, so the
+// smaller of the two is taken off here
+static void common_fit_share_encoder(const std::vector<ggml_backend_dev_t> & devs, std::vector<llama_device_memory_data> & dmds, const std::vector<size_t> & compute) {
+    static bool logged = false;
+    for (const auto & [dev, bytes] : g_fit_encoders) {
+        for (size_t id = 0; id < devs.size() && id < dmds.size(); id++) {
+            if (devs[id] != dev || !dmds[id].encoder_shareable) {
+                continue;
+            }
+            const size_t saved = std::min(compute[id], size_t(std::max<int64_t>(bytes, 0)));
+            dmds[id].mb.compute -= saved;
+            // launchers look for the first words of this line in the binary to know that the fit prices the sharing: keep them
+            if (saved > 0 && !logged) {
+                logged = true;
+                LOG_INF("%s: projector shares compute buffers with the text model (LLAMA_SHARE_ENCODER_BUFFERS): saving %.1f MiB VRAM\n",
+                    __func__, saved/(1024.0*1024.0));
+            }
+        }
+    }
+}
+
 // the extra model runs in a context of its own: one backend overhead on each device of the extra model
 static void common_fit_add_extra_ctx_overhead(const std::vector<ggml_backend_dev_t> & devs, const std::vector<ggml_backend_dev_t> & devs_extra,
         std::vector<llama_device_memory_data> & dmds_extra) {
@@ -900,7 +943,7 @@ static void common_params_fit_impl(
     // its memory is measured again whenever the context it follows changes
     // mp is the main model placement the memory in dmds was measured at
     bool logged_share_compute = false;
-    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * mp) {
+    auto add_extra_memory_sum = [&](dmds_t & dmds, const llama_model_params * mp) {
         if (extra == nullptr) {
             return;
         }
@@ -1018,6 +1061,20 @@ static void common_params_fit_impl(
             LOG_INF("%s: draft shares compute buffers with target (LLAMA_SHARE_COMPUTE_BUFFERS): charging max(target, draft) compute, saving %.1f MiB VRAM\n",
                 __func__, saved_compute/double(MiB));
         }
+    };
+    auto add_extra_memory = [&](dmds_t & dmds, const llama_model_params * mp) {
+        // the compute buffers an encoder can use: those of the main model, which can be those of the extra model too
+        std::vector<size_t> compute;
+        for (const llama_device_memory_data & dmd : dmds) {
+            compute.push_back(dmd.mb.compute);
+        }
+        add_extra_memory_sum(dmds, mp);
+        for (size_t id = 0; extra != nullptr && id < dmds.size() && id < dmds_extra.size(); id++) {
+            if (dmds[id].compute_shareable && dmds_extra[id].compute_shareable) {
+                compute[id] = dmds[id].mb.compute;
+            }
+        }
+        common_fit_share_encoder(devs, dmds, compute);
     };
 
     // largest MoE cache keeping device 0 <= target with all routed experts in host RAM; mem_base = usage without a cache

@@ -48,6 +48,26 @@ struct mtmd_backends {
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
+    // the text context whose compute buffers sched uses, nullptr if it has its own (see mtmd_context_params::text_ctx)
+    llama_context * text_ctx = nullptr;
+
+    // call it before a graph is reserved on sched (the buffers can grow), or written to
+    void claim_compute();
+
+    // after alloc_graph(), before the first write to the graph: the text model can still compute while the graph is built and planned
+    void claim_pending();
+    bool claim_later = false;
+
+    // graph signature -> size of the shared buffers that fit it: with buffers of this size alloc_graph() moves nothing
+    std::map<uint64_t, std::vector<size_t>> sizes_fit;
+    std::vector<size_t> buffer_sizes() const;
+
+    // for the log-mel graphs of the audio preprocessors: they run while the input is tokenized, when the text model can be decoding,
+    // so they never use its compute buffers
+    ggml_backend_sched_t log_mel_sched();
+    ggml_backend_sched_ptr sched_log_mel; // nullptr if they use sched
+    int max_nodes = 0;
+
     size_t output_size = 0;
     std::shared_ptr<ggml_backend_buffer> output_buf;
     ggml_tallocr output_alloc = {};
@@ -68,7 +88,7 @@ struct mtmd_backends {
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, llama_context * text_ctx = nullptr);
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;

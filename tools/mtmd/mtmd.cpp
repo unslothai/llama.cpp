@@ -641,6 +641,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* text_ctx          */ nullptr,
     };
     return params;
 }
@@ -996,7 +997,8 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data,
+                                                   no_alloc || !can_share_compute() ? nullptr : ctx_params.text_ctx);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
@@ -1030,8 +1032,9 @@ struct mtmd_context {
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
             const size_t size = ggml_backend_sched_get_buffer_size(backends->sched.get(), backends->ptrs[i]);
             if (size > 1) {
-                LOG_INF("%s: %10s compute buffer size = %8.2f MiB\n", __func__,
-                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0);
+                LOG_INF("%s: %10s compute buffer size = %8.2f MiB%s\n", __func__,
+                        ggml_backend_buft_name(backends->bufts[i]), size / 1024.0 / 1024.0,
+                        backends->text_ctx ? " (the one of the text model, LLAMA_SHARE_ENCODER_BUFFERS=1)" : "");
             }
         }
 
@@ -1484,6 +1487,11 @@ struct mtmd_context {
         GGML_ASSERT(image_preproc != nullptr);
     }
 
+    // the audio generation steps run between the decodes of a reply and keep contexts of their own
+    bool can_share_compute() const {
+        return !models.gen_a;
+    }
+
     void init_audio(bool warmup) {
         GGML_ASSERT(ctx_a != nullptr);
         audio_preproc.reset();
@@ -1658,7 +1666,7 @@ struct mtmd_context {
         // initialize audio preprocessor
         if (audio_preproc) {
             audio_preproc->mel_config.n_threads = n_threads;
-            audio_preproc->mel_config.sched     = backends->sched.get();
+            audio_preproc->mel_config.sched     = backends->log_mel_sched();
             audio_preproc->initialize();
             // only the preprocessors that use the log-mel graph fill n_fft_bins
             if (audio_preproc->mel_config.n_fft_bins > 0 && warmup) {
@@ -5906,6 +5914,10 @@ int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx) {
     return ctx->backends->n_reallocs_unexpected;
 }
 
+bool mtmd_shares_text_compute(const mtmd_context * ctx) {
+    return ctx->backends->text_ctx != nullptr;
+}
+
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx) {
     size_t res = 0;
     for (const auto & [dev, size] : ctx->backends->get_mem_compute()) {
@@ -5940,6 +5952,9 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
         }
         mtmd_memory_usage res;
         res.backend_mem_usage = std::move(total_mem);
+        if (ctx->can_share_compute()) {
+            res.backend_mem_shareable = ctx->backends->get_mem_compute();
+        }
         res.image_max_tokens  = ctx->ctx_v ? ctx->ctx_v->model.image_max_tokens() : -1;
         res.use_non_causal    = ctx->ctx_v ? mtmd_decode_use_non_causal(ctx.get(), nullptr) : false;
         return res;

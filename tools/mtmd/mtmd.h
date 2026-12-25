@@ -134,6 +134,11 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // the context that decodes the output, NULL to always give the encoder compute buffers of its own (default)
+    // LLAMA_SHARE_ENCODER_BUFFERS=1: the encoder uses the compute buffers of this context if both are on the same GPU. The caller must not
+    // encode while the context (or a draft context of it) decodes
+    struct llama_context * text_ctx;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -646,6 +651,8 @@ struct mtmd_memory_usage {
     // for models that use non-causal attention, max_tokens must not exceed n_ubatch of llama_context
     int image_max_tokens;
     bool use_non_causal;
+    // the part of backend_mem_usage that the encoder can take from the compute buffers of the text context, see mtmd_context_params::text_ctx
+    std::map<ggml_backend_dev_t, size_t> backend_mem_shareable = {};
 };
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,

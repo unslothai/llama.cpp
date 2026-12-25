@@ -102,6 +102,14 @@ void common_fit_reset_shortfalls();
 // the part of a shortfall that these and the extra model on the device cannot cover
 void common_fit_set_sidecar(ggml_backend_dev_t dev, int64_t bytes);
 bool common_fit_shortfalls_covered();
+
+// bytes of that target the encoder can take from the compute buffers of the main model (LLAMA_SHARE_ENCODER_BUFFERS=1): where the context
+// allows it, the fit counts the larger of the two
+void common_fit_set_encoder_compute(ggml_backend_dev_t dev, int64_t bytes);
+
+// whether an encoder with a compute buffer of this size is worth the sharing: the encoder waits for the text that is still computed, a few ms
+// per picture. LLAMA_SHARE_ENCODER_MIN_MIB, default 96
+bool common_fit_encoder_worth_sharing(int64_t bytes);
 // smallest n_ubatch the fit may step down to: n_ubatch itself (no step-down) when it is not the default or LLAMA_FIT_UBATCH_STEPDOWN=0
 uint32_t common_fit_ubatch_min(uint32_t n_ubatch);
 // available system memory in bytes, -1 if unknown (Linux: MemAvailable capped by the cgroup v2 limit; Windows: min(available
@@ -185,6 +193,7 @@ struct common_device_memory_data {
     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
     size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
     bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
+    bool    encoder_shareable; // the encoder of a projector uses the compute buffers of the context, see llama_get_compute_encoder_shareable
 };
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;

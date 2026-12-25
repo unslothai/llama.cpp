@@ -260,6 +260,11 @@ struct llama_context {
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
+    // LLAMA_SHARE_ENCODER_BUFFERS, see llama_get_compute_encoder_shareable
+    bool                 sched_encoder_shareable() const;
+    ggml_backend_sched_t sched_encoder_attach(ggml_backend_dev_t dev);
+    void                 sched_encoder_claim();
+
     //
     // training
     //
@@ -678,6 +683,9 @@ private:
 
     // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
     bool sched_child = false;
+
+    // an encoder outside of libllama allocates in the compute buffers of this context, see sched_encoder_attach
+    bool sched_encoder = false;
 
     // the contexts whose scheduler is a child of the scheduler of this context
     std::vector<llama_context *> ctx_children;
