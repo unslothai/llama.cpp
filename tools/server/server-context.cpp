@@ -1249,8 +1249,9 @@ struct server_slot {
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    // a sampler that remembers its own draw (Mirostat, adaptive-p) needs matching: greedy drafts, as without probabilistic drafting
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && task->params.sampling.temp > 0.0f && !common_sampler_draw_has_history(task->params.sampling);
     }
 
     void add_token(const completion_token_output & token) {

@@ -1702,12 +1702,29 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     return 0.0f;
 }
 
+bool common_sampler_draw_has_history(const common_params_sampling & params) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SPEC_STATEFUL_MATCH");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    // Mirostat moves its surprise limit when it draws. Adaptive-p counts a token only if it is the one it drew, and does not
+    // report its seed, so the uniforms of the rejection test would be the same ones in every reply.
+    // All others keep nothing (dist and xtc: only their stream, one draw per token whatever the token is) or change in accept,
+    // with the emitted token (penalties, dry, grammar, reasoning budget). tests/test-sampler-draw-history.cpp checks this list
+    return enabled && (params.mirostat != 0 ||
+            std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) != params.samplers.end());
+}
+
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first) {
     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+
+    if (common_sampler_draw_has_history(gsmpl->params)) {
+        return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+    }
 
     std::vector<llama_token> result;
     result.reserve(idxs.size());

@@ -65,6 +65,44 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
+    // A request can select a sampler that remembers its own draw after a probabilistic drafter has loaded. The emitted tokens
+    // are then the chain's own draws, also when a checkpoint restore (llama-server, a cache that cannot drop a partial draft)
+    // puts the sampler back and draws the accepted tokens again.
+    for (const int mirostat : { 0, 1, 2 }) {
+        auto stateful = sampling;
+        stateful.mirostat = mirostat;
+        if (mirostat == 0) {
+            stateful.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P);
+            stateful.adaptive_target = 0.1f;
+        }
+        common_sampler_ptr direct(common_sampler_init(model_tgt, stateful));
+        common_sampler_ptr verify(common_sampler_init(model_tgt, stateful));
+        for (int i = 0; i < 64; ++i) {
+            const llama_tokens draft = { dist_tgt->data[i % dist_tgt->size].id };
+            const std::vector<llama_token_data> q = { { draft.front(), 0.0f, 1.0f } };
+            common_sampler_ptr save(common_sampler_clone(verify.get()));
+            const auto got = common_sampler_sample_and_accept_n_rejection(verify.get(), ctx_tgt, { -1, -1 }, draft, { q });
+            const bool restore = i % 2 == 1;
+            if (restore) {
+                common_sampler_copy_keep_rng(save.get(), verify.get());
+            }
+            for (const llama_token id : got) {
+                const llama_token expected = common_sampler_sample(direct.get(), ctx_tgt, -1);
+                common_sampler_accept(direct.get(), expected, true);
+                llama_token again = id;
+                if (restore) {
+                    again = common_sampler_sample(verify.get(), ctx_tgt, -1);
+                    common_sampler_accept(verify.get(), id, true);
+                }
+                if (id != expected || again != expected) {
+                    LOG_ERR("mirostat=%d, step=%d%s: emitted %d, drawn again %d, the target alone draws %d\n",
+                            mirostat, i, restore ? ", restored" : "", id, again, expected);
+                    return 1;
+                }
+            }
+        }
+    }
+
     // A draft whose probability is NaN: the verify step has to return the token a fresh target sampler draws, and leave the
     // sampler in the same state. Without the check the residual drops exactly that token.
     const char * guard = std::getenv("LLAMA_SERVER_NONFINITE_GUARD");
