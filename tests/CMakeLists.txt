@@ -474,6 +474,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-draft-head-view calls the CPU backe
 endif() # test-draft-head-view
 # needs a k-pool model, see tests/test-qsa-kpool-reuse.sh
 llama_build(test-qsa-kpool-reuse.cpp)
+# needs a qwen4exp model, see tests/test-qsa-pool-inplace.sh
+llama_build(test-qsa-pool-inplace.cpp)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 

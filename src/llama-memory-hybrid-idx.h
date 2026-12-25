@@ -88,6 +88,19 @@ public:
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
+    // Whether a pooled key replaces the raw key of its pool's last member instead of taking a slot of its own in every row.
+    // A complete pool can then not be pooled again: it stays valid until its last member is removed, and the raw keys of the
+    // other members stay in place, so a cut in the middle of a pool loses nothing.
+    bool get_kpool_inplace() const { return hparams_idx.indexer_kpool > 0 && hparams_idx.indexer_kpool_row == 1; }
+
+    // Cells of the indexer cache that hold no token. The padded pools of the in-place mode write only these.
+    uint32_t kpool_n_free() const;
+
+    // In-place mode, a check only: note that a ubatch writes raw keys into cells, then that it pools members into the last one.
+    // Warns once if a member already gave up its raw key, which needs an edit the caches refuse.
+    void kpool_inplace_raw (size_t cell);
+    void kpool_inplace_pool(const std::array<size_t, 8> & members, uint32_t kpool);
+
     // Which cells of a sequence make up which pool of kpool consecutive positions (or cells, in order mode).
     // It is kept here because it outlives the batch: pools are fixed by the positions relative to the
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
@@ -157,6 +170,9 @@ private:
     std::unique_ptr<kpool_layout> kpool_lay;
 
     kpool_scratch kpool_scr;
+
+    std::vector<uint8_t> kpool_done; // in-place mode: per global cell, its row holds a pooled key
+    bool kpool_warned = false;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -235,7 +251,7 @@ public:
 
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
-    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+    uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1 (0 only in the in-place mode, with no free cell).
     // Most complete pools of any one sequence of the ubatch, so no token sees more. UINT32_MAX in the full-cache context.
     uint32_t get_n_kpool_seq_max() const;
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
