@@ -3,7 +3,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Check that a gfx12 ROCm bundle's hipBLASLt extop code objects carry the `s_wait_alu` register waits (since ROCm/rocm-libraries#16097).
 
-Waits show a new enough build, not that ROCm/rocm-libraries#17314 is fixed; extop_<gfx>.co must stay uncompressed for the raw byte scan.
+The waits mark a new enough build, not a proven fix for ROCm/rocm-libraries#17314; extop_<gfx>.co is uncompressed, so raw bytes suffice.
 """
 
 from __future__ import annotations
