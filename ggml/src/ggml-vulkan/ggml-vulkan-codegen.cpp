@@ -1256,18 +1256,18 @@ vk_pipeline ggml_vk_codegen_recompiled_pipeline(vk_device & device, const vk_pip
     auto & cache = device->generated_pipelines[anchor.get()];
     auto it = cache.find(std::string());
     if (it != cache.end()) {
-        return it->second;
+        return it->second.pipeline;
     }
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
     auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt);
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: using the original pipeline for %s: %s\n", anchor->name.c_str(), result.error.c_str());
-        cache[std::string()] = nullptr;
+        cache[std::string()] = { nullptr, true };
         return nullptr;
     }
     vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, anchor->name + "_rc", result.spirv,
                                                            anchor->push_constant_size, anchor->parameter_count);
-    cache[std::string()] = pipeline;
+    cache[std::string()] = { pipeline, true };
     return pipeline;
 }
 
@@ -1298,8 +1298,59 @@ static std::string epilogue_signature(const vk_epilogue & ep) {
     return sig;
 }
 
-static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipeline & anchor, const vk_epilogue & ep) {
-    if (!anchor->compiled) {
+vk_pipeline ggml_vk_codegen_build_variant(vk_device & device, const vk_pipeline & anchor, const std::string & epilogue, size_t n_slots,
+                                          uint32_t push_constant_size, uint32_t parameter_count) {
+    vk_device_struct::generated_pipeline * entry; // stays where it is when the map grows
+    std::string name;
+    {
+        std::unique_lock<std::mutex> lock(device->generated_pipelines_mutex);
+        const auto res = device->generated_pipelines[anchor.get()].try_emplace(epilogue);
+        entry = &res.first->second;
+        if (!res.second) {
+            device->generated_pipelines_cv.wait(lock, [&] { return entry->done; });
+            return entry->pipeline;
+        }
+        name = anchor->name + "_ep" + std::to_string(device->generated_pipeline_count++);
+    }
+    vk_pipeline pipeline;
+    auto done = [&] {
+        {
+            std::lock_guard<std::mutex> guard(device->generated_pipelines_mutex);
+            entry->pipeline = pipeline;
+            entry->done     = true;
+        }
+        device->generated_pipelines_cv.notify_all();
+    };
+    try {
+        const auto t_start = std::chrono::steady_clock::now();
+        const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
+        const auto & result = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt, epilogue, n_slots);
+        if (result.spirv.empty()) {
+            GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
+            if (codegen_verbose()) {
+                fprintf(stderr, "%s\n", epilogue.c_str());
+            }
+        } else {
+            const double compile_ms = ms_since(t_start);
+            const auto   t_driver   = std::chrono::steady_clock::now();
+            pipeline = ggml_vk_create_pipeline_variant(device, anchor, name, result.spirv, push_constant_size, parameter_count);
+            if (codegen_verbose()) {
+                // print to stderr directly, since some tools filter the ggml log
+                fprintf(stderr, "ggml_vulkan: codegen %s from %s in %.1f ms (shaderc %.1f, pipeline %.1f)\n%s",
+                        name.c_str(), anchor->name.c_str(), ms_since(t_start), compile_ms, ms_since(t_driver), epilogue.c_str());
+            }
+        }
+    } catch (...) {
+        done();
+        throw;
+    }
+    done();
+    return pipeline;
+}
+
+static vk_pipeline find_or_compile_pipeline(ggml_backend_vk_context * ctx, const vk_pipeline & anchor, const vk_epilogue & ep) {
+    vk_device & device = ctx->device;
+    if (!anchor->initialized) {
         ggml_vk_load_shaders(device, anchor);
     }
     const std::string signature = epilogue_signature(ep);
@@ -1315,47 +1366,23 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const uint32_t first_binding = anchor->parameter_count;
     GGML_ASSERT(first_binding + ep.buffers.size() <= MAX_PARAMETER_COUNT);
     const std::string epilogue = generate_epilogue_glsl(ep, first_binding);
+    const uint32_t push_constant_size = epilogue_push_constant_size(anchor->push_constant_size, ep.tensors.size());
+    const uint32_t parameter_count    = first_binding + (uint32_t) ep.buffers.size();
+    if (ep.anchor->op == GGML_OP_MUL_MAT) {
+        ggml_vk_prepare_hurry((int) ep.anchor->src[1]->ne[1]);
+    }
+    vk_pipeline pipeline = ggml_vk_codegen_build_variant(device, anchor, epilogue, ep.tensors.size(), push_constant_size, parameter_count);
+    if (pipeline && ep.anchor->op == GGML_OP_MUL_MAT) {
+        ggml_vk_prepare_mat_vec(ctx, ep.anchor, false, anchor, pipeline, epilogue, ep.tensors.size(), push_constant_size, parameter_count);
+    }
     std::lock_guard<std::mutex> guard(device->generated_pipelines_mutex);
-    auto & by_signature = device->generated_pipelines_by_signature[anchor.get()];
-    auto & cache = device->generated_pipelines[anchor.get()];
-    auto it = cache.find(epilogue);
-    if (it != cache.end()) {
-        by_signature[signature] = it->second;
-        return it->second;
-    }
-
-    const auto t_start = std::chrono::steady_clock::now();
-    const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
-    if (result.spirv.empty()) {
-        GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
-        if (codegen_verbose()) {
-            fprintf(stderr, "%s\n", epilogue.c_str());
-        }
-        cache[epilogue] = nullptr;
-        by_signature[signature] = nullptr;
-        return nullptr;
-    }
-
-    const double compile_ms = ms_since(t_start);
-    const auto   t_driver   = std::chrono::steady_clock::now();
-    const std::string name = anchor->name + "_ep" + std::to_string(device->generated_pipeline_count++);
-    vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, name, result.spirv,
-        epilogue_push_constant_size(anchor->push_constant_size, ep.tensors.size()), first_binding + (uint32_t) ep.buffers.size());
-    cache[epilogue] = pipeline;
-    by_signature[signature] = pipeline;
-
-    if (codegen_verbose()) {
-        // print to stderr directly, since some tools filter the ggml log
-        fprintf(stderr, "ggml_vulkan: codegen %s from %s in %.1f ms (shaderc %.1f, pipeline %.1f)\n%s",
-                name.c_str(), anchor->name.c_str(), ms_since(t_start), compile_ms, ms_since(t_driver), epilogue.c_str());
-    }
+    device->generated_pipelines_by_signature[anchor.get()][signature] = pipeline;
     return pipeline;
 }
 
-vk_pipeline ggml_vk_codegen_epilogue_pipeline(vk_device & device, const vk_pipeline & anchor, vk_epilogue & ep) {
+vk_pipeline ggml_vk_codegen_epilogue_pipeline(ggml_backend_vk_context * ctx, const vk_pipeline & anchor, vk_epilogue & ep) {
     if (ep.anchor_pipeline != anchor.get()) {
-        ep.pipeline = find_or_compile_pipeline(device, anchor, ep);
+        ep.pipeline = find_or_compile_pipeline(ctx, anchor, ep);
         ep.anchor_pipeline = anchor.get();
     }
     return ep.pipeline;
@@ -1650,7 +1677,7 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
             anchor = ggml_vk_op_get_pipeline(ctx, node->src[0], node->src[1], node->src[2], node, node->op);
         }
     }
-    if (!anchor || !ggml_vk_codegen_epilogue_pipeline(ctx->device, anchor, ep)) {
+    if (!anchor || !ggml_vk_codegen_epilogue_pipeline(ctx, anchor, ep)) {
         return false;
     }
 

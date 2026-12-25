@@ -2535,6 +2535,15 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
     }
 }
 
+// The Vulkan backend builds a kernel when a step first needs it, and a step of one token has other kernels than one of 2 to 8:
+// warm up with both, or the first answer waits for the ones that are missing (1 to 4 s when the driver does not know them).
+static bool common_warmup_both_widths(const common_params & params) {
+    const char * env = getenv("GGML_VK_PREPARE_KERNELS");
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    return (env == nullptr || atoi(env) != 0) && params.n_gpu_layers != 0 && params.n_batch >= 2 && params.n_ubatch >= 2 &&
+        reg != nullptr && ggml_backend_reg_dev_count(reg) > 0;
+}
+
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
     common_init_result_ptr res(new common_init_result(params, model_only));
 
@@ -2644,6 +2653,13 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            if (common_warmup_both_widths(params) && tmp.size() <= 2) {
+                tmp.resize(tmp.size() == 1 ? 2 : 1, tmp[0]);
+                common_batch other = common_batch_get_one(lctx, tmp);
+                common_batch_set_zero_state(other, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, other.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);

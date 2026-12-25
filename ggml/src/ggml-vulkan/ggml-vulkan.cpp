@@ -671,12 +671,6 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     GGML_ASSERT(parameter_count <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(wg_denoms[0] > 0 && wg_denoms[1] > 0 && wg_denoms[2] > 0); // NOLINT
 
-    pipeline->entrypoint = entrypoint;
-    pipeline->specialization_constants = specialization_constants;
-    pipeline->disable_robustness = disable_robustness;
-    pipeline->require_full_subgroups = require_full_subgroups;
-    pipeline->required_subgroup_size = required_subgroup_size;
-
     vk::ShaderModuleCreateInfo shader_module_create_info({}, spv_size, reinterpret_cast<const uint32_t *>(spv_data));
 
     // Patch SPIR-V to enable supported FP16 float controls, avoiding the need
@@ -930,13 +924,18 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
 vk_pipeline ggml_vk_create_pipeline_variant(vk_device & device, const vk_pipeline & base, const std::string & name,
                                             const std::vector<uint32_t> & spirv, uint32_t push_constant_size,
                                             uint32_t parameter_count) {
-    GGML_ASSERT(base->compiled);
+    GGML_ASSERT(base->initialized);
     vk_pipeline pipeline = std::make_shared<vk_pipeline_struct>();
     pipeline->name = name;
     pipeline->parameter_count = parameter_count;
     pipeline->push_constant_size = push_constant_size;
     pipeline->wg_denoms = base->wg_denoms;
     pipeline->align = base->align;
+    pipeline->entrypoint = base->entrypoint;
+    pipeline->specialization_constants = base->specialization_constants;
+    pipeline->disable_robustness = base->disable_robustness;
+    pipeline->require_full_subgroups = base->require_full_subgroups;
+    pipeline->required_subgroup_size = base->required_subgroup_size;
     pipeline->initialized = true;
 #if defined(VK_EXT_shader_64bit_indexing)
     pipeline->is_64b_indexing = base->is_64b_indexing;
@@ -2368,20 +2367,32 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
     return recipe;
 }
 
-// Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
-static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
+// Pipeline specializations and devices share the SPIR-V: the kernels of a mat-vec for 2 to 8 columns are one shader.
+const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     struct entry {
         std::once_flag once;
         vk_compiled_shader shader;
     };
-    static std::mutex mutex;
-    static std::unordered_map<std::string, entry> cache;
+    struct shaders {
+        std::mutex mutex;
+        std::unordered_map<std::string, entry> cache;
+    };
+    static shaders & all = *new shaders; // never freed, a builder thread may use it while the process ends
+    std::string text = std::string(data, size) + (optimize ? '1' : '0');
+    if (!epilogue.empty()) {
+        text += "\nEPILOGUE " + std::to_string(n_slots) + "\n" + epilogue;
+    }
     entry * e;
     {
-        std::lock_guard<std::mutex> guard(mutex);
-        e = &cache[std::string(data, size) + (optimize ? '1' : '0')];
+        std::lock_guard<std::mutex> guard(all.mutex);
+        e = &all.cache[text];
     }
-    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize); });
+    std::call_once(e->once, [&] {
+        if (!ggml_vk_shader_file_find(text, e->shader.spirv)) {
+            e->shader = ggml_vk_compile_variant(size, data, optimize, epilogue, n_slots);
+            ggml_vk_shader_file_add(text, e->shader.spirv);
+        }
+    });
     return e->shader;
 }
 
@@ -2801,6 +2812,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 pipeline->push_constant_size = push_constant_size;
                 pipeline->wg_denoms = wg_denoms;
                 pipeline->align = align;
+                pipeline->shader_data = shader_data;
+                pipeline->shader_size = shader_size;
+                pipeline->entrypoint = entrypoint;
+                pipeline->specialization_constants = specialization_constants;
+                pipeline->disable_robustness = disable_robustness;
+                pipeline->require_full_subgroups = require_full_subgroups;
+                pipeline->required_subgroup_size = required_subgroup_size;
                 pipeline->initialized = true;
 #if defined(VK_EXT_shader_64bit_indexing)
                 pipeline->is_64b_indexing = (i == 1);
@@ -2825,8 +2843,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 claimed_task.pipeline = pipeline;
                 claimed_task.shader_size = shader_size;
                 claimed_task.shader_data = shader_data;
-                pipeline->shader_data = shader_data;
-                pipeline->shader_size = shader_size;
                 claimed_task.entrypoint = entrypoint;
                 claimed_task.parameter_count = parameter_count;
                 claimed_task.wg_denoms = wg_denoms;
@@ -5584,8 +5600,42 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (wait_pipeline) {
         std::unique_lock<std::mutex> wait_lock(device->compile_mutex);
         device->compile_cv.wait(wait_lock, [&] {
-            return wait_pipeline->compiled.load();
+            return wait_pipeline->compiled.load() || !wait_pipeline->compile_pending;
         });
+        if (!wait_pipeline->compiled) {
+            wait_lock.unlock();
+            ggml_vk_load_shaders(device, requested); // a builder thread failed: try it here, where an error is shown
+        }
+    }
+}
+
+// Builds a pipeline that ggml_vk_load_shaders has set up, on a builder thread: the walk writes device state that a thread
+// recording a graph reads, so it stays out of here.
+void ggml_vk_build_pipeline(vk_device & device, vk_pipeline & pipeline) {
+    {
+        std::lock_guard<std::mutex> guard(device->compile_mutex);
+        if (!pipeline->initialized || pipeline->compiled || pipeline->compile_pending) {
+            return;
+        }
+        pipeline->compile_pending = true;
+    }
+    try {
+        const std::string recipe = ggml_vk_shader_recipe(device, pipeline->shader_size, pipeline->shader_data);
+        const auto & shader = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt);
+        if (shader.spirv.empty()) {
+            throw std::runtime_error(shader.error);
+        }
+        ggml_vk_create_pipeline_func(device, pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
+                                     pipeline->entrypoint, pipeline->parameter_count, pipeline->wg_denoms,
+                                     pipeline->specialization_constants, pipeline->disable_robustness,
+                                     pipeline->require_full_subgroups, pipeline->required_subgroup_size);
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> guard(device->compile_mutex);
+            pipeline->compile_pending = false;
+        }
+        device->compile_cv.notify_all();
+        throw;
     }
 }
 
@@ -8090,6 +8140,29 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
     return aligned_k_tail && configs[idx].aligned_k_tail ? configs[idx].aligned_k_tail : configs[idx].unaligned;
 }
 
+// The number of columns also picks the tile size of a matrix product. Build the kernels of the other sizes too, after those of
+// ggml_vk_prepare_mat_vec.
+static void ggml_vk_prepare_matmul(ggml_backend_vk_context * ctx, const std::vector<vk_matmul_pipeline_pair> & configs, const vk_pipeline & pipeline) {
+    if (pipeline->widths_prepared || !ggml_vk_prepare_enabled(ctx->device)) {
+        return;
+    }
+    pipeline->widths_prepared = true;
+    for (auto kind : { &vk_matmul_pipeline_pair::unaligned, &vk_matmul_pipeline_pair::aligned, &vk_matmul_pipeline_pair::aligned_k_tail }) {
+        if (std::none_of(configs.begin(), configs.end(), [&](const vk_matmul_pipeline_pair & c) { return c.*kind == pipeline; })) {
+            continue;
+        }
+        for (const vk_matmul_pipeline_pair & c : configs) {
+            vk_pipeline other = c.*kind;
+            if (other && other != pipeline && !other->compiled && !other->widths_prepared) {
+                other->widths_prepared = true;
+                vk_device device = ctx->device;
+                ggml_vk_prepare(0, 10, [device, other]() mutable { ggml_vk_build_pipeline(device, other); });
+            }
+        }
+        break;
+    }
+}
+
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool mul_mat_id) {
@@ -8681,6 +8754,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         return narrow_fp8 ? map.front().aligned : ggml_vk_guess_matmul_pipeline_map(ctx, map, ne01, ne11, aligned, false, aligned_k_tail);
     };
     vk_pipeline pipeline = select_pipeline(*mmp_map);
+    ggml_vk_prepare_matmul(ctx, *mmp_map, pipeline);
 
     const bool narrow_n = narrow_fp8 || (mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max);
     uint32_t narrow_max_split_k = 8;
@@ -9033,21 +9107,22 @@ static ggml_type ggml_vk_mat_vec_y_type(const ggml_tensor * b, bool indexed) {
     return widen ? GGML_TYPE_F32 : b->type;
 }
 
-vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y) {
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y, uint32_t n_cols) {
     const bool indexed = dst->op == GGML_OP_MUL_MAT_ID;
     const ggml_tensor * a = dst->src[swap_inputs ? 1 : 0];
     const ggml_tensor * b = dst->src[swap_inputs ? 0 : 1];
     const uint32_t m = dst->ne[swap_inputs ? 1 : 0];
+    const int64_t cols = n_cols ? n_cols : b->ne[1];
 
     auto get_pipeline = [&](ggml_type b_type) {
         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, dst->type, m, a->ne[0]) :
-                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, b->ne[1], m, a->ne[0]);
+                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, cols, m, a->ne[0]);
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
     vk_pipeline pipeline;
     if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
-        (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
-        ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
+        (cols * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
+        ggml_vk_should_use_mmvq(ctx->device, a->ne[1], indexed ? b->ne[2] : cols, b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }
     quantize_y = pipeline != nullptr;
@@ -9058,6 +9133,38 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
     return pipeline;
+}
+
+// A driver takes up to 3 s for one mat-vec kernel of 8 columns, and each number of columns from 2 to 8 has its own. So the first
+// short step of each width (the rest of a prompt, a draft) stood still for 1 to 14 s. With the first of them the others are
+// built too, on other threads; 4 columns first, that is how the server ends a prompt.
+void ggml_vk_prepare_mat_vec(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, const vk_pipeline & anchor, const vk_pipeline & pipeline,
+                             const std::string & epilogue, size_t n_slots, uint32_t push_constant_size, uint32_t parameter_count) {
+    const ggml_tensor * b = dst->src[swap_inputs ? 0 : 1];
+    if (b->ne[1] < 2 || b->ne[2] != 1 || b->ne[3] != 1 || pipeline->widths_prepared || !ggml_vk_prepare_enabled(ctx->device)) {
+        return;
+    }
+    pipeline->widths_prepared = true;
+    static const uint32_t order[] = { 4, 3, 2, 5, 6, 7, 8 };
+    for (int rank = 0; rank < 7; ++rank) {
+        const uint32_t cols = order[rank];
+        if (cols == b->ne[1] || cols > ggml_vk_mul_mat_vec_max_cols(ctx->device)) {
+            continue;
+        }
+        bool quantize_y;
+        vk_pipeline other = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y, cols);
+        if (!other || other == anchor || !other->initialized || other->parameter_count != anchor->parameter_count || other->push_constant_size != anchor->push_constant_size) {
+            continue;
+        }
+        vk_device device = ctx->device;
+        if (epilogue.empty()) {
+            ggml_vk_prepare(cols, rank, [device, other]() mutable { ggml_vk_build_pipeline(device, other); });
+        } else {
+            ggml_vk_prepare(cols, rank, [=]() mutable {
+                ggml_vk_codegen_build_variant(device, other, epilogue, n_slots, push_constant_size, parameter_count);
+            });
+        }
+    }
 }
 
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
@@ -9242,6 +9349,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     } else {
         if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, dmmv)) {
             dmmv = recompiled;
+        }
+        if (batch_n) {
+            ggml_vk_prepare_hurry(ne11);
+            ggml_vk_prepare_mat_vec(ctx, dst, swap_inputs, dmmv, dmmv);
         }
         if (ctx->num_additional_fused_ops > 0) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 1];
@@ -10251,6 +10362,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8 && batch_aligned;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    ggml_vk_prepare_matmul(ctx, *mmp_map, pipeline);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -17763,6 +17875,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
         ctx->keepalive_stop.set_value();
         ctx->keepalive_thread.join();
     }
+    ggml_vk_kernels_end();
     // discard any unsubmitted command buffers
     ctx->compute_ctx.reset();
     // wait for any pending command buffers to finish
@@ -21726,6 +21839,7 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
     ggml_backend_vk_context * ctx = new ggml_backend_vk_context;
     ggml_vk_init(ctx, dev_num);
     ggml_vk_start_keepalive(ctx);
+    ggml_vk_kernels_begin();
 
     ggml_backend_t vk_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_vk_guid(),

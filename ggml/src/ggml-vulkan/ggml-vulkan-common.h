@@ -41,6 +41,21 @@ struct vk_compiled_shader {
 
 vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue = {}, size_t n_slots = 0);
 std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const char * data);
+// The same, compiled once per process and text, and taken from the file of an earlier start if there is one.
+const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize, const std::string & epilogue = {}, size_t n_slots = 0);
+void ggml_vk_build_pipeline(vk_device & device, vk_pipeline & pipeline);
+
+// kernels: the SPIR-V of earlier starts, and threads that build kernels before a step needs them (ggml-vulkan-kernels.h)
+void ggml_vk_kernels_begin(); // a context begins
+void ggml_vk_kernels_end();
+bool ggml_vk_shader_file_find(const std::string & text, std::vector<uint32_t> & spirv);
+void ggml_vk_shader_file_add(const std::string & text, const std::vector<uint32_t> & spirv);
+bool ggml_vk_prepare_enabled(const vk_device & device);
+void ggml_vk_prepare(int group, int rank, std::function<void()> job);
+void ggml_vk_prepare_hurry(int group);
+// Builds what the other batch widths of mat-vec `dst` need. epilogue: its generated code, empty without one.
+void ggml_vk_prepare_mat_vec(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, const vk_pipeline & anchor, const vk_pipeline & pipeline,
+                             const std::string & epilogue = {}, size_t n_slots = 0, uint32_t push_constant_size = 0, uint32_t parameter_count = 0);
 void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline);
 vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, uint32_t n_kv_heads, ggml_type k_type, ggml_type v_type, bool f32acc, uint32_t qk_ratio, bool kv_rows, bool allow_flip = true);
 vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc, bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type, uint32_t bias_bins, uint32_t gqa_tok, bool use_fp8);
@@ -155,7 +170,8 @@ enum vk_mul_mat_path {
 };
 vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const ggml_tensor * dst);
 bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool swap_inputs = false);
-vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y);
+// n_cols: the kernel for this number of columns instead of the number that dst has
+vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_tensor * dst, bool swap_inputs, bool & quantize_y, uint32_t n_cols = 0);
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
 
 // flash-attn

@@ -740,3 +740,6 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# the shader file and the kernel builder of the Vulkan backend: header only, no GPU and no Vulkan needed
+llama_build_and_test(test-vk-kernels.cpp)
