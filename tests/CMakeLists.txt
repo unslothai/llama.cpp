@@ -604,6 +604,7 @@ llama_build_and_test(test-router-topk-alloc.cpp LINK ggml)
 llama_build_and_test(test-convert-scratch-alloc.cpp LINK ggml)
 llama_build_and_test(test-fattn-sum.cpp LINK ggml)
 llama_build_and_test(test-qsa-bit-mask.cpp LINK ggml)
+llama_build_and_test(test-qsa-step.cpp LINK ggml)
 
 llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
 llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)
