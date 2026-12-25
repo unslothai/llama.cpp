@@ -453,8 +453,19 @@ static void test_view_inplace() {
     GGML_ASSERT(backend.context->allocated_total() <= 24);
 }
 
-// Check that a split GLU reuses the memory of its gate input
-static void test_glu_inplace() {
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+// Check that a split GLU reuses the memory of its gate input with GGML_ALLOC_GLU_INPLACE=1, and has its own memory otherwise
+static void test_glu_inplace(bool inplace) {
+    set_env("GGML_ALLOC_GLU_INPLACE", inplace ? "1" : "0");
+    GGML_ASSERT(ggml_op_can_inplace(GGML_OP_GLU) == inplace);
+
     dummy_backend backend      = dummy_backend_init(64);
     auto [ctx, graph, ctx_ptr] = make_context();
 
@@ -463,14 +474,15 @@ static void test_glu_inplace() {
     x[1] = make_input_1d(ctx, 4);               // chunk 0, [16, 32)
     x[2] = ggml_scale(ctx, x[0], 2.0f);         // reuse (inplace scale)
     x[3] = ggml_scale(ctx, x[1], 2.0f);         // reuse (inplace scale)
-    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse (inplace glu)
+    x[4] = ggml_swiglu_split(ctx, x[2], x[3]);  // reuse only if in place
     assign_names(ctx);
 
     ggml_gallocr_ptr galloc = allocate_graph(graph, x[4], &backend.buffer_type);
     check_all_allocated(graph);
     check_no_overlap(graph);
     check_max_size(ctx);
-    GGML_ASSERT(backend.context->allocated_total() <= 32);
+    GGML_ASSERT(backend.context->allocated_total() == (inplace ? 32 : 48));
+    set_env("GGML_ALLOC_GLU_INPLACE", "0");
 }
 
 static void test_reuse_and_free() {
@@ -1461,7 +1473,9 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
-    run("test_glu_inplace", test_glu_inplace);
+    GGML_ASSERT(!ggml_op_can_inplace(GGML_OP_GLU) || getenv("GGML_ALLOC_GLU_INPLACE"));
+    run("test_glu_inplace(off)", []() { test_glu_inplace(false); });
+    run("test_glu_inplace(on)", []() { test_glu_inplace(true); });
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
