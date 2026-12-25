@@ -5,7 +5,8 @@
 
 Until they pair, both stay pre-releases, which Studio skips. To hold a release back, add
 `hold: <reason>` to its notes, or set RELEASE_HOLD before it is published. To take one back,
-add that line first, then mark both as pre-releases again, or the next run offers it once more.
+add `withdrawn: <reason>` to its notes first, then mark both as pre-releases again: it is not
+offered again, and Studio moves PCs that have it to the release that is the latest instead.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ CPU_ASSETS = {
 TAG = re.compile(r"^b\d+(-mix-[0-9a-f]+)?$")
 CLEAR = ("--prerelease=false", "--latest")
 ATTEMPTS = 4
-HOLD = re.compile(r"^\s*hold:[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
+HOLD = re.compile(r"^\s*(?:hold|withdrawn):[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def gh(*args: str, token: str | None = None) -> bytes:

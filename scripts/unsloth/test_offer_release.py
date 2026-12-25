@@ -198,6 +198,11 @@ class OfferTest(unittest.TestCase):
                 self.assertEqual(self.go(), 0)
                 self.assertEqual(len(self.p.edits), 2)
 
+    def test_a_release_taken_back_is_not_offered_again(self):
+        self.hold(body="**Known problem.**\n\nwithdrawn: pictures are read wrongly\n")
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.p.edits, [])
+
     def test_a_hold_set_while_waiting_ends_the_wait(self):
         self.hold()
 
