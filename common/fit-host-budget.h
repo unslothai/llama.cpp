@@ -57,6 +57,13 @@ static inline bool common_fit_host_fits(int64_t host_free, int64_t host_need, in
     return host_free < 0 || common_fit_host_left(host_free, host_need, uma_used) >= COMMON_FIT_HOST_FLOOR;
 }
 
+// weights repacked for the CPU are private copies (buffer type CPU_REPACK), also when the model file is mapped: the system cannot
+// drop them like the pages of the file, so a mapped model larger than the RAM runs out of memory. Whether `repacked` bytes of them
+// fit next to host_need and to what the devices sharing the RAM hold; if not, a mapped load keeps those weights in the file
+static inline bool common_fit_repack_fits(int64_t host_free, int64_t host_need, int64_t shared_used, int64_t repacked) {
+    return repacked <= 0 || common_fit_host_fits(host_free, host_need + repacked, shared_used);
+}
+
 // integrated GPU with weights mapped in system memory: the mapped weights the GPU does not hold are read from the same RAM its
 // buffers take, so the GPU keeps a reserve for their working set: min(25% of those weights, max(4 GiB, 10% of system RAM)).
 // override_mib >= 0 (LLAMA_FIT_IGPU_MAPPED_RESERVE_MIB) replaces it, 0 = no reserve
