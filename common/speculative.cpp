@@ -217,6 +217,9 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
+    // the last draft of seq_id was cut to n tokens (common_speculative_cut)
+    virtual void cut(llama_seq_id /*seq_id*/, int32_t /*n*/) {}
+
     // set while process() runs from common_speculative_process_async: outputs may be read in sync() instead
     bool defer_outputs = false;
 
@@ -3574,6 +3577,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
     }
 
+    void cut(llama_seq_id seq_id, int32_t n) override {
+        auto & sinfo = sinfos[seq_id];
+        sinfo.n_draft_last = std::min(sinfo.n_draft_last, (size_t) std::max(0, n));
+    }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (is_other) {
             return;
@@ -4134,6 +4142,39 @@ int32_t common_speculative_n_max_verify(const common_params_speculative * spec) 
     }
 
     return n_max;
+}
+
+int32_t common_speculative_long_rows() {
+    static const int32_t v = common_speculative_env_int("LLAMA_SPEC_LONG_ROWS", 0, 0, 4096);
+    return v;
+}
+
+int32_t common_speculative_n_max_base(const common_params_speculative * spec) {
+    int32_t n = 0;
+    for (const auto type : spec->types) {
+        if (common_speculative_is_model_draft(type)) {
+            n = std::max(n, spec->draft.n_max);
+        }
+    }
+    return n;
+}
+
+int32_t common_speculative_share_rows(std::vector<int32_t> & n_draft, int32_t n_base, int32_t n_rows) {
+    std::vector<int32_t *> todo;
+    for (auto & n : n_draft) {
+        if (n > n_base) {
+            todo.push_back(&n);
+        }
+    }
+    // the shortest first: what it does not need goes to the others
+    std::stable_sort(todo.begin(), todo.end(), [](const int32_t * a, const int32_t * b) { return *a < *b; });
+    n_rows = std::max(0, n_rows);
+    for (size_t i = 0; i < todo.size(); ++i) {
+        const int32_t n = std::min(*todo[i] - n_base, n_rows / (int32_t) (todo.size() - i));
+        *todo[i] = n_base + n;
+        n_rows  -= n;
+    }
+    return n_rows;
 }
 
 int32_t common_speculative_n_max(const common_speculative * spec) {
@@ -5012,6 +5053,22 @@ void common_speculative_draft(common_speculative * spec) {
 
     if (spec->ext_max > 0) {
         common_speculative_extend_drafts(spec, was_drafting);
+    }
+}
+
+void common_speculative_cut(common_speculative * spec, llama_seq_id seq_id, int32_t n) {
+    if (spec == nullptr || seq_id < 0) {
+        return;
+    }
+    if ((size_t) seq_id < spec->ext.size()) {
+        auto & st = spec->ext[seq_id];
+        if (st.n_draft > n) {
+            st.n_ext   = std::max(0, st.n_ext - (st.n_draft - n));
+            st.n_draft = n;
+        }
+    }
+    if ((size_t) seq_id < spec->impl_last.size() && spec->impl_last[seq_id] != nullptr) {
+        spec->impl_last[seq_id]->cut(seq_id, n);
     }
 }
 

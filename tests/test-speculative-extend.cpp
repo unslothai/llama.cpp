@@ -230,6 +230,65 @@ static void test_output_bound(bool on) {
     }
 }
 
+// LLAMA_SPEC_LONG_ROWS: the drafts above the model drafter's length share the rows of a verify step
+static void test_share_rows() {
+    const auto run = [](std::vector<int32_t> n, int32_t n_base, int32_t n_rows, const std::vector<int32_t> & want, int32_t want_left) {
+        const auto before = n;
+        const int32_t left = common_speculative_share_rows(n, n_base, n_rows);
+        CHECK(n == want);
+        CHECK(left == want_left);
+        int32_t used = 0;
+        for (size_t i = 0; i < n.size(); ++i) {
+            CHECK(n[i] <= before[i]);                      // never longer
+            CHECK(n[i] >= std::min(before[i], n_base));    // the model drafter's length is always there
+            used += std::max(0, n[i] - n_base);
+        }
+        CHECK(used + left == std::max(0, n_rows));
+    };
+    run({ 64 },             2, 64, { 64 },             2);  // one chat that copies has all rows
+    run({ 64, 2, 1, 0 },    2, 64, { 64, 2, 1, 0 },    2);
+    run({ 64, 64 },         2, 64, { 34, 34 },         0);  // two share them
+    run({ 64, 64, 64, 64 }, 2, 64, { 18, 18, 18, 18 }, 0);
+    run({ 64, 10, 64 },     2, 64, { 30, 10, 30 },     0);  // what the short one leaves goes to the others
+    run({ 64, 64, 64 },     2,  2, { 2, 3, 3 },        0);  // fewer rows than chats: the model drafter's length stays
+    run({ 64, 64 },         0,  4, { 2, 2 },           0);  // no model drafter
+    run({ 64, 3 },          2,  0, { 2, 2 },           0);
+    run({ 2, 1 },           2, 64, { 2, 1 },          64);
+    run({},                 2, 64, {},                64);
+
+    // step by step like llama-server: chat 0 copies a long text from step 0, chat 1 writes new text (the model drafter's
+    // two tokens), chat 2 joins in step 5 and copies too, chat 3 joins in step 8 with new text. Chat 0's draft of step 6 is
+    // rejected in part, so step 7 replays 20 tokens of it, which the server leaves whole
+    const int32_t n_base = 2, n_rows = 64;
+    for (int step = 0; step < 12; ++step) {
+        const int32_t n_replay = step == 7 ? 20 : 0;
+        std::vector<int32_t> n;
+        if (n_replay == 0) { n.push_back(64); }
+        n.push_back(2);
+        if (step >= 5) { n.push_back(64); }
+        if (step >= 8) { n.push_back(2); }
+        common_speculative_share_rows(n, n_base, n_rows - std::max(0, n_replay - n_base));
+
+        size_t i = 0;
+        const int32_t n0 = n_replay == 0 ? n[i++] : n_replay;
+        const int32_t n1 = n[i++];
+        const int32_t n2 = step >= 5 ? n[i++] : 0;
+        const int32_t n3 = step >= 8 ? n[i++] : 0;
+        CHECK(n1 == 2);                               // the copies take nothing from the chat that writes new text
+        CHECK(step < 8 || n3 == 2);
+        CHECK(n0 == (step < 5 ? 64 : step == 7 ? 20 : 34));  // alone: the whole draft; the other half from the step chat 2 joins
+        CHECK(step < 5 || n2 == (step == 7 ? 48 : 34)); // the chat that joins gets its half at once, the rest beside a replay
+        CHECK(4 + n0 + n1 + n2 + n3 <= 4*(1 + n_base) + n_rows); // never more rows than the context has
+    }
+
+    common_params_speculative p;
+    p.draft.n_max = 2;
+    p.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD, COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    CHECK(common_speculative_n_max_base(&p) == 2);
+    p.types = { COMMON_SPECULATIVE_TYPE_NGRAM_MOD };
+    CHECK(common_speculative_n_max_base(&p) == 0);
+}
+
 int main(int argc, char ** argv) {
     const bool on = argc > 1 && strcmp(argv[1], "on") == 0;
 
@@ -250,6 +309,7 @@ int main(int argc, char ** argv) {
     test_lookup();
     test_policy();
     test_output_bound(on);
+    test_share_rows();
 
     if (n_fail == 0) {
         printf("test-speculative-extend (%s): OK\n", on ? "on" : "off");

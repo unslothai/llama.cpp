@@ -40,6 +40,21 @@ std::vector<double> common_speculative_synth_rates_resolve(const common_params_s
 // return the conditional synthetic acceptance probabilities
 const std::vector<double> & common_speculative_get_synth_probs(const common_speculative * spec);
 
+// LLAMA_SPEC_LONG_ROWS=N (0 = off): the drafts longer than the model drafter's (n-gram copies, LLAMA_SPEC_EXTEND) share N rows
+// of a verify step over all chats. Without it every chat may verify its longest draft in the same step, and the context
+// keeps logits rows on the card for that: 4 chats x 65 rows x 1 to 2 MiB
+int32_t common_speculative_long_rows();
+
+// the draft length every chat can always verify: the model drafter's n_max, 0 without one
+int32_t common_speculative_n_max_base(const common_params_speculative * spec);
+
+// cut the draft lengths of a step so that what they have above n_base fits n_rows together: short ones stay, the others get
+// equal parts. Returns the rows left
+int32_t common_speculative_share_rows(std::vector<int32_t> & n_draft, int32_t n_base, int32_t n_rows);
+
+// the caller cut the draft of seq_id to n tokens after common_speculative_draft: the drafter judges its hit rate by that
+void common_speculative_cut(common_speculative * spec, llama_seq_id seq_id, int32_t n);
+
 common_params common_base_params_to_speculative(const common_params & params);
 
 struct common_speculative_output_limits {
