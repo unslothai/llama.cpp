@@ -9,7 +9,7 @@ import time
 import pytest
 from utils import *
 
-_ENV = ("LLAMA_SERVER_CKPT_FAIL_EVERY", "LLAMA_ARG_PREEMPT_RAM", "LLAMA_ARG_OVERRIDE_KV")
+_ENV = ("LLAMA_SERVER_CKPT_FAIL_EVERY", "LLAMA_ARG_PREEMPT_RAM", "LLAMA_ARG_OVERRIDE_KV", "LLAMA_SERVER_CKPT_KEEP_RESTORED", "LLAMA_ARG_CTX_CHECKPOINTS")
 
 
 @pytest.fixture(autouse=True)
@@ -98,3 +98,35 @@ def test_failed_restore_after_a_rejected_draft_ends_one_request():
     assert n_ok > 0
     assert server.process.poll() is None
     assert server.make_request("GET", "/health").status_code == 200
+
+
+# A new chat that shares the start of the last one goes back to the checkpoint there. The memory then equals that checkpoint, so it is not copied again.
+# A sliding window goes back to one token before its checkpoint, so it needs a new copy and nothing changes for it.
+# It stays in the list: every later chat, edit and regenerated reply finds it, also with room for one or two checkpoints only.
+@pytest.mark.parametrize("room", ["32", "2", "1"])
+@pytest.mark.parametrize("var,arch,same", [("LLAMA_TEST_SWA_MODEL", "gemma4", False), ("LLAMA_TEST_RS_MODEL", "qwen35", True)])
+def test_restored_checkpoint_is_not_copied_again(var, arch, same, room):
+    _model(var, arch)
+    os.environ["LLAMA_ARG_CTX_CHECKPOINTS"] = room
+    start = [10 + (3 * k + k * k) % 100 for k in range(256)]
+    chats = [start] + [start + [20 + (7 * i + 5 * k) % 90 for k in range(12 + 8 * i)] for i in range(5)]
+    chats += [chats[2], chats[2], chats[4][:-3] + [44, 45, 46]]  # regenerate twice, edit the last message
+    texts, cached, copies = {}, {}, {}
+    for keep in ("1", "0"):
+        os.environ["LLAMA_SERVER_CKPT_KEEP_RESTORED"] = keep
+        open(server.log_path, "w").close()
+        server.start()
+        res = [_complete(c, 200) for c in chats]  # long enough for the window to leave the shared start
+        assert all(r.status_code == 200 for r in res)
+        cached[keep] = [r.body["timings"]["cache_n"] for r in res]
+        log = _log()
+        assert ("kept the restored context checkpoint" in log) == (same and keep == "1")
+        assert "restored context checkpoint" in log
+        copies[keep] = log.count("created context checkpoint")
+        texts[keep] = [r.body["tokens"] for r in res]
+        assert [t[:24] for t in texts[keep]] == [_complete(c, 24, cache=False).body["tokens"] for c in chats]
+        server.stop()
+    assert texts["1"] == texts["0"]
+    assert all(a >= b for a, b in zip(cached["1"], cached["0"])), cached  # never reads more again than before
+    assert not same or room == "1" or all(n > 0 for n in cached["1"][1:]), cached
+    assert copies["1"] < copies["0"] if same else copies["1"] == copies["0"], copies

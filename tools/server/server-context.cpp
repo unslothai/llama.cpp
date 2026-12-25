@@ -436,6 +436,10 @@ struct server_slot {
     // the current task restored a context checkpoint, i.e. the client did not resend the cached tokens verbatim
     bool ckpt_restored = false;
 
+    // tokens of the context checkpoint this task was restored to, while nothing was decoded after it: the memory still equals that checkpoint
+    int64_t n_ckpt_restored = -1;
+    int64_t n_ckpt_kept     = -1; // tokens of the checkpoint that this task kept instead of copying it again: it counts as one of its own
+
     bool one_pass = true; // LLAMA_PROMPT_ONE_PASS_MIN: this request's prompt is decoded in one pass
 
     // [TAG_PREEMPT] a trim ahead of the batch builder restored one already, see preempt_normalize_started()
@@ -4424,6 +4428,20 @@ private:
             const common_state_data * data_dft = nullptr, const std::vector<uint8_t> * data_spec = nullptr) try {
         const int id_task = slot.task->id;
 
+        // The task went back to a checkpoint (a recurrent state: exactly to it) and nothing was decoded since: a new one at the same place would copy the same state again
+        // (70 MiB, 30 to 45 ms of the first token of a short Qwen4 chat). LLAMA_SERVER_CKPT_KEEP_RESTORED=0: copied again
+        static const bool keep_restored = [] { const char * e = getenv("LLAMA_SERVER_CKPT_KEEP_RESTORED"); return e == nullptr || atoi(e) != 0; }();
+        const int64_t n_restored = std::exchange(slot.n_ckpt_restored, -1);
+        if (keep_restored && data_tgt == nullptr && data_dft == nullptr && n_restored >= 0 && n_restored == slot.prompt.n_tokens() - n_tokens_cur) {
+            for (const auto & cur : slot.prompt.checkpoints) {
+                if (cur->n_tokens == n_restored && cur->pos_max == pos_max) {
+                    slot.n_ckpt_kept = n_restored;
+                    SLT_TRC(slot, "kept the restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ")\n", cur->pos_min, cur->pos_max, cur->n_tokens);
+                    return;
+                }
+            }
+        }
+
         if (!make_checkpoint_room(slot)) {
             return;
         }
@@ -4439,7 +4457,7 @@ private:
                 const auto & cur = **it;
 
                 const bool keep =
-                    cur.id_task == id_task ||
+                    cur.id_task == id_task || cur.n_tokens == slot.n_ckpt_kept ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + params_base.checkpoint_min_step <= next;
@@ -8167,6 +8185,8 @@ private:
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
                         slot.ckpt_restored = slot.preempt_ckpt_restored;
+                        slot.n_ckpt_restored = -1;
+                        slot.n_ckpt_kept     = -1;
                         slot.preempt_ckpt_restored = false;
 
                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
@@ -8426,6 +8446,7 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
                                         slot.ckpt_restored = true;
+                                        slot.n_ckpt_restored = reuse.n_past == cur.n_tokens ? cur.n_tokens : -1;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
