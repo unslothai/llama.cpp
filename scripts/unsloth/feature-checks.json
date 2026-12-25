@@ -1040,6 +1040,8 @@
     "unslothai#954": "LLAMA_CHAT_UNION_INTEGER, LLAMA_MUSE_XML_UNION and LLAMA_SERVER_CHECK_BIAS_IDS (on, 0 = off); covered by test-chat and the server tests",
     "unslothai#955": "DFlash2 drafts of several chats with --spec-draft-adaptive; covered by test-dflash2-batch-lengths",
     "unslothai#956": "LLAMA_SERVER_CKPT_KEEP_RESTORED (on, 0 = off): a restored context checkpoint is not copied again; covered by the server test test_checkpoint_restore",
-    "unslothai#957": "opt-in GGML_ALLOC_GLU_INPLACE=1; the default is covered by test-alloc"
+    "unslothai#957": "opt-in GGML_ALLOC_GLU_INPLACE=1; the default is covered by test-alloc",
+    "unslothai#960": "a graph that reads a tensor longer than the plan of the graph allocator keeps it gets a plan of its own, GGML_ALLOC_CHECK_GRAPH=0 turns the check off; covered by test-alloc",
+    "unslothai#961": "pictures of different width and height are not encoded together, MTMD_BATCH_CHECK_SHAPE=0 turns the check off; covered by the picture check of the release"
   }
 }

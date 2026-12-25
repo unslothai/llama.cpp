@@ -401,6 +401,12 @@
       "replaces": "unslothai#919",
       "lines": 1,
       "why": "test only: one more environment variable in the list that the test cleans up"
+    },
+    {
+      "pin": "unslothai#960",
+      "replaces": "unslothai#941",
+      "lines": 1,
+      "why": "the function that keeps a plan is split into one that makes it and one that keeps it; the number of the last plan is now noted before the check whether the graph can be kept, with the same value."
     }
   ]
 }
