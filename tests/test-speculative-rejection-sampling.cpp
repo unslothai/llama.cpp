@@ -65,6 +65,24 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
     const int n_vocab = llama_vocab_n_tokens(vocab);
 
+    // A draft whose probability is NaN: the verify step has to return the token a fresh target sampler draws, and leave the
+    // sampler in the same state. Without the check the residual drops exactly that token.
+    const char * guard = std::getenv("LLAMA_SERVER_NONFINITE_GUARD");
+    if (!guard || std::atoi(guard) != 0) {
+        common_sampler_ptr direct(common_sampler_init(model_tgt, sampling));
+        common_sampler_ptr verify(common_sampler_init(model_tgt, sampling));
+        const llama_token expected = common_sampler_sample(direct.get(), ctx_tgt, -1);
+        common_sampler_accept(direct.get(), expected, true);
+        const std::vector<llama_token_data> bad = { { expected, NAN, NAN } };
+        const auto got = common_sampler_sample_and_accept_n_rejection(
+                verify.get(), ctx_tgt, { -1, -1 }, { expected }, { bad }, false);
+        if (got.size() != 1 || got.front() != expected || common_sampler_last(verify.get()) != expected ||
+                common_sampler_sample(verify.get(), ctx_tgt, -1) != common_sampler_sample(direct.get(), ctx_tgt, -1)) {
+            LOG_ERR("invalid draft probability changed the target draw or sampler state\n");
+            return 1;
+        }
+    }
+
     std::mt19937 rng(18);
     std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
