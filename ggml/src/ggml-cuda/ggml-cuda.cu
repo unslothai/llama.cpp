@@ -4303,6 +4303,13 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
             }
 
+            if (concurrent_event->query_pad) {
+                static std::atomic<bool> logged{false};
+                if (!logged.exchange(true)) {
+                    GGML_LOG_INFO("%s: the attention projections run on the second stream past the block selection too (GGML_CUDA_MIXER_STREAM_PAD=1)\n", __func__);
+                }
+            }
+
             GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
 
             cudaStream_t main_stream = cuda_ctx->stream();  // this should be stream 0
@@ -5415,6 +5422,7 @@ static void ggml_cuda_mixer_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         event.fork_event  = stream_ctx.take_event();
         event.join_events = { stream_ctx.take_event() };
         event.join_node   = fa;
+        event.query_pad   = q_pad;
         for (int p = 0; p < len; ++p) {
             if (!ggml_cuda_is_view_or_noop(window[p])) {
                 event.stream_mapping[window[p]] = in_side[p] ? 1 : 0;
