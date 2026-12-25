@@ -369,7 +369,8 @@ llama_context::llama_context(
     cparams.tok_embd_tgt = nullptr;
     cparams.output_tgt   = nullptr;
     // a vocab-only model has no tensors at all
-    if (!hparams.vocab_only && model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
+    if (!hparams.vocab_only && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) &&
+            (model.tok_embd == nullptr || model.output == nullptr)) {
         const llama_model * tgt = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && tgt == nullptr && model.no_alloc()) {
             // memory fitting measures the head without a live target
@@ -4002,6 +4003,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: this context cannot read state rows (needs an MTP context and an h_nextn device buffer in ctx_state_src)\n", __func__);
         return -1;
     }
+
+    // rows that nobody reads are not made: this decode runs with the graph of a context without nextn rows. Not when a reserve
+    // is due, which has to see the full graph
+    struct nextn_scope {
+        llama_cparams & cp;
+        const bool on;
+        const bool dev;
+        nextn_scope(llama_cparams & cp, bool on) : cp(cp), on(on), dev(cp.embeddings_nextn_dev) {
+            if (on) {
+                cp.embeddings_nextn     = false;
+                cp.embeddings_nextn_dev = false;
+            }
+        }
+        ~nextn_scope() {
+            if (on) {
+                cp.embeddings_nextn     = true;
+                cp.embeddings_nextn_dev = dev;
+            }
+        }
+    } nextn_off(cparams, nextn_unread && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+            !sched_need_reserve && !kv_lend.active && kv_lend_src == nullptr);
 
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
@@ -11256,6 +11278,10 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
     ctx->set_embeddings_nextn(value, masked);
+}
+
+void llama_set_embeddings_nextn_unread(llama_context * ctx, bool value) {
+    ctx->set_embeddings_nextn_unread(value);
 }
 
 bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {

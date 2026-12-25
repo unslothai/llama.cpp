@@ -8702,6 +8702,11 @@ private:
                         return true;
                     };
 
+                    if (spec) {
+                        // the tokens of a re-prefill after a pause include generated ones: the drafter reads all of them
+                        common_speculative_set_prompt_end(spec.get(), slot.id, slot.preempt_reprefill ? -1 : slot.task->tokens.pos_next());
+                    }
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < n_input_tokens && batch.size() < n_batch) {
                         // get next token to process
@@ -9489,7 +9494,16 @@ private:
             // a draft decode left in flight may still read the target outputs this decode overwrites
             common_speculative_sync(spec.get());
 
+            if (spec) {
+                llama_set_embeddings_nextn_unread(ctx_tgt, common_speculative_batch_unread(spec.get(), batch.view));
+            }
+
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+
+            if (spec) {
+                llama_set_embeddings_nextn_unread(ctx_tgt, false); // the image chunks are decoded elsewhere
+            }
+
             if (ret == 0 && spec && !incall_cuts.empty() && common_speculative_can_process_segments(spec.get())) {
                 // the draft processes the batch in the segments of the separate calls, in their order (the target rows of
                 // every segment are in this call's outputs), and its state is saved at each cut as a call end left it

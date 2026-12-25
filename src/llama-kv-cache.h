@@ -226,6 +226,12 @@ public:
     // llama_kv_cache specific API
     //
 
+    // [TAG_DRAFT_WINDOW] a full cache gives up old cells of its longest sequences instead of refusing a batch, but not the first n_first
+    // tokens of a chat, which the attention keeps looking at. Sequences without a token in the last batches give up theirs first. Only for
+    // a draft context: the target checks every draft, so a lost cell costs accepted drafts at most. Nothing is masked, a cell stays
+    // visible until it is overwritten
+    void set_draft_window(uint32_t n_first) { draft_window = true; draft_first = n_first; }
+
     uint32_t get_size()     const;
 
     // KV lend (LLAMA_KV_LEND): a larger copy of src (same layers, types and streams) takes its cells and K/V at the same
@@ -470,6 +476,15 @@ private:
     uint32_t n_split_again   = 0;     // batches split a second time
 
     slot_info_vec_t prepare_impl(const std::vector<llama_ubatch> & ubatches);
+
+    // [TAG_DRAFT_WINDOW] see set_draft_window()
+    bool     draft_window = false;
+    uint32_t draft_first  = 0;
+    uint64_t draft_clock  = 0;          // ubatches applied so far
+    std::vector<uint64_t> draft_used;   // [seq] draft_clock at its last token
+
+    // the most cells that each sequence of a full cache can keep so that the ubatch fits
+    std::vector<uint32_t> draft_window_levels(const llama_kv_cells & cells, const llama_ubatch & ubatch, uint32_t n_tokens) const;
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
