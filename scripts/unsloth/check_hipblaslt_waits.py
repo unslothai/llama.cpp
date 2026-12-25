@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Check that the hipBLASLt kernels of a gfx12 ROCm bundle carry AMD's register waits (`s_wait_alu`).
+"""Check that a gfx12 ROCm bundle's hipBLASLt extop code objects carry the `s_wait_alu` register waits (since ROCm/rocm-libraries#16097).
 
-hipBLASLt emits them since ROCm/rocm-libraries#16097 (2026-11-24). `extop_<gfx>.co` is an uncompressed code
-object of the same generator, so it shows whether the bundled build has that change. The waits mark a new
-enough build; they are not a proven cure for the wrong products of ROCm/rocm-libraries#17314.
+The waits mark a new enough build, not a proven fix for ROCm/rocm-libraries#17314; extop_<gfx>.co is uncompressed, so raw bytes suffice.
 """
 
 from __future__ import annotations
