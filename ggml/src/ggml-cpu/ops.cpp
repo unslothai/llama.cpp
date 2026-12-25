@@ -9131,6 +9131,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         memset(VKQ32, 0, DV*sizeof(float));
 
         const bool pos_mask = mask && mask->type == GGML_TYPE_I32;
+        GGML_ASSERT(kv_rows || !ggml_flash_attn_ext_mask_is_bits(mask, k)); // bit masks: ROCm only
         const ggml_fp16_t * mp = (mask && !pos_mask) ? (ggml_fp16_t *)((char *) mask->data + iq1*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : NULL;
         const int32_t * pos_data = pos_mask ? (const int32_t *) mask->data : NULL;
         // with kv_rows each slice has its own block of row keys followed by its query keys

@@ -15,3 +15,10 @@ inline bool ggml_cuda_banded_mma_disabled() {
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
+
+#ifdef GGML_USE_HIP
+// heads of size 256, prompts on RDNA4 (fattn-rdna4-256.cu); false: not handled, use the kernel of ggml_cuda_get_best_fattn_kernel
+bool ggml_cuda_flash_attn_ext_rdna4_256(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// whether the launch would be taken
+bool ggml_cuda_flash_attn_ext_rdna4_256_applies(int device, const ggml_tensor * dst);
+#endif // GGML_USE_HIP
