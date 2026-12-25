@@ -1185,7 +1185,7 @@ jobs:
           # set: in run 31335302864 six large bundles stalled at ~0.03 MB/s and
           # held the pool for 3h45m, while the other 25 assets took 37s total.
           for attempt in 1 2 3; do
-            if gh release create "$TAG" --repo "$REPO" --draft \
+            if gh release create "$TAG" --repo "$REPO" --draft --prerelease \
                  --title "llama.cpp prebuilt $TAG" \
                  --notes "$NOTES"; then
               break
@@ -1202,7 +1202,10 @@ jobs:
 
           # Reached only after the uploader verified every asset is present,
           # byte-identical and in state "uploaded".
-          gh_retry release edit "$TAG" --repo "$REPO" --draft=false
+          # Public, but still a pre-release: Studio skips it until unsloth-prebuilt-offer.yml offers it.
+          # Only from the draft: a same-tag run may already have published, and offered, it.
+          [ "$(gh_retry release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft || true)" = "false" ] ||
+            gh_retry release edit "$TAG" --repo "$REPO" --draft=false --prerelease
 
       # Debug fallback for a failed publish. This used to upload on EVERY run,
       # ahead of the publish gate, which cost ~688 MiB of Actions artifact
@@ -1240,8 +1243,7 @@ jobs:
 
       # whisper.cpp slim bundles are compiled against this release's ggml and
       # ship no libggml*, so a new ggml means whisper has to republish. Without
-      # this it only finds out on its own cron, and Studio reports "no
-      # compatible prebuilt" until then.
+      # this, it only finds out on its own cron.
       - name: Notify whisper.cpp
         if: ${{ steps.publish.outcome == 'success' }}
         # Never fail a published release because the notification did not land.
