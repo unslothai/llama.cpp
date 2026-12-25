@@ -2218,6 +2218,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        // the graph splits the batch into equal blocks, one per sequence: with adaptive lengths all of them get the block of the longest
+        // draft of this round, and each sequence hands its own number of tokens to the target
+        int32_t n_rows = params.n_max + 1;
+        if (adapt) {
+            n_rows = 0;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (dparams[seq_id].drafting) {
+                    n_rows = std::max(n_rows, adapt_n[seq_id] + 1);
+                }
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -2237,9 +2249,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
-            for (int32_t i = 0; i < n_block_tokens; ++i) {
+            for (int32_t i = 0; i < n_rows; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
+            LOG_DBG("%s: seq %d drafts %d of %d tokens\n", __func__, seq_id, n_draft, n_rows - 1);
         }
 
         if (batch.size() == 0) {
