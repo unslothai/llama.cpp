@@ -290,4 +290,12 @@ static float cost(const int nrows, const int ncols, const int K, const int nsm, 
     return waves * (float) (C::BM*C::BN) / (128.0f*128.0f) * (K / 128) / rel;
 }
 
+// The same unit for the stock MMQ kernel, which cuts its tiles between the SMs (stream-k) and so leaves none of them idle:
+// (work per SM + a fixed part) / its relative throughput. Both numbers are fitted to the op times of 9 products on an RTX 5090
+// (work per SM of 1.5 to 512 tile-steps); they reproduce every measured winner.
+static float cost_mmq(const int nrows, const int ncols, const int K, const int nsm) {
+    const float work = (float) nrows*ncols/(128.0f*128.0f) * (K/128.0f) / nsm;
+    return (work + 5.0f)/0.88f;
+}
+
 } // namespace mmqp
