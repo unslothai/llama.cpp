@@ -7,6 +7,7 @@
 #include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <string>
@@ -57,6 +58,46 @@ int main() {
     }
 
     llama_backend_init();
+
+    // Qwen4 PLE uses the previous two tokens even when an image spans ubatches.
+    // The image has one temporal position, with its 2x2 grid decoded 1 + 1 + 2.
+    const char * image_history = std::getenv("LLAMA_PLE_IMAGE_HISTORY");
+    if (!image_history || std::strcmp(image_history, "0") != 0) {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+        init_model(*model, 1);
+        model->hparams.ple_n_heads = 4;
+        model->hparams.ple_embd_token = 42;
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        auto add = [&](std::vector<llama_pos> pos, std::vector<llama_token> tokens = {}) {
+            const uint32_t n = pos.size() / 4;
+            llama_seq_id seq = 0;
+            std::vector<int32_t> n_seq_id(n, 1);
+            std::vector<llama_seq_id *> ids(n, &seq);
+            llama_ubatch ub = {};
+            ub.n_tokens = ub.n_seq_tokens = n;
+            ub.n_seqs = ub.n_seqs_unq = 1;
+            ub.n_pos = 4;
+            ub.token = tokens.empty() ? nullptr : tokens.data();
+            ub.pos = pos.data();
+            ub.n_seq_id = n_seq_id.data();
+            ub.seq_id = ids.data();
+            ub.seq_id_unq = &seq;
+            const auto slot = kv.find_slot(ub, false);
+            GGML_ASSERT(!slot.empty());
+            kv.apply_ubatch(slot, ub);
+            std::vector<llama_token> prev;
+            kv.get_prev_tokens(ub, 2, prev);
+            return prev;
+        };
+
+        add({0, 1, 0, 1, 0, 1, 0, 1}, {12, 13});
+        GGML_ASSERT(add({2, 2, 2, 0}) == std::vector<llama_token>({12, 13}));
+        GGML_ASSERT(add({2, 2, 3, 0}) == std::vector<llama_token>({13, 42}));
+        GGML_ASSERT(add({2, 2, 3, 3, 2, 3, 0, 0}) == std::vector<llama_token>({42, 42, 42, 42}));
+        GGML_ASSERT(add({4, 4, 4, 4}, {21}) == std::vector<llama_token>({42, 42}));
+    }
 
     {
         std::string errors;

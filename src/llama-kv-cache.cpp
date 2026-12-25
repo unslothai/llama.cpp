@@ -4270,15 +4270,41 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
     // same for a mixed ubatch
     const bool by_order = !ubatch.token || ubatch.is_mixed();
 
-    std::vector<uint32_t> ord; // index among the ubatch tokens of the same seq
-    std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idx;
+    std::vector<uint32_t> ord; // index in this sequence's position history
+    std::unordered_map<llama_seq_id, std::vector<llama_pos>> seq_pos;
 
     if (by_order) {
+        static const bool image_history = [] {
+            const char * env = std::getenv("LLAMA_PLE_IMAGE_HISTORY");
+            return !env || std::strcmp(env, "0") != 0;
+        }();
         ord.resize(n_tokens);
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            auto & v = seq_idx[ubatch.seq_id[i][0]];
+            const llama_seq_id seq_id = ubatch.seq_id[i][0];
+            auto & v = seq_pos[seq_id];
+            const llama_pos t = ubatch.pos[i];
+
+            // Qwen4 image rows share one temporal position and one PLE token. A later
+            // ubatch can start partway through that image. Prepend up to n earlier
+            // rows, using the spatial order because the KV cells can wrap around.
+            if (v.empty() && image_history && model.arch == LLM_ARCH_QWEN4EXP &&
+                    ubatch.is_pos_2d() && (!ubatch.token || ubatch.type[i])) {
+                llama_kv_cell_ext first;
+                first.x = ubatch.pos[i + 2*n_tokens];
+                first.y = ubatch.pos[i +   n_tokens];
+                if (first.x != t || first.y != t) {
+                    const auto & cells = v_cells[seq_to_stream[seq_id]];
+                    const auto & index = cells.seq_pos_get(seq_id);
+                    for (auto it = index.lower_bound({t, 0}); it != index.end() && it->first == t && v.size() < n; ++it) {
+                        const auto & ext = cells.ext_get(it->second);
+                        if (first.is_2d_gt(ext.x, ext.y)) {
+                            v.push_back(t);
+                        }
+                    }
+                }
+            }
             ord[i] = v.size();
-            v.push_back(i);
+            v.push_back(t);
         }
     }
 
@@ -4292,10 +4318,10 @@ void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, st
 
             llama_pos p;
             if (by_order) {
-                const auto & v = seq_idx[seq_id];
+                const auto & v = seq_pos[seq_id];
                 const int64_t k = (int64_t) ord[i] - d;
-                // k >= 0: an earlier token of this very ubatch; k < 0: before the chunk
-                p = k >= 0 ? ubatch.pos[v[k]] : ubatch.pos[v[0]] + (llama_pos) k;
+                // k >= 0: a token in the position history; k < 0: before the chunk
+                p = k >= 0 ? v[k] : v[0] + (llama_pos) k;
             } else {
                 p = ubatch.pos[i] - d;
             }
