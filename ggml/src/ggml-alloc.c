@@ -1668,6 +1668,9 @@ static void ggml_gallocr_plan_set_hold(struct gallocr_plan * p) {
 
 // the index of a tensor of the graph in front of node n, -1 if it is allocated elsewhere, -2 if it is not in the graph
 static int plan_find(const struct ggml_cgraph * graph, const struct ggml_tensor * t, int n) {
+    if (plan_is_external(t)) {
+        return -1; // a weight or a K/V cell: its memory is not the plan's
+    }
     for (int i = n - 1; i >= 0; i--) {
         if (graph->nodes[i] == t) {
             return i;
@@ -1678,7 +1681,21 @@ static int plan_find(const struct ggml_cgraph * graph, const struct ggml_tensor 
             return graph->n_nodes + i;
         }
     }
-    return plan_is_external(t) ? -1 : -2;
+    return -2;
+}
+
+// does a node of the graph read node r or a view of it? The last reader in the plan is asked first, mostly it still does
+static bool plan_reads(const struct ggml_cgraph * graph, int r, int last) {
+    const struct ggml_tensor * t = graph->nodes[r];
+    for (int k = last; k > r; k--) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const struct ggml_tensor * src = graph->nodes[k]->src[j];
+            if (src != NULL && (src == t || src->view_src == t)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // can the graph run in the plan p of a graph with as many nodes? The nodes may read other tensors than in p, but none after p gave its memory
@@ -1688,7 +1705,10 @@ static bool ggml_gallocr_plan_holds(ggml_gallocr_t galloc, struct gallocr_plan *
     int  n_moved = 0;
     for (int i = 0; ok && i < graph->n_leafs; i++) {
         const struct ggml_tensor * leaf = graph->leafs[i];
-        if (p->leafs[i].flags != plan_flags(leaf) || !plan_ref_is(graph, p->leafs[i].view, leaf->view_src)) {
+        // the size of a node is compared where it is computed, that of a leaf only where it is read, with the source the plan had there
+        const bool own = leaf->data == NULL && leaf->view_src == NULL;
+        if (p->leafs[i].flags != plan_flags(leaf) || !plan_ref_is(graph, p->leafs[i].view, leaf->view_src) ||
+                (own && (p->leafs[i].buffer_id < 0 || ggml_backend_buft_get_alloc_size(galloc->bufts[p->leafs[i].buffer_id], leaf) > p->leafs[i].size))) {
             ok = ggml_gallocr_plan_not(galloc, "leaf", leaf);
         }
     }
@@ -1726,6 +1746,13 @@ static bool ggml_gallocr_plan_holds(ggml_gallocr_t galloc, struct gallocr_plan *
                 (n_moved > 0 && p->moved[plan_index(p, p->srcs[i][pt->in_place - 1])]) || !ggml_gallocr_in_place_ok(galloc, pt, node))) {
             ok = ggml_gallocr_plan_not(galloc, "place of", node);
         }
+    }
+    // a result that nobody in this graph reads must be whole at the end, also if the plan was made for a graph that read it and gave its memory away
+    for (int r = 0; ok && r < graph->n_nodes; r++) {
+        if (p->hold[r] == INT_MAX || p->nodes[r].view != 0 || plan_reads(graph, r, p->hold[r])) {
+            continue;
+        }
+        ok = ggml_gallocr_plan_not(galloc, "result", graph->nodes[r]);
     }
     if (n_moved > 0) {
         memset(p->moved, 0, p->n_nodes + p->n_leafs);
@@ -1917,6 +1944,8 @@ static bool ggml_gallocr_reserve_n_impl(
         galloc->plan_one = ggml_gallocr_plan_make(galloc, graph, node_buffer_ids, leaf_buffer_ids, 0);
         if (galloc->plan_one != NULL) {
             ggml_gallocr_plan_set_hold(galloc->plan_one);
+        } else if (galloc->trace_plans) {
+            GGML_LOG_INFO("ggml_gallocr: the plan of %d nodes is not checked, the graph hangs on a tensor without memory\n", graph->n_nodes);
         }
     }
     if (galloc->keep_plans && !no_alloc) {
