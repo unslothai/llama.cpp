@@ -586,7 +586,6 @@ def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, c
 
 
 def removed_file_by(pin: dict, path: str, later: list[dict], base: str, cwd: Path) -> str | None:
-    """The later pin that deleted the whole file `path` on purpose, under the same three conditions as replaced_by()."""
     for other in later:
         if (contains(other["sha"], pin["sha"], base, cwd)
                 and blob(other["sha"], path, cwd) is None
@@ -617,7 +616,7 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
           replaced: list[tuple[str, str, str, str]] | None = None) -> list[str]:
     problems = []
 
-    gone = {}                                 # added files that a later pin deleted on purpose
+    gone = {}
     for path in contract["added_files"]:
         if not (root / path).exists() and (by := removed_file_by(pin, path, later or [], base, cwd)):
             gone[path] = by

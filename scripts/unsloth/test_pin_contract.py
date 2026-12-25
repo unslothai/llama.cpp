@@ -533,9 +533,7 @@ check("a set without replacements passes with an empty file", rc == 0 and rep["p
 rc, rep, err = run(repo, pr_set, *declare(3))
 check("a declared pair whose pins are not in the set is left alone", rc == 0, err)
 
-# --- a whole file of an earlier pin that a later pin deletes ----------------
 def file_gone(how):
-    """make_repo() plus pin 2 on top of pin 1; the file pin 1 adds is absent from the merged tree. how: commit, merge or lost."""
     d, ps, sha = make_repo()
     f = d / "src" / "inkling.cpp"
     git(d, "checkout", "-qb", "pin2", "pin"); (d / "src" / "two.cpp").write_text("void pin_two_function() {}\n")

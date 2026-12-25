@@ -76,8 +76,8 @@ def index_history(pins: list[dict], base: str) -> None:
     git("commit-graph", "write", "--stdin-commits", "--no-progress", input="\n".join(tips) + "\n", text=True)
 
 
-LOG: list[str] = []              # what additive_merge.py printed, for the recorded answers it used
-ANSWERED: dict[str, list[str]] = {}  # file: pins whose conflict got a recorded answer
+LOG: list[str] = []
+ANSWERED: dict[str, list[str]] = {}
 
 
 def merge(pin: dict, base: str) -> None:
@@ -86,8 +86,7 @@ def merge(pin: dict, base: str) -> None:
     if git(*BOT, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", "--no-stat",
            "-m", f"Merge {name} @ {sha}", sha).returncode == 0:
         return
-    # additive_merge.py keeps both sides of a pure add/add, gives a conflict of merge-resolutions.json its recorded answer and
-    # refuses anything else, so a real disagreement still fails.
+    # Refuses all but a pure add/add or a recorded answer, so a real disagreement still fails.
     r = subprocess.run([sys.executable, str(Path(__file__).with_name("additive_merge.py"))], stdout=subprocess.PIPE, text=True)
     print(r.stdout, end="", flush=True)
     if r.returncode == 0:

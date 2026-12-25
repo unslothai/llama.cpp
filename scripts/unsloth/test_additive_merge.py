@@ -235,7 +235,6 @@ rc, rep = run(repo, "--dry-run")
 check("dry-run reports ok", rc == 0 and rep["ok"])
 check("dry-run does not touch the file", f.read_text() == before)
 
-# --- 6. merge-resolutions.json: an answer a person gave, for exactly that text in exactly that file -----
 sys.path.insert(0, str(SCRIPT.parent))
 import additive_merge as am  # noqa: E402
 
@@ -285,12 +284,11 @@ check("two entries for the same text are an error", "entries 1 and 2 answer the 
 check("no file, no answers", am.load_recorded(Path("/nonexistent/r.json")) == {} and am.stale("", Path("/nonexistent/r.json")) == [])
 check("the shipped file is valid", all(am.load_recorded().values()))
 
-# the script as a whole, beside its own copy of the file, in a tree that has no scripts/unsloth
 own = Path(tempfile.mkdtemp(prefix="amo_")); (own / "additive_merge.py").write_text(SCRIPT.read_text())
 b, o, t = f"x\n{OLD}y\n", f"x\n{UP}y\n", f"x\n{OLD}{END}y\n"
 def whole(second=None):
     repo, f = make_conflict(b, o, t)
-    if second:                      # a second conflicted file that nobody has an answer for
+    if second:
         git(repo, "merge", "--abort"); g = repo / "g.c"
         git(repo, "checkout", "-q", "side"); g.write_text(b.replace("1", "7")); git(repo, "add", "-A"); git(repo, "commit", "-qm", "g")
         git(repo, "checkout", "-q", "main"); g.write_text(b.replace("1", "8")); git(repo, "add", "-A"); git(repo, "commit", "-qm", "g")

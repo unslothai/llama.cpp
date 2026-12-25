@@ -207,7 +207,6 @@ jobs:
                           | "\(.url)\t\(if .required == null then true else .required end)"' \
                      ../scripts/unsloth/pr-set.json | tr '\t' ' ')
 
-          # Recorded answers that no merge used on this base: a warning, never a failure.
           [ -n "$PROBLEMS" ] || python3 ../scripts/unsloth/additive_merge.py --stale "${RUNNER_TEMP}/merges.log"
 
           # Only when a pin actually merged. With no pins, or only optional closed ones, this tree is pristine upstream, and a finding there is not a pin problem to alert on. The nightly gates the same check on MERGED_PINS.

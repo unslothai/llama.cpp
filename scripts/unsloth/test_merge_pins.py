@@ -100,7 +100,6 @@ check("a commit nobody has stops before any merge", rc == 1 and "could not fetch
 rc, d, out = run()
 check("no pins, nothing to do", rc == 0, out)
 
-# a recorded answer: named in the log, in the summary and in the line for the release notes, never called "both sides kept"
 own = Path(tempfile.mkdtemp(prefix="mpr_"))
 for n in ("merge_pins.py", "additive_merge.py"):
     (own / n).write_text((SCRIPT.parent / n).read_text())

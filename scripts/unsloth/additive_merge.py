@@ -19,9 +19,7 @@ architectures share that last part whatever they do. Treating the scaffolding
 as evidence that the same change was made twice refuses exactly the conflict
 this script exists for; see STRUCTURAL below.
 
-The one other thing it does is repeat a decision a person already made: merge-resolutions.json
-holds the two sides of a conflict, word for word, and what they become. It applies to exactly
-that text in exactly that file; one character more and the conflict is refused as before.
+The one exception: a conflict recorded word for word in merge-resolutions.json gets its recorded answer.
 
 Reads a conflicted work tree, writes resolutions in place, exits 0 if every
 conflict in every file was resolved and 1 otherwise. `--report` emits JSON
@@ -56,11 +54,7 @@ FIELDS = ("file", "base", "upstream", "pin", "why", "date", "ours", "theirs", "r
 def load_recorded(path: Path = RECORDED) -> dict[tuple[str, str, str], tuple]:
     """{(file, ours, theirs): (entry number, resolution, base or None)} from merge-resolutions.json; no file records nothing.
 
-    Most pins of the set carry the change of an earlier pin in their own history. When upstream edits the line next to
-    that change, every one of them runs into the same conflict, and the answer is the same each time. The merge base is
-    not part of the key: with several merge bases git makes one up, and its text may hold markers of its own.
-    Only an entry with an empty side, one that says a removal is right, must name the base text (`base_lines`) too: the
-    other side alone could match in a place nobody looked at.
+    The base is not in the key: with several merge bases git makes one up, and its text may hold markers of its own.
     """
     if not path.exists():
         return {}
@@ -82,7 +76,6 @@ USED = re.compile(r"^recorded answer (\d+) used for (.+)$", re.M)
 
 
 def stale(log: str, path: Path = RECORDED) -> list[str]:
-    """One line per entry that no merge of `log` (this script's output) used."""
     if not path.exists():
         return []
     used = {int(m[1]) for m in USED.finditer(log)}
@@ -258,7 +251,7 @@ def resolve_region(ours: list[str], base: list[str], theirs: list[str]) -> list[
 
 
 def decide_file(path: Path, name: str = "", recorded: dict | None = None) -> tuple[str, list[dict]]:
-    """Return the resolved content and a per-hunk record, without writing. `name` is the path in the repository."""
+    """Return the resolved content and a per-hunk record, without writing."""
     lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
     regions = parse_conflicts(lines)
     if not regions:
@@ -270,7 +263,7 @@ def decide_file(path: Path, name: str = "", recorded: dict | None = None) -> tup
     for start, end, ours, base, theirs in regions:
         known = (recorded or {}).get((name, *("".join(side).rstrip("\n") for side in (ours, theirs))))
         if known and len(known) > 2 and known[2] is not None and known[2] != "".join(base).rstrip("\n"):
-            known = None  # the same words, but another text was there before
+            known = None
         resolution = resolve_region(ours, base, theirs) if known is None else [f"{ln}\n" for ln in known[1]]
         out.extend(lines[prev:start])
         out.extend(resolution)
