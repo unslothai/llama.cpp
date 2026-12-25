@@ -981,11 +981,24 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     if (it_best != states.end()) {
         const int64_t t_start = ggml_time_us();
 
+        // the slot keeps its tokens and its K/V, or gets both from the entry: an entry without a state is a failed save
+        if (it_best->data.main.empty()) {
+            SRV_WRN("cached prompt without a state (%d tokens), removing it\n", it_best->prompt.n_tokens());
+            states.erase(it_best);
+            return false;
+        }
+
         const bool has_draft_state = !it_best->data.drft.empty();
         if (has_draft_state != (ctx_dft != nullptr)) {
             SRV_WRN("%s", "cached prompt does not match the draft context, skipping\n");
             states.erase(it_best);
             return true;
+        }
+
+        // a state without cells reads back as a success and leaves the cells of the sequence alone: remove those of the last chat first
+        llama_memory_seq_rm(llama_get_memory(ctx_tgt), id_slot, -1, -1);
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), id_slot, -1, -1);
         }
 
         {
@@ -1012,6 +1025,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     return false;
                 }
             }
+        }
+
+        // a model without a K/V cache (BERT) has no cells to restore
+        if (llama_get_memory(ctx_tgt) != nullptr && llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), id_slot) < 0) {
+            SRV_WRN("cached prompt with %d tokens restored no cells, removing it\n", it_best->prompt.n_tokens());
+            states.erase(it_best);
+            return false;
         }
 
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
