@@ -311,7 +311,11 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
         for lic in sorted(lic_dir.glob("*")):
             if lic.is_file():
                 licenses += [f"=== {lic.name} ===", lic.read_text(), ""]
-    (stage / "THIRD_PARTY_LICENSES.txt").write_text("\n".join(licenses))
+    # Written by linux_host_libs.py for a library it added beside the build's own.
+    added = Path(cfg["bin_dir"]) / "THIRD_PARTY_LICENSES.txt"
+    if added.is_file():
+        licenses += [added.read_text(encoding="utf-8"), ""]
+    (stage / "THIRD_PARTY_LICENSES.txt").write_text("\n".join(licenses), encoding="utf-8")
 
     info = {
         "upstream_tag": cfg["tag"],
