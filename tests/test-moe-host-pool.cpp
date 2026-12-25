@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // LLAMA_MOE_CPU_POOL (llama-moe-host-pool.h), CPU only: the experts that a host part of the MoE cache leaves to the worker pool
 //   1. gate, up, SwiGLU / GeGLU, down and the merged gate_up form are taken, bit-identical to the graph, for 1 to 8 tokens
 //   2. chains with anything else (a scale, a clamped GLU, swapped halves, other ids) are refused, their graph stays
