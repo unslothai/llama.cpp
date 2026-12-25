@@ -1039,6 +1039,7 @@
     "unslothai#953": "a reply that does not parse is passed on as text; covered by test-chat and the server tests",
     "unslothai#954": "LLAMA_CHAT_UNION_INTEGER, LLAMA_MUSE_XML_UNION and LLAMA_SERVER_CHECK_BIAS_IDS (on, 0 = off); covered by test-chat and the server tests",
     "unslothai#955": "DFlash2 drafts of several chats with --spec-draft-adaptive; covered by test-dflash2-batch-lengths",
-    "unslothai#956": "LLAMA_SERVER_CKPT_KEEP_RESTORED (on, 0 = off): a restored context checkpoint is not copied again; covered by the server test test_checkpoint_restore"
+    "unslothai#956": "LLAMA_SERVER_CKPT_KEEP_RESTORED (on, 0 = off): a restored context checkpoint is not copied again; covered by the server test test_checkpoint_restore",
+    "unslothai#957": "opt-in GGML_ALLOC_GLU_INPLACE=1; the default is covered by test-alloc"
   }
 }
