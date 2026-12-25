@@ -1039,7 +1039,7 @@ static void test_kept_graphs(const char * name, llama_model * model, size_t cach
     g_lookup = lookup;
     setenv("LLAMA_MOE_CACHE_DEVICE", lookup == LOOKUP_DEVICE ? "1" : "0", 1);
     const char * env  = getenv("LLAMA_GRAPH_SMALL_CACHE_MOE");
-    const bool   on   = env != nullptr && atoi(env) != 0; // the mock GPU is not a CUDA device: off unless asked for
+    const bool   on   = env == nullptr || atoi(env) != 0; // the mock GPU reports itself as CUDA, where this is on by default
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = 4096;
