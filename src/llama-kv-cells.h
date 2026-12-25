@@ -144,6 +144,27 @@ public:
         return used.empty() ? 0 : *used.rbegin() + 1;
     }
 
+    // the longest run of empty cells [lo, hi), returns lo
+    uint32_t longest_empty(uint32_t & lo, uint32_t & hi) const {
+        uint32_t best = 0;
+        uint32_t len  = 0;
+        uint32_t next = 0; // the cell after the last used one
+        for (const uint32_t i : used) {
+            if (i - next > len) {
+                best = next;
+                len  = i - next;
+            }
+            next = i + 1;
+        }
+        if (pos.size() - next > len) {
+            best = next;
+            len  = pos.size() - next;
+        }
+        lo = best;
+        hi = best + len;
+        return lo;
+    }
+
     bool get_has_shift() const {
         return has_shift;
     }
@@ -453,6 +474,43 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // first cell and last cell + 1 that carry seq_id at a position >= p_min (p_min < 0: at any position), false if there is none
+    bool seq_cell_range(llama_seq_id seq_id, llama_pos p_min, uint32_t & lo, uint32_t & hi) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        const auto & bits = seq_bits[seq_id];
+
+        auto word = [&](size_t w) {
+            uint64_t b = bits[w];
+            if (p_min >= 0) {
+                for (uint64_t r = b; r != 0; r &= r - 1) {
+                    const uint32_t i = w*64 + first_bit(r);
+                    if (pos[i] < p_min) {
+                        b &= ~(1ull << (i%64));
+                    }
+                }
+            }
+            return b;
+        };
+
+        for (size_t w = 0; w < bits.size(); ++w) {
+            if (const uint64_t b = bits[w] ? word(w) : 0) {
+                lo = w*64 + first_bit(b);
+                for (size_t v = bits.size(); v-- > w; ) {
+                    if (uint64_t e = bits[v] ? word(v) : 0) {
+                        hi = v*64;
+                        for (; e != 0; e >>= 1) {
+                            ++hi;
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped
@@ -650,6 +708,18 @@ public:
     }
 
 private:
+    // index of the lowest set bit of a non-zero word
+    static uint32_t first_bit(uint64_t b) {
+        uint32_t n = 0;
+        for (uint32_t s = 32; s > 0; s /= 2) {
+            if ((b & ((1ull << s) - 1)) == 0) {
+                b >>= s;
+                n  += s;
+            }
+        }
+        return n;
+    }
+
     bool has_shift = false;
 
     // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -1737,6 +1738,20 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             head_cur = 0;
         }
 
+        // keep the cells of a chat together (see set_kv_range): it goes on right after its own last cell, a new one starts in the longest empty run
+        if (kv_range_place && ubatch.n_seqs_unq == 1 && ubatch.n_seq_id[0] == 1) {
+            uint32_t lo = 0;
+            uint32_t hi = 0;
+            if (cells.seq_cell_range(seq_id, -1, lo, hi)) {
+                head_cur = hi;
+            } else {
+                // at a multiple of the padding: the tiles of the attention are then the ones the chat has alone in the cache
+                const uint32_t start = cells.longest_empty(lo, hi);
+                const uint32_t pad   = GGML_PAD(start, 256);
+                head_cur = pad + n_tokens <= hi ? pad : start;
+            }
+        }
+
         if (n_tokens > cells.size()) {
             LLAMA_LOG_ERROR("%s: n_tokens = %d > size = %u\n", __func__, n_tokens, cells.size());
             return { };
@@ -2488,7 +2503,58 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
-ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+void llama_kv_cache::get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, uint32_t & n_kv) const {
+    lo = 0;
+    if (!kv_range || ubatch.n_tokens == 0) {
+        return;
+    }
+
+    const auto & cells  = v_cells[0];
+    const auto   slices = get_kv_rows_slices(ubatch, get_n_kv_slices(ubatch), n_swa, swa_type);
+
+    // no cells of other chats: read what a cache without this switch reads. The kernels cut the cells into tiles by their number, so another
+    // number rounds differently, and a chat that is alone keeps its answers to the bit
+    uint32_t n_own = 0;
+    for (const auto & slice : slices) {
+        for (const llama_seq_id seq_id : slice.seq_ids) {
+            n_own += cells.seq_n_cells(seq_id);
+        }
+    }
+    if (n_own >= cells.get_used()) {
+        return;
+    }
+
+    uint32_t c0 = UINT32_MAX;
+    uint32_t c1 = 0;
+    for (const auto & slice : slices) {
+        for (const llama_seq_id seq_id : slice.seq_ids) {
+            uint32_t a = 0;
+            uint32_t b = 0;
+            if (cells.seq_cell_range(seq_id, slice.p_min, a, b)) {
+                c0 = std::min(c0, a);
+                c1 = std::max(c1, b);
+            }
+        }
+    }
+    if (c0 >= c1) {
+        return;
+    }
+
+    const uint32_t n_pad = 256; // see get_n_kv
+    const uint32_t hi    = std::min(n_kv, (uint32_t) GGML_PAD(c1, n_pad));
+
+    lo = std::min(c0/n_pad*n_pad, hi - std::min(hi, n_pad));
+    lo = lo/n_pad*n_pad;
+
+    // logged once, at the first ubatch that leaves cells out
+    static std::atomic<bool> logged{false};
+    if (hi - lo < n_kv && !logged.exchange(true)) {
+        LLAMA_LOG_INFO("%s: attention over the cells of the active chat only (LLAMA_KV_RANGE=1): cells %u to %u of %u\n", __func__, lo, hi, n_kv);
+    }
+    n_kv = hi - lo;
+}
+
+ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -2505,10 +2571,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 + ggml_row_size(k->type, n_embd_k_gqa)*kv_lo);
 }
 
-ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -2528,8 +2594,10 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0 + ggml_row_size(v->type, n_embd_v_gqa)*kv_lo);
     }
+
+    GGML_ASSERT(kv_lo == 0); // see set_kv_range
 
     // note: v->nb[1] > v->nb[2]
     return ggml_view_4d(ctx, v,
@@ -3325,7 +3393,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         if (dst->type == GGML_TYPE_I32) {
             GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
-            GGML_ASSERT(rows == nullptr);
+            GGML_ASSERT(rows == nullptr && attn_mask.kv_lo == 0);
             GGML_ASSERT(attn_mask.n_kv > 0);
             GGML_ASSERT(dst->ne[0] >= (int64_t) attn_mask.n_kv + n_tokens);
             GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1);
@@ -3360,8 +3428,14 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
 
+        std::vector<int32_t> cells_lo; // the columns of the mask are the cells from kv_lo on
         if (rows) {
-            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+            GGML_ASSERT(attn_mask.kv_lo == 0 && attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+        } else if (attn_mask.kv_lo > 0) {
+            GGML_ASSERT(n_stream == 1 && attn_mask.kv_lo + n_kv <= (int64_t) v_cells[0].size());
+            cells_lo.resize(n_kv);
+            std::iota(cells_lo.begin(), cells_lo.end(), (int32_t) attn_mask.kv_lo);
+            rows = cells_lo.data();
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);
@@ -3589,21 +3663,22 @@ bool llama_kv_cache::has_cell_ext() const {
     return hparams.n_pos_per_embd() > 1 || hparams.ple_n_heads > 0;
 }
 
-void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t kv_lo) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        GGML_ASSERT(kv_lo + n_kv <= (int64_t) cells.size());
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
+            const int64_t distance = cells.is_empty(kv_lo + j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(kv_lo + j);
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
         }
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
-void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t kv_lo) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     // [n_kv, n_seq]: row s holds the keys of the cells for sequence s, the position of a cell of s, else -1 (empty, or
     // the cell of other sequences only); a query of s sees cell j iff 0 <= key <= its position, the causal KQ mask
@@ -3612,15 +3687,15 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
         const int64_t n_kv  = dst->ne[0];
         const int64_t n_seq = dst->ne[1];
         const auto & cells = v_cells[0];
-        GGML_ASSERT(n_kv <= (int64_t) cells.size() && n_seq <= LLAMA_MAX_SEQ);
+        GGML_ASSERT(kv_lo + n_kv <= (int64_t) cells.size() && n_seq <= LLAMA_MAX_SEQ);
         std::vector<int32_t> data(n_kv*n_seq, -1);
         for (int64_t j = 0; j < n_kv; ++j) {
-            if (cells.is_empty(j)) {
+            if (cells.is_empty(kv_lo + j)) {
                 continue;
             }
-            const llama_pos p = cells.pos_get(j);
+            const llama_pos p = cells.pos_get(kv_lo + j);
             for (int64_t s = 0; s < n_seq; ++s) {
-                if (cells.seq_has(j, s)) {
+                if (cells.seq_has(kv_lo + j, s)) {
                     data[s*n_kv + j] = p;
                 }
             }
@@ -3630,10 +3705,10 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
     }
     const int64_t n_kv = dst->ne[0];
     const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
-    GGML_ASSERT(n_kv <= (int64_t) cells.size());
+    GGML_ASSERT(kv_lo + n_kv <= (int64_t) cells.size());
     std::vector<int32_t> data(n_kv);
     for (int64_t j = 0; j < n_kv; ++j) {
-        data[j] = cells.is_empty(j) ? -1 : cells.pos_get(j);
+        data[j] = cells.is_empty(kv_lo + j) ? -1 : cells.pos_get(kv_lo + j);
     }
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
@@ -4668,6 +4743,11 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     kv->kv_resident_update(sinfos[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+    {
+        uint32_t n = n_kv;
+        kv->get_kv_range(ubatches[i_cur], kv_lo, n);
+        n_kv = n;
+    }
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 
     i_pos_contiguous = SIZE_MAX;
@@ -4705,7 +4785,9 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
     // memoized per ubatch: every layer of the graph asks
     if (i_pos_contiguous != i_cur) {
         n_pos_contiguous = [&]() -> uint32_t {
-            const uint32_t result = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur]);
+            // counted from the first cell of the views, see llama_kv_cache::get_kv_range
+            const uint32_t end    = kv->get_n_kv_pos_contiguous(sinfos[i_cur], ubatches[i_cur]);
+            const uint32_t result = end > kv_lo ? end - kv_lo : 0;
             return result <= (uint32_t) n_kv ? result : 0;
         }();
         i_pos_contiguous = i_cur;
@@ -4735,11 +4817,11 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
-    return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_k(ctx, il, n_kv, sinfos[i_cur], kv_lo);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {
-    return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
+    return kv->get_v(ctx, il, n_kv, sinfos[i_cur], kv_lo);
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
@@ -4804,11 +4886,11 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    kv->set_input_relative_pos(dst, ubatch, extent);
+    kv->set_input_relative_pos(dst, ubatch, extent, kv_lo);
 }
 
 void llama_kv_cache_context::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
-    kv->set_input_cell_pos(dst, ubatch);
+    kv->set_input_cell_pos(dst, ubatch, kv_lo);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
