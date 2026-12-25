@@ -725,6 +725,13 @@ jobs:
         python kpack-tooling\scripts\unsloth\relocate_kpack.py --bundle llama.cpp\build\bin --kpack-src C:\opt\rocm\.kpack --archs "$env:MAPPED_TARGET"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+    # Warn only: Windows is held at nightly 20261107 (unslothai/unsloth#18563), which has no waits.
+    - name: Check the RX 9000 hipBLASLt kernels
+      if: ${{ (matrix.slice || 0) == 0 && matrix.gfx_target == 'gfx120X' }}
+      run: |
+        python kpack-tooling\scripts\unsloth\check_hipblaslt_waits.py --bundle llama.cpp\build\bin --warn
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
     - name: Check the bundle carries every ROCm DLL it imports
       if: ${{ (matrix.slice || 0) == 0 }}
       run: |
@@ -1323,6 +1330,11 @@ jobs:
     # After patchelf, which can leave a second copy of the reference; rewrites every copy (unslothai/unsloth#13663).
     - name: Ship the rocBLAS kernel packs
       run: python3 kpack-tooling/scripts/unsloth/relocate_kpack.py --bundle llama.cpp/build/bin --kpack-src /opt/rocm/.kpack --archs "$MAPPED_TARGET"
+
+    # Catches an older ROCm in the bundle: hipBLASLt of 7.13 gives wrong 16-bit products on RX 9000 (ROCm/rocm-libraries#17314).
+    - name: Check the RX 9000 hipBLASLt kernels
+      if: ${{ matrix.gfx_target == 'gfx120X' }}
+      run: python3 kpack-tooling/scripts/unsloth/check_hipblaslt_waits.py --bundle llama.cpp/build/bin
 
     # Nothing links or dlopens these; the dependency check below fails if that changes.
     - name: Drop unused compiler libraries

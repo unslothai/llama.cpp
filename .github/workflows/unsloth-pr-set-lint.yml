@@ -28,6 +28,7 @@ on:
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
       - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/check_hipblaslt_waits.py
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh
@@ -70,6 +71,7 @@ on:
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
       - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/check_hipblaslt_waits.py
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh
@@ -160,6 +162,7 @@ jobs:
                    scripts/unsloth/test_check_workflow_no_ui.py \
                    scripts/unsloth/test_finalize_artifacts.py \
                    scripts/unsloth/test_offer_release.py \
+                   scripts/unsloth/test_check_hipblaslt_waits.py \
                    scripts/unsloth/test_relocate_kpack.py \
                    scripts/unsloth/test_slim_source_archive.py \
                    scripts/unsloth/test_link_bundle_copies.py \
