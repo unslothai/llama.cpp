@@ -8162,6 +8162,33 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
             .run();
 
+        // A union with string: a complete value of another listed type is typed, everything else is the string
+        {
+            auto check = [&](const std::string & schema, const std::string & value, const std::string & expected) {
+                common_chat_tool tool{ "set_value", "Set a value", R"({"type": "object", "properties": {"value": )" + schema + R"(}, "required": ["value"]})" };
+                tst.test(" to=set_value<|message|><atem:function_calls>\n<atem:invoke name=\"set_value\">\n<atem:parameter name=\"value\">" +
+                         value + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+                    .tools({ tool })
+                    .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                    .expect_tool_calls({ { "set_value", "{\"value\": " + expected + "}", {} } })
+                    .run();
+            };
+            const std::string optional = R"({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Value"})";
+            check(R"({"type": ["string", "null"]})", "null", "null");
+            check(optional, "null", "null");
+            check(optional, "nullable", R"("nullable")");
+            check(R"({"type": ["string", "object"]})", R"({"key": 42})", R"({"key": 42})");
+            check(R"({"type": ["string", "object"]})", R"({"key": 42)", R"("{\"key\": 42")");
+            check(R"({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]})", R"(["a", "b"])", R"(["a", "b"])");
+            check(R"({"type": ["string", "boolean"]})", "true", "true");
+            check(R"({"type": ["string", "integer"]})", "42", "42");
+            check(R"({"type": ["string", "integer"]})", "2.5", R"("2.5")");
+            check(R"({"type": ["string", "integer"]})", "2 dollars", R"("2 dollars")");
+            // a bound can rule the number out, that union stays a string
+            check(R"({"type": ["string", "integer"], "minimum": 10})", "2", R"("2")");
+            check(R"({"type": "string"})", "null", R"("null")");
+        }
+
         // Structured output after a reasoning message
         tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
                  "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
