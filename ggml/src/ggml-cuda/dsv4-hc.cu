@@ -5,6 +5,9 @@
 #include "dsv4-hc.cuh"
 #include "mmq.cuh"
 
+#include <atomic>
+#include <cstdlib>
+
 
 static constexpr int DSV4_HC = 4;
 
@@ -892,6 +895,73 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     }
 }
 
+// GGML_CUDA_HC_PRE_FINE=1 (default off): the kernel above with one value per thread. For the few tokens of a step the time of one thread counts, not the
+// number of threads: four values with their gates of hc streams each are 16 exponentials and divisions in a row. Same expressions per value, same bits.
+template <bool scaled, bool do_q8_1>
+static __global__ void dsv4_hc_pre_fine_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ gate,
+        const float * __restrict__ w_norm,
+        const float * __restrict__ hc_scales,
+        float * __restrict__ dst,
+        const int     n_embd,
+        const int     hc,
+        const int     n_tokens,
+        const bool    w_norm_has_hc,
+        const float   scale,
+        void * __restrict__ vy) {
+    ggml_cuda_pdl_lc();
+    const int i = (int) (blockDim.x*blockIdx.x + threadIdx.x);
+    // n_embd % QK8_1 == 0 with do_q8_1: the lanes of a warp are one q8_1 block, and either all or none of them are past the end
+    if (i >= n_embd*n_tokens) {
+        return;
+    }
+    const int it = i / n_embd;
+    const int i0 = i - it*n_embd;
+    ggml_cuda_pdl_sync();
+
+    float s = 0.0f;
+    for (int ih = 0; ih < hc; ++ih) {
+        const int   k  = (it*hc + ih)*n_embd + i0;
+        const float xv = x[k];
+        const float xn = scaled ? (xv * hc_scales[it*hc + ih]) * w_norm[w_norm_has_hc ? ih*n_embd + i0 : i0] : xv;
+        s += xn * (1.0f / (1.0f + expf(-gate[k])));
+    }
+    const float r = scale * s;
+    dst[i] = r;
+
+    if constexpr (do_q8_1) {
+        const float  amax = warp_reduce_max<QK8_1>(fabsf(r));
+        const float  d    = amax / 127.0f;
+        const int8_t q    = amax == 0.0f ? 0 : roundf(r / d);
+        const int    sum  = warp_reduce_sum<QK8_1>((int) q);
+        block_q8_1 * b = (block_q8_1 *) vy + i / QK8_1;
+        b->qs[i % QK8_1] = q;
+        if (i % QK8_1 == 0) {
+            b->ds = make_half2(d, d * sum);
+        }
+    }
+}
+
+// launches the fine kernel if it is enabled for this step
+static bool dsv4_hc_pre_fine(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w_norm, const float * hc_scales, float * dst,
+        const int64_t n_embd, const int64_t hc, const int64_t n_tokens, const bool w_norm_has_hc, const float scale, void * vy) {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_HC_PRE_FINE"); return env != nullptr && atoi(env) != 0; }();
+    if (!enabled || n_tokens > 8 || n_embd % QK8_1 != 0) {
+        return false;
+    }
+    constexpr int block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ((n_embd*n_tokens + block_size - 1) / block_size), 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    auto kernel = w_norm != nullptr ? (vy != nullptr ? dsv4_hc_pre_fine_f32<true, true>  : dsv4_hc_pre_fine_f32<true, false>)
+                                    : (vy != nullptr ? dsv4_hc_pre_fine_f32<false, true> : dsv4_hc_pre_fine_f32<false, false>);
+    ggml_cuda_kernel_launch(kernel, launch_params, x, gate, w_norm, hc_scales, dst, (int) n_embd, (int) hc, (int) n_tokens, w_norm_has_hc, scale, vy);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: hyper-connection read of %lld tokens with one value per thread (GGML_CUDA_HC_PRE_FINE=1)\n", __func__, (long long) n_tokens);
+    }
+    return true;
+}
+
 void ggml_cuda_op_dsv4_hc_pre_scaled(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * x_in,
@@ -922,6 +992,10 @@ void ggml_cuda_op_dsv4_hc_pre_scaled(
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
+    if (dsv4_hc_pre_fine(ctx, (const float *) x_in->data, (const float *) gate->data, (const float *) w_norm->data, hc_scales, (float *) dst->data,
+            n_embd, hc, n_tokens, w_norm_has_hc, scale, vy)) {
+        return;
+    }
     auto kernel = vy != nullptr ? dsv4_hc_pre_scaled_f32<true, true> : dsv4_hc_pre_scaled_f32<true, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x_in->data, (const float *) gate->data, (const float *) w_norm->data,
@@ -944,6 +1018,10 @@ static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
     if (vy == nullptr) {
         return false;
+    }
+    if (dsv4_hc_pre_fine(ctx, (const float *) x->data, (const float *) gate->data, nullptr, nullptr, (float *) dst->data,
+            x->ne[0], x->ne[1], x->ne[2], false, ggml_get_op_params_f32(dst, 0), vy)) {
+        return true;
     }
     const int     block_size = 256;
     const int64_t nr4        = (x->ne[0] / 4) * x->ne[2];
