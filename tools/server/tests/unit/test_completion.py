@@ -693,6 +693,20 @@ def test_logit_bias(tokenize, openai_style):
     assert all(output_text.find(" " + tok + " ") == -1 for tok in exclude)
 
 
+@pytest.mark.parametrize("as_object", [True, False])
+def test_logit_bias_checks_ids_before_narrowing(as_object):
+    server.start()
+    # The two invalid IDs would both narrow to token 5. Keep the valid
+    # entry to distinguish dropping an ID from dropping the whole request.
+    pairs = [[5 + (1 << 32), 100], [5 - (1 << 32), -50], [7, 1.5]]
+    bias = {str(token): value for token, value in pairs} if as_object else pairs
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "Once upon a time", "n_predict": 1, "logit_bias": bias,
+    })
+    assert res.status_code == 200
+    assert res.body["generation_settings"]["logit_bias"] == [{"token": 7, "bias": 1.5}]
+
+
 def test_penalize_prompt():
     global server
     server.start()

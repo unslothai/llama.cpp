@@ -156,23 +156,7 @@ common_chat_params harmony_xml_dialect::init(
                         arg_value = arg_string;
                     } else {
                         // grammar keeps only the string rule; the parser tries JSON first to type the value
-                        auto json_value = p.choice();
-                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
-                            json_value |= p.json_object();
-                        }
-                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
-                            json_value |= p.json_array();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
-                        }
-                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-                            json_value |= p.json_bool();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NULL)) {
-                            json_value |= p.json_null();
-                        }
-                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | arg_string, "rfl-arg-string");
+                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(p.json_value_of(types)) + arg_close) | arg_string, "rfl-arg-string");
                     }
 
                     arg_rules.push_back(p.rule(rule_name, p.tool_arg(arg_open + arg_value)));

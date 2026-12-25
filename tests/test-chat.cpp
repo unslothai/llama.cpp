@@ -8162,6 +8162,33 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
             .run();
 
+        // A union with string: a complete value of another listed type is typed, everything else is the string
+        {
+            auto check = [&](const std::string & schema, const std::string & value, const std::string & expected) {
+                common_chat_tool tool{ "set_value", "Set a value", R"({"type": "object", "properties": {"value": )" + schema + R"(}, "required": ["value"]})" };
+                tst.test(" to=set_value<|message|><atem:function_calls>\n<atem:invoke name=\"set_value\">\n<atem:parameter name=\"value\">" +
+                         value + "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+                    .tools({ tool })
+                    .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                    .expect_tool_calls({ { "set_value", "{\"value\": " + expected + "}", {} } })
+                    .run();
+            };
+            const std::string optional = R"({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "Value"})";
+            check(R"({"type": ["string", "null"]})", "null", "null");
+            check(optional, "null", "null");
+            check(optional, "nullable", R"("nullable")");
+            check(R"({"type": ["string", "object"]})", R"({"key": 42})", R"({"key": 42})");
+            check(R"({"type": ["string", "object"]})", R"({"key": 42)", R"("{\"key\": 42")");
+            check(R"({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]})", R"(["a", "b"])", R"(["a", "b"])");
+            check(R"({"type": ["string", "boolean"]})", "true", "true");
+            check(R"({"type": ["string", "integer"]})", "42", "42");
+            check(R"({"type": ["string", "integer"]})", "2.5", R"("2.5")");
+            check(R"({"type": ["string", "integer"]})", "2 dollars", R"("2 dollars")");
+            // a bound can rule the number out, that union stays a string
+            check(R"({"type": ["string", "integer"], "minimum": 10})", "2", R"("2")");
+            check(R"({"type": "string"})", "null", R"("null")");
+        }
+
         // Structured output after a reasoning message
         tst.test(" to=self<|message|>I need to output the invoice details in JSON<|eom|>"
                  "<|start|>assistant to=user<|message|>" R"({"amount": 123.45, "date": "2025-12-03"})")
@@ -10463,6 +10490,72 @@ static void test_chat_session_unparsed_output() {
     }
 }
 
+// A raw argument of a union with string is typed by its schema: only an integer value is a number where no fraction is allowed
+static void test_union_arguments() {
+    LOG_DBG("%s\n", __func__);
+
+    struct union_format {
+        const char * path;
+        const char * before; // up to the amount
+        const char * after;
+    };
+    const union_format formats[] = {
+        { "models/templates/Qwen4-35B-A3B.jinja",
+          "</think><tool_call>\n<function=set_union>\n<parameter=value>\nx\n</parameter>\n<parameter=amount>\n",
+          "\n</parameter>\n</function>\n</tool_call>" },
+        { "models/templates/Qwen3.5-4B.jinja",
+          "\n</think>\n\n<tool_call>\n<function=set_union>\n<parameter=value>\nx\n</parameter>\n<parameter=amount>\n",
+          "\n</parameter>\n</function>\n</tool_call>" },
+        { "models/templates/inclusionai-ling-3.0-flash.jinja",
+          "</think>\n<tool_call>set_union\n<arg_key>value</arg_key>\n<arg_value>x</arg_value>\n<arg_key>amount</arg_key>\n<arg_value>",
+          "</arg_value>\n</tool_call>" },
+        { "models/templates/IFM-K2-Horizon.jinja",
+          "</ifm|think><ifm|tool_calls>\n<ifm|tool_call>set_union\n<ifm|arg_key>value</ifm|arg_key>\n<ifm|arg_value>x</ifm|arg_value>\n"
+          "<ifm|arg_key>amount</ifm|arg_key>\n<ifm|arg_value>",
+          "</ifm|arg_value>\n</ifm|tool_call>\n</ifm|tool_calls>" },
+    };
+    // value, is it a number for { string, integer }
+    const std::pair<const char *, bool> values[] = {
+        { "42", true }, { "-7", true }, { "0", true }, { "2.0", true }, { "2e3", true },
+        { "2.5", false }, { "-1.2E-4", false }, { "2.05", false }, { "007", false }, { "2 dollars", false }, { "1.2.3", false }, { "true", false },
+    };
+    for (const auto & format : formats) {
+        for (const bool any_number : { false, true }) {
+            auto tool = string_union_tool;
+            if (any_number) {
+                string_replace_all(tool.parameters, "\"integer\"", "\"number\"");
+            }
+            common_chat_templates_inputs inputs;
+            inputs.messages         = { message_user };
+            inputs.tools            = { tool };
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            auto tmpls = read_templates(format.path);
+            for (const auto & [value, is_integer] : values) {
+                const std::string text = value;
+                const bool number = is_integer || (any_number && (text == "2.5" || text == "-1.2E-4" || text == "2.05"));
+                const std::string output = format.before + text + format.after;
+                for (const bool stream : { false, true }) {
+                    common_chat_session session(tmpls.get(), nullptr, inputs);
+                    common_chat_msg     prev;
+                    std::string         arguments;
+                    auto add = [&](const common_chat_msg & msg) {
+                        for (const auto & diff : common_chat_msg_diff::compute_diffs(prev, msg)) {
+                            arguments += diff.tool_call_delta.arguments;
+                        }
+                        prev = msg;
+                    };
+                    for (size_t i = 0; stream && i < output.size(); i++) {
+                        add(session.feed(common_chat_input(output.substr(i, 1))));
+                    }
+                    add(session.finish(common_chat_input(stream ? "" : output)));
+                    assert_equals(std::string(format.path) + " {\"value\":\"x\",\"amount\":" + (number ? text : "\"" + text + "\"") + "}",
+                                  std::string(format.path) + " " + arguments);
+                }
+            }
+        }
+    }
+}
+
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
     const auto arrays = [](size_t n) {
@@ -10814,6 +10907,7 @@ int main(int argc, char ** argv) {
         test_chat_session();
         test_qwen4_chat_session();
         test_chat_session_unparsed_output();
+        test_union_arguments();
         test_chat_json_depth();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

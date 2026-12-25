@@ -5,6 +5,8 @@
 #include "peg-parser.h"
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 
 using ordered_json = common_json;
@@ -461,6 +463,36 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
             current_tool = nullptr;
         }
     }
+}
+
+common_peg_parser common_chat_peg_builder::json_value_of(const common_chat_schema::type_set & types) {
+    static const bool check_integer = [] {
+        const char * env = std::getenv("LLAMA_CHAT_UNION_INTEGER");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+
+    auto value = choice();
+    if (types.has(common_chat_schema::TYPE_OBJECT)) {
+        value |= json_object();
+    }
+    if (types.has(common_chat_schema::TYPE_ARRAY)) {
+        value |= json_array();
+    }
+    if (types.has(common_chat_schema::TYPE_NUMBER) || (types.has(common_chat_schema::TYPE_INTEGER) && !check_integer)) {
+        value |= json_number();
+    } else if (types.has(common_chat_schema::TYPE_INTEGER)) {
+        auto fraction = literal(".") + chars("[0]");
+        auto exponent = chars("[eE]", 1, 1) + optional(literal("+")) + chars("[0-9]");
+        auto integer  = optional(literal("-")) + chars("[0-9]") + optional(fraction) + optional(exponent) + negate(chars("[0-9.eE+-]", 1, 1));
+        value |= peek(integer) + json_number();
+    }
+    if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
+        value |= json_bool();
+    }
+    if (types.has(common_chat_schema::TYPE_NULL)) {
+        value |= json_null();
+    }
+    return value;
 }
 
 common_peg_parser common_chat_peg_builder::standard_constructed_tools(
