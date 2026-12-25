@@ -5299,10 +5299,95 @@ static int check_share() {
     return n_fail;
 }
 
+//
+// two images of a request go through the encoder together only when their grids are the same, not just the number of tokens
+//
+
+static int check_batch_shape() {
+    mmproj_writer w;
+    test_model tm;
+    if (!make_mmproj(PROJECTOR_TYPE_GEMMA4V, w, tm)) {
+        return 0;
+    }
+    const std::string fname = get_tmp_gguf_path();
+    gguf_write_to_file(w.gguf.get(), fname.c_str(), false);
+    llama_model_ptr text_model = make_text_model(tm.n_embd_out, tm.text_mrope);
+    mtmd_context_params params = mtmd_context_params_default();
+    params.use_gpu       = false;
+    params.print_timings = false;
+    params.n_threads     = 4;
+    params.warmup        = false;
+    mtmd::context_ptr ctx(mtmd_init_from_file(fname.c_str(), text_model.get(), params));
+    std::filesystem::remove(fname);
+    if (!ctx) {
+        printf("images in one batch: FAIL: failed to load\n");
+        return 1;
+    }
+
+    struct one_image {
+        mtmd::input_chunks_ptr chunks;
+        const mtmd_input_chunk * chunk = nullptr;
+    };
+    auto load = [&](int nx, int ny, size_t shift) {
+        std::vector<uint8_t> rgb((size_t) nx * ny * 3);
+        for (size_t i = 0; i < rgb.size(); i++) {
+            rgb[i] = (uint8_t) (((i + shift) * 2654435761u) >> 24);
+        }
+        const mtmd::bitmap bmp(nx, ny, rgb.data());
+        const mtmd_bitmap * ptr = bmp.ptr.get();
+        const char * marker = mtmd_default_marker();
+        const mtmd_input_text text = { marker, strlen(marker), false, true };
+        one_image res;
+        res.chunks.reset(mtmd_input_chunks_init());
+        if (mtmd_tokenize(ctx.get(), res.chunks.get(), &text, &ptr, 1) == 0) {
+            for (size_t i = 0; i < mtmd_input_chunks_size(res.chunks.get()); i++) {
+                const mtmd_input_chunk * c = mtmd_input_chunks_get(res.chunks.get(), i);
+                if (mtmd_input_chunk_get_type(c) == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                    res.chunk = c;
+                }
+            }
+        }
+        return res;
+    };
+    auto rows = [&](mtmd_batch * batch, const one_image & img) {
+        const float * data = mtmd_batch_get_output_embd(batch, img.chunk);
+        return data ? std::vector<float>(data, data + (size_t) tm.n_embd_out*mtmd_input_chunk_get_n_tokens(img.chunk)) : std::vector<float>();
+    };
+    auto alone = [&](const one_image & img) {
+        mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
+        return mtmd_batch_add_chunk(batch.get(), img.chunk) == 0 && mtmd_batch_encode(batch.get()) == 0 ? rows(batch.get(), img) : std::vector<float>();
+    };
+
+    int n_fail = 0;
+    for (const bool same : { true, false }) {
+        const one_image a = load(480, 384, 0);
+        const one_image b = same ? load(480, 384, 77) : load(384, 480, 77);
+        bool ok = a.chunk && b.chunk && mtmd_input_chunk_get_n_tokens(a.chunk) == mtmd_input_chunk_get_n_tokens(b.chunk);
+        bool together = false;
+        double err = -1.0;
+        if (ok) {
+            const std::vector<float> ref = alone(b);
+            mtmd::batch_ptr batch(mtmd_batch_init(ctx.get()));
+            ok = !ref.empty() && mtmd_batch_add_chunk(batch.get(), a.chunk) == 0;
+            together = ok && mtmd_batch_add_chunk(batch.get(), b.chunk) == 0;
+            ok = ok && mtmd_batch_encode(batch.get()) == 0;
+            // an image that the batch did not take gets a batch of its own, as in the server
+            const std::vector<float> out = !ok ? std::vector<float>() : together ? rows(batch.get(), b) : alone(b);
+            err = out.size() == ref.size() && !out.empty() ? nmse(ref, out) : INFINITY;
+            ok  = ok && together == same && err < 1e-6;
+        }
+        printf("images in one batch, %s: %s: encoded %s, difference from the image alone %.3e\n",
+            same ? "same shape" : "portrait beside landscape", ok ? "OK" : "FAIL", together ? "together" : "one by one", err);
+        n_fail += !ok;
+    }
+    return n_fail;
+}
+
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
     printf("  -t      also run the cases marked TODO\n");
     printf("  -p share    only the encoder in the compute buffers of the text context (with no -p it runs last)\n");
+    printf("  -p batch_shape    only two images in one batch\n");
     printf("  -d DIR  dump the outputs to DIR\n");
     printf("  -c DIR  compare the outputs with the dump in DIR (NMSE <= 1e-6)\n");
     printf("  -v      print one line per input and the warnings, -v -v also prints the info logs\n");
@@ -5420,6 +5505,10 @@ int main(int argc, char ** argv) {
 
         printf("  %s\n", ok ? "OK" : "FAIL");
         ok ? n_ok++ : n_fail++;
+    }
+
+    if (filter.empty() || filter == "batch_shape") {
+        n_fail += check_batch_shape();
     }
 
     if (filter.empty() || filter == "share") {
