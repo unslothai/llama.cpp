@@ -740,7 +740,7 @@ private:
         const ggml_tensor * host_of = nullptr; // the tensor of host
         std::vector<std::pair<size_t, size_t>> host; // its byte ranges that are not in the MoE cache
         size_t n_guess = 40u << 20; // bytes to upload before the routing is known
-        bool   cuda    = false;
+        std::string host_buft; // the memory type that experts are uploaded from, empty: no device for it
     };
     prompt_chain_info chain_info;
 
