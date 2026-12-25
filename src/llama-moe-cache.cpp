@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-ingraph.h"
 #include "llama-moe-cache-lend.h"
 #include "llama-moe-inkling.h"
 
@@ -87,6 +88,34 @@ bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev) {
 
 static bool llama_moe_cache_is_mapped_file(ggml_backend_buffer_t buf) {
     return buf != nullptr && strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(buf)), "CPU_Mapped") == 0;
+}
+
+// LLAMA_MOE_CACHE_INGRAPH_MAPPED=1: with -lm mmap, page-lock the mmap'd host experts like -lm auto does, so that the lookup within the graph
+// (and its fill on the device) also serves them. All or nothing: if they do not fit in the pin budget, everything stays as without the switch
+static bool llama_moe_cache_ingraph_mapped_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_MOE_CACHE_INGRAPH_MAPPED");
+        if (env != nullptr && strcmp(env, "2") == 0) {
+            return true;
+        }
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
+// the same for one model, see llama_moe_cache_ingraph_mapped_value
+static bool llama_moe_cache_ingraph_mapped_for(const llama_model & model) {
+    if (!llama_moe_cache_ingraph_mapped_enabled()) {
+        return false;
+    }
+    if (llama_moe_cache_ingraph_mapped_value(getenv("LLAMA_MOE_CACHE_INGRAPH_MAPPED"), model.arch)) {
+        return true;
+    }
+    static std::atomic<bool> logged { false };
+    if (!logged.exchange(true)) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 is not used for Qwen4 (2 turns it on)\n", __func__);
+    }
+    return false;
 }
 
 static void llama_moe_cache_release_mapped(const void * data, size_t size) {
@@ -1291,7 +1320,11 @@ struct moe_cache_pins {
     // returns the bytes newly pinned by this call
     size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings) {
         // -lm mmap and --no-host keep the weights pageable
-        if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
+        if (model.load_mode() == LLAMA_LOAD_MODE_MMAP && !llama_moe_cache_ingraph_mapped_for(model)) {
+            return 0;
+        }
+        const bool pin_mapped = model.load_mode() == LLAMA_LOAD_MODE_MMAP && llama_moe_cache_ingraph_mapped_enabled();
+        if ((model.load_mode() != LLAMA_LOAD_MODE_AUTO && !pin_mapped) || model.no_host() || mappings.empty()) {
             return 0;
         }
 
@@ -1359,6 +1392,12 @@ struct moe_cache_pins {
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
+        if (pin_mapped && n_bytes > rem) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED: %.2f MiB of mmap'd experts do not fit in the pin budget of %.2f MiB, not pinned\n", __func__,
+                n_bytes/1024.0/1024.0, rem/1024.0/1024.0);
+            return 0;
+        }
+
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
         size_t n_pinned = 0;
@@ -1376,6 +1415,9 @@ struct moe_cache_pins {
             n_pinned += size;
         }
         tab.total_bytes += n_pinned;
+        if (pin_mapped && n_pinned == n_bytes) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 engaged, %zu mmap'd expert tensors can be looked up and filled within the graph\n", __func__, ranges.size());
+        }
 
         // nothing is logged when nothing is pinned: registration is disabled or failed, or the first weight is over the budget
         if (n_pinned == n_bytes) {
@@ -1658,6 +1700,7 @@ struct llama_moe_cache::impl {
     // sets one) served by the host part of the lookup within the graph, promotion of the CPU-served misses that recur
     // (LLAMA_MOE_CPU_POOL_PROMOTE, by default from the share of the experts the cache holds) and the shared expert forked after the
     // host call (GGML_CUDA_SHEXP_LATE_FORK=1). An explicit value of any of those variables wins.
+    bool ingraph_mapped  = false; // LLAMA_MOE_CACHE_INGRAPH_MAPPED is on for this model
     bool cpu_miss        = false;
     bool cpu_miss_share  = false; // LLAMA_MOE_CPU_MISS set the CPU share (no explicit --moe-cache-cpu-share)
     bool promote_default = false; // LLAMA_MOE_CPU_MISS without an explicit LLAMA_MOE_CPU_POOL_PROMOTE: the threshold follows the cache size
@@ -2092,6 +2135,7 @@ struct llama_moe_cache::impl {
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_context_type ctx_type) :
             n_expert_used(model.hparams.n_expert_used_max()), no_alloc(no_alloc), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
+        ingraph_mapped = llama_moe_cache_ingraph_mapped_for(model);
         if (const char * env = getenv("LLAMA_MOE_CPU_MISS"); env != nullptr && atoi(env) > 0) {
             cpu_miss = true;
             if (this->cpu_share <= 0.0f) {
@@ -2743,6 +2787,8 @@ struct llama_moe_cache::impl {
             }
         }
         size_t n_preferred = 0;
+        size_t n_ingraph_mapped = 0; // layers whose mmap'd experts init_device_lookup mapped (LLAMA_MOE_CACHE_INGRAPH_MAPPED)
+        size_t n_ingraph_copied = 0; // the same, but it copied them into host memory first (see materialize_mapped)
 
         // the state on the device, for the groups that the device can look up: per-expert scales are not in memory that it reads
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -2760,12 +2806,28 @@ struct llama_moe_cache::impl {
                 continue;
             }
             init_dev((int32_t) ig, no_alloc);
+            if (g.dev.ok && !no_alloc && !hip_host_part() && ingraph_mapped && !layers[g.layers[0]].host_dev.empty() &&
+                    llama_moe_cache_is_mapped_file(layers[g.layers[0]].experts[0]->buffer)) {
+                n_ingraph_mapped += g.layers.size();
+            }
+            if (g.dev.ok && !no_alloc && !hip_host_part() && ingraph_mapped && !layers[g.layers[0]].host_dev.empty() &&
+                    ggml_backend_buffer_get_type(layers[g.layers[0]].experts[0]->buffer) == ggml_backend_cpu_buffer_type()) {
+                n_ingraph_copied += g.layers.size();
+            }
             if (g.dev.ok && g.dev_lookup) {
                 g.dev_lookup = false;
                 n_preferred += g.layers.size();
             }
         }
 
+        if (n_ingraph_mapped > 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 engaged for %zu layers (mmap'd experts mapped by the device lookup are looked up and filled within the graph)\n",
+                __func__, n_ingraph_mapped);
+        }
+        if (n_ingraph_copied > 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED=1 engaged for %zu layers (experts copied into host memory, mapped by the device lookup, are looked up and filled within the graph)\n",
+                __func__, n_ingraph_copied);
+        }
         if (n_preferred > 0 && !no_alloc) {
             LLAMA_LOG_INFO("%s: %zu layers use the lookup within the graph instead of the device lookup (LLAMA_MOE_CACHE_PREFER_IN_GRAPH=0 to disable)\n",
                 __func__, n_preferred);
@@ -3630,6 +3692,13 @@ struct llama_moe_cache::impl {
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
                 // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load, or are mapped by init_device_lookup
+                // (that page-locks the whole mapping, so pin() cannot register its weights again and pins.has() stays false for them)
+                if (ingraph_mapped && !layers[il].host_dev.empty()) {
+                    if (!ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
+                        return false;
+                    }
+                    continue;
+                }
                 if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w) && !(hip_host_part() && !layers[il].host_dev.empty())) ||
                         !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
                     return false;

@@ -579,6 +579,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU) # test-dflash2-conv-fuse calls the CPU bac
 endif() # test-dflash2-conv-fuse
 
 llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+llama_build_and_test(test-moe-cache-ingraph-mapped.cpp LINK llama)
 llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 llama_build_and_test(test-inkling-down.cpp LINK ggml)
 llama_build_and_test(test-fit-moe-cache-backoff.cpp)
