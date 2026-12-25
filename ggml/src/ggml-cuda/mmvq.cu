@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-wide.h"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -413,7 +414,8 @@ const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_conte
                 return nullptr; // a MUL_MAT_ID quantizes its own src1
             }
         } else if (reads) {
-            return quant && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) ? src1 : nullptr;
+            return quant && (ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) ||
+                ggml_cuda_mmvq_wide_applies(src0, src1, t, cc)) ? src1 : nullptr;
         } else if (quant) {
             return nullptr; // its quantization replaces the entry
         }
@@ -1848,6 +1850,11 @@ static bool mmvq_dense(
         const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
         const mmvq_parameter_table_id table_id = get_device_table_id(cc);
 
+        if (ggml_cuda_mmvq_wide_launch(type, n, args.x, args.dst, args.nrows, args.stride_col_dst, vy, ncols_x, ncols_dst,
+                int64_t(stride_row_x)*ggml_type_size(type), stride_col_y, cc, stream)) {
+            return true;
+        }
+
         int nrows = 0;
         for (int m = 0; m < n; ++m) {
             nrows += args.nrows[m];
@@ -2658,7 +2665,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 #if defined(GGML_USE_HIP)
     const bool dense_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
         fusion.x_scale != nullptr || fusion.gate_scale != nullptr || fusion.shared_up != nullptr;
-    const bool dense_on = mmvq_hip_dense_unroll_env() != 0;
+    const bool dense_on = mmvq_hip_dense_unroll_env() != 0 || ggml_cuda_mmvq_wide_supported(type, cc, ncols_x, nrows_x, ncols_dst);
     if (dense_on && !has_ids && !dense_fusion && type_dst == GGML_TYPE_F32 && nchannels_dst == 1 && nsamples_dst == 1) {
         mmvq_dense_args args = {};
         args.x[0]              = vx;
