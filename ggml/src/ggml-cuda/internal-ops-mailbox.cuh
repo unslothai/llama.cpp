@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
 // The host calls of the MoE cache (see internal-ops.cu) without a host function of the CUDA runtime. A kernel on the stream of the graph

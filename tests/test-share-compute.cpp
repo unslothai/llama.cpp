@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // with LLAMA_SHARE_COMPUTE_BUFFERS=1 a draft context allocates its graphs in the compute buffers of its target
 // (see llama_context::sched_shared_parent), by default each context has its own
 //

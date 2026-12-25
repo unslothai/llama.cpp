@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // A CUDA graph is captured in chunks. When the device has no memory for the executable of a chunk, the chunk and the rest of the graph
 // run without a capture (GGML_CUDA_GRAPH_OOM_FALLBACK, on by default). GGML_CUDA_GRAPH_OOM_TEST=N lets every N-th executable fail.
 // CUDA does not report the memory of a destroyed executable as free, the next one gets it all the same: with GGML_CUDA_GRAPH_OOM_TEST_FREE=0
