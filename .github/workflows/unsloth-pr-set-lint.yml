@@ -30,6 +30,8 @@ on:
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh
+      - scripts/unsloth/linux_host_libs.py
+      - scripts/unsloth/package_bundle.py
       - scripts/unsloth/wait_for_jobs.sh
       - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/offer_release.py
@@ -66,6 +68,8 @@ on:
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh
+      - scripts/unsloth/linux_host_libs.py
+      - scripts/unsloth/package_bundle.py
       - scripts/unsloth/wait_for_jobs.sh
       - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/offer_release.py
@@ -152,6 +156,7 @@ jobs:
                    scripts/unsloth/test_slim_source_archive.py \
                    scripts/unsloth/test_link_bundle_copies.py \
                    scripts/unsloth/test_check_cuda_runtime.py \
+                   scripts/unsloth/test_linux_host_libs.py \
                    scripts/unsloth/test_check_build_number.py \
                    scripts/unsloth/test_slicing.py; do
             echo "::group::$t"

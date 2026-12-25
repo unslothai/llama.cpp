@@ -87,6 +87,14 @@ jobs:
           mkdir -p src
           tar -xzf "srcpkg/llama.cpp-source-${{ inputs.tag }}.tar.gz" -C src --strip-components=1
 
+      # linux_host_libs.py; the source tarball carries no scripts/unsloth.
+      - name: Checkout build tooling (this repo)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+        with:
+          path: tooling
+          sparse-checkout: scripts/unsloth
+          persist-credentials: false
+
       - name: Install build dependencies
         run: |
           set -eux
@@ -227,6 +235,9 @@ jobs:
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz"
           cp src/LICENSE src/build/bin/
+          # A plain Ubuntu has no libgomp.so.1 (OpenMP): ship it, and fail on any other library it lacks.
+          python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
+          python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist
           (cd src/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
           ls -la dist
@@ -425,6 +436,8 @@ jobs:
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz"
           cp src/LICENSE src/build/bin/
+          python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
+          python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist
           (cd src/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
           ls -la dist
