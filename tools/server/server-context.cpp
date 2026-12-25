@@ -369,6 +369,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // the prompt tokens before this index have their table rows on the way (LLAMA_LAZY_LOOKAHEAD)
+    int32_t n_lookahead = 0;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -484,6 +487,10 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        if (n_lookahead > 0) {
+            llama_model_lookahead_clear(llama_get_model(ctx_tgt), id);
+            n_lookahead = 0;
+        }
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1820,6 +1827,9 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        // all buffers are allocated: a table that stayed on disk may use what is left of the RAM (LLAMA_LAZY_READ_ONCE)
+        llama_model_lookahead_read_once(model_tgt);
 
         if (!is_resume) {
             return init();
@@ -4287,6 +4297,7 @@ private:
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        const int32_t n_lookahead_max = llama_model_lookahead_n_tokens(model_tgt);
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -4783,6 +4794,22 @@ private:
                     const auto last_user_pos = spans.last_user_message_pos();
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
+                    // let the disk read the rows of the next batches too while this one computes (LLAMA_LAZY_LOOKAHEAD)
+                    if (n_lookahead_max > 0) {
+                        // the next ubatch reads its own rows first, start behind it
+                        const int32_t n_beg = std::max(slot.prompt.n_tokens() + n_ubatch, slot.n_lookahead);
+                        const int32_t n_end = std::min<int64_t>(slot.task->n_tokens(), (int64_t) slot.prompt.n_tokens() + n_batch + n_lookahead_max);
+                        if (n_end > n_beg) {
+                            const int32_t n_prev = std::min(n_beg, 2);
+                            std::vector<llama_token> toks;
+                            for (int32_t i = n_beg - n_prev; i < n_end; ++i) {
+                                toks.push_back(input_tokens[i]);
+                            }
+                            llama_model_lookahead(model_tgt, slot.id, slot.prompt.tokens.pos_next() + (n_beg - slot.prompt.n_tokens()), toks.data(), toks.size(), n_prev);
+                            slot.n_lookahead = n_end;
+                        }
+                    }
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {

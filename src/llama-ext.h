@@ -140,6 +140,21 @@ LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
 LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
+// LLAMA_LAZY_LOOKAHEAD: how many prompt tokens ahead to read the rows of a lazily read table in the background
+// 0 if off, or if the model has no such table
+LLAMA_API size_t llama_model_lookahead_n_tokens(const struct llama_model * model);
+
+// start reading the rows of tokens[n_prev, n_tokens), the next tokens of sequence seq_id from position pos on, does not wait
+// the n_prev tokens before them (at most 2 are used) select rows too, LLAMA_TOKEN_NULL = an image token
+LLAMA_API void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev);
+
+// LLAMA_LAZY_READ_ONCE: read the whole lazily read table once in the background if the RAM has room for it, does not wait
+// call it when everything else is allocated. Does nothing if it is off, or if the model has no such table
+LLAMA_API void llama_model_lookahead_read_once(const struct llama_model * model);
+
+// the prompt of the sequence ended or was cancelled: do not read the rest
+LLAMA_API void llama_model_lookahead_clear(const struct llama_model * model, llama_seq_id seq_id);
+
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
