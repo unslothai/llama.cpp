@@ -486,6 +486,9 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
+
+    // looped layers share their weights and move to a device once: count the layers that hold weights, whatever the count above includes
+    hp_ngl         = std::min<uint32_t>(hp_ngl, llama_model_n_layer_weights(model) + llama_model_n_layer_nextn(model) - hp_ngl_skip);
     // Inkling-2-Mini visits blocks 6-17 three times per token: when its experts spill, keep those banks
     // on the GPU first. Only ordinary single-GPU fits, without an explicit placement or a cache.
     // LLAMA_FIT_LOOP_EXPERTS=0 restores the plain layer order.

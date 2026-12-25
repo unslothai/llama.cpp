@@ -1255,7 +1255,7 @@ cublasHandle_t ggml_backend_cuda_context::cublas_handle_try() {
     CUBLAS_CHECK(cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH));
     CUBLAS_CHECK(cublasSetStream(handle, stream()));
 
-#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
+#if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
     if (cublas_workspace_sizes[device] == 0) {
 #if defined(GGML_USE_HIP)
         cublas_workspace_sizes[device] = 32 * 1024 * 1024;
