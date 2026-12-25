@@ -2373,6 +2373,8 @@ static size_t ggml_backend_sched_get_buffers_size(ggml_backend_sched_t sched) {
     return size;
 }
 
+extern "C" { GGML_API bool ggml_gallocr_is_other_graph(ggml_gallocr_t galloc); } // ggml-alloc.c
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     // like ggml_backend_sched_reserve: a staging arena allocated for this graph must leave the headroom, also when the graph fits the current buffers
     if (sched->pf_check) {
@@ -2417,7 +2419,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 #endif
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
-        const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
+        const bool graph_size_changed = sched->prev_graph_size != sched->graph_size || (!keep_plans && ggml_gallocr_is_other_graph(sched->galloc));
 
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation

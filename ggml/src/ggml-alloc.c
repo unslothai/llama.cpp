@@ -525,6 +525,9 @@ struct gallocr_plan {
     struct plan_tensor * leafs;
     int (* srcs)[GGML_MAX_SRC]; // refs, [n_nodes]
     size_t * chunk_sizes;       // [n_buffers][GGML_VBUFFER_MAX_CHUNKS]
+    int * hold;                 // plan_one, [n_nodes + n_leafs]: the last node that can read the tensor, INT_MAX if it stays
+    int * root;                 // plan_one, [n_nodes + n_leafs]: the tensor itself or the one it is a view of, -1 if that is allocated elsewhere
+    char * moved;               // plan_one, [n_nodes + n_leafs]: a view of another tensor than in the plan, see ggml_gallocr_plan_holds
     int  grow;                  // the first entry of plan_grow that can still fit the buffers
 };
 
@@ -566,6 +569,9 @@ struct ggml_gallocr {
 
     // kept plans, see ggml_gallocr_use_plan
     bool keep_plans;
+    bool check_graph;               // GGML_ALLOC_CHECK_GRAPH=0: off
+    struct gallocr_plan * plan_one; // without kept plans: the plan in node_allocs and leaf_allocs with the graph it was made for, NULL if not known
+    bool other_graph;               // the last graph did not fit because it reads a tensor longer than the plan keeps it
     bool trace_plans;
     struct gallocr_plan * plans[GGML_GALLOCR_MAX_PLANS];
     struct gallocr_plan * plan_loaded; // the plan in node_allocs and leaf_allocs, NULL if none
@@ -657,6 +663,8 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     }
     const char * keep = getenv("GGML_ALLOC_PLANS");
     galloc->keep_plans = keep && atoi(keep) != 0 && n_bufs <= 32;
+    const char * check = getenv("GGML_ALLOC_CHECK_GRAPH");
+    galloc->check_graph = !check || atoi(check) != 0;
     const char * trace = getenv("GGML_ALLOC_PLANS_TRACE");
     galloc->trace_plans = trace && atoi(trace) != 0;
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
@@ -727,6 +735,9 @@ static void ggml_gallocr_plan_free(struct gallocr_plan * p) {
     free(p->leafs);
     free(p->srcs);
     free(p->chunk_sizes);
+    free(p->hold);
+    free(p->root);
+    free(p->moved);
     free(p);
 }
 
@@ -750,6 +761,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
             galloc->keep_plans, (long long) galloc->n_made, galloc->t_made_us/1000.0, (long long) galloc->n_same, (long long) galloc->n_switched, galloc->t_match_us/1000.0);
     }
     ggml_gallocr_drop_plans(galloc);
+    ggml_gallocr_plan_free(galloc->plan_one);
 
     if (galloc->pool != NULL) {
         ggml_gallocr_buf_pool_release(galloc->pool);
@@ -1460,6 +1472,12 @@ bool ggml_gallocr_keeps_plans(ggml_gallocr_t galloc) {
     return galloc->keep_plans;
 }
 
+// the last ggml_gallocr_alloc_graph did not use the plan because it was made for another graph with as many nodes (not in ggml-alloc.h: only the scheduler and test-alloc ask)
+GGML_API bool ggml_gallocr_is_other_graph(ggml_gallocr_t galloc);
+bool ggml_gallocr_is_other_graph(ggml_gallocr_t galloc) {
+    return galloc->other_graph;
+}
+
 void ggml_gallocr_set_keep_plans(ggml_gallocr_t galloc, bool keep) {
     galloc->keep_plans = keep;
     if (!keep) {
@@ -1538,8 +1556,9 @@ static bool plan_covers(const struct gallocr_plan * p, const struct gallocr_plan
     return true;
 }
 
-// keep the plan that was just made: node_allocs and leaf_allocs hold it, the hash table still has the tensors of the graph
-static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, int grow) {
+// the plan that was just made: node_allocs and leaf_allocs hold it, the hash table still has the tensors of the graph
+// NULL: a tensor of the graph hangs on one that is neither in it nor allocated
+static struct gallocr_plan * ggml_gallocr_plan_make(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, int grow) {
     struct gallocr_plan * p = calloc(1, sizeof(*p));
     GGML_ASSERT(p != NULL);
     p->nodes       = calloc(MAX(graph->n_nodes, 1), sizeof(*p->nodes));
@@ -1576,12 +1595,21 @@ static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * g
         }
     }
 
-    galloc->plan_last   = p->uid;
-    galloc->plan_loaded = NULL;
     if (!ok) {
-        // a tensor of the graph hangs on one that is neither in it nor allocated: such a graph is planned each time
         ggml_gallocr_plan_free(p);
-        return;
+        return NULL;
+    }
+    return p;
+}
+
+// keep the plan that was just made
+static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, int grow) {
+    struct gallocr_plan * p = ggml_gallocr_plan_make(galloc, graph, node_buffer_ids, leaf_buffer_ids, grow);
+
+    galloc->plan_last   = galloc->plan_uid;
+    galloc->plan_loaded = NULL;
+    if (p == NULL) {
+        return; // such a graph is planned each time
     }
 
     // in the place of a plan of the same graph that it covers, else of the one not used for the longest time
@@ -1608,6 +1636,101 @@ static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * g
     ggml_gallocr_plan_free(galloc->plans[slot]);
     galloc->plans[slot] = p;
     galloc->plan_loaded = p;
+}
+
+static int plan_index(const struct gallocr_plan * p, int ref) {
+    return ref > 0 ? ref - 1 : p->n_nodes - ref - 1;
+}
+
+// how long does the plan keep each tensor? Its memory is free for others after the last node that reads it or a view of it. A tensor that nobody
+// reads and an output stay
+static void ggml_gallocr_plan_set_hold(struct gallocr_plan * p) {
+    const int n = p->n_nodes + p->n_leafs;
+    p->hold  = calloc(MAX(n, 1), sizeof(*p->hold));
+    p->root  = calloc(MAX(n, 1), sizeof(*p->root));
+    p->moved = calloc(MAX(n, 1), sizeof(*p->moved));
+    GGML_ASSERT(p->hold != NULL && p->root != NULL && p->moved != NULL);
+    for (int i = 0; i < n; i++) {
+        const struct plan_tensor * pt = i < p->n_nodes ? &p->nodes[i] : &p->leafs[i - p->n_nodes];
+        p->root[i] = pt->view == 0 ? i : pt->view == PLAN_REF_EXTERNAL ? -1 : plan_index(p, pt->view);
+        p->hold[i] = INT_MAX;
+    }
+    for (int i = 0; i < p->n_nodes; i++) {
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            const int ref = p->srcs[i][j];
+            const int r   = ref == 0 || ref == PLAN_REF_EXTERNAL ? -1 : p->root[plan_index(p, ref)];
+            if (r >= 0 && !((r < p->n_nodes ? &p->nodes[r] : &p->leafs[r - p->n_nodes])->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                p->hold[r] = i;
+            }
+        }
+    }
+}
+
+// the index of a tensor of the graph in front of node n, -1 if it is allocated elsewhere, -2 if it is not in the graph
+static int plan_find(const struct ggml_cgraph * graph, const struct ggml_tensor * t, int n) {
+    for (int i = n - 1; i >= 0; i--) {
+        if (graph->nodes[i] == t) {
+            return i;
+        }
+    }
+    for (int i = 0; i < graph->n_leafs; i++) {
+        if (graph->leafs[i] == t) {
+            return graph->n_nodes + i;
+        }
+    }
+    return plan_is_external(t) ? -1 : -2;
+}
+
+// can the graph run in the plan p of a graph with as many nodes? The nodes may read other tensors than in p, but none after p gave its memory
+// away. Sizes are not checked here. What is read as in p needs no check
+static bool ggml_gallocr_plan_holds(ggml_gallocr_t galloc, struct gallocr_plan * p, const struct ggml_cgraph * graph) {
+    bool ok      = true;
+    int  n_moved = 0;
+    for (int i = 0; ok && i < graph->n_leafs; i++) {
+        const struct ggml_tensor * leaf = graph->leafs[i];
+        if (p->leafs[i].flags != plan_flags(leaf) || !plan_ref_is(graph, p->leafs[i].view, leaf->view_src)) {
+            ok = ggml_gallocr_plan_not(galloc, "leaf", leaf);
+        }
+    }
+    for (int i = 0; ok && i < graph->n_nodes; i++) {
+        const struct plan_tensor * pt   = &p->nodes[i];
+        const struct ggml_tensor * node = graph->nodes[i];
+        if (pt->op != (uint16_t) node->op || pt->flags != plan_flags(node) || (pt->view == 0) != (node->view_src == NULL)) {
+            ok = ggml_gallocr_plan_not(galloc, "node", node);
+            break;
+        }
+        if (!plan_ref_is(graph, pt->view, node->view_src)) {
+            const int r = plan_find(graph, node->view_src, i);
+            if (r == -2) {
+                ok = ggml_gallocr_plan_not(galloc, "view", node);
+                break;
+            }
+            p->moved[i] = 1;
+            n_moved++;
+        }
+        for (int j = 0; ok && j < GGML_MAX_SRC; j++) {
+            const struct ggml_tensor * src = node->src[j];
+            const int  ref  = p->srcs[i][j];
+            const bool same = plan_ref_is(graph, ref, src);
+            if (src == NULL || (same && (n_moved == 0 || ref == PLAN_REF_EXTERNAL || !p->moved[plan_index(p, ref)]))) {
+                continue;
+            }
+            const struct ggml_tensor * t = src->view_src != NULL ? src->view_src : src;
+            const int r = plan_find(graph, t, i);
+            if (r == -2 || (r >= 0 && p->hold[r] < i)) {
+                ok = ggml_gallocr_plan_not(galloc, "source of", node);
+            }
+        }
+        // the plan put the node in the place of a source: only if it is still that source
+        if (ok && pt->in_place != 0 && (!plan_ref_is(graph, p->srcs[i][pt->in_place - 1], node->src[pt->in_place - 1]) ||
+                (n_moved > 0 && p->moved[plan_index(p, p->srcs[i][pt->in_place - 1])]) || !ggml_gallocr_in_place_ok(galloc, pt, node))) {
+            ok = ggml_gallocr_plan_not(galloc, "place of", node);
+        }
+    }
+    if (n_moved > 0) {
+        memset(p->moved, 0, p->n_nodes + p->n_leafs);
+    }
+    return ok;
 }
 
 static bool ggml_gallocr_reserve_n_impl(
@@ -1788,6 +1911,14 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
+    ggml_gallocr_plan_free(galloc->plan_one);
+    galloc->plan_one = NULL;
+    if (galloc->check_graph && !galloc->keep_plans) {
+        galloc->plan_one = ggml_gallocr_plan_make(galloc, graph, node_buffer_ids, leaf_buffer_ids, 0);
+        if (galloc->plan_one != NULL) {
+            ggml_gallocr_plan_set_hold(galloc->plan_one);
+        }
+    }
     if (galloc->keep_plans && !no_alloc) {
         ggml_gallocr_plan_save(galloc, graph, node_buffer_ids, leaf_buffer_ids, grow);
         // the larger buffers can have room for more in the other plans; they were made as large as this one needs
@@ -1928,6 +2059,7 @@ static bool ggml_gallocr_chunks_lost(ggml_gallocr_t galloc) {
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    galloc->other_graph = false;
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] == NULL) {
@@ -1953,6 +2085,15 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
+        return true;
+    }
+
+    // as many nodes and enough room are not enough: a graph with other sources can read a tensor after the plan gave its memory away
+    if (galloc->plan_one != NULL && !ggml_gallocr_plan_holds(galloc, galloc->plan_one, graph)) {
+        galloc->other_graph = true;
+        if (galloc->trace_plans) {
+            GGML_LOG_INFO("ggml_gallocr: new plan, %d nodes: another graph, %s\n", graph->n_nodes, galloc->trace_not);
+        }
         return true;
     }
 

@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+extern "C" { GGML_API bool ggml_gallocr_is_other_graph(ggml_gallocr_t galloc); } // ggml-alloc.c
+
 //
 // dummy backend with configurable max_buffer_size, tracks allocations
 
@@ -2560,6 +2562,145 @@ static void test_kept_plans_same_sources() {
     }
 }
 
+// the plan of a graph must not be used for another one that has as many nodes and fits its sizes. As with text and picture ubatches: both
+// have the embeddings of the tokens and those of the picture, the layers read one of them, and a copy of the token embeddings is always made.
+// In the plan of a picture the token embeddings are free after that copy
+static void test_plan_of_another_graph() {
+    for (bool keep : { false, true }) {
+        for (int n_bufs : { 1, 2 }) {
+            dummy_backend backend = dummy_backend_init(SIZE_MAX);
+            dummy_backend other   = dummy_backend_init(SIZE_MAX);
+            ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+            ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, n_bufs));
+            ggml_gallocr_set_keep_plans(galloc.get(), keep);
+
+            int reserves = 0;
+            const auto step = [&](int64_t n, bool picture) {
+                auto [ctx, graph, ctx_ptr] = make_context();
+                ggml_tensor * tokens = make_input_1d(ctx, n);
+                ggml_tensor * embd   = make_input_1d(ctx, n);
+                ggml_tensor * tok    = ggml_sqr(ctx, tokens);
+                ggml_build_forward_expand(graph, tok);
+                ggml_build_forward_expand(graph, embd);
+                ggml_build_forward_expand(graph, ggml_dup(ctx, tok));
+                ggml_tensor * inp = picture ? embd : tok;
+                ggml_tensor * cur = inp;
+                for (int i = 0; i < 4; i++) {
+                    cur = ggml_mul(ctx, ggml_dup(ctx, cur), ggml_dup(ctx, cur));
+                }
+                ggml_tensor * out = ggml_add(ctx, cur, inp);
+                ggml_set_output(out);
+                ggml_build_forward_expand(graph, out);
+                const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+                bool moved = false;
+                const bool used = keep && ggml_gallocr_use_plan(galloc.get(), graph, ids.data(), ids.data(), &moved);
+                if (n_bufs == 2 && !used && (keep || !ggml_gallocr_alloc_graph(galloc.get(), graph))) {
+                    GGML_ASSERT(keep || reserves == 0 || ggml_gallocr_is_other_graph(galloc.get()));
+                    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+                    reserves++;
+                }
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+                check_all_allocated(graph);
+                check_lifetimes(graph);
+            };
+
+            step(64, true);
+            step(64, false); // stops in check_lifetimes when it gets the plan of the picture
+            step(32, false); // the same graph with smaller tensors: no new plan
+            step(32, true);  // fits the plan of the text: the embeddings of the picture stay, nobody reads them there
+            GGML_ASSERT(n_bufs == 1 || reserves == 2);
+        }
+    }
+}
+
+// the plan writes a product over its second source. In the next graph that source is one number for all of them: written over, it would be gone after
+// the first
+static void test_plan_in_place_of_a_smaller_source() {
+    for (int n_bufs : { 1, 2 }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        dummy_backend other   = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, n_bufs));
+        ggml_gallocr_set_keep_plans(galloc.get(), false);
+        for (int64_t n : { 16, 1, 16 }) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * a   = make_input_1d(ctx, 16);
+            ggml_tensor * b   = ggml_dup(ctx, make_input_1d(ctx, n));
+            ggml_tensor * mul = ggml_mul(ctx, a, b);
+            ggml_tensor * out = ggml_add(ctx, mul, a);
+            ggml_set_output(out);
+            ggml_build_forward_expand(graph, out);
+            const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+            if (!ggml_gallocr_alloc_graph(galloc.get(), graph)) {
+                GGML_ASSERT(n_bufs == 2 && ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            }
+            check_all_allocated(graph);
+            GGML_ASSERT((mul->data == b->data) == (n == 16));
+            check_lifetimes(graph);
+        }
+    }
+}
+
+// random graphs with as many nodes and the same operations that read other tensors: the plan of one is used for the next only if nothing that it
+// still reads is written over
+static void test_plan_of_other_random_graphs() {
+    int n_used = 0;
+    int n_new  = 0;
+    for (unsigned seed = 0; seed < 3000; ++seed) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        dummy_backend other   = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, 2));
+        ggml_gallocr_set_keep_plans(galloc.get(), false);
+        for (int round = 0; round < 6; ++round) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            std::mt19937 ops(seed);                      // the same operations in each round
+            std::mt19937 rng(1000*seed + round + 1);     // the sources
+            const auto rnd = [](std::mt19937 & r, size_t k) { return size_t(r() % k); };
+            std::vector<ggml_tensor *> t;
+            for (int i = 0; i < 3; ++i) {
+                t.push_back(make_input_1d(ctx, 16));
+                ggml_build_forward_expand(graph, t.back());
+            }
+            // mostly the source of the first round, so that some graphs read the same or nearly the same
+            const auto pick = [&]() {
+                const size_t k = rnd(ops, t.size());
+                return rnd(rng, 12) == 0 ? t[rnd(rng, t.size())] : t[k];
+            };
+            for (int i = 0; i < 20; ++i) {
+                ggml_tensor * a = pick();
+                ggml_tensor * b = pick();
+                ggml_tensor * x = nullptr;
+                switch (rnd(ops, 5)) {
+                    case 0:  x = ggml_scale(ctx, a, 2.0f); break;
+                    case 1:  x = ggml_mul(ctx, a, b); break;
+                    case 2:  x = ggml_view_1d(ctx, a, 16, 0); break;
+                    case 3:  x = ggml_dup(ctx, a); break;
+                    default: x = ggml_add(ctx, a, b); break;
+                }
+                if (rnd(ops, 10) == 0) {
+                    ggml_set_output(x);
+                }
+                ggml_build_forward_order(graph, x);
+                t.push_back(x);
+            }
+            if (!ggml_gallocr_alloc_graph(galloc.get(), graph)) {
+                const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+                GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+                n_new += round > 0;
+            } else {
+                n_used++;
+            }
+            check_all_allocated(graph);
+            check_lifetimes(graph);
+        }
+    }
+    printf("%s: the plan of another graph used %d times, a new plan %d times\n", __func__, n_used, n_new);
+    GGML_ASSERT(n_used > 1000 && n_new > 1000);
+}
+
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);
     run("test_max_size_tensor_too_large", test_max_size_tensor_too_large);
@@ -2580,6 +2721,9 @@ int main() {
     run("test_sched_keeps_plans", test_sched_keeps_plans);
     run("test_kept_plans_base_is_dropped", test_kept_plans_base_is_dropped);
     run("test_kept_plans_same_sources", test_kept_plans_same_sources);
+    run("test_plan_of_another_graph", test_plan_of_another_graph);
+    run("test_plan_in_place_of_a_smaller_source", test_plan_in_place_of_a_smaller_source);
+    run("test_plan_of_other_random_graphs", test_plan_of_other_random_graphs);
     run("test_kept_plans_refuse", test_kept_plans_refuse);
     run("test_prefetch_headroom", test_prefetch_headroom);
     run("test_prefetch_headroom_per_device", test_prefetch_headroom_per_device);
