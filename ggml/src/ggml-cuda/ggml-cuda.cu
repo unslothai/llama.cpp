@@ -2700,6 +2700,23 @@ static bool ggml_cuda_mmvq_f32_multi_overlap(const ggml_tensor * a, const ggml_t
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+// The convert scratch of a norm is no src and no view of any node, so the checks of the nodes do not see it.
+// True if node u writes a scratch that overlaps t, or reads one, see [TAG_CONVERT_SCRATCH].
+static bool ggml_cuda_convert_scratch_overlap(const ggml_tensor * u, const ggml_tensor * t) {
+    const auto overlap = [t](const ggml_tensor * producer) {
+        const ggml_tensor * scratch = ggml_cuda_convert_scratch(producer);
+        return scratch != nullptr && ggml_cuda_mmvq_f32_multi_overlap(scratch, t);
+    };
+    if (overlap(u)) {
+        return true;
+    }
+    if (u->op != GGML_OP_MUL_MAT && u->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * src1 = u->src[1];
+    return overlap(src1->view_src != nullptr ? src1->view_src : src1);
+}
+
 // later members run early, so no node in between may touch their output or src1; returns true if node i is done
 static bool ggml_cuda_mmvq_f32_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MMVQ_F32_MULTI");
@@ -2747,7 +2764,7 @@ static bool ggml_cuda_mmvq_f32_multi(ggml_backend_cuda_context * ctx, const ggml
             bool ok = true;
             for (int k = i + 1; k < j && ok; ++k) {
                 const ggml_tensor * u = cgraph->nodes[k];
-                ok = !ggml_cuda_mmvq_f32_multi_overlap(u, t) &&
+                ok = !ggml_cuda_mmvq_f32_multi_overlap(u, t) && !ggml_cuda_convert_scratch_overlap(u, t) &&
                     (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_f32_multi_overlap(u, t->src[0]));
                 for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
                     ok = u->src[s] == nullptr || !ggml_cuda_mmvq_f32_multi_overlap(u->src[s], t);
@@ -3379,7 +3396,8 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
             }
             for (int k = i + 1; k < j && ok; ++k) {
                 const ggml_tensor * u = cgraph->nodes[k];
-                ok = !ggml_cuda_mmvq_multi_overlap(u, t) && (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0]));
+                ok = !ggml_cuda_mmvq_multi_overlap(u, t) && !ggml_cuda_convert_scratch_overlap(u, t) &&
+                    (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0]));
                 for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
                     ok = u->src[s] == nullptr || !ggml_cuda_mmvq_multi_overlap(u->src[s], t);
                 }
@@ -3495,7 +3513,7 @@ static bool ggml_cuda_mmq_few_multi(ggml_backend_cuda_context * ctx, const ggml_
             bool ok = !ggml_cuda_mmvq_multi_overlap(act, t);
             for (int k = i + 1; k < j && ok; ++k) {
                 const ggml_tensor * u = cgraph->nodes[k];
-                ok = !ggml_cuda_mmvq_multi_overlap(u, t) &&
+                ok = !ggml_cuda_mmvq_multi_overlap(u, t) && !ggml_cuda_convert_scratch_overlap(u, t) &&
                     (ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, t->src[0])) &&
                     (scale_t == nullptr || ggml_cuda_is_view_or_noop(u) || !ggml_cuda_mmvq_multi_overlap(u, scale_t));
                 for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
