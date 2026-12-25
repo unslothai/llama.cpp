@@ -3,11 +3,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Put the licenses of a bundle next to its binaries: LICENSE (llama.cpp) and THIRD_PARTY_LICENSES.txt (all others).
 
-  ship_licenses.py SRC BIN                       every file of SRC/licenses
-  ... --rocm DIR                                 and what AMD's archive has below share/doc
-  ... --debian PACKAGE ...                       and the copyright files of these packages, with the GPL / LGPL / Apache texts they name
-
-AMD's archive has no license text for the libraries it builds itself (librocm_sysdeps_*), so those come from the Ubuntu
+AMD's archive has no license text for the libraries it builds itself (librocm_sysdeps_*): --debian takes them from the Ubuntu
 packages of the same projects. The CUDA bundles write the same file in package_bundle.py.
 """
 from __future__ import annotations
@@ -66,10 +62,11 @@ def ship(src: Path, bundle: Path, more: list[str]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("src", type=Path, help="the llama.cpp source tree")
+    ap.add_argument("src", type=Path, help="the llama.cpp source tree; every file of its licenses/ is added")
     ap.add_argument("bundle", type=Path, help="the folder that is packed")
-    ap.add_argument("--rocm", type=Path, help="the unpacked ROCm archive")
-    ap.add_argument("--debian", nargs="*", default=[], metavar="PACKAGE")
+    ap.add_argument("--rocm", type=Path, help="the unpacked ROCm archive; adds the licenses below share/doc")
+    ap.add_argument("--debian", nargs="*", default=[], metavar="PACKAGE",
+                    help="adds the copyright files of these packages, with the GPL / LGPL / Apache texts they name")
     a = ap.parse_args()
     ship(a.src, a.bundle, (rocm(a.rocm) if a.rocm else []) + debian(a.debian))
     return 0
