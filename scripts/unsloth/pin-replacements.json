@@ -405,8 +405,14 @@
     {
       "pin": "unslothai#960",
       "replaces": "unslothai#941",
+      "lines": 2,
+      "why": "the function that keeps a plan is split into one that makes it and one that keeps it; the number of the last plan is now noted before the check whether the graph can be kept, with the same value. In test-alloc a node that nobody reads now also counts as a result, so the check there is stricter."
+    },
+    {
+      "pin": "unslothai#963",
+      "replaces": "unslothai#517",
       "lines": 1,
-      "why": "the function that keeps a plan is split into one that makes it and one that keeps it; the number of the last plan is now noted before the check whether the graph can be kept, with the same value."
+      "why": "the graph of a prompt group member is built by one call for both cases (with and without samplers), with the same parameters, except that picture data is a host input."
     }
   ]
 }
