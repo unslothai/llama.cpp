@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "dflash-prompt-tail.h"
 #include "draft-chain-cut.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
@@ -1056,6 +1057,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
     int32_t swa_bound = 0;
 
+    // LLAMA_DFLASH_PROMPT_TAIL=1 (default 0: off): of a long prompt the drafter reads only the last tokens, those that a draft can
+    // look back to (see dflash-prompt-tail.h). The server names the end of the prompt (common_speculative_set_prompt_end).
+    // Only for a drafter with a sliding window in every layer
+    int32_t n_swa_dft   = 0;
+    int32_t prompt_keep = 0; // prompt tokens to read, 0: all
+    std::vector<llama_pos> prompt_end;    // [n_seq] position after the last prompt token, -1: every token is read
+    std::vector<int32_t>   prompt_n_read; // [n_seq] prompt tokens read / left out in this request
+    std::vector<int32_t>   prompt_n_skip;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1123,7 +1133,21 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
-        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+        n_swa_dft = llama_model_n_swa(model_dft);
+
+        prompt_end   .assign(n_seq, -1);
+        prompt_n_read.assign(n_seq,  0);
+        prompt_n_skip.assign(n_seq,  0);
+        if (const char * env = getenv("LLAMA_DFLASH_PROMPT_TAIL"); env != nullptr && atoi(env) != 0) {
+            // the next request can restart at the checkpoints 4 and 4 + n_ubatch tokens before the end of the prompt
+            const int32_t n_rollback = (int32_t) llama_n_rs_seq(ctx_tgt) + (int32_t) llama_n_ubatch(ctx_tgt) + 4;
+            prompt_keep = common_dflash_prompt_keep(n_swa_dft, llama_model_n_layer(model_dft), llama_model_n_layer_swa(model_dft), n_rollback);
+            if (prompt_keep > 0) {
+                SPC_INF("the drafter reads the last %d tokens of a prompt (LLAMA_DFLASH_PROMPT_TAIL, window %d)\n", prompt_keep, n_swa_dft);
+            } else {
+                SPC_INF("%s", "LLAMA_DFLASH_PROMPT_TAIL: off, a layer of the drafter has no sliding window\n");
+            }
+        }
 
         {
             const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
@@ -1236,6 +1260,14 @@ protected:
             return true;
         }
 
+        // the hole is what LLAMA_DFLASH_PROMPT_TAIL left out: start over at target_pos, zeros that far back are in no window
+        if (prompt_keep > 0 && (p < 0 || target_pos - (p + 1) >= n_swa_dft)) {
+            if (p >= 0) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+            return true;
+        }
+
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
         const std::vector<float> z((size_t) n_embd_enc, 0.0f);
 
@@ -1310,6 +1342,13 @@ public:
             return;
         }
 
+        if (prompt_end[seq_id] >= 0) {
+            SPC_TRC("seq %d: read %d prompt tokens, left out %d (LLAMA_DFLASH_PROMPT_TAIL)\n", (int) seq_id, prompt_n_read[seq_id], prompt_n_skip[seq_id]);
+        }
+        prompt_end   [seq_id] = -1;
+        prompt_n_read[seq_id] = 0;
+        prompt_n_skip[seq_id] = 0;
+
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
             return;
@@ -1321,6 +1360,10 @@ public:
                     "Drafts may degrade.\n",
                     __func__, (int) pos_max, N - 1);
         }
+    }
+
+    void set_prompt_end(llama_seq_id seq_id, llama_pos pos_end) override {
+        prompt_end[seq_id] = prompt_keep > 0 ? pos_end : -1;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -1384,6 +1427,21 @@ public:
                     const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
                     const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                     if (p_last >= 0 && p_first != p_last + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            }
+            if (prompt_end[seq_id] >= 0) {
+                const llama_pos p_keep = common_dflash_prompt_first(prompt_end[seq_id], prompt_keep);
+                while (start_offset < n_rows && batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0] < p_keep) {
+                    ++start_offset;
+                }
+                prompt_n_skip[seq_id] += start_offset;
+                prompt_n_read[seq_id] += n_rows - start_offset;
+                if (start_offset < n_rows) {
+                    // rows were left out since the last one read: no draft looks back to those, start over
+                    const llama_pos p_last = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p_last >= 0 && p_last + 1 < p_keep && p_last + 1 < batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0]) {
                         llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                     }
                 }
