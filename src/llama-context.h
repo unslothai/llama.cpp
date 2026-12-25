@@ -755,6 +755,7 @@ private:
         std::vector<ggml_backend_copy_region> out, up;
         // experts read at a slot without a copy, copied out of a slot that a seed takes, uploaded into the slot of a seed
         int64_t n_products = 0, n_read = 0, n_out = 0, n_into = 0;
+        int64_t n_far = 0; // copied as without the switch: the cache and dst lie too far apart
     };
     experts_at_info experts_at_state;
 

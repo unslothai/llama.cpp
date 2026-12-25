@@ -40,6 +40,10 @@ struct llama_context::experts_at {
             LLAMA_LOG_INFO("%s: experts at their slots: %" PRId64 " tensors, %" PRId64 " experts read in the MoE cache, %" PRId64 " copied out first, %" PRId64
                 " uploaded into their slot so far (LLAMA_MOE_EXPERTS_AT=1)\n", __func__, in.n_products, in.n_read, in.n_out, in.n_into);
         }
+        if (in.n_far > 0) {
+            LLAMA_LOG_INFO("%s: experts at their slots: not used for %" PRId64 " tensors so far, the addresses of the MoE cache and of the compute buffer are too far apart\n",
+                __func__, in.n_far);
+        }
     }
 
     static void begin(llama_context & ctx, const ggml_cgraph * gf) {
@@ -132,6 +136,7 @@ struct llama_context::experts_at {
         const int64_t   p_bank  = (int64_t) ((a_bank - base)/es);
         const int64_t   p_dst   = (int64_t) ((a_dst + shift - base)/es);
         if ((std::max(p_bank + bank->ne[2], p_dst + n_place) + 1)*(int64_t) (es/ggml_type_size(src->type)) > INT32_MAX) {
+            in.n_far++;
             return false;
         }
 

@@ -2032,6 +2032,43 @@ static void ggml_cuda_lendable_mem_free(ggml_cuda_lendable_mem * mem) {
     delete mem;
 }
 
+#ifdef GGML_CUDA_LENDABLE_AVAILABLE
+// LLAMA_MOE_EXPERTS_AT=1: the prompt products count the places of experts in the MoE cache and in the compute buffer from one base, in blocks
+// with int ("ggml_backend_experts_at"). Without a wish the driver puts a reserved range far away from usual allocations (129,624 GB on Linux with
+// driver 580), so a range close to them is asked for. It takes the wish or gives another address: then the next one, at last without a wish
+static CUresult ggml_cuda_lendable_reserve(ggml_cuda_lendable_mem * mem) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_MOE_EXPERTS_AT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    void * usual = nullptr; // where an allocation lies now
+    if (enabled && cudaMalloc(&usual, 1 << 20) != cudaSuccess) {
+        (void) cudaGetLastError();
+        usual = nullptr;
+    }
+    if (usual != nullptr) {
+        CUDA_CHECK(cudaFree(usual));
+        const int64_t gib = (int64_t) 1 << 30, at = (int64_t) (uintptr_t) usual, size = (int64_t) mem->size, chunk = (int64_t) mem->chunk;
+        // later allocations tend to lie below, so the places above come first
+        for (const int64_t d : { 2*gib, 8*gib, 32*gib, -8*gib - size, -32*gib - size }) {
+            const int64_t wish = (at + d)/chunk*chunk;
+            if (wish <= 0 || cuMemAddressReserve(&mem->va, mem->size, chunk, (CUdeviceptr) wish, 0) != CUDA_SUCCESS) {
+                continue;
+            }
+            const int64_t got = (int64_t) mem->va;
+            if (std::max(got + size, at) - std::min(got, at) <= 64*gib) {
+                return CUDA_SUCCESS;
+            }
+            cuMemAddressFree(mem->va, mem->size);
+        }
+        mem->va = 0;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    return cuMemAddressReserve(&mem->va, mem->size, mem->chunk, 0, 0);
+}
+#endif // GGML_CUDA_LENDABLE_AVAILABLE
+
 // a lendable buffer of buffer type buft (a CUDA device buffer type), nullptr when the device has no VMM; chunk_hint = 0: the
 // allocation granularity, at most 8192 chunks
 static ggml_backend_buffer_t ggml_backend_cuda_lendable_buffer_alloc(ggml_backend_buffer_type_t buft, size_t size, size_t chunk_hint) {
@@ -2057,7 +2094,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_lendable_buffer_alloc(ggml_backen
     mem->n_chunk = (size + chunk - 1)/chunk;
     mem->size    = mem->n_chunk*chunk;
     mem->mapped.assign(mem->n_chunk, 0);
-    CUresult r = cuMemAddressReserve(&mem->va, mem->size, chunk, 0, 0);
+    CUresult r = ggml_cuda_lendable_reserve(mem);
     if (r != CUDA_SUCCESS) {
         mem->va = 0;
     }
