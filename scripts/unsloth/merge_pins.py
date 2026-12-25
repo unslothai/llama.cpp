@@ -17,6 +17,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import additive_merge  # noqa: E402
+
 BOT = ["-c", "user.name=github-actions[bot]",
        "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com"]
 
@@ -73,19 +76,32 @@ def index_history(pins: list[dict], base: str) -> None:
     git("commit-graph", "write", "--stdin-commits", "--no-progress", input="\n".join(tips) + "\n", text=True)
 
 
+LOG: list[str] = []              # what additive_merge.py printed, for the recorded answers it used
+ANSWERED: dict[str, list[str]] = {}  # file: pins whose conflict got a recorded answer
+
+
 def merge(pin: dict, base: str) -> None:
     sha, name = pin["sha"], f"{pin['repo']}#{pin['number']}"
     # diff3 shows additive_merge.py the merge base.
     if git(*BOT, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", "--no-stat",
            "-m", f"Merge {name} @ {sha}", sha).returncode == 0:
         return
-    # additive_merge.py keeps both sides of a pure add/add and refuses anything else, so a real disagreement still fails.
-    if subprocess.run([sys.executable, str(Path(__file__).with_name("additive_merge.py"))]).returncode == 0:
+    # additive_merge.py keeps both sides of a pure add/add, gives a conflict of merge-resolutions.json its recorded answer and
+    # refuses anything else, so a real disagreement still fails.
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name("additive_merge.py"))], stdout=subprocess.PIPE, text=True)
+    print(r.stdout, end="", flush=True)
+    if r.returncode == 0:
         left = git("diff", "--name-only", "--diff-filter=U", capture_output=True, text=True, check=True).stdout
         if not left.strip():
             git(*BOT, "commit", "-q", "--no-edit", check=True)
-            print(f"::warning::{name} needed an additive merge; every conflict was a pure add/add and both sides "
-                  "were kept", flush=True)
+            LOG.append(r.stdout)
+            known = [m[2] for m in additive_merge.USED.finditer(r.stdout)]
+            for f in dict.fromkeys(known):
+                ANSWERED.setdefault(f, []).append(name)
+                print(f"::notice::recorded answer used for {f}, pin {name}", flush=True)
+            if not known:
+                print(f"::warning::{name} needed an additive merge; every conflict was a pure add/add and both sides "
+                      "were kept", flush=True)
             return
     git("merge", "--abort", stderr=subprocess.DEVNULL)
     summary(f"- pin `{name}` (`{sha}`) does not merge onto `{base}` + the pins before it")
@@ -96,6 +112,7 @@ def merge(pin: dict, base: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--base", required=True, help="the base tag, checked out already")
+    ap.add_argument("--recorded", type=Path, help="write one line per file whose conflicts got a recorded answer here, for the release notes")
     a = ap.parse_args()
     pins = json.load(sys.stdin)                # the resolve step's `prs`: repo, number, sha
     # no housekeeping between two merges
@@ -109,6 +126,15 @@ def main() -> int:
     for pin in pins:
         merge(pin, a.base)
     print(f"merged {len(pins)} pins in {time.time() - t:.0f} s", flush=True)
+    short = lambda n: n.replace("/llama.cpp#", "#")  # noqa: E731
+    answered = [f"recorded answer used for {f}, pins {', '.join(map(short, who))}" for f, who in ANSWERED.items()]
+    for line in answered:
+        print(line, flush=True)
+        summary(f"- {line}")
+    for line in additive_merge.stale("".join(LOG)):
+        print(f"::warning::{line}", flush=True)
+    if a.recorded:
+        a.recorded.write_text("; ".join(answered))
     return 0
 
 

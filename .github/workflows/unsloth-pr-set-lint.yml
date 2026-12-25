@@ -16,6 +16,7 @@ on:
     paths:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
+      - scripts/unsloth/merge-resolutions.json
       - scripts/unsloth/pin_merge.py
       - scripts/unsloth/read_pins.py
       - scripts/unsloth/merge_pins.py
@@ -54,6 +55,7 @@ on:
     paths:
       - scripts/unsloth/pr-set.json
       - scripts/unsloth/additive_merge.py
+      - scripts/unsloth/merge-resolutions.json
       - scripts/unsloth/pin_merge.py
       - scripts/unsloth/read_pins.py
       - scripts/unsloth/merge_pins.py

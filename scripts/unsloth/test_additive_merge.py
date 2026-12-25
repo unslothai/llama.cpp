@@ -235,6 +235,76 @@ rc, rep = run(repo, "--dry-run")
 check("dry-run reports ok", rc == 0 and rep["ok"])
 check("dry-run does not touch the file", f.read_text() == before)
 
+# --- 6. merge-resolutions.json: an answer a person gave, for exactly that text in exactly that file -----
+sys.path.insert(0, str(SCRIPT.parent))
+import additive_merge as am  # noqa: E402
+
+UP, OLD, END = "int k = 2; // upstream\n", "int k = 1; // upstream\n", "#endif\n"
+ONE = {"file": "s/x.comp", "base": "b1", "upstream": "https://github.com/ggml-org/llama.cpp/pull/1", "pin": "unslothai#1", "why": "test", "date": "2026-12-24",
+       "ours": [UP[:-1]], "theirs": [OLD[:-1], END[:-1]], "resolution": [UP[:-1], END[:-1]]}
+
+
+def conflict(*regions, base=OLD):
+    p = Path(tempfile.mkdtemp(prefix="amr_")) / "x"
+    p.write_text("a\n" + "".join(f"<<<<<<< HEAD\n{o}||||||| base\n{base}=======\n{t}>>>>>>> pin\nz\n" for o, t in regions))
+    return p
+
+
+def decide(p, name="s/x.comp", entries=(ONE,)):
+    d = p.parent / "merge-resolutions.json"
+    d.write_text(json.dumps({"resolutions": list(entries)}))
+    try:
+        return am.decide_file(p, name, am.load_recorded(d))
+    except (am.Unresolvable, ValueError) as e:
+        return str(e)
+
+
+got = decide(conflict((UP, OLD + END)))
+check("a recorded conflict gets the recorded answer", got[0] == f"a\n{UP}{END}z\n" and got[1][0]["recorded"] == 1, got)
+check("whatever base git made up", decide(conflict((UP, OLD + END), base=OLD + ">>>>>>>>> Temporary merge branch 2\n"))[0] == f"a\n{UP}{END}z\n")
+for what, o, t, name in (("one character more on our side", UP.replace("2", "22"), OLD + END, "s/x.comp"),
+                         ("one character more on theirs", UP, OLD + END.replace("f", "f "), "s/x.comp"),
+                         ("one line more", UP + "int more;\n", OLD + END, "s/x.comp"),
+                         ("the sides swapped", OLD + END, UP, "s/x.comp"), ("the same text in another file", UP, OLD + END, "t/x.comp")):
+    got = decide(conflict((o, t)), name)
+    check(f"{what}: refused as before", isinstance(got, str) and "not empty" in got, got)
+got = decide(conflict((UP, OLD + END), (UP, OLD + "int unknown;\n")))
+check("half known: the file is refused as a whole", isinstance(got, str) and "not empty" in got, got)
+for k in am.FIELDS:
+    got = decide(conflict((UP, OLD + END)), entries=[{**ONE, k: "" if isinstance(ONE[k], str) else []}])
+    check(f"an entry without {k} is an error", isinstance(got, str) and f"entry 1 has no {k}" in got, got)
+# an answer that keeps less than both sides: the removal is only right on the text it was written for, so the entry names the base
+GONE = {**ONE, "ours": UP.splitlines(), "theirs": [], "resolution": UP.splitlines(), "base_lines": OLD.splitlines()}
+got = decide(conflict((UP, "")), entries=[GONE])
+check("an empty side with the recorded base gets the answer", got[0] == f"a\n{UP}z\n" and got[1][0]["recorded"] == 1, got)
+got = decide(conflict((UP, ""), base=OLD + "int more;\n"), entries=[GONE])
+check("an empty side with another base: refused", isinstance(got, str) and "not empty" in got, got)
+got = decide(conflict((UP, "")), entries=[{k: v for k, v in GONE.items() if k != "base_lines"}])
+check("an empty side without base_lines is an error", isinstance(got, str) and "entry 1 has no theirs" in got, got)
+check("two entries for the same text are an error", "entries 1 and 2 answer the same text" in str(decide(conflict((UP, OLD)), entries=[ONE, {**ONE, "resolution": ["x"]}])))
+check("no file, no answers", am.load_recorded(Path("/nonexistent/r.json")) == {} and am.stale("", Path("/nonexistent/r.json")) == [])
+check("the shipped file is valid", all(am.load_recorded().values()))
+
+# the script as a whole, beside its own copy of the file, in a tree that has no scripts/unsloth
+own = Path(tempfile.mkdtemp(prefix="amo_")); (own / "additive_merge.py").write_text(SCRIPT.read_text())
+b, o, t = f"x\n{OLD}y\n", f"x\n{UP}y\n", f"x\n{OLD}{END}y\n"
+def whole(second=None):
+    repo, f = make_conflict(b, o, t)
+    if second:                      # a second conflicted file that nobody has an answer for
+        git(repo, "merge", "--abort"); g = repo / "g.c"
+        git(repo, "checkout", "-q", "side"); g.write_text(b.replace("1", "7")); git(repo, "add", "-A"); git(repo, "commit", "-qm", "g")
+        git(repo, "checkout", "-q", "main"); g.write_text(b.replace("1", "8")); git(repo, "add", "-A"); git(repo, "commit", "-qm", "g")
+        git(repo, "-c", "merge.conflictStyle=diff3", "merge", "side")
+    return repo, f, subprocess.run([sys.executable, str(own / "additive_merge.py")], cwd=repo, capture_output=True, text=True)
+(own / "merge-resolutions.json").write_text(json.dumps({"resolutions": [{**ONE, "file": "f.c"}, {**ONE, "file": "other.c"}]}))
+repo, f, r = whole()
+check("the script finds the file beside itself and says what it used", r.returncode == 0 and f.read_text() == f"x\n{UP}{END}y\n" and "recorded answer 1 used for f.c" in r.stdout, r.stdout + r.stderr)
+log = own / "log"; log.write_text(r.stdout)
+r = subprocess.run([sys.executable, str(own / "additive_merge.py"), "--stale", str(log)], capture_output=True, text=True)
+check("an unused entry is a warning, not a failure", r.returncode == 0 and r.stdout.count("::warning::") == 1 and "entry 2" in r.stdout and "other.c" in r.stdout, r.stdout)
+repo, f, r = whole(second=True)
+check("half known across files: nothing is written, nothing is reported as used", r.returncode == 1 and "<<<<<<<" in f.read_text() and "used for" not in r.stdout, r.stdout + r.stderr)
+
 print()
 print(f"{len(FAILS)} failure(s)" + (": " + ", ".join(FAILS) if FAILS else ""))
 sys.exit(1 if FAILS else 0)
