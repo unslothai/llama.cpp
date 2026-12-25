@@ -726,7 +726,8 @@ static void test_failed_reserve() {
 
 // GGML_ALLOC_PLANS: several kinds of graphs take turns, and one tensor grows as a K/V mask does
 
-// a node must not be written over a tensor that it or a later node still reads, unless it takes the place of a source it may take
+// a node must not be written over a tensor that it or a later node still reads, unless it takes the place of a source it may take, nor over a node
+// that nobody reads: that is a result
 static void check_lifetimes(ggml_cgraph * graph) {
     std::vector<ggml_tensor *> all;
     for (int i = 0; i < graph->n_leafs; ++i) {
@@ -752,7 +753,7 @@ static void check_lifetimes(ggml_cgraph * graph) {
         }
         for (int j = 0; j < n_leafs + i; ++j) {
             ggml_tensor * t = all[j];
-            const bool read = last[j] >= i || (t->flags & GGML_TENSOR_FLAG_OUTPUT);
+            const bool read = last[j] >= i || (t->flags & GGML_TENSOR_FLAG_OUTPUT) || (j >= n_leafs && last[j] < 0);
             if (t->view_src || !read || !memory_overlap(node, t)) {
                 continue;
             }
@@ -2642,6 +2643,65 @@ static void test_plan_in_place_of_a_smaller_source() {
     }
 }
 
+// a larger input than the one that had its place in the plan. It is read where the plan had a large source, so its size must be compared at its own place
+static void test_plan_larger_input() {
+    for (int n_bufs : { 1, 2 }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        dummy_backend other   = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, n_bufs));
+        ggml_gallocr_set_keep_plans(galloc.get(), false);
+        for (bool large : { false, true }) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * a = make_input_1d(ctx, 1024);
+            ggml_tensor * b = make_input_1d(ctx, large ? 1024 : 16);
+            ggml_tensor * m[4];
+            for (int i = 0; i < 4; i++) {
+                // small: a b a b, large: a m0 b m0
+                m[i] = ggml_mean(ctx, i == 0 ? a : large ? (i == 2 ? b : m[0]) : i == 2 ? a : b);
+                ggml_set_output(m[i]);
+                ggml_build_forward_expand(graph, m[i]);
+            }
+            if (!ggml_gallocr_alloc_graph(galloc.get(), graph)) {
+                const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+                GGML_ASSERT(n_bufs == 2 && ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            }
+            check_all_allocated(graph);
+            check_lifetimes(graph); // m[0] and m[1] must not lie in b
+        }
+    }
+}
+
+// nobody reads x in the second graph, so it is a result as the last node is. The plan was made for a graph that reads x once and writes z over it
+static void test_plan_unread_result() {
+    for (int n_bufs : { 1, 2 }) {
+        dummy_backend backend = dummy_backend_init(SIZE_MAX);
+        dummy_backend other   = dummy_backend_init(SIZE_MAX);
+        ggml_backend_buffer_type_t bufts[2] = { &backend.buffer_type, &other.buffer_type };
+        ggml_gallocr_ptr galloc = ggml_gallocr_ptr(ggml_gallocr_new_n(bufts, n_bufs));
+        ggml_gallocr_set_keep_plans(galloc.get(), false);
+        for (bool read : { true, false }) {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * in = make_input_1d(ctx, 16);
+            ggml_tensor * x  = ggml_dup(ctx, in);
+            ggml_build_forward_expand(graph, x);
+            ggml_tensor * y  = ggml_dup(ctx, read ? x : in);
+            ggml_tensor * z  = ggml_dup(ctx, y);
+            ggml_tensor * out = ggml_add(ctx, z, in);
+            ggml_build_forward_expand(graph, out);
+            if (!ggml_gallocr_alloc_graph(galloc.get(), graph)) {
+                const std::vector<int> ids(graph->n_nodes + graph->n_leafs, 0);
+                GGML_ASSERT(n_bufs == 2 && ggml_gallocr_reserve_n(galloc.get(), graph, ids.data(), ids.data()));
+                GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            }
+            check_all_allocated(graph);
+            GGML_ASSERT(memory_overlap(x, z) == read);
+            check_lifetimes(graph);
+        }
+    }
+}
+
 // random graphs with as many nodes and the same operations that read other tensors: the plan of one is used for the next only if nothing that it
 // still reads is written over
 static void test_plan_of_other_random_graphs() {
@@ -2723,6 +2783,8 @@ int main() {
     run("test_kept_plans_same_sources", test_kept_plans_same_sources);
     run("test_plan_of_another_graph", test_plan_of_another_graph);
     run("test_plan_in_place_of_a_smaller_source", test_plan_in_place_of_a_smaller_source);
+    run("test_plan_larger_input", test_plan_larger_input);
+    run("test_plan_unread_result", test_plan_unread_result);
     run("test_plan_of_other_random_graphs", test_plan_of_other_random_graphs);
     run("test_kept_plans_refuse", test_kept_plans_refuse);
     run("test_prefetch_headroom", test_prefetch_headroom);
