@@ -1042,6 +1042,7 @@
     "unslothai#956": "LLAMA_SERVER_CKPT_KEEP_RESTORED (on, 0 = off): a restored context checkpoint is not copied again; covered by the server test test_checkpoint_restore",
     "unslothai#957": "opt-in GGML_ALLOC_GLU_INPLACE=1; the default is covered by test-alloc",
     "unslothai#960": "a graph that reads a tensor longer than the plan of the graph allocator keeps it gets a plan of its own, GGML_ALLOC_CHECK_GRAPH=0 turns the check off; covered by test-alloc",
-    "unslothai#961": "pictures of different width and height are not encoded together, MTMD_BATCH_CHECK_SHAPE=0 turns the check off; covered by the picture check of the release"
+    "unslothai#961": "pictures of different width and height are not encoded together, MTMD_BATCH_CHECK_SHAPE=0 turns the check off; covered by the picture check of the release",
+    "unslothai#963": "a prompt group reads picture data as a host input, LLAMA_MOE_LAYER_MAJOR_EMBD_HOST=0 turns it off; covered by the picture check of the release (one 1920x1080 picture with the expert cache)"
   }
 }
