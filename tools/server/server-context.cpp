@@ -596,6 +596,8 @@ struct server_slot {
     int64_t              t_preempt_us   = 0;
     bool                 preempt_rotation_refused = false;
     bool                 preempt_hold_logged      = false;
+    int64_t              t_wait_us                = 0;     // since when the prompt gets no rows because others fill the batch, 0 = it gets some
+    bool                 wait_notified            = false; // and its stream was told
     int64_t              preempt_rank             = -1;     // fcfs resume order once rotated out, -1 = by arrival
 
     // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
@@ -1019,6 +1021,8 @@ struct server_slot {
         t_preempt_resume_us  = 0;
         n_gen_resume         = 0;
         preempt_hold_logged  = false;
+        t_wait_us            = 0;
+        wait_notified        = false;
         preempt_rank         = -1;
         preempt_refused_n    = -1;
         preempt_task_id      = -1;
@@ -3677,6 +3681,33 @@ private:
         res->batched    = slot.task->batched;
 
         queue_results.send(std::move(res));
+    }
+
+    // The prompts of earlier slots can fill whole batches: a later prompt then gets no rows, and its stream stays silent, without
+    // even the response headers, for as long as they take. Tell the client with the notices of a parked slot, so that it does not
+    // take the silence for a stall. LLAMA_SERVER_WAIT_NOTICE: after how many ms (default 2000), 0 = stay silent, as before
+    void notice_wait(server_slot & slot) {
+        static const int64_t t_min_us = 1000ll * (getenv("LLAMA_SERVER_WAIT_NOTICE") ? atoll(getenv("LLAMA_SERVER_WAIT_NOTICE")) : PREEMPT_KEEPALIVE_MS);
+        if (t_min_us <= 0 || slot.wait_notified || !slot.task || (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT)) {
+            return;
+        }
+        const int64_t t_now = ggml_time_us();
+        if (slot.t_wait_us == 0) {
+            slot.t_wait_us = t_now;
+        } else if (t_now - slot.t_wait_us >= t_min_us) {
+            slot.wait_notified = true;
+            SLT_INF(slot, "%s", "prompt waits: the prompts of other slots fill the batch\n");
+            send_preempt_notice(slot, true);
+        }
+    }
+
+    // the prompt gets rows again
+    void notice_turn(server_slot & slot) {
+        slot.t_wait_us = 0;
+        if (slot.wait_notified) {
+            slot.wait_notified = false;
+            send_preempt_notice(slot, false);
+        }
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
@@ -6929,6 +6960,7 @@ private:
 
             iterate(slots, [&](server_slot & slot) {
                 if (!add_ok || batch.size() >= n_batch) {
+                    notice_wait(slot);
                     return; // batch is full, skip remaining slots
                 }
 
@@ -6997,6 +7029,8 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    notice_turn(slot);
+
                     const auto & input_tokens = slot.preempt_input();
 
                     // [TAG_PREEMPT] The re-prefill list of a recompute park, else the request's prompt.
