@@ -5948,12 +5948,30 @@ struct test_moe_tail : public test_case {
     const int64_t n_tokens;
     const bool with_expert_scale;
     const bool swap_add;
+    const bool two_pass;   // the experts are the sum of two MUL_MAT_ID, as over a MoE cache looked up within the graph
+    const bool gate_first; // the product of the gate comes before the experts, as the shared-expert stream plan puts it with GGML_CUDA_MOE_STEP_TAIL=1
 
-    test_moe_tail(int64_t n_embd, int64_t n_expert_used, int64_t n_tokens, bool with_expert_scale = false, bool swap_add = false) :
-        n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens), with_expert_scale(with_expert_scale), swap_add(swap_add) {}
+    static constexpr int n_mats = 4;
+
+    test_moe_tail(int64_t n_embd, int64_t n_expert_used, int64_t n_tokens, bool with_expert_scale = false, bool swap_add = false,
+            bool two_pass = false, bool gate_first = false) :
+        n_embd(n_embd), n_expert_used(n_expert_used), n_tokens(n_tokens), with_expert_scale(with_expert_scale), swap_add(swap_add),
+        two_pass(two_pass), gate_first(gate_first) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(n_embd, n_expert_used, n_tokens, with_expert_scale, swap_add);
+        return VARS_TO_STR7(n_embd, n_expert_used, n_tokens, with_expert_scale, swap_add, two_pass, gate_first);
+    }
+
+    double max_nmse_err() override {
+        return two_pass ? 5e-4 : test_case::max_nmse_err();
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        if (two_pass) {
+            init_mul_mat_id_tensors(ctx, n_mats);
+        } else {
+            test_case::initialize_tensors(ctx);
+        }
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -5964,7 +5982,30 @@ struct test_moe_tail : public test_case {
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, n_tokens);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * gate_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        ggml_set_name(gate_w, "gate_inp_shexp");
+        ggml_tensor * gate_mm = gate_first ? ggml_mul_mat(ctx, gate_w, x) : nullptr;
+        if (gate_first) {
+            ggml_build_forward_expand(gf, gate_mm);
+        }
+
+        ggml_tensor * experts;
+        if (two_pass) {
+            ggml_tensor * bank = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 256, n_embd, n_mats);
+            ggml_tensor * act  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, n_expert_used, n_tokens);
+            ggml_tensor * pass[2];
+            for (ggml_tensor *& e : pass) {
+                ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n_tokens);
+                ids = n_expert_used < n_mats ? ggml_view_2d(ctx, ids, n_expert_used, n_tokens, ids->nb[1], 0) : ids;
+                e = ggml_mul_mat_id(ctx, bank, act, ids);
+                ggml_build_forward_expand(gf, e);
+            }
+            experts = ggml_add(ctx, pass[0], pass[1]);
+        } else {
+            experts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert_used, n_tokens);
+        }
         ggml_set_name(experts, "experts");
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert_used, n_tokens);
         ggml_set_name(weights, "weights");
@@ -5991,14 +6032,10 @@ struct test_moe_tail : public test_case {
         }
         ggml_set_name(moe_out, "moe_out");
 
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
-        ggml_set_name(x, "x");
         ggml_tensor * shexp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
         ggml_set_name(shexp, "shexp");
-        ggml_tensor * gate_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
-        ggml_set_name(gate_w, "gate_inp_shexp");
 
-        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, gate_w, x));
+        ggml_tensor * gate = ggml_sigmoid(ctx, gate_first ? gate_mm : ggml_mul_mat(ctx, gate_w, x));
         ggml_tensor * gated = ggml_mul(ctx, shexp, gate);
         ggml_tensor * out = swap_add ? ggml_add(ctx, gated, moe_out) : ggml_add(ctx, moe_out, gated);
         ggml_set_name(out, "ffn_out");
@@ -8394,6 +8431,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_tail(4096, 10, 1));
     test_cases.emplace_back(new test_moe_tail(3000, 2, 2));
     test_cases.emplace_back(new test_moe_tail(64, 4, 1));
+    for (int64_t n_tokens : { 1, 2, 3, 4, 5, 8 }) {
+        for (bool gate_first : { false, true }) {
+            test_cases.emplace_back(new test_moe_tail(2048, 4, n_tokens, false, false, true, gate_first));
+        }
+        test_cases.emplace_back(new test_moe_tail(2048, 8, n_tokens, false, false, false, true));
+    }
+    test_cases.emplace_back(new test_moe_tail(2048, 4, 4, true, true, true, true));
+    test_cases.emplace_back(new test_moe_tail(3000, 2, 4, false, false, true, true));
 
     // the qwen4exp hc mix, 9 tokens: past the fused kernels, unfused
     for (int64_t n_tokens : { 1, 2, 5, 8, 9 }) {

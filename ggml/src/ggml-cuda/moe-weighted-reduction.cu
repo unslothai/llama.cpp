@@ -324,8 +324,71 @@ int ggml_cuda_moe_tail_block_size(const int device, const int64_t ncols) {
     return (int) block_size_best;
 }
 
+// moe_weighted_reduction_col with the experts of the two passes of the MoE cache: hits + misses is rounded first, like the separate ADD.
+// The first expert stays outside of the loop, as there: with `expert == 0 ? p : sum + p` in the loop the product p has two uses, nvcc then
+// rounds it before the sum for every 4th expert (FMUL + FADD instead of FFMA) and the bits differ.
+template <bool two_pass>
+static __device__ __forceinline__ float moe_weighted_reduction_col_2(const float * GGML_CUDA_RESTRICT hits,
+                                                                     const float * GGML_CUDA_RESTRICT misses,
+                                                                     const float * GGML_CUDA_RESTRICT expert_scale,
+                                                                     const float * GGML_CUDA_RESTRICT weights,
+                                                                     const int64_t n_embd, const int n_expert_used,
+                                                                     const int64_t token, const int64_t col) {
+    if constexpr (!two_pass) {
+        return moe_weighted_reduction_col(hits, expert_scale, weights, n_embd, n_expert_used, token, col);
+    } else {
+        const uint64_t first_row   = (uint64_t) token * n_expert_used;
+        const uint64_t first       = first_row * n_embd + col;
+        const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+        float          sum         = (__fadd_rn(hits[first], misses[first]) * first_scale) * weights[first_row];
+
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            const uint64_t row   = first_row + expert;
+            const uint64_t i     = row * n_embd + col;
+            const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            sum += (__fadd_rn(hits[i], misses[i]) * scale) * weights[row];
+        }
+        return sum;
+    }
+}
+
+// GGML_CUDA_MOE_STEP_TAIL: the tail of a small step whose gate value is ready, because the 1-row product of the gate ran with the shared expert.
+// Every value has the expressions and roundings of the kernels it replaces ([ADD,] moe_weighted_reduction_f32, gate_mul_add_f32), so the same bits.
+// grid (n_tokens, ceil(n_embd/256)), 256 threads
+template <bool two_pass>
+static __global__ void moe_tail_gate_f32(const float * hits, const float * misses, const float * expert_scale, const float * weights,
+                                         const float * gate, const float * shexp, float * dst, const int64_t n_embd, const int n_expert_used) {
+    ggml_cuda_pdl_lc();
+    const int64_t token = blockIdx.x;
+    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (col >= n_embd) {
+        return;
+    }
+    const float s   = 1.0f / (1.0f + expf(-gate[token]));
+    const float sum = moe_weighted_reduction_col_2<two_pass>(hits, misses, expert_scale, weights, n_embd, n_expert_used, token, col);
+    dst[token*n_embd + col] = __fadd_rn(sum, __fmul_rn(shexp[token*n_embd + col], s));
+}
+
+void ggml_cuda_op_moe_tail_gate(ggml_backend_cuda_context & ctx, const ggml_tensor * hits, const ggml_tensor * misses, const ggml_tensor * expert_scale,
+                                const ggml_tensor * weights, const ggml_tensor * gate, const ggml_tensor * shexp, ggml_tensor * dst) {
+    const int64_t n_embd        = hits->ne[0];
+    const int64_t n_expert_used = hits->ne[1];
+    const int64_t n_tokens      = hits->ne[2] * hits->ne[3];
+    GGML_ASSERT(shexp->ne[0] == n_embd && dst->ne[0] == n_embd && ggml_nelements(gate) == n_tokens && ggml_nrows(shexp) == n_tokens && ggml_nrows(dst) == n_tokens);
+
+    constexpr int threads = 256;
+    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, ctx.stream());
+    ggml_cuda_kernel_launch(misses != nullptr ? moe_tail_gate_f32<true> : moe_tail_gate_f32<false>, launch_params,
+                            (const float *) hits->data, misses ? (const float *) misses->data : nullptr, expert_scale ? (const float *) expert_scale->data : nullptr,
+                            (const float *) weights->data, (const float *) gate->data, (const float *) shexp->data, (float *) dst->data, n_embd, (int) n_expert_used);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // grid (n_tokens, ceil(n_embd/block_size)), block_size threads
-template <int block_size, bool single_token>
+// two_pass: the experts are experts + misses, the two passes of the MoE cache
+template <int block_size, bool single_token, bool two_pass>
 static __global__ void moe_tail_f32(const float * experts_ptr,
                                     const float * expert_scale_ptr,
                                     const float * weights_ptr,
@@ -334,7 +397,8 @@ static __global__ void moe_tail_f32(const float * experts_ptr,
                                     const float * shexp_ptr,
                                     float *       dst_ptr,
                                     const int64_t n_embd,
-                                    const int     n_expert_used) {
+                                    const int     n_expert_used,
+                                    const float * misses) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(block_size > warp_size && block_size % warp_size == 0 && block_size / warp_size <= warp_size,
                   "the gate dot product needs a multi-warp block");
@@ -396,22 +460,22 @@ static __global__ void moe_tail_f32(const float * experts_ptr,
     // gate_mul_add_f32: sigmoid, then a product and a sum rounded like the separate MUL and ADD
     const float gv  = gate_sum;
     const float s   = 1.0f / (1.0f + expf(-gv));
-    const float sum = moe_weighted_reduction_col(experts, expert_scale, weights, n_embd, n_expert_used, token, col);
+    const float sum = moe_weighted_reduction_col_2<two_pass>(experts, misses, expert_scale, weights, n_embd, n_expert_used, token, col);
     dst[token*n_embd + col] = __fadd_rn(sum, __fmul_rn(shexp[token*n_embd + col], s));
 }
 
-template <int block_size>
-static void launch_moe_tail(const float * experts, const float * expert_scale, const float * weights, const float * gate_w,
+template <int block_size, bool two_pass>
+static void launch_moe_tail(const float * experts, const float * misses, const float * expert_scale, const float * weights, const float * gate_w,
                             const float * x, const float * shexp, float * dst, const int64_t n_embd, const int64_t n_tokens,
                             const int n_expert_used, cudaStream_t stream) {
     const dim3 blocks(n_tokens, (n_embd + block_size - 1) / block_size, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks, block_size, 0, stream);
     if (n_tokens == 1) {
-        ggml_cuda_kernel_launch(moe_tail_f32<block_size, true>, launch_params,
-                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used);
+        ggml_cuda_kernel_launch(moe_tail_f32<block_size, true, two_pass>, launch_params,
+                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used, misses);
     } else {
-        ggml_cuda_kernel_launch(moe_tail_f32<block_size, false>, launch_params,
-                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used);
+        ggml_cuda_kernel_launch(moe_tail_f32<block_size, false, two_pass>, launch_params,
+                                experts, expert_scale, weights, gate_w, x, shexp, dst, n_embd, n_expert_used, misses);
     }
 }
 
@@ -422,7 +486,8 @@ void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx,
                            const ggml_tensor *         gate_w,
                            const ggml_tensor *         x,
                            const ggml_tensor *         shexp,
-                           ggml_tensor *               dst) {
+                           ggml_tensor *               dst,
+                           const ggml_tensor *         misses) {
     const int64_t n_embd        = experts->ne[0];
     const int64_t n_expert_used = experts->ne[1];
     const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
@@ -440,12 +505,21 @@ void ggml_cuda_op_moe_tail(ggml_backend_cuda_context & ctx,
     const float * xx = (const float *) x->data;
     const float * sh = (const float *) shexp->data;
     float *       d  = (float *) dst->data;
+    const float * m  = misses ? (const float *) misses->data : nullptr;
     switch (block_size) {
         case 128:
-            launch_moe_tail<128>(e, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            if (m != nullptr) {
+                launch_moe_tail<128, true >(e, m, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            } else {
+                launch_moe_tail<128, false>(e, m, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            }
             break;
         case 256:
-            launch_moe_tail<256>(e, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            if (m != nullptr) {
+                launch_moe_tail<256, true >(e, m, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            } else {
+                launch_moe_tail<256, false>(e, m, es, w, g, xx, sh, d, n_embd, n_tokens, (int) n_expert_used, stream);
+            }
             break;
         default:
             GGML_ABORT("fatal error");
