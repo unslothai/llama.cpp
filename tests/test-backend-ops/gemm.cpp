@@ -1653,6 +1653,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+    // k-quant rows of 256 weights and up, full and partial tiles on both sides, broadcast
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int64_t k : {256, 768, 2304}) {
+            for (int64_t n : {17, 33, 64, 129, 300}) {
+                for (int64_t m : {1, 63, 64, 1000}) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 100, 130, k, {2, 3}, {2, 1}));
+        }
+    }
     // src1 scales that differ per src1 row and 256 values, also with broadcast
     for (int64_t n : {4, 13, 24}) {
         test_cases.emplace_back(new test_mul_mat_src1_pow2(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 1000, n, 4608, {1, 1}, {1, 1}));
@@ -2620,6 +2631,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+        }
+    }
+
+    // long drafts and prompts: narrow, middle and wide products
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {17, 64, 128, 512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32,   512, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32,  2112, n, 2816, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 12288, n, 4096, {1, 1}, {1, 1}));
         }
     }
 

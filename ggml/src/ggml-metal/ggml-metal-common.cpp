@@ -180,6 +180,22 @@ int ggml_metal_op_mul_mat_tensor_nrb(const struct ggml_tensor * op) {
         prec != GGML_PREC_F32 && prec != GGML_PREC_BF16 && src1->ne[1] > 16 && src1->ne[1] <= 64 ? 32 : 0;
 }
 
+// kernels that unpack whole sub-blocks of 32 weights. GGML_METAL_TENSOR_SUB=0 turns them off
+// k-quants only: measured on M5 Max, q8_0 is slower at 64 rows and gains nothing from 512 rows on
+int ggml_metal_op_mul_mat_tensor_sub_nrb(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_TENSOR_SUB"); return !(env && atoi(env) == 0); }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    if (!enabled || op->src[1]->type != GGML_TYPE_F32 || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 ||
+            (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K)) {
+        return 0;
+    }
+
+    return ggml_metal_op_mul_mat_tensor_nrb(op) == 0 ? 128 : op->src[1]->ne[1] <= 32 ? 32 : 64;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
