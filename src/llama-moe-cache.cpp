@@ -5164,16 +5164,17 @@ struct llama_moe_cache::impl {
         return pos < (size_t) g.n_slots ? 1 : 0;
     }
 
-    void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
+    // plans the seed of a layer at its first expert tensor. nullptr: w is not seeded
+    const binding * seed_begin(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
         const binding * pb = find_binding_backend(w, backend);
         if (pb == nullptr) {
-            return;
+            return nullptr;
         }
         const binding & b = *pb;
         const layer & l = layers[b.il];
         group & g = groups[l.ig];
         if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend) || g.dev_newer || g.dev.dev_newer) {
-            return;
+            return nullptr;
         }
 
         seed_state & sd = g.sd;
@@ -5197,7 +5198,7 @@ struct llama_moe_cache::impl {
                 seed_ids.resize(n_seed);
             }
             if (seed_ids.empty()) {
-                return;
+                return nullptr;
             }
 
             const int32_t * slots = lru.slot_map[b.il];
@@ -5225,7 +5226,6 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
-        ggml_tensor * src  = const_cast<ggml_tensor *>(dst);
         const auto & fills = sd.fills;
 
         // an expert tensor whose copy lacks a planned expert (e.g. only routed experts uploaded) must not fill the slots, seed_end then drops the layer
@@ -5233,7 +5233,7 @@ struct llama_moe_cache::impl {
         for (const auto & f : fills) {
             if (!staged[f.expert]) {
                 seed_unstaged++;
-                return;
+                return nullptr;
             }
         }
         if (seed_check) {
@@ -5254,6 +5254,35 @@ struct llama_moe_cache::impl {
                 stats_seed.bytes += scale_size;
             }
         }
+        return pb;
+    }
+
+    void seed_slots(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & counts, const std::vector<bool> & staged,
+            std::vector<std::pair<int32_t, int32_t>> & out) {
+        out.clear();
+        const binding * pb = seed_begin(backend, w, counts, staged);
+        if (pb == nullptr) {
+            return;
+        }
+        seed_state & sd = groups[layers[pb->il].ig].sd;
+        for (const auto & f : sd.fills) {
+            out.emplace_back(f.expert, f.slot);
+        }
+        stats_seed.bytes += sd.fills.size()*w->nb[2];
+        sd.done |= 1u << pb->ip;
+    }
+
+    void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
+        const binding * pb = seed_begin(backend, w, counts, staged);
+        if (pb == nullptr) {
+            return;
+        }
+        const binding & b  = *pb;
+        group &         g  = groups[layers[b.il].ig];
+        seed_state &    sd = g.sd;
+        ggml_tensor * bank = g.banks[b.ip];
+        ggml_tensor * src  = const_cast<ggml_tensor *>(dst);
+        const auto & fills = sd.fills;
 
         seed_regions.clear();
         for (size_t i = 0; i < fills.size();) {
@@ -7580,6 +7609,11 @@ void llama_moe_cache::count_loop_copies(const ggml_tensor * w, const std::vector
 
 void llama_moe_cache::seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged) {
     pimpl->seed(backend, w, dst, counts, staged);
+}
+
+void llama_moe_cache::seed_slots(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & counts, const std::vector<bool> & staged,
+        std::vector<std::pair<int32_t, int32_t>> & fills) {
+    pimpl->seed_slots(backend, w, counts, staged, fills);
 }
 
 bool llama_moe_cache::seed_check() const {

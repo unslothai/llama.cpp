@@ -744,6 +744,20 @@ private:
     };
     prompt_chain_info chain_info;
 
+    // LLAMA_MOE_EXPERTS_AT (llama-context-experts-at.inc)
+    struct experts_at;
+    struct experts_at_info {
+        const ggml_cgraph * gf = nullptr;                      // the graph that is computed
+        std::unordered_map<const ggml_tensor *, int> readers;  // its expert products by their weights
+        ggml_backend_t backend = nullptr;                      // has places since the graph started
+        std::vector<int32_t> slot, into, taken, at, place;
+        std::vector<std::pair<int32_t, int32_t>> fills;
+        std::vector<ggml_backend_copy_region> out, up;
+        // experts read at a slot without a copy, copied out of a slot that a seed takes, uploaded into the slot of a seed
+        int64_t n_products = 0, n_read = 0, n_out = 0, n_into = 0;
+    };
+    experts_at_info experts_at_state;
+
     size_t n_prompt_down = 0;
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {

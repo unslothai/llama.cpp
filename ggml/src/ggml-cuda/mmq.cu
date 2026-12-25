@@ -684,6 +684,17 @@ void ggml_cuda_mul_mat_q_ext(
         ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
+
+        ggml_cuda_experts_at & at = ctx.experts_at;
+        if (at.w == src0) {
+            GGML_ASSERT(!fusion && at.n_left > 0 && (int64_t) at.place.size() == ne02);
+            ggml_cuda_launch_mm_ids_place(tile_spec.get(), ntj, at.place.data(), ne02, stream);
+            CUDA_CHECK(cudaGetLastError());
+            src0_d = at.base;
+            if (--at.n_left == 0) {
+                at.w = nullptr;
+            }
+        }
     }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;

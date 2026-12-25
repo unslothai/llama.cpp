@@ -205,6 +205,7 @@ static const llm_fused_op_probe llm_fused_op_qsa_bit_mask_probe = {
 
 // its successor with one tensor more ahead (struct llama_context::prompt_chain)
 #include "llama-context-prompt-chain.inc"
+#include "llama-context-experts-at.inc"
 
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
@@ -1284,6 +1285,7 @@ llama_context::~llama_context() {
         LLAMA_LOG_INFO("%s: kept graph plans (LLAMA_SCHED_SIZE_CACHE): %" PRIu64 " saved, %" PRIu64 " restored, %" PRIu64 " no longer valid\n",
             __func__, n_small_plan_saves, n_small_plan_restores, n_small_plan_stale);
     }
+    experts_at::log(*this);
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
@@ -6827,6 +6829,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_n_union_kept > 0) {
             LLAMA_LOG_INFO("%s: %" PRId64 " of them without reading the routing again (LLAMA_MOE_PROMPT_IDS_ONCE)\n", __func__, lm_n_union_kept);
         }
+        experts_at::log(*this);
         LLAMA_LOG_INFO("%s: %" PRId64 " lends so far\n", __func__, lm_n_lent);
         LLAMA_LOG_INFO("%s: %zu ubatches (%" PRId64 " tokens each at most), %zu pieces, %d nodes, %d splits: build %.2f ms (graphs %.2f, inputs %.2f), "
             "compute (queued) %.2f ms%s, %d graphs\n",
@@ -6853,6 +6856,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
         LLAMA_LOG_INFO("%s: seed from the routing of ubatch %d of the group (seeding ubatch %d): %zu layers, %zu of %zu expert tensors seeded%s%s\n",
             __func__, src_k, seed_k, lm_ask.size(), lm_seeded.size(), n_ws, miss.empty() ? "" : "; not:", miss.c_str());
+    }
+    if (seeded && status == GGML_STATUS_SUCCESS && moe_cache->seed_check()) {
+        ggml_backend_sched_synchronize(sched.get());
+        moe_cache->seed_verify();
     }
     lm_seed_active      = false;
     moe_cache_seed_prev = false;
@@ -7817,6 +7824,9 @@ ggml_status llama_context::graph_compute(
     }
     chain_info.last    = nullptr;
     chain_info.host_of = nullptr;
+    if (experts_at::enabled()) {
+        experts_at::begin(*this, gf);
+    }
 
     // set here and not where a scheduler is made: a context can have several, and LLAMA_KV_LEND remakes the cache under a scheduler that stays
     if (moe_cache && moe_cache->early_resident()) {
@@ -7824,6 +7834,9 @@ ggml_status llama_context::graph_compute(
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (experts_at::enabled()) {
+        experts_at::end(*this);
+    }
     // LLAMA_MOE_PROMPT_STAGE_LOOP: kept between the large ubatches of a prompt, as freeing it waits for the card while the host
     // could build the next graph. The small ubatch at the end of the prompt, or the first decode, frees it
     if (up_dma && (!up_dma->single || status != GGML_STATUS_SUCCESS || prefetch_n_tokens <= llama_moe_cache::n_small_max)) {
@@ -7934,7 +7947,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     static const bool enabled = [] {
         const char * s = getenv("LLAMA_MOE_PROMPT_DOWN_DMA");
-        return s && strcmp(s, "1") == 0;
+        // the two switches together do more for the down experts: the cached ones are not copied, the others are uploaded beside the up product
+        return s && strcmp(s, "1") == 0 && !(experts_at::enabled() && prompt_chain::enabled());
     }();
     static const bool hip_enabled = [] {
         const char * s = getenv("LLAMA_HIP_PROMPT_DOWN_DMA");
@@ -8264,11 +8278,34 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
             done = true;
         }
     }
+    bool seeded = false; // LLAMA_MOE_EXPERTS_AT: with the copies
     if (batch) {
         plan(true);
+        if (experts_at::enabled() && queue == nullptr && !st.all && left == nullptr) {
+            // the seed that follows the copies below, with the routing it takes. A seed from lm_eval_cb reads dst after the products: not here
+            const std::vector<int32_t> * counts = seed || lctx->moe_cache_seed_prev ? &st.counts : nullptr;
+            if (lctx->lm_seed_active) {
+                counts = lctx->moe_cache->get_seed_counts(src);
+            }
+            const bool ok = !(lctx->lm_seed_active && (seed || lctx->moe_cache_seed_prev || counts == nullptr || lctx->lm_seeded.count(src) > 0)) &&
+                (counts == nullptr || (int64_t) counts->size() == n_expert);
+            done = ok && experts_at::copy(*lctx, backend, src, dst, graph, counts, [&](const std::vector<ggml_backend_copy_region> & up) {
+                if (!ggml_backend_tensor_copy_regions_async(backend, up.data(), up.size())) {
+                    for (const auto & r : up) {
+                        ggml_backend_tensor_set_async(backend, r.dst, (const uint8_t *) src->data + r.src_offset, r.dst_offset, r.size);
+                    }
+                }
+            });
+            seeded = done && counts != nullptr;
+        }
         for (const auto & [offset, size] : st.uploads) {
             st.regions.push_back({ src, offset, dst, offset, size });
         }
+        if (done) {
+            lctx->moe_cache->count_batch(src, st.regions);
+        }
+    }
+    if (batch && !done) {
         // fails (nothing copied) e.g. when the host weights are not pinned
         if (ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
             lctx->moe_cache->count_batch(src, st.regions);
@@ -8306,7 +8343,11 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     }
 
     // st.used: the experts staged in dst, the only ones a seed may copy into the cache
-    if (seed && !st.counts.empty()) {
+    if (seeded) {
+        if (lctx->lm_seed_active) {
+            lctx->lm_seeded.insert(src);
+        }
+    } else if (seed && !st.counts.empty()) {
         lctx->moe_cache->seed(backend, src, dst, st.counts, st.used);
     } else if (lctx->moe_cache_seed_prev && lctx->moe_cache->get_experts(src) != nullptr) {
         // all experts copied (prefetched): use the routing of an earlier ubatch; else the ids of this ubatch were read and only its routed experts staged
