@@ -6083,6 +6083,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             srcs.emplace_back(node, arr);
         }
         lm_union_ids.clear();
+        lm_union_readers.clear();
         if (lm_sync_mode && lm_union_ok) {
             // merged order: piece s of every member runs before piece s+1 of any, so the ids of each member are computed before the
             // split that copies the expert tensor starts; checked here, a tensor read with ids computed later is copied whole
@@ -6131,6 +6132,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 if (std::find(v.begin(), v.end(), ids) == v.end()) {
                     v.push_back(ids);
                 }
+                lm_union_readers[w].emplace_back(ids, node); // the scheduler replaces the sources of the node later
             }
         }
         // KV lend: the usual graphs of a lent context hold smaller compute buffers than those of an unlent one, so the same group
@@ -7694,10 +7696,23 @@ bool llama_context::sched_copy_experts_impl(ggml_backend_t backend, const ggml_t
     // on the regular path the ids are known: copy only the used experts
     // sync mode of a merged layer-major graph: the union of the experts routed by every member (all ids are computed, see lm_union_ids)
     const std::vector<const ggml_tensor *> * union_ids = nullptr;
+    std::vector<const ggml_tensor *> union_dev;
     if (lctx->lm_merged_active && lctx->lm_sync_mode) {
         auto it = lctx->lm_union_ids.find(src);
         if (it != lctx->lm_union_ids.end() && !it->second.empty()) {
-            union_ids = &it->second;
+            // A member can have so few rows left in a layer (the prompt prune of deepseek41 keeps the last rows before a cut) that the device does
+            // not take its expert matmul (GGML_OP_OFFLOAD_MIN_BATCH). Where the MoE cache cannot serve it either, e.g. in a layer cached in the
+            // compute buffer, it runs on the CPU and does not read this copy. Its ids went to the CPU with its first matmul, their device memory
+            // may hold something else by now: only the ids of the matmuls that the scheduler placed on a device are read
+            for (const auto & [ids, node] : lctx->lm_union_readers[src]) {
+                ggml_backend_t b = ggml_backend_sched_get_tensor_backend(lctx->sched.get(), const_cast<ggml_tensor *>(node));
+                const bool on_cpu = b != nullptr && ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                if (!on_cpu && std::find(union_dev.begin(), union_dev.end(), ids) == union_dev.end()) {
+                    union_dev.push_back(ids);
+                }
+            }
+            // none: not a copy for the readers above, every expert is copied (sync_all)
+            union_ids = union_dev.empty() ? nullptr : &union_dev;
         }
     }
 
