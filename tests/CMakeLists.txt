@@ -570,6 +570,7 @@ llama_build_and_test(test-moe-expert-block.cpp)
 # small kernels of a Qwen4 step on RDNA3 / RDNA4 (GGML_HIP_STEP_FUSE), prints hashes to compare
 llama_build(test-hip-step.cpp LINK ggml)
 llama_build_and_test(test-moe-cache-loop-share.cpp)
+llama_build_and_test(test-lm-loop-groups.cpp)
 llama_build_and_test(test-moe-cache-loop-logits.cpp)
 llama_build_and_test(test-moe-prompt-by-member.cpp)
 llama_build_and_test(test-lm-few-rows.cpp)
