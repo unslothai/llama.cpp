@@ -100,5 +100,26 @@ check("a commit nobody has stops before any merge", rc == 1 and "could not fetch
 rc, d, out = run()
 check("no pins, nothing to do", rc == 0, out)
 
+own = Path(tempfile.mkdtemp(prefix="mpr_"))
+for n in ("merge_pins.py", "additive_merge.py"):
+    (own / n).write_text((SCRIPT.parent / n).read_text())
+sys.path.insert(0, str(SCRIPT.parent))
+import additive_merge as am  # noqa: E402
+w = Path(tempfile.mkdtemp(prefix="mpc_")); git(w, "clone", "-q", str(fork), "."); git(w, "checkout", "-q", "--detach", EDIT_A)
+subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "merge.conflictStyle=diff3", "merge", "-q", EDIT_B], cwd=w, capture_output=True)
+path = subprocess.run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=w, capture_output=True, text=True).stdout.strip()
+(_, _, o, _, t), = am.parse_conflicts((w / path).read_text().splitlines(keepends=True))
+entry = {"file": path, "base": "b1", "upstream": "u", "pin": "p", "why": "w", "date": "d", "ours": "".join(o).rstrip("\n").split("\n"),
+         "theirs": "".join(t).rstrip("\n").split("\n"), "resolution": ["THE_RECORDED_ANSWER"]}
+(own / "merge-resolutions.json").write_text(json.dumps({"resolutions": [entry, {**entry, "file": "never.h"}]}))
+real, SCRIPT = SCRIPT, own / "merge_pins.py"
+rc, d, out = run(EDIT_A, EDIT_B)
+line = f"recorded answer used for {path}, pins unslothai#2"
+check("a recorded answer is used and named with file and pin", rc == 0 and "THE_RECORDED_ANSWER" in (d / path).read_text() and line in out, out)
+check("and in the run summary", line in (d / ".git" / "summary").read_text())
+check("it is never called a pure add/add", "both sides" not in out, out)
+check("an entry nobody used is a warning", out.count("::warning::entry 2 of") == 1 and "never.h" in out, out)
+SCRIPT = real
+
 print(f"\n{len(FAILS)} failure(s)")
 sys.exit(1 if FAILS else 0)

@@ -28,7 +28,8 @@ Four assertions per pin, cheapest first:
             tree: LLM_ARCH_INKLING surviving in llama-arch.h while its arm was
             dropped from llama-model.cpp is exactly the failure being looked
             for, and a tree-wide grep passes it.
-  files     every file the pin adds still exists.
+  files     every file the pin adds still exists, or a later pin of the set
+            deleted it in an ordinary commit and says so.
   lines     every non-comment code line the pin adds is still in that file.
             Catches a resolution that ate a hunk without touching a symbol.
             Two exceptions: a later pin of the set replaced the line and
@@ -516,6 +517,7 @@ class Graph:
         return self.fork_names[forks.bit_length() - 1] if forks and forks & (forks - 1) == 0 else None
 
 
+WHOLE_FILE = "(the whole file)"             # counts as one line in pin-replacements.json
 GRAPH: Graph | None = None
 
 
@@ -583,6 +585,16 @@ def replaced_by(pin: dict, path: str, line: str, later: list[dict], base: str, c
     return None
 
 
+def removed_file_by(pin: dict, path: str, later: list[dict], base: str, cwd: Path) -> str | None:
+    for other in later:
+        if (contains(other["sha"], pin["sha"], base, cwd)
+                and blob(other["sha"], path, cwd) is None
+                and any(old and not new and contains(c, pin["sha"], base, cwd)
+                        for c, old, new in changes(base, other["sha"], path, cwd))):
+            return f"{other['src']}#{other['num']}"
+    return None
+
+
 def dropped_upstream(pin: dict, fork: str, path: str, line: str, base: str, cwd: Path) -> bool:
     """Upstream wrote `line` and upstream took it out again, so its absence is not the pin's loss.
 
@@ -604,7 +616,16 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
           replaced: list[tuple[str, str, str, str]] | None = None) -> list[str]:
     problems = []
 
+    gone = {}
+    for path in contract["added_files"]:
+        if not (root / path).exists() and (by := removed_file_by(pin, path, later or [], base, cwd)):
+            gone[path] = by
+            if replaced is not None:
+                replaced.append((f"{pin['src']}#{pin['num']}", by, path, WHOLE_FILE))
+
     for path, names in sorted(contract["symbols"].items()):
+        if path in gone:
+            continue
         text = merged_text(root, path) or ""
         for name in names:
             if name not in text:
@@ -613,7 +634,7 @@ def check(pin: dict, contract: dict, root: Path, base: str, cwd: Path,
                     "the merged tree does not have it")
 
     for path in contract["added_files"]:
-        if not (root / path).exists():
+        if path not in gone and not (root / path).exists():
             problems.append(f"{path} is added by the pin and missing from the merged tree")
 
     for path, wanted in sorted(contract["lines"].items()):

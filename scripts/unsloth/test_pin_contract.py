@@ -533,6 +533,37 @@ check("a set without replacements passes with an empty file", rc == 0 and rep["p
 rc, rep, err = run(repo, pr_set, *declare(3))
 check("a declared pair whose pins are not in the set is left alone", rc == 0, err)
 
+def file_gone(how):
+    d, ps, sha = make_repo()
+    f = d / "src" / "inkling.cpp"
+    git(d, "checkout", "-qb", "pin2", "pin"); (d / "src" / "two.cpp").write_text("void pin_two_function() {}\n")
+    if how == "commit":
+        f.unlink()
+    git(d, "add", "-A"); git(d, "commit", "-qm", "pin 2")
+    if how == "merge":
+        git(d, "checkout", "-qb", "side"); (d / "src" / "side.cpp").write_text("void side_of_pin_two() {}\n"); git(d, "add", "-A"); git(d, "commit", "-qm", "side")
+        git(d, "checkout", "-q", "pin2"); git(d, "merge", "-q", "--no-ff", "--no-commit", "side"); f.unlink(); git(d, "add", "-A"); git(d, "commit", "-qm", "merge side")
+    sha2 = git(d, "rev-parse", "HEAD").stdout.strip()
+    git(d, "checkout", "-q", "main"); git(d, "merge", "-q", "--no-edit", "pin"); git(d, "merge", "-q", "--no-ff", "--no-edit", "pin2")
+    f.unlink(missing_ok=True)
+    ps.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/{n}/commits/{s}" for n, s in ((1, sha), (2, sha2))]}))
+    return d, ps
+
+
+d, ps = file_gone("commit")
+rc, rep, err = run(d, ps, *declare(1))
+check("a declared file that a later pin deleted is not lost, it counts as one line", rc == 0, err)
+check("and the report names that pin and the file", rep["pins"][0]["replaced"][0][1:3] == ["unslothai#2", "src/inkling.cpp"], rep)
+rc, rep, err = run(d, ps, *declare(None))
+check("the same file without a declaration fails", rc == 1 and "does not say so" in err, err)
+swap = json.loads(ps.read_text()); swap["prs"].reverse(); ps.write_text(json.dumps(swap))
+rc, rep, err = run(d, ps, *declare(1))
+check("a pin that comes earlier in the set explains no deleted file", rc == 1 and "FAIL unslothai#1" in err, err)
+for how, what in (("lost", "a file the later pin still has was lost by the merge"), ("merge", "a file that only a merge commit of the later pin deleted is lost")):
+    d, ps = file_gone(how)
+    rc, rep, err = run(d, ps, *declare(1))
+    check(what, rc == 1 and "src/inkling.cpp is added by the pin and missing" in err, err)
+
 # --- a line of upstream that the pin's diff only lists again ----------------
 # The pin puts new functions before an upstream function, and git diff shows that function as added.
 OWN = "    int upstream_value = compute_upstream_value();"

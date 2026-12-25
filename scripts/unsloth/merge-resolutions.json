@@ -1,0 +1,48 @@
+{
+  "_doc": [
+    "Conflicts between upstream and a pin that a person has already answered. additive_merge.py uses `resolution` only if both sides of the conflict",
+    "in `file` are word for word `ours` (the tree so far) and `theirs` (the pin); anything else is refused as before. `base` is the tag the entry was",
+    "made for. An entry that no merge used is reported as a warning: delete it once no base we may fall back to needs it. An entry with an empty side also names the text of the merge base (`base_lines`)."
+  ],
+  "resolutions": [
+    {
+      "file": "ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp",
+      "base": "b13683",
+      "upstream": "https://github.com/ggml-org/llama.cpp/pull/35717",
+      "pin": "unslothai#720",
+      "why": "upstream's 2 keeps the arrays after this unused one 16-byte aligned, and the pin only puts an #ifndef guard around the line, so the line with 2 stays inside the guard.",
+      "date": "2026-12-24",
+      "ours": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 2 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];"
+      ],
+      "theirs": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];",
+        "#endif"
+      ],
+      "resolution": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 2 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];",
+        "#endif"
+      ]
+    },
+    {
+      "file": "ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_cm1.comp",
+      "base": "b13683",
+      "upstream": "https://github.com/ggml-org/llama.cpp/pull/35717",
+      "pin": "unslothai#720",
+      "why": "upstream's 2 keeps the arrays after this unused one 16-byte aligned, and the pin only puts an #ifndef guard around the line, so the line with 2 stays inside the guard.",
+      "date": "2026-12-24",
+      "ours": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 2 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];",
+        "#endif"
+      ],
+      "theirs": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 1 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];",
+        "#endif"
+      ],
+      "resolution": [
+        "shared FLOAT_TYPEV4 kvsh[!kvsh_used ? 2 : (sg_split * kvsh_stride >= vsh_stride) ? (sg_split * Bc * kvsh_stride) : (Bc * vsh_stride)];",
+        "#endif"
+      ]
+    }
+  ]
+}

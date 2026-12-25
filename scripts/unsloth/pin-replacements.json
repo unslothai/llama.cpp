@@ -2,7 +2,8 @@
   "_doc": [
     "Lines of an earlier pin that a later pin changes on purpose. pin_contract.py accepts a missing line only if",
     "the later pin contains exactly the pinned commit, its own tree lacks the line, and the pair is listed here",
-    "with the right number of lines. A line that several pins carry counts once, for the first of them."
+    "with the right number of lines. A line that several pins carry counts once, for the first of them.",
+    "A whole file that the later pin deletes counts as one line."
   ],
   "replacements": [
     {
@@ -28,6 +29,378 @@
       "replaces": "unslothai#705",
       "lines": 1,
       "why": "a call of the MoE cache constructor passes the new parameter"
+    },
+    {
+      "pin": "unslothai#866",
+      "replaces": "unslothai#523",
+      "lines": 1,
+      "why": "the check of a MUL_MAT that runs early also looks at the norm scratch of the nodes in between; the old conditions are all still there"
+    },
+    {
+      "pin": "unslothai#867",
+      "replaces": "unslothai#550",
+      "lines": 1,
+      "why": "the prefetch of a launch takes the row offsets of a group when it is one; a launch of one matrix computes the same address as before"
+    },
+    {
+      "pin": "unslothai#869",
+      "replaces": "unslothai#579",
+      "lines": 4,
+      "why": "taking back rejected draft tokens goes through one function that reports a refusal, so that only this request ends"
+    },
+    {
+      "pin": "unslothai#875",
+      "replaces": "unslothai#850",
+      "lines": 3,
+      "why": "the rule that sends the whole characters of the last piece now also covers streams without stop strings and replies that end with an end token; with stop strings at a limit it is as before"
+    },
+    {
+      "pin": "unslothai#882",
+      "replaces": "unslothai#867",
+      "lines": 1,
+      "why": "the same switch, but unset it now means on for compute capability 8.0 to 8.9 and off for all others; before, unset meant off everywhere"
+    },
+    {
+      "pin": "unslothai#885",
+      "replaces": "unslothai#883",
+      "lines": 4,
+      "why": "the loop that splits a batch again also takes the case of the sliding window, with the drafts last"
+    },
+    {
+      "pin": "unslothai#886",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "the cut for a checkpoint is skipped when it saves less than LLAMA_SERVER_CKPT_MIN_SPAN"
+    },
+    {
+      "pin": "unslothai#887",
+      "replaces": "unslothai#766",
+      "lines": 1,
+      "why": "saving a prompt to the cache catches a failed allocation (function try block)"
+    },
+    {
+      "pin": "unslothai#718",
+      "replaces": "unslothai#616",
+      "lines": 21,
+      "why": "the Gemma-4 attention tail takes up to 16 rows instead of one, one row runs as before; its test gets the row count"
+    },
+    {
+      "pin": "unslothai#888",
+      "replaces": "unslothai#719",
+      "lines": 33,
+      "why": "head-512 prompt attention also for gfx115x and for every K/V type, from 8 query heads per K/V head; its test follows"
+    },
+    {
+      "pin": "unslothai#890",
+      "replaces": "unslothai#668",
+      "lines": 11,
+      "why": "the routed upload also runs for single ubatches (LLAMA_MOE_PROMPT_STAGE_LOOP), same path when it is off"
+    },
+    {
+      "pin": "unslothai#891",
+      "replaces": "unslothai#757",
+      "lines": 7,
+      "why": "the pipelined expert kernel gets room for the lookup tables of IQ3 and IQ2 weights"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#251",
+      "lines": 4,
+      "why": "staging slots are freed by finished uploads instead of started ones, needed by the prompt pipeline"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#517",
+      "lines": 2,
+      "why": "pieces of a layer group are planned by group (LLAMA_MOE_PROMPT_BY_MEMBER)"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#795",
+      "lines": 1,
+      "why": "the balanced cuts are also on with one-pass prompts, same switch"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#720",
+      "lines": 1,
+      "why": "the loan counts the bytes of each step before it adds them up"
+    },
+    {
+      "pin": "unslothai#896",
+      "replaces": "unslothai#854",
+      "lines": 1,
+      "why": "only a comment in a test: one more value of LLAMA_TEST_ONLY"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#251",
+      "lines": 5,
+      "why": "the number of seeded slots is computed in one shared function, and the CPU share has inputs of its own"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#517",
+      "lines": 1,
+      "why": "only experts that were staged are seeded into the cache"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#706",
+      "lines": 3,
+      "why": "experts that the CPU computes are not counted for the cache"
+    },
+    {
+      "pin": "unslothai#897",
+      "replaces": "unslothai#896",
+      "lines": 4,
+      "why": "the prompt pipeline and the loan respect the CPU share"
+    },
+    {
+      "pin": "unslothai#898",
+      "replaces": "unslothai#251",
+      "lines": 2,
+      "why": "the smallest cache is counted twice, with every visit of a looped layer as before and with its experts once, and the smaller number is used; LLAMA_MOE_CACHE_MIN_ONCE=0 gives the old one"
+    },
+    {
+      "pin": "unslothai#899",
+      "replaces": "unslothai#531",
+      "lines": 2,
+      "why": "graphs of small ubatches are kept with a MoE cache too, if its experts are looked up within the graph; LLAMA_GRAPH_SMALL_CACHE_MOE=0 gives the old condition"
+    },
+    {
+      "pin": "unslothai#899",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "test only: one more name of a test part in the comment"
+    },
+    {
+      "pin": "unslothai#900",
+      "replaces": "unslothai#848",
+      "lines": 4,
+      "why": "the search for a cell without a token goes on where it stopped instead of starting at cell 0, and finds the same kind of cell; LLAMA_QSA_POOL_PAD_RESUME=0 starts at 0 again"
+    },
+    {
+      "pin": "unslothai#901",
+      "replaces": "unslothai#900",
+      "lines": 1,
+      "why": "the check whether a cell is taken reads a count kept per cell instead of a table built for every graph; LLAMA_QSA_POOL_LISTS_KEEP=0 builds the table again"
+    },
+    {
+      "pin": "unslothai#904",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "with LLAMA_KV_LEND_DRAFT=1 a draft context of a lending cache frees its compute buffers until it computes; in the test helper the hidden state has the width of the model"
+    },
+    {
+      "pin": "unslothai#906",
+      "replaces": "unslothai#733",
+      "lines": 1,
+      "why": "the same function, but visible to the server; nothing in it changes"
+    },
+    {
+      "pin": "unslothai#907",
+      "replaces": "unslothai#906",
+      "lines": 2,
+      "why": "the same two members, moved in a list that now has a third one"
+    },
+    {
+      "pin": "unslothai#909",
+      "replaces": "unslothai#729",
+      "lines": 3,
+      "why": "the system memory a model needs also counts the repacked copies of its CPU weights when they are not mapped, and the log line names them"
+    },
+    {
+      "pin": "unslothai#911",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the size of the output buffer can grow by the rows of one announced draft before it is allocated; LLAMA_OUTPUT_RESERVE_SEQ=0 gives the old size"
+    },
+    {
+      "pin": "unslothai#911",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "a graph without sampled logits, probabilities or candidates needs no host rows for them, so the three checks ask only when a graph returns such values"
+    },
+    {
+      "pin": "unslothai#914",
+      "replaces": "unslothai#251",
+      "lines": 2,
+      "why": "the expert cache locks and copies mapped experts as before; with LLAMA_MOE_CACHE_MAP_FIT=1 it does so only if 4 GiB of RAM stay free, so the call that maps the buffer asks that check first and the free RAM and the margin of the copy come from the same check; without the switch nothing changes"
+    },
+    {
+      "pin": "unslothai#915",
+      "replaces": "unslothai#837",
+      "lines": 1,
+      "why": "the exact fp32 value sums of the head-512 prompt kernel stay, but on gfx1151 they are kept in the kernel's output instead of in registers"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#523",
+      "lines": 1,
+      "why": "a mat-vec for a few columns may also take the 32 value kernel of GGML_HIP_MMVQ_WIDE on RDNA4; without the switch and on every other card the condition is the old one"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#560",
+      "lines": 1,
+      "why": "the shared quantized input is also used by the 32 value kernel of GGML_HIP_MMVQ_WIDE; without the switch the condition is the old one"
+    },
+    {
+      "pin": "unslothai#916",
+      "replaces": "unslothai#822",
+      "lines": 1,
+      "why": "the dense launch on ROCm is also taken for shapes that the 32 value kernel supports; without GGML_HIP_MMVQ_WIDE the old condition"
+    },
+    {
+      "pin": "unslothai#918",
+      "replaces": "unslothai#892",
+      "lines": 1,
+      "why": "the bound on visible cells stays off where the backend has the kernel for cell lists, because the lists already leave out the cells outside the window; on ROCm nothing changes"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#557",
+      "lines": 1,
+      "why": "the flag survives a park between the restore and the first step of the prompt"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#579",
+      "lines": 3,
+      "why": "the same trim, but a checkpoint that cannot be loaded drops the cached prompt instead of ending the server"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#735",
+      "lines": 29,
+      "why": "parking builds on this one: the rules for who waits, who is parked and who comes back first are corrected so that no request waits for ever; the test lines cover DeepSeek-V4 with and without shared row pools"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the same error text, moved into one function, because parking ends a request with it at a second place"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "also for a batch of one ubatch, but only with --kv-resident-seqs, where a split is retried more often"
+    },
+    {
+      "pin": "unslothai#919",
+      "replaces": "unslothai#851",
+      "lines": 2,
+      "why": "test only: where test models are required, a missing model fails the test instead of skipping it"
+    },
+    {
+      "pin": "unslothai#920",
+      "replaces": "unslothai#876",
+      "lines": 6,
+      "why": "the check returns at the first device that refuses and logs when all layers are read in place; the result is the same"
+    },
+    {
+      "pin": "unslothai#921",
+      "replaces": "unslothai#405",
+      "lines": 1,
+      "why": "the softmax takes the whole layer table and the row is read from its result, the values are the same; a view of one row is not aligned for Vulkan on Intel under Windows"
+    },
+    {
+      "pin": "unslothai#924",
+      "replaces": "unslothai#913",
+      "lines": 12,
+      "why": "takes the kernel part of #912 back, which #913 and the pins after it carry in their history"
+    },
+    {
+      "pin": "unslothai#925",
+      "replaces": "unslothai#918",
+      "lines": 5,
+      "why": "the smaller SWA KV cache is no longer the default on CUDA; LLAMA_SWA_KV_MAX=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#926",
+      "replaces": "unslothai#902",
+      "lines": 1,
+      "why": "the late cell selection is no longer the default; LLAMA_QSA_SELECT_LATE=1 still turns it on"
+    },
+    {
+      "pin": "unslothai#937",
+      "replaces": "unslothai#386",
+      "lines": 3,
+      "why": "the banded attention of Inkling 2 may also run on ROCm, with GGML_HIP_FA_128_BANDED=1; without it the same models take the same path as before"
+    },
+    {
+      "pin": "unslothai#938",
+      "replaces": "unslothai#855",
+      "lines": 15,
+      "why": "the expert kernels take the factors and the activation of Inkling 2 as an optional argument; without it their machine code is the same"
+    },
+    {
+      "pin": "unslothai#939",
+      "replaces": "unslothai#862",
+      "lines": 7,
+      "why": "RTX 30 and older keep the older decode kernels where they are faster, so the check takes the device"
+    },
+    {
+      "pin": "unslothai#942",
+      "replaces": "unslothai#927",
+      "lines": 2,
+      "why": "the live state of a short sliding-window chat is reused by default again; LLAMA_SERVER_SWA_LIVE_REUSE=0 turns it off"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#240",
+      "lines": 1,
+      "why": "the draft context can also read the output matrix of the target when the head file has none"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#780",
+      "lines": 3,
+      "why": "the rules for a draft head file without its own output matrix also cover Qwen3.5, 3.6 and 3.8"
+    },
+    {
+      "pin": "unslothai#944",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "the first tokens of a chat stay in the bounded cache of a draft head (LLAMA_MTP_KV_WINDOW, off by default)"
+    },
+    {
+      "pin": "unslothai#947",
+      "replaces": "unslothai#894",
+      "lines": 1,
+      "why": "with a quantized cache, 4 query heads per K/V head and heads below 256, one token keeps the older kernel"
+    },
+    {
+      "pin": "unslothai#948",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "test only: the chat is loaded when its request gets a state row"
+    },
+    {
+      "pin": "unslothai#949",
+      "replaces": "unslothai#899",
+      "lines": 2,
+      "why": "test only: a new part of test-kv-lend-keep, and the right default on CUDA"
+    },
+    {
+      "pin": "unslothai#952",
+      "replaces": "unslothai#726",
+      "lines": 1,
+      "why": "the moved copy also leaves the workspace out for HGGC, as upstream's own code does"
+    },
+    {
+      "pin": "unslothai#953",
+      "replaces": "unslothai#928",
+      "lines": 2,
+      "why": "a thinking channel without a name is now one case of the rule for every channel that frames no thought"
+    },
+    {
+      "pin": "unslothai#956",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "test only: one more environment variable in the list that the test cleans up"
     }
   ]
 }
