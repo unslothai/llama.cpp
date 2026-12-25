@@ -4247,6 +4247,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
                 if (idx >= cells.size() || !cells.is_empty(idx)) {
                     LLAMA_LOG_ERROR("%s: cell %u of the mirrored slot layout is not free\n", __func__, idx);
+                    // nothing was taken: with the layout left set, the caller would wipe the cells of the sequence that holds them
+                    sinfo.clear();
                     return false;
                 }
             }
@@ -4342,26 +4344,29 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
+// runs of adjacent cells: from inclusive, to exclusive - same convention as cell_ranges_t
+struct cell_run { uint32_t from; uint32_t to; };
+
+static std::vector<cell_run> cell_runs(const uint32_t * idxs, uint32_t n) {
+    std::vector<cell_run> runs;
+    uint32_t i0 = 0;
+    while (i0 < n) {
+        uint32_t i1 = i0 + 1;
+        while (i1 < n && idxs[i1] == idxs[i1 - 1] + 1) {
+            ++i1;
+        }
+        runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
+        i0 = i1;
+    }
+    return runs;
+}
+
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
-    // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
-    struct cell_run { uint32_t from; uint32_t to; };
-    std::vector<cell_run> runs;
-    if (cell_count > 0) {
-        const auto & idxs = sinfo.idxs[0];
-        uint32_t i0 = 0;
-        while (i0 < cell_count) {
-            uint32_t i1 = i0 + 1;
-            while (i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1) {
-                ++i1;
-            }
-            runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
-            i0 = i1;
-        }
-    }
+    const auto runs = cell_runs(sinfo.idxs[0].data(), cell_count);
 
     uint32_t v_trans;
     uint32_t n_layer;
@@ -4557,32 +4562,21 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
     const auto & cells = v_cells[strm];
 
-    const uint32_t cell_count = sinfo.size();
-
-    const bool is_contiguous = sinfo.is_contiguous();
+    // one call per run of adjacent cells: a device waits for each call, and one per cell and layer kept the server busy for seconds
+    const auto runs = cell_runs(sinfo.idxs[0].data(), sinfo.size());
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
-
         auto * k = layer.k_stream[strm];
 
-        const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+        const size_t k_size_row = ggml_row_size(k->type, hparams.n_embd_k_gqa(layer.il));
 
-        if (is_contiguous) {
-            ggml_backend_tensor_memset(k, 0, sinfo.head() * k_size_row, cell_count * k_size_row);
-        } else {
-            for (uint32_t i = 0; i < cell_count; ++i) {
-                ggml_backend_tensor_memset(k, 0, sinfo.idxs[0][i] * k_size_row, k_size_row);
-            }
+        for (const auto & r : runs) {
+            ggml_backend_tensor_memset(k, 0, r.from * k_size_row, (r.to - r.from) * k_size_row);
         }
     }
 
     for (const auto & layer : layers) {
-        const uint32_t il = layer.il;
-
-        const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+        const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(layer.il);
 
         auto * v = layer.v_stream[strm];
         if (!v) {
@@ -4592,27 +4586,15 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         if (!v_trans) {
             const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
 
-            if (is_contiguous) {
-                ggml_backend_tensor_memset(v, 0, sinfo.head() * v_size_row, cell_count * v_size_row);
-            } else {
-                for (uint32_t i = 0; i < cell_count; ++i) {
-                    ggml_backend_tensor_memset(v, 0, sinfo.idxs[0][i] * v_size_row, v_size_row);
-                }
+            for (const auto & r : runs) {
+                ggml_backend_tensor_memset(v, 0, r.from * v_size_row, (r.to - r.from) * v_size_row);
             }
         } else {
             const size_t v_size_el = ggml_type_size(v->type);
 
-            if (is_contiguous) {
-                const uint32_t h = sinfo.head();
-
-                for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    ggml_backend_tensor_memset(v, 0, (h + j * cells.size()) * v_size_el, cell_count * v_size_el);
-                }
-            } else {
-                for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                    for (uint32_t i = 0; i < cell_count; ++i) {
-                        ggml_backend_tensor_memset(v, 0, (sinfo.idxs[0][i] + j * cells.size()) * v_size_el, v_size_el);
-                    }
+            for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
+                for (const auto & r : runs) {
+                    ggml_backend_tensor_memset(v, 0, ((size_t) r.from + j * cells.size()) * v_size_el, (r.to - r.from) * v_size_el);
                 }
             }
         }

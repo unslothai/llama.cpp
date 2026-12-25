@@ -1,10 +1,13 @@
 #include "llama-impl.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 
 #include "ggml-alloc.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -204,6 +207,141 @@ int main() {
         add(0, 5, 1);
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
+    }
+
+    // a sequence that is dropped with its data is wiped one run of adjacent cells at a time, a device waits for every call
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        for (const bool v_trans : { false, true }) {
+            llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                    v_trans, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+            // the two sequences take turns with 4 cells each
+            for (llama_pos p = 0; p < 32; p++) {
+                llama_token    token     = 1;
+                llama_pos      pos       = p % 4 + 4*(p/8);
+                int32_t        n_seq_id  = 1;
+                llama_seq_id   seq_id    = p/4 % 2;
+                llama_seq_id * seq_ids   = &seq_id;
+
+                llama_ubatch ubatch = {};
+                ubatch.n_tokens     = 1;
+                ubatch.n_seq_tokens = 1;
+                ubatch.n_seqs       = 1;
+                ubatch.n_seqs_unq   = 1;
+                ubatch.n_pos        = 1;
+                ubatch.token        = &token;
+                ubatch.pos          = &pos;
+                ubatch.n_seq_id     = &n_seq_id;
+                ubatch.seq_id       = &seq_ids;
+                ubatch.seq_id_unq   = &seq_id;
+
+                const auto sinfo = kv.find_slot(ubatch, false);
+                GGML_ASSERT(!sinfo.empty() && sinfo.head() == (uint32_t) p);
+                kv.apply_ubatch(sinfo, ubatch);
+            }
+
+            ggml_tensor * k = kv.get_k_storage(0);
+            ggml_backend_tensor_memset(k, 1, 0, ggml_nbytes(k));
+
+            static int n_calls;
+            static void (*memset_tensor)(ggml_backend_buffer_t, ggml_tensor *, uint8_t, size_t, size_t);
+            n_calls       = 0;
+            memset_tensor = k->buffer->iface.memset_tensor;
+            k->buffer->iface.memset_tensor = [](ggml_backend_buffer_t buffer, ggml_tensor * t, uint8_t value, size_t offset, size_t size) {
+                n_calls++;
+                memset_tensor(buffer, t, value, offset, size);
+            };
+
+            kv.state_clear(1);
+            k->buffer->iface.memset_tensor = memset_tensor;
+
+            std::vector<uint8_t> data(ggml_nbytes(k));
+            ggml_backend_tensor_get(k, data.data(), 0, data.size());
+            const size_t row = data.size()/32;
+            for (size_t i = 0; i < data.size(); i++) {
+                GGML_ASSERT(data[i] == (i/row/4 % 2 == 1 ? 0 : 1));
+            }
+            GGML_ASSERT(kv.seq_pos_max(0) == 15 && kv.seq_pos_max(1) == -1);
+
+            const int n_runs = 4;
+            GGML_ASSERT(n_calls == n_runs + n_runs*(v_trans ? (int) model->hparams.n_embd_v_gqa(0) : 1));
+        }
+    }
+
+    // a restore into the layout of another cache that finds one of the cells taken leaves the data of the sequence that holds it alone
+    {
+        struct io_mem : llama_io_write_i, llama_io_read_i {
+            std::vector<uint8_t> data;
+            size_t pos = 0;
+            void write(const void * src, size_t size) override { data.insert(data.end(), (const uint8_t *) src, (const uint8_t *) src + size); }
+            void write_tensor(ggml_tensor * t, size_t offset, size_t size) override {
+                std::vector<uint8_t> tmp(size);
+                ggml_backend_tensor_get(t, tmp.data(), offset, size);
+                write(tmp.data(), size);
+            }
+            void read(void * dst, size_t size) override { memcpy(dst, data.data() + pos, size); pos += size; }
+            void read_tensor(ggml_tensor * t, size_t offset, size_t size) override { ggml_backend_tensor_set(t, data.data() + pos, offset, size); pos += size; }
+            size_t n_bytes() override { return data.size(); }
+        } io;
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        // sequence 0 in the cells 0 to 3, sequence 1 in the cells 4 to 7
+        llama_kv_cache::slot_info_vec_t sinfos(1);
+        for (llama_pos p = 0; p < 8; p++) {
+            llama_token    token    = 1;
+            llama_pos      pos      = p % 4;
+            int32_t        n_seq_id = 1;
+            llama_seq_id   seq_id   = p/4;
+            llama_seq_id * seq_ids  = &seq_id;
+
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_ids;
+            ubatch.seq_id_unq   = &seq_id;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            GGML_ASSERT(!sinfo.empty() && sinfo.head() == (uint32_t) p);
+            kv.apply_ubatch(sinfo, ubatch);
+            if (p == 4) {
+                sinfos[0] = sinfo;
+            } else if (p > 4) {
+                sinfos[0].idxs[0].push_back(p);
+            }
+        }
+
+        ggml_tensor * k = kv.get_k_storage(0);
+        ggml_backend_tensor_memset(k, 1, 0, ggml_nbytes(k));
+
+        kv.state_write(io, 0);
+
+        bool failed = false;
+        try {
+            kv.state_read_sinfo(io, 0, 0, nullptr, &sinfos);
+        } catch (const std::exception &) {
+            failed = true;
+        }
+        GGML_ASSERT(failed);
+        GGML_ASSERT(kv.seq_pos_max(0) == -1 && kv.seq_pos_max(1) == 3);
+
+        const size_t row = ggml_nbytes(k)/32;
+        std::vector<uint8_t> data(4*row);
+        ggml_backend_tensor_get(k, data.data(), 4*row, data.size());
+        GGML_ASSERT(std::all_of(data.begin(), data.end(), [](uint8_t x) { return x == 1; }));
     }
 
     // SWA cells shared by several sequences (e.g. after seq_cp in a unified cache) must be reused once they

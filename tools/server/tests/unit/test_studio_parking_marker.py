@@ -7,6 +7,8 @@ from pathlib import Path
 
 NEW = "recurrent state rows in parallel; this server keeps"
 OLD = "recurrent state rows at once, but this server keeps"
+# Hybrid models park only on builds that say this: before it, a saved chat was loaded without a free recurrent state row, and the server stood still.
+ROW = "no recurrent state row is free: the saved chat is loaded when the request starts"
 
 _ROOT = Path(__file__).resolve().parents[4]
 
@@ -23,6 +25,12 @@ def test_the_refusal_keeps_the_text_studio_reads():
     code = [line for line in server.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("//")]
     # in one piece, inside a string literal of the refusal
     assert sum(NEW in line and '"n_cmpl = %d' in line for line in code) == 1
+
+
+def test_the_text_that_lets_hybrid_models_park_stays():
+    server = _ROOT / "tools" / "server" / "server-context.cpp"
+    code = [line for line in server.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("//")]
+    assert sum('"' + ROW in line for line in code) == 1
 
 
 def test_the_text_older_studio_releases_look_for_stays_gone():

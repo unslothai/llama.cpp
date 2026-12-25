@@ -3168,7 +3168,18 @@ private:
 
         slot.prompt_load_later = false;
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        // [TAG_KVU_RSROWS] without a free recurrent state row the restore can only fail, after the cells of the whole chat were taken and wiped again
+        const bool is_better = preempt_rs_rows > 0 && prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx);
+        if (is_better && !preempt_rs_free(slot) && preempt_rs_free(slot, /*without_idle =*/ true) && params_base.kv_unified) {
+            cache_idle_slots(slot.id);
+        }
+
+        if (is_better && !preempt_rs_free(slot)) {
+            SLT_INF(slot, "%s", "no recurrent state row is free: the saved chat is loaded when the request starts\n");
+
+            slot.prompt_clear();
+            slot.prompt_load_later = true;
+        } else if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
             slot.prompt_clear();
 
             // [TAG_PREEMPT] with parks the request can wait for its cells or its recurrent state row: the saved chat is loaded then
@@ -5295,6 +5306,17 @@ private:
         return slot.state != SLOT_STATE_PARKED && slot.prompt.n_tokens() > 0;
     }
 
+    // is there a row for `slot` beside those that the other slots hold? Idle slots can be cleared for it.
+    bool preempt_rs_free(const server_slot & slot, bool without_idle = false) const {
+        int32_t n = 0;
+
+        for (const auto & other : slots) {
+            n += &other != &slot && preempt_rs_holds(other) && (!without_idle || other.is_processing());
+        }
+
+        return preempt_rs_rows <= 0 || n < preempt_rs_rows;
+    }
+
     static bool preempt_rs_wants(const server_slot & slot) {
         return slot.is_processing() && slot.state != SLOT_STATE_PARKED && slot.prompt.n_tokens() == 0 && slot.task;
     }
@@ -6246,6 +6268,11 @@ private:
             }
 
             const auto lora = get_task_lora(*slot.task);
+
+            // [TAG_KVU_RSROWS] idle slots can still hold the rows
+            const bool is_better = preempt_rs_rows > 0 && prompt_cache->has_better(slot.prompt, slot.task->tokens, lora, slot.n_ctx);
+            while (is_better && !preempt_rs_free(slot) && try_clear_idle_slots()) {
+            }
 
             bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
             while (!loaded && try_clear_idle_slots()) {
