@@ -234,7 +234,7 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz"
-          cp src/LICENSE src/build/bin/
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin
           # A plain Ubuntu has no libgomp.so.1 (OpenMP): ship it, and fail on any other library it lacks.
           python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
           python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
@@ -435,7 +435,7 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz"
-          cp src/LICENSE src/build/bin/
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin
           python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
           python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist
@@ -667,7 +667,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
         with:
           path: signing-tooling
-          sparse-checkout: .github
+          sparse-checkout: |
+            .github
+            scripts/unsloth
           persist-credentials: false
 
       # Authenticode-sign before packaging. The Studio installer downloads these
@@ -690,7 +692,8 @@ jobs:
       - name: Package bundle (zip)
         run: |
           $rel = "src/build/bin/Release"
-          Copy-Item src/LICENSE $rel/
+          python signing-tooling/scripts/unsloth/ship_licenses.py src $rel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $redist = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Redist\MSVC"
           $omp = Get-ChildItem "$redist\*\debug_nonredist\${{ matrix.arch }}\Microsoft.VC*.OpenMP.LLVM\libomp140.${{ matrix.omp_arch }}.dll" -ErrorAction SilentlyContinue |
             Sort-Object { [version]$_.Directory.Parent.Parent.Parent.Name } -Descending |
