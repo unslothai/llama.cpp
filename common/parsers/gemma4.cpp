@@ -356,9 +356,10 @@ common_chat_params gemma4_dialect::init(
         }
 
         auto consume_empty_channels = p.gbnf(p.zero_or_more(channel_start + p.negate(p.literal("thought"))), "");
-        // the model may open a channel and close it again without naming it: <|channel><channel|>, no reasoning
-        auto unnamed_channel = p.gbnf(p.one_or_more(channel_start) + channel_end, "");
-        auto thought = unnamed_channel | (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | p.negate(channel_start);
+        // Channel tokens that do not frame a thought: a channel closed without a name (<|channel><channel|>), one opened
+        // in front of plain text (<|channel> ability: 100%), a stray <channel|>. They are dropped, the text behind them is content.
+        auto stray_channels = p.gbnf(p.one_or_more(channel_end | (channel_start + p.negate(p.literal("thought")))), "");
+        auto thought = (p.peek(channel_start) + consume_empty_channels + p.ref("thought")) | stray_channels | p.negate(channel_start);
 
         if (has_response_format) {
             auto response_format = p.literal("```json") <<
@@ -411,8 +412,7 @@ common_chat_params gemma4_dialect::init(
         }
 
         // Gemma 4 may emit an extra <|channel>thought\n<channel|> at the end of the content. It may
-        // also emit a single trailing <channel|> token. Consume all complete reasoning blocks and
-        // then stop at the first unmatched <channel|> token.
+        // also emit a single trailing <channel|> token. Consume all complete reasoning blocks and stray tokens.
         auto content = p.rule("content", p.content(p.until(channel_start | channel_end)));
         auto message = p.rule("message", thought + content);
         return start + p.one_or_more(message);
