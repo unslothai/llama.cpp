@@ -209,6 +209,8 @@ struct llama_context {
     size_t state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags);
 
     size_t state_seq_get_data(llama_seq_id seq_id,       uint8_t * dst, size_t size, llama_state_seq_flags flags);
+    // only the bytes [beg, end) of the state, at their place in dst
+    size_t state_seq_get_data_part(llama_seq_id seq_id,  uint8_t * dst, size_t size, llama_state_seq_flags flags, size_t beg, size_t end);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
     bool state_load_file(

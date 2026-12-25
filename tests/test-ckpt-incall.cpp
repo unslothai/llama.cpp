@@ -313,6 +313,18 @@ static mt_result run_multiturn(llama_model * model, uint32_t n_ubatch, uint32_t 
     r.t1.ubatches = log.n_tokens;
     r.last_rows   = log.last_rows;
 
+    // the state copied in steps, with cuts inside of tensors: the same bytes
+    if (r.t1.ok) {
+        std::vector<uint8_t> whole(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        bool ok = !whole.empty() && llama_state_seq_get_data_ext(ctx, whole.data(), whole.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) == whole.size();
+        std::vector<uint8_t> steps(whole.size(), 0xee);
+        for (size_t beg = 0, n = 5; ok && beg < steps.size(); beg += n, n = n*3 + 1) {
+            ok = llama_state_seq_get_data_part(ctx, steps.data(), steps.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, beg, beg + n) == steps.size();
+        }
+        expect(ok && steps == whole, "state copied in steps: the same bytes");
+        r.t1.ok = ok;
+    }
+
     // pooled: park sequence 0 as KV preemption does (its full state to host memory, its cells and pool pages freed), let
     // sequence 1 take the freed pages, then restore it: turn 2 reads the checkpoints of a sequence that moved in the pools
     if (pooled && r.t1.ok) {

@@ -552,6 +552,7 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+    int64_t t_idle_saved = -1; // the t_last_used of the last save_idle_slots()
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -606,6 +607,29 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
+    // copies the next n bytes of the state of this slot. false: error, the copy is of no use
+    bool prompt_copy_step(server_prompt_staged & staged, size_t n) const {
+        const size_t size_tgt = staged.data.main.size();
+        const size_t size_dft = staged.data.drft.size();
+        if (staged.n_done < size_tgt) {
+            const size_t end = staged.n_done + std::min(n, size_tgt - staged.n_done);
+            if (llama_state_seq_get_data_part(ctx_tgt, staged.data.main.data(), size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE, staged.n_done, end) != size_tgt) {
+                return false;
+            }
+            n -= end - staged.n_done;
+            staged.n_done = end;
+        }
+        if (n > 0 && staged.n_done < size_tgt + size_dft) {
+            const size_t beg = staged.n_done - size_tgt;
+            const size_t end = beg + std::min(n, size_dft - beg);
+            if (llama_state_seq_get_data_part(ctx_dft, staged.data.drft.data(), size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE, beg, end) != size_dft) {
+                return false;
+            }
+            staged.n_done = size_tgt + end;
+        }
+        return true;
+    }
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -628,6 +652,29 @@ struct server_slot {
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
+
+        // the part of it that was copied while the server was idle
+        auto & staged = prompt_cache.staged;
+        const bool is_staged = staged.matches(id, t_last_used, prompt.tokens.size(), cur_size_tgt, cur_size_dft);
+        if (is_staged) {
+            const size_t n_done = staged.n_done;
+            const bool ok = prompt_copy_step(staged, SIZE_MAX);
+            auto data = std::move(staged.data);
+            staged = {};
+            if (!ok) {
+                SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
+                return false;
+            }
+            if (prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, &data) == nullptr) {
+                return false;
+            }
+            SLT_TRC(*this, "prompt cache save took %.2f ms (%.3f of %.3f MiB copied before)\n", (ggml_time_us() - t_start) / 1000.0,
+                    n_done / (1024.0 * 1024.0), cur_size / (1024.0 * 1024.0));
+            return true;
+        }
+        if (staged.id_slot == id) {
+            staged = {}; // of an earlier state of this slot
+        }
 
         auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
@@ -2020,6 +2067,11 @@ private:
             }
             SRV_INF("%s", "server is entering sleeping state\n");
             destroy();
+            if (prompt_cache && prompt_cache->idle_save) {
+                prompt_cache->staged = {};
+                common_state_trim();
+                idle_save_time = -1;
+            }
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
@@ -4392,6 +4444,110 @@ private:
     // the largest checkpoint so far, the size expected for the next one
     size_t ckpt_size_max = 0;
 
+    // what the last checkpoint took for the target and for the draft
+    size_t ckpt_size_last[2] = { 0, 0 };
+
+    // the last slot use when idle_save_step() was done, no need to look again after a mere /slots or /metrics
+    int64_t idle_save_time = -1;
+
+    // copies the idle slots that are not in the prompt cache yet, within --cache-ram and only where no other cached chat has to go.
+    // in steps of a few ms. false: a request came, the next save of the slot copies only the rest
+    bool save_idle_slots() {
+        for (auto & slot : slots) {
+            if (slot.prompt.tokens.size() == 0 || slot.is_processing() || slot.t_last_used == slot.t_idle_saved) {
+                continue;
+            }
+            const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+            auto & staged = prompt_cache->staged;
+            if (!staged.matches(slot.id, slot.t_last_used, slot.prompt.tokens.size(), size_tgt, size_dft)) {
+                staged = {};
+                if (size_tgt == 0 || (ctx_dft && size_dft == 0) || server_host_ram_missing(size_tgt + size_dft) > 0 ||
+                        !prompt_cache->make_idle_room(slot.prompt, size_tgt + size_dft)) {
+                    slot.t_idle_saved = slot.t_last_used;
+                    continue;
+                }
+                while (common_state_prepare({ size_tgt, size_dft }, prompt_cache->n_free())) {
+                    if (queue_tasks.has_queued()) {
+                        return false;
+                    }
+                }
+                try {
+                    staged.data.main.resize(size_tgt);
+                    staged.data.drft.resize(size_dft);
+                } catch (const std::bad_alloc &) {
+                    staged = {};
+                    return true;
+                }
+                staged.id_slot     = slot.id;
+                staged.t_last_used = slot.t_last_used;
+                staged.n_tokens    = slot.prompt.tokens.size();
+            }
+            const bool   is_test = prompt_cache->idle_save == 2;
+            const size_t n_step  = is_test ? (size_tgt + size_dft)/3 + 1 : size_t(16) << 20;
+            while (staged.n_done < size_tgt + size_dft) {
+                if (queue_tasks.has_queued()) {
+                    return false;
+                }
+                if (!slot.prompt_copy_step(staged, n_step)) {
+                    staged = {};
+                    return true;
+                }
+                if (is_test && staged.n_done < size_tgt + size_dft) {
+                    return false;
+                }
+            }
+            slot.t_idle_saved = slot.t_last_used;
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        }
+        return true;
+    }
+
+    // LLAMA_SERVER_IDLE_SAVE: nothing to do now, so do what the next request would wait for before its first token: save the chats of the slots and
+    // get the memory for two checkpoints. New memory costs more than the copy into it
+    void idle_save_step() {
+        if (!prompt_cache || !prompt_cache->idle_save || ctx_tgt == nullptr) {
+            return;
+        }
+        int64_t t_last = -1;
+        for (const auto & slot : slots) {
+            t_last = std::max(t_last, slot.t_last_used);
+        }
+        if (t_last == idle_save_time) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+        if (!save_idle_slots()) {
+            return; // goes on when the server is idle again
+        }
+
+        const std::vector<size_t> sizes = { ckpt_size_last[0], ckpt_size_last[1], ckpt_size_last[0], ckpt_size_last[1] };
+        const size_t need = 2*(ckpt_size_last[0] + ckpt_size_last[1]);
+        if (need > 0 && server_host_ram_missing(need) <= 0) {
+            common_state_trim(0, sizes); // no other buffers are kept for later
+            while (common_state_prepare(sizes, prompt_cache->n_free())) {
+                if (queue_tasks.has_queued()) {
+                    return;
+                }
+            }
+        }
+        idle_save_time = t_last;
+        SRV_TRC("idle save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+    }
+
+    // the cells of an idle slot were replaced: a copy that was begun is of another chat
+    void idle_save_reset(server_slot & slot) {
+        if (prompt_cache) {
+            prompt_cache->staged = {};
+        }
+        slot.t_idle_saved = -1;
+        idle_save_time    = -1;
+    }
+
     // RAM for one more checkpoint. if the system runs short of it, the oldest cached prompts go first, then the oldest checkpoints of this slot
     // but the newest one. false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
     bool make_checkpoint_room(server_slot & slot) {
@@ -4533,6 +4689,8 @@ private:
         }
         trace.report("checkpoint", cur.size());
         ckpt_size_max = std::max(ckpt_size_max, cur.size());
+        ckpt_size_last[0] = cur.data_tgt.size();
+        ckpt_size_last[1] = cur.data_dft.size();
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -5095,6 +5253,8 @@ private:
                     std::string filename = task.slot_action.filename;
                     std::string filepath = task.slot_action.filepath;
 
+                    idle_save_reset(*slot);
+
                     size_t nread = 0;
                     try {
                         size_t n_packed = 0;
@@ -5161,6 +5321,10 @@ private:
 
                     // Erase token cache
                     const size_t n_erased = slot->prompt.tokens.size();
+                    idle_save_reset(*slot);
+                    if (prompt_cache && prompt_cache->idle_save) {
+                        prompt_cache->forget(slot->prompt); // an erased chat does not come back, e.g. one that ended in NaN logits
+                    }
 
                     slot->prompt_clear();
 
@@ -7368,6 +7532,11 @@ private:
                 }
             }
 
+            // the steps of one copy see the same cells only while nothing is computed
+            if (!all_idle && prompt_cache) {
+                prompt_cache->staged = {};
+            }
+
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
@@ -7383,6 +7552,8 @@ private:
                 }
 
                 metrics_flush_idle();
+
+                idle_save_step();
 
                 // one-pass prompts leave slots of the expert cache empty: fill them now, a few ms at a time, until a request comes
                 if (one_pass_min > 0 && ctx_tgt != nullptr) {
