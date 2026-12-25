@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 #include "mmq.cuh"
@@ -346,7 +347,12 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
             affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
 }
 
+static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+    if (weights_scale == nullptr && dsv4_hc_pre_q8_1(ctx, dst)) {
+        return;
+    }
     // the fused weights chain is F32 only
     GGML_ASSERT(weights_scale == nullptr || dst->type == GGML_TYPE_F32);
     switch (dst->type) {
@@ -436,6 +442,27 @@ struct alignas(4) hc_mmq_i8x4 {
 static_assert(sizeof(hc_mmq_i8x4) == 4);
 } // namespace
 
+// writes the 4 values v of float4 lane i4 of a row to its q8_1 blocks: one block = 8 consecutive lanes, amax = max |v| of this lane, same bits as quantize_q8_1
+static __device__ __forceinline__ void hc_q8_1_store4(block_q8_1 * row, const int64_t i4, const float4 v, float amax) {
+    amax = warp_reduce_max<8>(amax);
+
+    const float  d  = amax / 127.0f;
+    const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+    const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+    const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+    const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+
+    const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+
+    block_q8_1 * b = row + i4 / 8;
+    char4 qv;
+    qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+    ((char4 *) b->qs)[i4 % 8] = qv;
+    if (i4 % 8 == 0) {
+        b->ds = make_half2(d, d * sum);
+    }
+}
+
 // the q8_1 layout MMQ reads for a weight type: a copy of mmq_get_q8_1_ds_layout in quantize.cu (static there since #34513)
 static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
@@ -485,8 +512,9 @@ static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
 //   if has_post: res_hc[i0, ih, it] = residual[i0, ih, it] + block_out[i0, it] * post_val(ih, it)
 //   inv_rms[ih, it] = rsqrt(mean(x^2) + eps) -> hc_scales[it * hc + ih]
 //   xn = (x * inv_rms) * w_norm -> quantized directly to block_q8_1_mmq (no intermediate xn tensor in HBM).
+// linear: rows of block_q8_1 in the src1 layout of mul_mat_vec_q with the expressions of quantize_q8_1, so the same bits (ds_layout is unused).
 // One CUDA block per (ih, it); blockDim.x is a multiple of WARP_SIZE (n_embd / 4 when n_embd <= 2048, else 512 with vpt = 2).
-template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout, int vpt>
+template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout, int vpt, bool linear = false>
 static __global__ void dsv4_hc_post_rms_q8_1_f32(
         const float * __restrict__ x_in,
         const float * __restrict__ block_out,
@@ -579,6 +607,11 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
             amax = fmaxf(amax, fabsf(v.y));
             amax = fmaxf(amax, fabsf(v.z));
             amax = fmaxf(amax, fabsf(v.w));
+
+            if constexpr (linear) {
+                hc_q8_1_store4((block_q8_1 *) vy + row_off / QK8_1, i4, v, amax);
+                continue;
+            }
 
 #pragma unroll
             for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
@@ -702,7 +735,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         const float rms_eps,
         const ggml_type type_w_down,
         void * src1_q8_1,
-        float * hc_scales) {
+        float * hc_scales,
+        const bool linear) {
     GGML_ASSERT(x_in->type == GGML_TYPE_F32 && ggml_is_contiguous(x_in));
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm));
 
@@ -757,6 +791,18 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
     const dim3 grid_dims((unsigned int) n_tokens, (unsigned int) hc, 1);
     const dim3 block_dims((unsigned int) block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+    if (linear) {
+        GGML_ASSERT(vpt == 1 && n_embd4 % 8 == 0);
+        constexpr mmq_q8_1_ds_layout DS = MMQ_Q8_1_DS_LAYOUT_DS4; // unused
+        auto kernel = !has_post ? dsv4_hc_post_rms_q8_1_f32<false, false, DS, 1, true> :
+            gated ? dsv4_hc_post_rms_q8_1_f32<true, true, DS, 1, true> : dsv4_hc_post_rms_q8_1_f32<true, false, DS, 1, true>;
+        ggml_cuda_kernel_launch(kernel, launch_params,
+                (const float *) x_in->data, block_out_d, residual_d, post_d, (const float *) w_norm->data,
+                res_hc_d, src1_q8_1, hc_scales,
+                n_embd, hc, n_tokens, sp0, sp1, w_norm_has_hc, gate_in, gate_out, rms_eps);
+        return;
+    }
+
     const mmq_q8_1_ds_layout ds_layout = dsv4_hc_q8_1_ds_layout(type_w_down);
 
     if (has_post) {
@@ -784,6 +830,8 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
 
 // Vectorized scale-on-the-fly gated DSV4_HC_PRE:
 //   dst[i0, it] = scale * sum_{ih=0..hc-1} ((x[i0, ih, it] * hc_scales[it*hc + ih]) * w_norm[i0, ih]) * sigmoid(gate[i0, ih, it])
+// scaled = false: x is normalized already (hc_scales and w_norm are unused), do_q8_1: also write dst as the q8_1 rows of quantize_q8_1 to vy
+template <bool scaled, bool do_q8_1>
 static __global__ void dsv4_hc_pre_scaled_f32(
         const float * __restrict__ x,
         const float * __restrict__ gate,
@@ -794,7 +842,8 @@ static __global__ void dsv4_hc_pre_scaled_f32(
         const int64_t hc,
         const int64_t n_tokens,
         const bool    w_norm_has_hc,
-        const float   scale) {
+        const float   scale,
+        void * __restrict__ vy) {
     ggml_cuda_pdl_lc();
 
     const int64_t n_embd4 = n_embd / 4;
@@ -810,7 +859,7 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     const int64_t i0_4 = ir4 % n_embd4;
     const int64_t it   = ir4 / n_embd4;
 
-    const float4 w0 = w_norm_has_hc ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ((const float4 *) w_norm)[i0_4];
+    const float4 w0 = w_norm_has_hc || !scaled ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ((const float4 *) w_norm)[i0_4];
 
     float sx = 0.0f;
     float sy = 0.0f;
@@ -818,16 +867,16 @@ static __global__ void dsv4_hc_pre_scaled_f32(
     float sw = 0.0f;
 
     for (int64_t ih = 0; ih < hc; ++ih) {
-        const float   inv_rms = hc_scales[it * hc + ih];
+        const float   inv_rms = scaled ? hc_scales[it * hc + ih] : 1.0f;
         const int64_t row_off = (it * hc + ih) * n_embd;
         const float4  xv      = ((const float4 *) (x + row_off))[i0_4];
         const float4  gv      = ((const float4 *) (gate + row_off))[i0_4];
         const float4  wv      = w_norm_has_hc ? ((const float4 *) (w_norm + ih * n_embd))[i0_4] : w0;
 
-        const float xnx = (xv.x * inv_rms) * wv.x;
-        const float xny = (xv.y * inv_rms) * wv.y;
-        const float xnz = (xv.z * inv_rms) * wv.z;
-        const float xnw = (xv.w * inv_rms) * wv.w;
+        const float xnx = scaled ? (xv.x * inv_rms) * wv.x : xv.x;
+        const float xny = scaled ? (xv.y * inv_rms) * wv.y : xv.y;
+        const float xnz = scaled ? (xv.z * inv_rms) * wv.z : xv.z;
+        const float xnw = scaled ? (xv.w * inv_rms) * wv.w : xv.w;
 
         sx += xnx * (1.0f / (1.0f + expf(-gv.x)));
         sy += xny * (1.0f / (1.0f + expf(-gv.y)));
@@ -835,7 +884,12 @@ static __global__ void dsv4_hc_pre_scaled_f32(
         sw += xnw * (1.0f / (1.0f + expf(-gv.w)));
     }
 
-    ((float4 *) (dst + it * n_embd))[i0_4] = make_float4(scale * sx, scale * sy, scale * sz, scale * sw);
+    const float4 r = make_float4(scale * sx, scale * sy, scale * sz, scale * sw);
+    ((float4 *) (dst + it * n_embd))[i0_4] = r;
+    if constexpr (do_q8_1) {
+        // the grid has no lanes beyond the last block: 256 lanes per CUDA block, 8 per q8_1 block, n_embd4 % 8 == 0
+        hc_q8_1_store4((block_q8_1 *) vy + it * (n_embd / QK8_1), i0_4, r, fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w))));
+    }
 }
 
 void ggml_cuda_op_dsv4_hc_pre_scaled(
@@ -867,8 +921,35 @@ void ggml_cuda_op_dsv4_hc_pre_scaled(
     const dim3    grid_dims((unsigned int) ((nr4 + block_size - 1) / block_size), 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(dsv4_hc_pre_scaled_f32, launch_params,
+    void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
+    auto kernel = vy != nullptr ? dsv4_hc_pre_scaled_f32<true, true> : dsv4_hc_pre_scaled_f32<true, false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x_in->data, (const float *) gate->data, (const float *) w_norm->data,
             hc_scales, (float *) dst->data,
-            n_embd, hc, n_tokens, w_norm_has_hc, scale);
+            n_embd, hc, n_tokens, w_norm_has_hc, scale, vy);
+}
+
+// GGML_CUDA_Q8_1_ONCE: a gated DSV4_HC_PRE that also writes the q8_1 rows of its output
+static bool dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * gate = dst->src[1];
+    if (ggml_get_op_params_i32(dst, 1) == 0 || x->ne[3] != 1 || !ggml_are_same_shape(x, gate)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, gate, (const ggml_tensor *) dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    void * vy = ggml_cuda_q8_1_once_put(ctx, dst);
+    if (vy == nullptr) {
+        return false;
+    }
+    const int     block_size = 256;
+    const int64_t nr4        = (x->ne[0] / 4) * x->ne[2];
+    const ggml_cuda_kernel_launch_params launch_params(dim3((unsigned int) ((nr4 + block_size - 1) / block_size), 1, 1), dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(dsv4_hc_pre_scaled_f32<false, true>, launch_params,
+            (const float *) x->data, (const float *) gate->data, (const float *) nullptr, (const float *) nullptr, (float *) dst->data,
+            x->ne[0], x->ne[1], x->ne[2], false, ggml_get_op_params_f32(dst, 0), vy);
+    return true;
 }

@@ -174,6 +174,67 @@ static __global__ void unary_op_q8_1_kernel(const float * x, float * dst, void *
     y[ib].ds = make_half2(d, d * sum);
 }
 
+// SCALE -> SILU of the first ne10 values of each row -> quantize_q8_1 in one kernel: x and scaled have rows of ne0 >= ne10 values, act (nullptr: not
+// stored) and vy rows of ne10 values, padded to ne10q >= ne0 in vy. The expressions are those of scale_f32, op_silu and quantize_q8_1, so the same bits.
+static __global__ void scale_silu_q8_1_kernel(const float * x, float * scaled, float * act, void * vy, const float scale, const float bias,
+        const int ne0, const int ne10, const int ne10q, const int nrows) {
+    ggml_cuda_pdl_lc();
+    const int i = (int) blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= nrows*ne10q) {
+        return;
+    }
+
+    const int row = i / ne10q;
+    const int col = i - row*ne10q;
+
+    ggml_cuda_pdl_sync();
+    float xi = 0.0f;
+    if (col < ne0) {
+        const float s = scale * x[row*ne0 + col] + bias;
+        scaled[row*ne0 + col] = s;
+        if (col < ne10) {
+            xi = op_silu(s);
+            if (act != nullptr) {
+                act[row*ne10 + col] = xi;
+            }
+        }
+    }
+
+    block_q8_1 * y = (block_q8_1 *) vy + i / QK8_1;
+    const int iqs = i % QK8_1;
+
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+    const int    sum  = warp_reduce_sum<QK8_1>((int) q);
+
+    y->qs[iqs] = q;
+    if (iqs == 0) {
+        y->ds = make_half2(d, d * sum);
+    }
+}
+
+bool ggml_cuda_op_scale_silu_q8_1_supported(const ggml_tensor * scaled, const ggml_tensor * silu) {
+    const ggml_tensor * x = scaled->src[0];
+    const ggml_tensor * v = silu->src[0]; // scaled or a view of the first values of its rows
+    return x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ggml_is_contiguous(scaled) && ggml_is_matrix(scaled) && ggml_is_contiguous(silu) &&
+        v->data == scaled->data && v->nb[1] == scaled->nb[1] && ggml_are_same_shape(v, silu) && v->ne[1] == scaled->ne[1] && ggml_is_matrix(v) &&
+        scaled->ne[0] <= GGML_PAD(silu->ne[0], MATRIX_ROW_PADDING) && scaled->ne[1] <= 1024;
+}
+
+void ggml_cuda_op_scale_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * scaled, ggml_tensor * silu, void * vy, const bool store_silu) {
+    GGML_ASSERT(ggml_cuda_op_scale_silu_q8_1_supported(scaled, silu));
+    static_assert(CUDA_NEG_BLOCK_SIZE % QK8_1 == 0, "a warp must cover whole q8_1 blocks");
+    const int nrows = (int) scaled->ne[1];
+    const int ne10q = (int) GGML_PAD(silu->ne[0], MATRIX_ROW_PADDING);
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params((dim3) ((nrows*ne10q + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE), CUDA_NEG_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_silu_q8_1_kernel, launch_params, (const float *) scaled->src[0]->data, (float *) scaled->data,
+        store_silu ? (float *) silu->data : nullptr, vy, ggml_get_op_params_f32(scaled, 0), ggml_get_op_params_f32(scaled, 1),
+        (int) scaled->ne[0], (int) silu->ne[0], ne10q, nrows);
+}
+
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
     ggml_cuda_pdl_lc();

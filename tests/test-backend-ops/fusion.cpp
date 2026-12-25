@@ -2068,6 +2068,50 @@ struct test_hc_prompt_fuse : public test_case {
     }
 };
 
+// several mat-vecs read the mixed stream and a gated norm (GGML_CUDA_Q8_1_ONCE: their kernels write the q8_1 rows), one reads only a part of it
+struct test_hc_readers : public test_case {
+    const int64_t n_tokens;
+    std::vector<ggml_tensor *> outs;
+
+    test_hc_readers(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_READERS";
+    }
+
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_embd = 2048;
+        constexpr int64_t hc     = 4;
+        outs.clear();
+
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * gate  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_scale(ctx, x, 1.5f), gate, 1.0f / (float) hc);
+
+        ggml_tensor * v = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd, 1024), mixed);
+        ggml_tensor * z = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, n_embd, 1024), ggml_reshape_3d(ctx, mixed, n_embd, n_tokens, 1));
+        ggml_tensor * h = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 1024, 64), ggml_view_2d(ctx, mixed, 1024, n_tokens, mixed->nb[1], 0));
+        ggml_build_forward_expand(gf, v);
+        ggml_build_forward_expand(gf, z);
+        ggml_tensor * n = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, v, 32, 32, n_tokens), 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 32));
+        ggml_build_forward_expand(gf, n);
+        ggml_tensor * o = ggml_mul(ctx, n, ggml_silu(ctx, ggml_reshape_3d(ctx, z, 32, 32, n_tokens)));
+        o = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 1024, 64), ggml_reshape_2d(ctx, o, 1024, n_tokens));
+
+        for (ggml_tensor * t : { v, z, h, o }) {
+            ggml_set_output(t);
+            outs.push_back(t);
+        }
+        return ggml_concat(ctx, h, o, 0);
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -7109,6 +7153,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
     }
     test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
+    // steps: decode and spec-decode verify (GGML_CUDA_HC_STEP_FUSE), 9 tokens leave the mat-vecs, 1024 low rows do not fit next to the inject rows
+    for (int64_t n_tokens : {1, 2, 3, 4, 5, 8, 9}) {
+        test_cases.emplace_back(new test_hc_prompt_fuse(2048, 256, n_tokens));
+        test_cases.emplace_back(new test_hc_prompt_fuse(1024, 512, n_tokens));
+    }
+    for (int64_t n_tokens : {1, 4}) {
+        test_cases.emplace_back(new test_hc_readers(n_tokens));
+    }
     // several batch-1 Q8_0 x F32 mat-vecs over one activation in one launch (CUDA: mmvq-f32 multi)
     for (int64_t k : {2048, 4096}) {
         for (int pattern : {0, 1, 2, 3}) {

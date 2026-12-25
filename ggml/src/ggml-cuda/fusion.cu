@@ -2525,6 +2525,21 @@ static bool ggml_hip_hc_prompt_device_ok(const int device) {
                                        ggml_cuda_info().devices[device].warp_size, ggml_cuda_info().devices[device].smpbo);
 }
 
+// GGML_CUDA_HC_STEP_FUSE=1: the same chain for steps of up to 8 tokens, whose products are mat-vecs (NVIDIA below Hopper; 2: also newer cards). Same bits.
+static bool ggml_cuda_hc_step_fuse_enabled(const int cc) {
+    static const int mode = []() {
+        const char * env = getenv("GGML_CUDA_HC_STEP_FUSE");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return mode > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && (mode > 1 || cc < GGML_CUDA_CC_HOPPER);
+}
+
+static bool ggml_cuda_hc_prompt_fuse_device_ok(const int device) {
+    const auto & info = ggml_cuda_info().devices[device];
+    return ggml_hip_hc_prompt_device_ok(device) ||
+        (ggml_cuda_hc_prompt_fuse_enabled() && GGML_CUDA_CC_IS_NVIDIA(info.cc) && turing_mma_available(info.cc) && info.smpbo >= 48 * 1024);
+}
+
 struct ggml_cuda_hc_prompt_match {
     const ggml_tensor * sc_in    = nullptr;
     const ggml_tensor * sc_out   = nullptr;
@@ -2573,20 +2588,9 @@ static bool ggml_cuda_hc_prompt_mmq_type_supported(const ggml_tensor * mm, const
 //   -> MUL_MAT(mm_down) -> SCALE -> [VIEW ->] SILU -> MUL_MAT(mm_up) -> RESHAPE(g3) -> DSV4_HC_PRE(gated)
 static bool ggml_cuda_match_hc_prompt(
         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
-    // GGML_HIP_HC_PROMPT_FUSE on a HIP RDNA WMMA device; otherwise the NVIDIA-only checks below decide, unchanged
-    const bool hip_ok = ggml_hip_hc_prompt_device_ok(device);
-    if (!hip_ok) {
-        if (!ggml_cuda_hc_prompt_fuse_enabled()) {
-            return false;
-        }
-    }
-
-    const int    cc    = ggml_cuda_info().devices[device].cc;
-    const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
-    if (!hip_ok) {
-        if (!GGML_CUDA_CC_IS_NVIDIA(cc) || !turing_mma_available(cc) || smpbo < 48 * 1024) {
-            return false;
-        }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!ggml_cuda_hc_prompt_fuse_device_ok(device) && !ggml_cuda_hc_step_fuse_enabled(cc)) {
+        return false;
     }
 
     m = {};
@@ -2817,6 +2821,12 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
 
     const int     cc = ggml_cuda_info().devices[device].cc;
     const int64_t nt = m.x_in->ne[2];
+    // one CUDA block per row as rms_norm_f32 runs these row lengths, else its reduction order differs
+    const bool step = ggml_cuda_hc_step_fuse_enabled(cc) && ggml_cuda_should_use_mmvq(m.mm_down->src[0]->type, cc, nt) &&
+        (m.x_in->ne[0] == 512 || m.x_in->ne[0] == 1024 || m.x_in->ne[0] == 2048);
+    if (!step && !ggml_cuda_hc_prompt_fuse_device_ok(device)) {
+        return 0;
+    }
 
     const auto bad_padding_clear = [](const ggml_tensor * x) {
         return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
@@ -2828,8 +2838,8 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
         const ggml_tensor * src1 = mm->src[1];
         if (bad_padding_clear(src0) ||
                 ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc) ||
-                ggml_cuda_should_use_mmvq(src0->type, cc, nt) ||
-                !ggml_cuda_should_use_mmq(src0->type, cc, nt, /*n_experts=*/0)) {
+                ggml_cuda_should_use_mmvq(src0->type, cc, nt) != step ||
+                (!step && !ggml_cuda_should_use_mmq(src0->type, cc, nt, /*n_experts=*/0))) {
             return 0;
         }
     }
@@ -2865,6 +2875,37 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     ggml_cuda_pool_alloc<float> hc_scales(cuda_ctx->pool(), (size_t) m.x_in->ne[1] * (size_t) nt);
+    if (step) {
+        const auto q8_1_size = [](const ggml_tensor * t) {
+            return (size_t) (ggml_nrows(t) * GGML_PAD(t->ne[0], MATRIX_ROW_PADDING) / QK8_1) * sizeof(block_q8_1);
+        };
+        {
+            ggml_cuda_pool_alloc<char> xn_q8_1(cuda_ctx->pool(), q8_1_size(m.xn2));
+            ggml_cuda_op_dsv4_hc_post_rms_q8_1(
+                    *cuda_ctx, m.x_in, m.w_norm, m.hc_post, m.sc_in, m.sc_out, ggml_get_op_params_f32(m.norm, 0),
+                    m.mm_down->src[0]->type, xn_q8_1.get(), hc_scales.get(), /*linear =*/ true);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, m.mm_down->src[0], m.xn2, nullptr, m.mm_down, nullptr, xn_q8_1.get());
+        }
+        if (ggml_cuda_op_scale_silu_q8_1_supported(m.sc_down, m.silu)) {
+            const int  i_silu = i + m.n_nodes - 4; // SILU, MUL_MAT(up), RESHAPE, DSV4_HC_PRE end the match
+            GGML_ASSERT(cgraph->nodes[i_silu] == m.silu);
+            const bool store  = !ggml_node_has_n_uses(cgraph, i_silu, 1);
+            ggml_cuda_pool_alloc<char> lo_q8_1(cuda_ctx->pool(), q8_1_size(m.silu));
+            ggml_cuda_op_scale_silu_q8_1(*cuda_ctx, m.sc_down, m.silu, lo_q8_1.get(), store);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, m.mm_up->src[0], m.silu, nullptr, m.mm_up, nullptr, lo_q8_1.get());
+        } else {
+            ggml_cuda_op_scale(*cuda_ctx, m.sc_down);
+            ggml_cuda_op_silu(*cuda_ctx, m.silu);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, m.mm_up->src[0], m.silu, nullptr, m.mm_up);
+        }
+        ggml_cuda_op_dsv4_hc_pre_scaled(*cuda_ctx, m.x_in, m.g3, m.w_norm, hc_scales.get(), m.hc_pre);
+
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("%s: fusing the hyper-connection post, norm and q8_1 quantization of steps with %lld tokens (GGML_CUDA_HC_STEP_FUSE=1)\n", __func__, (long long) nt);
+        }
+        return m.n_nodes - 1;
+    }
     {
         const size_t nbytes_q8_1 = ggml_cuda_mul_mat_q_src1_q8_1_size(device, m.mm_down->src[0], m.xn2, m.mm_down);
         ggml_cuda_pool_alloc<char> src1_q8_1(cuda_ctx->pool(), nbytes_q8_1);

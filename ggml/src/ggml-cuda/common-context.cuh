@@ -232,6 +232,27 @@ struct ggml_cuda_src1_cache {
     }
 };
 
+// GGML_CUDA_Q8_1_ONCE=1: the q8_1 rows that mul_mat_vec_q reads are written once, by the kernel that makes the F32 tensor (the gated DSV4_HC_PRE and
+// the gated norm of a delta net), for all readers of the graph on all streams. The rows live in a fixed buffer of the context until the graph is done, so
+// they need no place in the graph allocation and keep their address in a captured graph.
+struct ggml_cuda_q8_1_once {
+    static constexpr size_t SIZE = 4u << 20;
+
+    const ggml_cgraph * cgraph = nullptr; // the graph being computed, nullptr: off
+    bool   scanned = false;
+    bool   failed  = false; // no memory for the buffer
+    char * data    = nullptr;
+    size_t used    = 0;
+    std::unordered_map<const ggml_tensor *, void *> rows; // the tensors with a reader, and their rows once written
+
+    void begin(const ggml_cgraph * graph) {
+        cgraph  = graph;
+        scanned = false;
+        used    = 0;
+        rows.clear();
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -350,6 +371,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     ggml_cuda_src1_cache src1_cache;
+    ggml_cuda_q8_1_once  q8_1_once;
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
@@ -424,6 +446,12 @@ static inline void * ggml_cuda_src1_cache_put(ggml_backend_cuda_context & ctx, c
     *ne10 = src1->ne[0];
     return c.ptr;
 }
+
+// GGML_CUDA_Q8_1_ONCE: the place for the q8_1 rows of out, whose kernel is about to be launched (nullptr: do not write them), and the rows
+// that the producer of src1 wrote (nullptr: none), see mmvq.cu
+bool         ggml_cuda_q8_1_once_enabled();
+void       * ggml_cuda_q8_1_once_put(ggml_backend_cuda_context & ctx, const ggml_tensor * out);
+const void * ggml_cuda_q8_1_once_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
 
 // The src1 whose q8_1 copy node i of cgraph writes into the src1 cache when it is a unary op read by a mat-vec, see mmvq.cu
 const ggml_tensor * ggml_cuda_q8_1_producer_reader(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
