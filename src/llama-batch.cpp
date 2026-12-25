@@ -1576,6 +1576,15 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
     return 0;
 }
 
+// LLAMA_BATCH_EMBD_DEV=1: the rows of an encoded picture stay on the device of the first layer. Default 0: they go through host memory.
+// On the device they take a buffer of n_batch rows for each batch object, and the first picture sets up the compute buffers of the context again, in
+// the middle of a request: more device memory than the server had after its start, for a moment twice the compute buffer where the driver returns
+// memory late (ROCm)
+static bool llama_batch_embd_dev() {
+    const char * env = getenv("LLAMA_BATCH_EMBD_DEV");
+    return env != nullptr && atoi(env) != 0;
+}
+
 llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_tokens_max(llama_n_batch(ctx)),
         n_embd_inp(llama_batch_ext_select_n_embd_inp(ctx->get_cparams().ctx_type, llama_get_model(ctx)->arch, llama_get_model(ctx)->hparams)),
@@ -1586,7 +1595,7 @@ llama_batch_ext::llama_batch_ext(llama_context * ctx) :
         n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
         n_pos_per_embd(llama_get_model(ctx)->hparams.n_pos_per_embd()) {
     const auto * model = llama_get_model(ctx);
-    if (model->hparams.n_layer() > 0) {
+    if (model->hparams.n_layer() > 0 && llama_batch_embd_dev()) {
         embd_dev = model->dev_layer(0);
     }
     clear();

@@ -146,6 +146,7 @@ llama_build(test-tokenizer-0.cpp)
 llama_build(test-kv-lend.cpp)
 # KV lending and shared compute buffers exclude each other
 llama_build_and_test(test-kv-lend-share.cpp)
+llama_build_and_test(test-embd-host.cpp)
 
 # KV lending keeps the host experts page-locked while it makes the MoE cache again (on the mock GPU of test-moe-cache-loop-logits)
 # the mock GPU calls the CPU backend directly: not buildable with dynamic loading
