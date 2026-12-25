@@ -465,6 +465,7 @@ target_include_directories(test-moe-host-pool PRIVATE ${PROJECT_SOURCE_DIR}/src 
 endif()
 
 llama_build_and_test(test-sleep.cpp LINK ggml)
+llama_build_and_test(test-cpu-limit.cpp LABEL "main behavior")
 llama_build_and_test(test-cuda-keepalive-policy.cpp LABEL behavior LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

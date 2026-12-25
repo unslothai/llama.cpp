@@ -8,6 +8,7 @@
 #include "llama-mmap.h"
 #include "llama-moe-cache-share.h"
 #include "llama-moe-host-pool.h"
+#include "llama-cpu-limit.h"
 #include "llama-model.h"
 
 #include "ggml.h"
@@ -2932,6 +2933,8 @@ struct llama_moe_cache::impl {
             return false;
         }
 
+        usable_cpus();
+
         hp.parts.resize(layers.size()*max_in_graph);
         hp.scratch.resize(max_in_graph);
         hp.id = id;
@@ -2942,14 +2945,33 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the CPUs that this process can use: hardware threads, affinity mask or CPU quota of the container, whichever is smallest
+    // read once, before the threads of a graph can be bound. INT32_MAX: all of them, or LLAMA_MOE_CPU_LIMIT=0
+    static int32_t usable_cpus() {
+        static const int32_t res = [] {
+            const llama_cpu_limits l = llama_get_cpu_limits();
+            const int32_t n = llama_moe_cpu_limited(l) ? l.usable() : INT32_MAX;
+            LLAMA_LOG_INFO("llama_moe_cache: %d CPUs for the CPU share (%d hardware threads, affinity %d, quota %d; 0 = not set)\n",
+                n == INT32_MAX ? l.hardware : n, l.hardware, l.affinity, l.quota);
+            return n;
+        }();
+        return res;
+    }
+
     // the threads of the context for a graph of n_tokens tokens, as llama_context::graph_compute picks them
     static int32_t host_threads(const llama_cparams & cparams, int64_t n_tokens) {
+        if (usable_cpus() < INT32_MAX) {
+            return llama_moe_threads_fit(std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads), usable_cpus());
+        }
         return std::max(1, n_tokens > 1 ? cparams.n_threads_batch : cparams.n_threads);
     }
 
     // true if these threads leave CPUs to the device backend, which spins on one of its threads while it waits for serve():
     // with all the CPUs in use by the threads of the context, that thread would slow them down a lot
     static bool host_threads_spare(const llama_cparams & cparams, int64_t n_tokens) {
+        if (usable_cpus() < INT32_MAX && host_threads(cparams, n_tokens) + 2 > usable_cpus()) {
+            return false;
+        }
         if (llama_moe_host_pool::active()) {
             return true; // the experts of the host are computed by the workers of the pool, not by the threads of the context
         }
