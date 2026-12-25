@@ -215,7 +215,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ inputs.tag }}"
-          cp LICENSE build/bin/
+          python3 ../tooling/scripts/unsloth/ship_licenses.py . build/bin
           mkdir -p "$GITHUB_WORKSPACE/dist"
           # BSD tar (-s) rewrites the leading ./ to llama-<tag>/ so the archive
           # unpacks into a named dir, matching upstream's own macos tarball layout.

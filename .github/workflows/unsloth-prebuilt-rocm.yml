@@ -795,6 +795,7 @@ jobs:
       run: |
         set -eux
         ASSET="app-${{ inputs.tag }}-windows-x64-rocm-${{ matrix.gfx_target }}.zip"
+        python kpack-tooling/scripts/unsloth/ship_licenses.py llama.cpp llama.cpp/build/bin --rocm C:/opt/rocm
         mkdir -p dist
         (cd llama.cpp/build/bin && 7z a -tzip "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
         ls -la dist
@@ -1371,6 +1372,9 @@ jobs:
       run: |
         set -eux
         ASSET="app-${{ inputs.tag }}-linux-x64-rocm-${{ matrix.gfx_target }}.tar.gz"
+        sudo apt-get -o Acquire::Retries=5 -qq install -y --no-upgrade libatomic1 libbz2-1.0 libdrm-amdgpu1 libdrm2 libelf1 liblzma5 libnuma1 libzstd1 zlib1g >/dev/null
+        python3 kpack-tooling/scripts/unsloth/ship_licenses.py llama.cpp llama.cpp/build/bin --rocm /opt/rocm \
+          --debian libatomic1 libbz2-1.0 libdrm-amdgpu1 libdrm2 libelf1 liblzma5 libnuma1 libzstd1 zlib1g
         mkdir -p dist
         (cd llama.cpp/build/bin && tar -czf "${GITHUB_WORKSPACE}/dist/${ASSET}" .)
         ls -la dist

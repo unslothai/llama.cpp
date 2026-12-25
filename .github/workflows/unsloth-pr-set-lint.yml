@@ -37,6 +37,9 @@ on:
       - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/offer_release.py
       - scripts/unsloth/check_build_number.py
+      - scripts/unsloth/check_license_headers.py
+      - scripts/unsloth/license-headers.json
+      - scripts/unsloth/ship_licenses.py
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
@@ -76,6 +79,9 @@ on:
       - scripts/unsloth/finalize_artifacts.py
       - scripts/unsloth/offer_release.py
       - scripts/unsloth/check_build_number.py
+      - scripts/unsloth/check_license_headers.py
+      - scripts/unsloth/license-headers.json
+      - scripts/unsloth/ship_licenses.py
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
@@ -160,6 +166,8 @@ jobs:
                    scripts/unsloth/test_check_cuda_runtime.py \
                    scripts/unsloth/test_linux_host_libs.py \
                    scripts/unsloth/test_check_build_number.py \
+                   scripts/unsloth/test_check_license_headers.py \
+                   scripts/unsloth/test_ship_licenses.py \
                    scripts/unsloth/test_slicing.py; do
             echo "::group::$t"
             python3 "$t" || fail=1

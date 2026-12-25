@@ -229,6 +229,10 @@ jobs:
               PROBLEMS="${PROBLEMS}- the merged tree builds, but \`scripts/unsloth/merge_checks.py\` found a resolution that is silently wrong. See the run log for file and line.\n"
             fi
 
+            if ! python3 ../scripts/unsloth/check_license_headers.py --root . --base "refs/tags/${BASE}" ; then
+              PROBLEMS="${PROBLEMS}- a new file of a pin has no license header, or a license line of an upstream file changed. See the run log for the file.\n"
+            fi
+
             # The other half of that question. merge_checks.py asks whether the
             # tree contains something wrong; this asks whether it still contains
             # what each pin carries. A pin that has rotted into a no-op, or an

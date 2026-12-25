@@ -23,6 +23,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from ship_licenses import debian
+
 LIBGOMP = "libgomp.so.1"
 LICENSES = "THIRD_PARTY_LICENSES.txt"
 # In the ubuntu:22.04 and ubuntu:24.04 images, or from the GPU: driver, Vulkan loader, CUDA runtime.
@@ -61,9 +63,6 @@ def host_libgomp() -> Path:
 
 
 def libgomp_notice() -> str:
-    copyright_file = Path("/usr/share/doc/libgomp1/copyright")
-    if not copyright_file.is_file():
-        sys.exit(f"ERROR: {copyright_file} is missing: {LIBGOMP} cannot ship without its license")
     # One line per installed architecture, all of the same version.
     query = _run(["dpkg-query", "-W", "-f=${source:Package} ${source:Version}\n", "libgomp1"])
     source, version = query.splitlines()[0].split()
@@ -74,7 +73,7 @@ def libgomp_notice() -> str:
             "https://launchpad.net/~ubuntu-toolchain-r/+archive/ubuntu/test/+packages"
             f"?field.name_filter={source}\n"
             "Upstream: https://gcc.gnu.org (directory libgomp)\n\n"
-            f"{copyright_file.read_text(encoding='utf-8', errors='replace').strip()}\n")
+            + "\n".join(debian(["libgomp1"])))
 
 
 def add(root: Path) -> int:
