@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Parts from kimik25.cpp of llama.cpp (MIT license)
 #include "models.h"
 
 #include <cmath>
