@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // The MoE router (MUL_MAT) and the expert selection behind it run as one kernel on CUDA / HIP. The kernel writes ids and weights
 // while it reads the router input, so they must not share memory. The allocator likes to put them exactly there: nothing reads the
 // input after the router. ggml_cuda_fusion_add_alloc_deps keeps the input alive; without that the fusion is lost, depending on the
