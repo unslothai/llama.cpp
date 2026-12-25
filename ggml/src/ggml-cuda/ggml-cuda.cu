@@ -113,6 +113,8 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -4253,6 +4255,16 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
             }
 
+            // logged where it runs: the plan is also made for graphs that are only measured, with the log off
+            if (concurrent_event->miss_pass_tokens > 0) {
+                static std::atomic<uint32_t> logged{0};
+                const uint32_t form = concurrent_event->late_node != nullptr ? 1 : 2;
+                if ((logged.fetch_or(form) & form) == 0) {
+                    GGML_LOG_INFO("%s: the pass of the copied experts runs beside the pass of the cached ones%s, %lld tokens (GGML_CUDA_MOE_MISS_STREAM=1)\n", __func__,
+                        form == 1 ? " and the shared expert" : "", (long long) concurrent_event->miss_pass_tokens);
+                }
+            }
+
             GGML_LOG_DEBUG("Launching %d streams at %s\n", concurrent_event->n_streams, node->name);
 
             cudaStream_t main_stream = cuda_ctx->stream();  // this should be stream 0
@@ -4263,7 +4275,15 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 cudaStream_t stream = cuda_ctx->stream(cuda_ctx->device, i);
                 CUDA_CHECK(cudaStreamWaitEvent(stream, concurrent_event->fork_event));
             }
+            concurrent_event->late_done = concurrent_event->late_node == nullptr;
         }
+    };
+
+    // the late stream of a region waits for the main stream as it is now
+    const auto late_fork = [&]() {
+        CUDA_CHECK(cudaEventRecord(concurrent_event->late_event, cuda_ctx->stream(cuda_ctx->device, 0)));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(cuda_ctx->device, concurrent_event->late_stream), concurrent_event->late_event));
+        concurrent_event->late_done = true;
     };
 
     // the scheduler's allocation dependency nodes are not part of a region, they launch nothing
@@ -4274,6 +4294,10 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
             return;
         }
         cuda_ctx->curr_stream_no = it->second;
+        // late_node, or if a fusion took it: the first node of the late stream (then behind all that the main stream got so far)
+        if (!concurrent_event->late_done && (node == concurrent_event->late_node || it->second == concurrent_event->late_stream)) {
+            late_fork();
+        }
         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
     };
 
@@ -4773,6 +4797,104 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// GGML_CUDA_MOE_MISS_STREAM=1 (default off): with a MoE cache that is looked up within the graph, the experts of a step run in two passes, first the cached
+// ones, then the ones copied in this step, and their sum. The second pass needs the lookup and the copies, not the first pass, and in most layers nothing was
+// copied, so that its kernels only write zeros. It gets a stream of its own beside the first pass and is joined at the sum. Same kernels, same values.
+static bool ggml_cuda_moe_miss_stream_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_MOE_MISS_STREAM");
+    return enabled;
+}
+
+struct ggml_cuda_moe_passes {
+    int hit   = -1; // the first MUL_MAT_ID of the first pass
+    int miss  = -1; // the second pass is the nodes [miss, merge)
+    int merge = -1; // ADD(first pass, second pass)
+};
+
+// the first pair of passes in the nodes [lo, hi) whose second pass reads nothing of the first one
+static bool ggml_cuda_find_moe_passes(ggml_tensor * const * nodes, const int lo, const int hi, ggml_cuda_moe_passes & res) {
+    const auto source = [](const ggml_tensor * t) { // the node that computes the values of t
+        while (t != nullptr && ggml_cuda_is_view_or_noop(t) && t->op != GGML_OP_NONE) {
+            t = t->src[0];
+        }
+        return t;
+    };
+    const auto cache_op = [](const ggml_tensor * t, const char * name) {
+        const char * id = t->op == GGML_OP_CUSTOM ? ggml_internal_op_id(t) : nullptr;
+        return id != nullptr && strcmp(id, name) == 0;
+    };
+    for (int j = lo; j < hi; ++j) {
+        const ggml_tensor * sum = nodes[j];
+        if (sum->op != GGML_OP_ADD || sum->src[0]->op != GGML_OP_MUL_MAT_ID || sum->src[1]->op != GGML_OP_MUL_MAT_ID || sum->src[0] == sum->src[1]) {
+            continue;
+        }
+        std::unordered_map<const ggml_tensor *, int> idx;
+        for (int k = lo; k < j; ++k) {
+            idx[nodes[k]] = k;
+        }
+        const auto e1 = idx.find(sum->src[0]);
+        const auto e2 = idx.find(sum->src[1]);
+        if (e1 == idx.end() || e2 == idx.end() || e1->second > e2->second) {
+            continue;
+        }
+        const int first = e1->second + 1;
+        bool ok    = true;
+        bool fills = false;
+        for (int k = first; k < j && ok; ++k) {
+            const ggml_tensor * n = nodes[k];
+            if (ggml_cuda_is_view_or_noop(n)) {
+                continue;
+            }
+            ok = (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_GLU) && n->view_src == nullptr;
+            for (int s = 0; s < GGML_MAX_SRC && ok; ++s) {
+                const ggml_tensor * t = source(n->src[s]);
+                const auto it = t != nullptr ? idx.find(t) : idx.end();
+                if (it == idx.end() || it->second >= first) {
+                    continue; // computed before the region, a weight, or within the pass
+                }
+                const bool fill = cache_op(t, "ggml_internal_cache_fill");
+                fills = fills || fill;
+                ok    = fill || cache_op(t, "ggml_internal_cache_assign");
+            }
+        }
+        if (!ok || !fills) {
+            continue;
+        }
+        // the first pass: back from its last node to the first product of the experts
+        int hit = e1->second;
+        for (int k = hit; k >= lo; --k) {
+            if (nodes[k]->op == GGML_OP_MUL_MAT_ID) {
+                hit = k;
+            } else if (nodes[k]->op != GGML_OP_GLU && !ggml_cuda_is_view_or_noop(nodes[k])) {
+                break;
+            }
+        }
+        res = { hit, first, j };
+        return true;
+    }
+    return false;
+}
+
+// nothing that the nodes [lo, passes.merge) read or write is reused before the second pass is done
+static void ggml_cuda_moe_passes_add_alloc_deps(ggml_tensor ** nodes, const int lo, const ggml_cuda_moe_passes & passes, ggml_backend_graph_optimize_params * params) {
+    int last = passes.merge - 1;
+    while (ggml_cuda_is_view_or_noop(nodes[last])) {
+        --last;
+    }
+    for (int k = lo; k <= last; ++k) {
+        if (k != last) {
+            params->add_alloc_dep(params->user_data, nodes[k], nodes[last]);
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (nodes[k]->src[s] != nullptr) {
+                params->add_alloc_dep(params->user_data, nodes[k]->src[s], nodes[last]);
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 // Move the MoE shared expert (it reads only the FFN input x) before the routed experts and keep it allocated until they
 // finish, so a CUDA graph can run it on a second stream beside them. Same kernels, same values.
 static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
@@ -4887,8 +5009,24 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
             event.fork_event  = stream_ctx.take_event();
             event.join_events = { stream_ctx.take_event() };
             event.join_node   = nodes[id + 1];
-            for (int j = p + 1; j <= id; ++j) {
-                event.stream_mapping[nodes[j]] = j <= p + n_shexp ? 1 : 0;
+            // the second pass of the experts on a third stream: the sum of the passes is the join then, the shared expert is done long before
+            ggml_cuda_moe_passes passes;
+            const bool two_pass = ggml_cuda_moe_miss_stream_enabled() && ggml_cuda_find_moe_passes(nodes, p + 1 + n_shexp, id + 1, passes);
+            if (two_pass) {
+                ggml_cuda_moe_passes_add_alloc_deps(nodes, p + 1, passes, params);
+                event.n_streams   = 2;
+                event.join_events.push_back(stream_ctx.take_event());
+                event.join_node   = nodes[passes.merge];
+                event.late_node   = nodes[passes.hit];
+                event.late_stream = 2;
+                event.late_event  = stream_ctx.take_event();
+                event.miss_pass_tokens = ggml_nrows(x);
+            }
+            for (int j = p + 1; j <= (two_pass ? passes.merge - 1 : id); ++j) {
+                if (two_pass && ggml_cuda_is_view_or_noop(nodes[j])) {
+                    continue; // they launch nothing, and a view of the lookup in the second pass is no value of another stream
+                }
+                event.stream_mapping[nodes[j]] = j <= p + n_shexp ? 1 : two_pass && j >= passes.miss ? 2 : 0;
             }
             stream_ctx.shexp_events.emplace(nodes[p], std::move(event));
         }
@@ -4901,6 +5039,57 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
             GGML_LOG_INFO("%s: GGML_CUDA_SHEXP_LATE_FORK: %d shared experts placed after their CPU expert job\n", __func__, n_late_fork);
         }
     }
+}
+
+// the same for layers without a shared expert on a second stream: the region starts after the last node before the first pass
+static void ggml_cuda_moe_miss_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+                                           ggml_backend_graph_optimize_params * params, const bool use_cuda_graph) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cuda_ctx, cgraph, params, use_cuda_graph);
+#else
+    if (!use_cuda_graph || !ggml_cuda_moe_miss_stream_enabled()) {
+        return;
+    }
+    ggml_tensor ** nodes = cgraph->nodes;
+    ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    std::unordered_set<const ggml_tensor *> taken; // the sums that a shared expert region joins at
+    for (const auto & [fork, event] : stream_ctx.shexp_events) {
+        taken.insert(event.join_node);
+    }
+    ggml_cuda_moe_passes passes;
+    for (int lo = 0; ggml_cuda_find_moe_passes(nodes, lo, cgraph->n_nodes, passes); lo = passes.merge + 1) {
+        const ggml_tensor * sum = nodes[passes.merge];
+        int fork = passes.hit - 1;
+        while (fork >= lo && ggml_cuda_is_view_or_noop(nodes[fork])) {
+            --fork;
+        }
+        if (taken.count(sum) != 0 || fork < lo || stream_ctx.shexp_events.count(nodes[fork]) != 0 || sum->ne[2] > MMVQ_MAX_BATCH_SIZE) {
+            continue;
+        }
+        // not within a region of another plan
+        bool inside = false;
+        for (const auto & [node, event] : stream_ctx.shexp_events) {
+            inside = inside || event.stream_mapping.count(nodes[passes.hit]) != 0;
+        }
+        if (inside) {
+            continue;
+        }
+        ggml_cuda_moe_passes_add_alloc_deps(nodes, passes.hit, passes, params);
+        ggml_cuda_set_device(cuda_ctx->device);
+        ggml_cuda_concurrent_event event;
+        event.n_streams   = 1;
+        event.fork_event  = stream_ctx.take_event();
+        event.join_events = { stream_ctx.take_event() };
+        event.join_node   = sum;
+        event.miss_pass_tokens = sum->ne[2];
+        for (int k = passes.hit; k < passes.merge; ++k) {
+            if (!ggml_cuda_is_view_or_noop(nodes[k])) {
+                event.stream_mapping[nodes[k]] = k >= passes.miss ? 1 : 0;
+            }
+        }
+        stream_ctx.shexp_events.emplace(nodes[fork], std::move(event));
+    }
+#endif
 }
 
 // the QSA row-list attention pads the queries to whole token groups (by 0 rows at decode) past the point where every visible
@@ -5228,6 +5417,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     stream_context.reset();
 
     ggml_cuda_shexp_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
+    ggml_cuda_moe_miss_stream_plan(cuda_ctx, cgraph, params, use_cuda_graph);
 
     // the opt-in pass below plans its own attention regions
     if (!ggml_cuda_graph_opt_enabled()) {

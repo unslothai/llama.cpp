@@ -124,6 +124,14 @@ struct ggml_cuda_concurrent_event {
 
     const ggml_tensor * join_node;
 
+    // a stream whose first node reads what the main stream computes within the region: it also waits for the main stream as it is before late_node
+    const ggml_tensor * late_node   = nullptr;
+    int                 late_stream = 0;
+    cudaEvent_t         late_event  = nullptr;
+    bool                late_done   = false; // in the evaluation that runs
+
+    int64_t miss_pass_tokens = 0; // the region runs the second expert pass of this many tokens on its own stream (GGML_CUDA_MOE_MISS_STREAM)
+
     ggml_cuda_concurrent_event() = default;
 
     ggml_cuda_concurrent_event(const ggml_cuda_concurrent_event &) = delete;
@@ -145,8 +153,13 @@ struct ggml_cuda_concurrent_event {
     , n_streams(other.n_streams)
     , stream_mapping(std::move(other.stream_mapping))
     , original_order(std::move(other.original_order))
-    , join_node(other.join_node) {
+    , join_node(other.join_node)
+    , late_node(other.late_node)
+    , late_stream(other.late_stream)
+    , late_event(other.late_event)
+    , miss_pass_tokens(other.miss_pass_tokens) {
         other.fork_event = nullptr;
+        other.late_event = nullptr;
     }
 
     // 1. check if any branches write to overlapping memory ranges (except the join node)
@@ -246,6 +259,9 @@ struct ggml_cuda_concurrent_event {
         if (fork_event != nullptr) {
             CUDA_CHECK(cudaEventDestroy(fork_event));
         }
+        if (late_event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(late_event));
+        }
         for (cudaEvent_t e : join_events) {
             if (e != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(e));
@@ -268,6 +284,10 @@ struct ggml_cuda_stream_context {
             spare_events.insert(spare_events.end(), event.join_events.begin(), event.join_events.end());
             event.fork_event = nullptr;
             event.join_events.clear();
+            if (event.late_event != nullptr) {
+                spare_events.push_back(event.late_event);
+                event.late_event = nullptr;
+            }
         }
         shexp_events.clear();
     }
