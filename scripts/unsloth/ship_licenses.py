@@ -59,7 +59,8 @@ def ship(src: Path, bundle: Path, more: list[str]) -> None:
     out = bundle / OUT
     old = out.read_text(encoding="utf-8") if out.is_file() else ""   # linux_host_libs.py writes there too
     new = [s for s in [f"=== {f.name} ===\n{text(f)}\n" for f in files] + more if s not in old]
-    out.write_text("\n".join([*([old] if old else []), *new]), encoding="utf-8", newline="\n")
+    with out.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join([*([old] if old else []), *new]))
     print(f"{out}: {len(new)} sections added, {out.stat().st_size} bytes")
 
 
