@@ -472,7 +472,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
+        uint32_t share_q, int n_zero, int n_ids_pad = 0) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -544,10 +544,12 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         rd.il = (r / n_caches) % n_layer;
         cache & c = caches[rd.ic];
 
-        rd.ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        // n_ids_pad: the ids of the tokens are rows of a wider tensor, as a top-k leaves them
+        rd.ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used + n_ids_pad, n_tokens);
+        ggml_tensor * ids_in = n_ids_pad > 0 ? ggml_view_2d(ctx, rd.ids, n_used, n_tokens, rd.ids->nb[1], 0) : rd.ids;
 
         // the assign takes the lists from the last book op of the cache, so the two are computed in order
-        ggml_tensor * args[] = { rd.ids, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay, c.carry };
+        ggml_tensor * args[] = { ids_in, c.map, c.lru_last, c.crf, c.last_use, c.clock, decay, c.carry };
         rd.slots = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, n_planes, 1, 1, args, share ? 8 : 7, nullptr, 1, const_cast<char *>("ggml_internal_cache_assign"));
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 0] = rd.il;
         rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
@@ -648,7 +650,15 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
                 }
                 ids[r].insert(ids[r].end(), token.begin(), token.end());
             }
-            set_tensor(rounds[r].ids, ids[r]);
+            // the values between the rows are no experts: a lookup that reads them is wrong
+            std::vector<int32_t> wide;
+            for (int it = 0; it < n_tokens; it++) {
+                wide.insert(wide.end(), ids[r].begin() + it*n_used, ids[r].begin() + (it + 1)*n_used);
+                for (int k = 0; k < n_ids_pad; k++) {
+                    wide.push_back((ids[r][it*n_used] + 1 + k) % n_expert);
+                }
+            }
+            set_tensor(rounds[r].ids, wide);
         }
 
         GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
@@ -1238,14 +1248,15 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, int n_ids_pad = 0) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") +
+        (n_ids_pad > 0 ? ", ids are rows of " + std::to_string(n_used + n_ids_pad) : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, n_ids_pad);
     } };
 }
 
@@ -1304,6 +1315,15 @@ int main(int argc, char ** argv) {
         cache_case(8,   2, 8,  4, 4), // more ids than slots
         cache_case(16,  2, 12, 4, 2, 1, 2),
         cache_case(64,  2, 24, 8, 1, 3, 2),
+        cache_case(256, 3, 300, 8, 4, 3),
+        cache_case(256, 3, 90,  8, 3, 3),
+
+        // the ids where a top-k leaves them
+        cache_case(16,  2, 12, 4, 3, 1, 1, 0.0f, 0, 12),
+        cache_case(256, 3, 300, 8, 4, 3, 1, 0.0f, 0, 248),
+        cache_case(256, 2, 40, 8, 2, 3, 2, 0.0f, 0, 248),
+        cache_case(300, 1, 70, 8, 8, 3, 1, 0.0f, 0, 292),
+        cache_case(64,  1, 40, 8, 4, 2, 1, 0.5f, 8, 56),
 
         // with a share of the misses left to the host
         cache_case(16,  2, 12, 4, 1, 1, 1, 0.5f,  4),
