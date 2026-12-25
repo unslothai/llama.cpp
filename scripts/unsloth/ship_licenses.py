@@ -5,7 +5,7 @@
 
   ship_licenses.py SRC BIN                       every file of SRC/licenses
   ... --rocm DIR                                 and what AMD's archive has below share/doc
-  ... --debian PACKAGE ...                       and the copyright files of these packages, with the GPL / LGPL texts they name
+  ... --debian PACKAGE ...                       and the copyright files of these packages, with the GPL / LGPL / Apache texts they name
 
 AMD's archive has no license text for the libraries it builds itself (librocm_sysdeps_*), so those come from the Ubuntu
 packages of the same projects. The CUDA bundles write the same file in package_bundle.py.
@@ -49,7 +49,7 @@ def debian(packages: list[str], share: Path = SHARE) -> list[str]:
             sys.exit(f"ERROR: {f} is missing")
         t = text(f)
         out.append(f"=== {p} (copyright file of the Ubuntu package) ===\n{t}\n")
-        named |= set(re.findall(r"/usr/share/common-licenses/(L?GPL-[\d.]*\d)", t))
+        named |= set(re.findall(r"/usr/share/common-licenses/((?:L?GPL|Apache)-[\d.]*\d)", t))
     return out + [f"=== {n} ===\n{text(share / 'common-licenses' / n)}\n" for n in sorted(named)]
 
 

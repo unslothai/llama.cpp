@@ -234,7 +234,7 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-cpu.tar.gz"
-          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin ${{ matrix.arch == 'arm64' && '--debian libomp5-19' || '' }}
           # A plain Ubuntu has no libgomp.so.1 (OpenMP): ship it, and fail on any other library it lacks.
           python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
           python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
@@ -435,7 +435,7 @@ jobs:
         run: |
           set -eux
           ASSET="app-${{ inputs.tag }}-linux-${{ matrix.arch }}-vulkan.tar.gz"
-          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin
+          python3 tooling/scripts/unsloth/ship_licenses.py src src/build/bin ${{ matrix.arch == 'arm64' && '--debian libomp5-19' || '' }}
           python3 tooling/scripts/unsloth/linux_host_libs.py add src/build/bin
           python3 tooling/scripts/unsloth/linux_host_libs.py check src/build/bin
           mkdir -p dist

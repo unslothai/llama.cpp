@@ -43,7 +43,7 @@ def main() -> int:
     without = [f for f in new if OURS.encode() not in b"\n".join(git(a.root, "show", f"HEAD:{f}").split(b"\n", HEAD_LINES)[:HEAD_LINES])]
     for f in without:
         if f not in allow:
-            errors.append(f"{f} is new and has no `{OURS}` in its first line; add it, or name the file in {a.allow.name} with the reason")
+            errors.append(f"{f} is new and has no `{OURS}` in its first lines; add it, or name the file in {a.allow.name} with the reason")
     for f in sorted(set(allow) - set(without)):
         print(f"::warning::{a.allow.name} names {f}, which is not in the tree without a header; delete the entry")
 

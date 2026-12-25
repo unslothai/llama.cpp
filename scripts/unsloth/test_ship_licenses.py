@@ -71,10 +71,13 @@ class ShipLicenses(unittest.TestCase):
     def test_debian_brings_the_named_texts(self):
         self.write("share/doc/libnuma1/copyright", "On Debian: /usr/share/common-licenses/LGPL-2.1.\n")
         self.write("share/doc/zlib1g/copyright", "zlib\n")
+        self.write("share/doc/libomp5-19/copyright", "found in the `/usr/share/common-licenses/Apache-2.0' file.\n")
         self.write("share/common-licenses/LGPL-2.1", "LESSER\n")
+        self.write("share/common-licenses/Apache-2.0", "APACHE\n")
         self.write("share/common-licenses/GPL-3", "not named\n")
-        got = "".join(lib.debian(["libnuma1", "zlib1g"], self.tmp / "share"))
+        got = "".join(lib.debian(["libnuma1", "zlib1g", "libomp5-19"], self.tmp / "share"))
         self.assertIn("=== LGPL-2.1 ===\nLESSER\n", got)
+        self.assertIn("=== Apache-2.0 ===\nAPACHE\n", got)
         self.assertIn("zlib\n", got)
         self.assertNotIn("not named", got)
         with self.assertRaises(SystemExit):
@@ -89,6 +92,12 @@ class ShipLicenses(unittest.TestCase):
                     steps += 1
                     self.assertRegex(step, r"ship_licenses\.py|package_bundle\.py", f"{f.name}: {step.strip().splitlines()[0]}")
         self.assertGreaterEqual(steps, 9)
+
+    def test_the_arm64_bundles_name_the_libomp_they_copy(self):
+        cpu = (HERE.parents[1] / ".github" / "workflows" / "unsloth-prebuilt-cpu.yml").read_text(encoding="utf-8")
+        copies = re.findall(r"cp /usr/lib/llvm-(\d+)/lib/libomp", cpu)
+        self.assertEqual(re.findall(r"arch == 'arm64' && '--debian libomp5-(\d+)'", cpu), copies)
+        self.assertEqual(len(copies), 2)
 
 
 if __name__ == "__main__":

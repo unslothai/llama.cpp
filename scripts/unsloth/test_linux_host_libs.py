@@ -63,6 +63,7 @@ class HostLibs(unittest.TestCase):
         self.assertIn(str(self.bin / lib.LIBGOMP), ldd)
         notice = (self.bin / lib.LICENSES).read_text(encoding="utf-8")
         self.assertIn("GCC Runtime Library Exception", notice)
+        self.assertIn("=== GPL-3 ===\nGNU GENERAL PUBLIC LICENSE\n", notice)
         self.assertRegex(notice, r"https://launchpad\.net/ubuntu/\+source/gcc-\d+/\d\S+\n")
         self.assertIn("nothing to add", quiet(lib.add, self.bin)[1])
         self.assertEqual((self.bin / lib.LICENSES).read_text(encoding="utf-8"), notice)
@@ -84,7 +85,8 @@ class HostLibs(unittest.TestCase):
         self.assertEqual(quiet(lib.check, empty)[0], 1)
 
     def test_add_refuses_a_missing_license(self):
-        with mock.patch.object(lib, "Path", return_value=self.tmp / "missing"), self.assertRaises(SystemExit):
+        debian = lib.debian
+        with mock.patch.object(lib, "debian", lambda names: debian(names, self.tmp)), self.assertRaisesRegex(SystemExit, "libgomp1/copyright is missing"):
             lib.libgomp_notice()
 
     def test_cuda_bundle_carries_the_library_and_its_license(self):
