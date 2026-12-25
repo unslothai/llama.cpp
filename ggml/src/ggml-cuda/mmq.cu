@@ -26,6 +26,17 @@ static int ggml_cuda_mmq_pipe_min_cols() {
     return v;
 }
 
+// Leave a product to MMQ when the whole tiles of the pipelined kernel would keep too much of the card
+// idle: 2112 rows (Gemma-4) only fit the slow 64 x 64 tile, and 1,120 tokens make 2.25 waves of tiles on 128 SMs. Off by default: short prompts of Qwen4
+// give other replies with it. GGML_CUDA_MMQ_PIPE_EST=1 turns it on. The margin (1.15) is about the error of the estimate: a close call keeps the pipelined kernel.
+static bool ggml_cuda_mmq_pipe_estimate() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE_EST");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    return on;
+}
+
 template <typename C>
 static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaStream_t stream) {
     static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
@@ -82,6 +93,15 @@ static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
     const float c128x128 = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x128>(p.nrows, p.ncols, p.K, nsm, 1.00f) : 1e30f;
     const float c128x64  = p.nrows % 128 == 0 ? mmqp::cost<mmqp::cfg_128x64> (p.nrows, p.ncols, p.K, nsm, 0.80f) : 1e30f;
     const float c64x64   =                      mmqp::cost<mmqp::cfg_64x64>  (p.nrows, p.ncols, p.K, nsm, 0.62f);
+
+    if (ggml_cuda_mmq_pipe_estimate() && std::min(c128x128, std::min(c128x64, c64x64)) > 1.15f*mmqp::cost_mmq(p.nrows, p.ncols, p.K, nsm)) {
+        static bool logged_mmq = false;
+        if (!logged_mmq) {
+            GGML_LOG_INFO("ggml_cuda: a Q8_0 product of %d rows x %d tokens (K %d) stays on MMQ on %d SMs (GGML_CUDA_MMQ_PIPE_EST)\n", p.nrows, p.ncols, p.K, nsm);
+            logged_mmq = true;
+        }
+        return false;
+    }
 
     static bool logged = false;
     if (!logged) {
