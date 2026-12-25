@@ -141,6 +141,8 @@ using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 bool llm_graph_host_rows_supported(const ggml_tensor * tab);
 void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst);
 
+struct llama_rows_ahead;
+
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
@@ -161,6 +163,10 @@ public:
     // host-gather mode: token rows are dequantized into `embd` in set_input (no CPU split before the first device)
     const ggml_tensor * tok_host = nullptr;
     std::vector<float>  tok_rows;
+
+    // LLAMA_ROWS_AHEAD: the token rows themselves are the input, see llama_rows_ahead
+    llama_rows_ahead * ahead      = nullptr;
+    void *             ahead_slot = nullptr;
 
     float scale_tok = 1.0f;
 
@@ -972,6 +978,7 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
+    struct llama_rows_ahead * rows_ahead = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -1266,6 +1273,7 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+    llama_rows_ahead             * rows_ahead;
     // optional, called once by the next build_moe_ffn right after the MoE cache lookup is built, then cleared:
     // lets a model build independent work (e.g. the token mixer) between the cache fills and their first consumer
     mutable std::function<void()> moe_after_lookup;

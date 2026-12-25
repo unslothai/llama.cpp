@@ -4,6 +4,7 @@
 #include "llama-ext.h"
 #include "llama-cparams.h"
 #include "llama-graph.h"
+#include "llama-lookahead.h"
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -192,6 +193,12 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
+    // see llama_set_next_tokens
+    void set_next_tokens(llama_pos pos, const llama_token * tokens, size_t n) {
+        next_tokens.assign(tokens, tokens + n);
+        next_tokens_pos = n > 0 ? pos : -1;
+    }
+
     int decode(const llama_batch_ext & batch_inp);
 
     // compat version
@@ -858,6 +865,11 @@ private:
     ggml_backend_buffer_ptr              lm_arena;    // inputs of the group's ubatches
     std::vector<ggml_backend_buffer_ptr> lm_arena_old;
     size_t                               lm_arena_used = 0;
+    bool lm_kept      = false; // LLAMA_MOE_PROMPT_KEEP: the grown compute buffers wait for the next group of the prompt
+    bool lm_kept_host = false; // and the input arena with the graph results
+    void lm_release_group_buffers();
+    bool lm_keep_wanted() const;
+    void lm_kept_drop();
     std::vector<uint8_t>                 lm_meta;
     int64_t lm_n_graphs = 0, lm_n_ubatches = 0, lm_n_fallback = 0, lm_n_seeded = 0, lm_n_split = 0;
     int64_t lm_n_whole = 0; // expert copies uploaded whole: the scheduler did not prefetch them
@@ -947,6 +959,13 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // LLAMA_ROWS_AHEAD, freed before the backends
+    std::unique_ptr<llama_rows_ahead> rows_ahead;
+    bool rows_ahead_checked = false;
+    void rows_ahead_batch();
+    std::vector<llama_token> next_tokens;
+    llama_pos next_tokens_pos = -1;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

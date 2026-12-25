@@ -1,4 +1,6 @@
 #include "llama-graph.h"
+
+#include "llama-lookahead.h"
 #include "llama-kv-resident-dsa.h"
 
 #include "llama-impl.h"
@@ -338,7 +340,9 @@ static bool lm_host_fast_enabled_graph() {
 }
 
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token && tok_host) {
+    if (ahead) {
+        ahead->finish((llama_rows_ahead::slot *) ahead_slot, llama_rows_ahead::TOK, { ubatch->token, ubatch->token + ubatch->n_tokens });
+    } else if (ubatch->token && tok_host) {
         GGML_ASSERT(!ubatch->is_mixed());
         const int64_t n_tokens = ubatch->n_tokens;
 
@@ -416,7 +420,7 @@ static int64_t llm_graph_n_tok_rows(const llama_ubatch & ubatch) {
 }
 
 bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
-    bool res = true;
+    bool res = ahead == nullptr;
 
     res &= (!params.ubatch.token) || (tokens && tokens->ne[0] == params.ubatch.n_tokens);
     res &= (!params.ubatch.has_embd()) || (embd && embd->ne[1] == params.ubatch.n_tokens);
@@ -2254,6 +2258,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    rows_ahead       (params.rows_ahead),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -3539,7 +3544,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // the embeddings placeholders for the 3 paths
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
-    if (tok_host) {
+    if (rows_ahead != nullptr && !tok_host && n_embd_inp == n_embd && loras->empty() && !(hdmd && hdmd->inv.count(tok_embd))) {
+        auto * slot = rows_ahead->acquire(ubatch);
+        embd0 = rows_ahead->input(ctx0, slot, llama_rows_ahead::TOK, tok_embd, n_embd, ubatch.n_tokens);
+        if (embd0 != nullptr) {
+            inp->ahead      = rows_ahead;
+            inp->ahead_slot = slot;
+        }
+    }
+    if (embd0 != nullptr) {
+        // the rows are gathered already
+    } else if (tok_host) {
         inp->tok_host = tok_embd;
         embd0 = inp->embd;
     } else {

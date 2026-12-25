@@ -2275,7 +2275,7 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, llama_token token, 
     }
 }
 
-std::vector<int32_t> llama_model_qwen4exp::lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const {
+std::vector<int32_t> llama_model_qwen4exp::rows_ahead_ids(const llama_token * tokens, size_t n_tokens, size_t n_prev) const {
     const llama_token img_tok = hparams.ple_image_token_id != 0
         ? (llama_token) hparams.ple_image_token_id
         : (llama_token) hparams.ple_eos_token_id;
@@ -2290,6 +2290,11 @@ std::vector<int32_t> llama_model_qwen4exp::lookahead_rows(const llama_token * to
     for (size_t i = n_prev; i < n_tokens; ++i) {
         qwen4exp_ple_rows(hparams, toks[i + n_ctx], toks.data() + i, rows.data() + (i - n_prev)*hparams.ple_n_heads);
     }
+    return rows;
+}
+
+std::vector<int32_t> llama_model_qwen4exp::lookahead_rows(const llama_token * tokens, size_t n_tokens, size_t n_prev) const {
+    std::vector<int32_t> rows = rows_ahead_ids(tokens, n_tokens, n_prev);
     if (per_layer_tok_embd->ne[0] == 2*hparams.ple_head_dim) {
         for (int32_t & row : rows) {
             row >>= 1; // row-paired table
@@ -2308,11 +2313,15 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return ahead == nullptr && rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
     ggml_tensor * sel  = nullptr;   // I32 [ple_n_heads * n_tokens], row-paired table only
+
+    // llama_rows_ahead: the rows themselves are the input, in this slot
+    llama_rows_ahead *       ahead = nullptr;
+    llama_rows_ahead::slot * slot  = nullptr;
 
     const llama_model & model;
 
@@ -2369,6 +2378,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     for (int64_t i = 0; i < n_tokens; ++i) {
         // prev[] is oldest-first, missing entries are LLAMA_TOKEN_NULL
         qwen4exp_ple_rows(hparams, tok_of(i), prev.data() + i*n_prev, idx.data() + i*n_heads);
+    }
+
+    if (ahead) {
+        ahead->finish(slot, llama_rows_ahead::PLE, idx);
+        return;
     }
 
     // row-paired table: gather stored row id/2, then keep half id%2 of each gathered pair
@@ -2449,6 +2463,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+
+    ggml_tensor * ahead_emb = nullptr;
+    if (rows_ahead != nullptr) {
+        ple_inp->slot = rows_ahead->acquire(ubatch);
+        ahead_emb = rows_ahead->input(ctx0, ple_inp->slot, llama_rows_ahead::PLE, model.per_layer_tok_embd, hparams.ple_head_dim*n_heads, n_tokens);
+    }
+    if (ahead_emb != nullptr) {
+        ggml_tensor * emb = ahead_emb;
+        ple_inp->ahead = rows_ahead;
+        res->add_input(std::move(ple_inp));
+        if (model.per_layer_tok_embd_s) {
+            emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+        }
+        cb(emb, "ple_embd", -1);
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);

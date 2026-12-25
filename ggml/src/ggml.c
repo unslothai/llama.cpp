@@ -2088,11 +2088,36 @@ struct ggml_tensor * ggml_format_name(struct ggml_tensor * tensor, const char * 
     return tensor;
 }
 
+// "<name><suffix>", the same text as ggml_format_name without the cost of vsnprintf: graphs are built again for every ubatch of a prompt
+static void ggml_set_name_suffix(struct ggml_tensor * tensor, const char * name, const char * suffix) {
+    size_t n = 0;
+    while (n < sizeof(tensor->name) - 1 && name[n] != '\0') {
+        tensor->name[n] = name[n];
+        n++;
+    }
+    for (size_t i = 0; n < sizeof(tensor->name) - 1 && suffix[i] != '\0'; i++) {
+        tensor->name[n++] = suffix[i];
+    }
+    tensor->name[n] = '\0';
+}
+
+// "<name><i>" for i >= 0
+static void ggml_set_name_index(struct ggml_tensor * tensor, const char * name, int i) {
+    char buf[12];
+    char * p = buf + sizeof(buf) - 1;
+    *p = '\0';
+    do {
+        *--p = (char) ('0' + i%10);
+        i /= 10;
+    } while (i > 0);
+    ggml_set_name_suffix(tensor, name, p);
+}
+
 struct ggml_tensor * ggml_view_tensor(
         struct ggml_context * ctx,
         struct ggml_tensor  * src) {
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, src->type, GGML_MAX_DIMS, src->ne, src->nb, src, 0);
-    ggml_format_name(result, "%s (view)", src->name);
+    ggml_set_name_suffix(result, src->name, " (view)");
 
     return result;
 }
@@ -3852,7 +3877,7 @@ static struct ggml_tensor * ggml_cpy_impl(
     if (strlen(b->name) > 0) {
         ggml_format_name(result, "%s (copy of %s)", b->name, a->name);
     } else {
-        ggml_format_name(result, "%s (copy)", a->name);
+        ggml_set_name_suffix(result, a->name, " (copy)");
     }
 
     result->op     = GGML_OP_CPY;
@@ -3874,7 +3899,7 @@ struct ggml_tensor * ggml_cast(
         struct ggml_tensor  * a,
         enum   ggml_type      type) {
     struct ggml_tensor * result = ggml_new_tensor(ctx, type, GGML_MAX_DIMS, a->ne);
-    ggml_format_name(result, "%s (copy)", a->name);
+    ggml_set_name_suffix(result, a->name, " (copy)");
 
     result->op     = GGML_OP_CPY;
     result->src[0] = a;
@@ -3890,7 +3915,7 @@ static struct ggml_tensor * ggml_cont_impl(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
     struct ggml_tensor * result = ggml_dup_tensor(ctx, a);
-    ggml_format_name(result, "%s (cont)", a->name);
+    ggml_set_name_suffix(result, a->name, " (cont)");
 
     result->op     = GGML_OP_CONT;
     result->src[0] = a;
@@ -3939,7 +3964,7 @@ struct ggml_tensor * ggml_cont_4d(
     GGML_ASSERT(ggml_nelements(a) == (ne0*ne1*ne2*ne3));
 
     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, a->type, ne0, ne1, ne2, ne3);
-    ggml_format_name(result, "%s (cont)", a->name);
+    ggml_set_name_suffix(result, a->name, " (cont)");
 
     result->op     = GGML_OP_CONT;
     result->src[0] = a;
@@ -3958,7 +3983,7 @@ struct ggml_tensor * ggml_reshape(
     GGML_ASSERT(ggml_nelements(a) == ggml_nelements(b));
 
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, GGML_MAX_DIMS, b->ne, NULL, a, 0);
-    ggml_format_name(result, "%s (reshaped)", a->name);
+    ggml_set_name_suffix(result, a->name, " (reshaped)");
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
@@ -3975,7 +4000,7 @@ struct ggml_tensor * ggml_reshape_1d(
 
     const int64_t ne[1] = { ne0 };
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 1, ne, NULL, a, 0);
-    ggml_format_name(result, "%s (reshaped)", a->name);
+    ggml_set_name_suffix(result, a->name, " (reshaped)");
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
@@ -3993,7 +4018,7 @@ struct ggml_tensor * ggml_reshape_2d(
 
     const int64_t ne[2] = { ne0, ne1 };
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 2, ne, NULL, a, 0);
-    ggml_format_name(result, "%s (reshaped)", a->name);
+    ggml_set_name_suffix(result, a->name, " (reshaped)");
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
@@ -4012,7 +4037,7 @@ struct ggml_tensor * ggml_reshape_3d(
 
     const int64_t ne[3] = { ne0, ne1, ne2 };
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 3, ne, NULL, a, 0);
-    ggml_format_name(result, "%s (reshaped)", a->name);
+    ggml_set_name_suffix(result, a->name, " (reshaped)");
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
@@ -4032,7 +4057,7 @@ struct ggml_tensor * ggml_reshape_4d(
 
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 4, ne, NULL, a, 0);
-    ggml_format_name(result, "%s (reshaped)", a->name);
+    ggml_set_name_suffix(result, a->name, " (reshaped)");
 
     result->op     = GGML_OP_RESHAPE;
     result->src[0] = a;
@@ -4051,7 +4076,7 @@ static struct ggml_tensor * ggml_view_impl(
     GGML_ASSERT(nb == NULL || a->nb[0] == ggml_type_size(a->type));
 
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, n_dims, ne, nb, a, offset);
-    ggml_format_name(result, "%s (view)", a->name);
+    ggml_set_name_suffix(result, a->name, " (view)");
 
     ggml_set_op_params(result, &offset, sizeof(offset));
 
@@ -4152,7 +4177,7 @@ struct ggml_tensor * ggml_permute(
     GGML_ASSERT(axis2 != axis3);
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
-    ggml_format_name(result, "%s (permuted)", a->name);
+    ggml_set_name_suffix(result, a->name, " (permuted)");
 
     int64_t ne[GGML_MAX_DIMS];
     size_t nb[GGML_MAX_DIMS];
@@ -4192,7 +4217,7 @@ struct ggml_tensor * ggml_transpose(
         struct ggml_context * ctx,
         struct ggml_tensor  * a) {
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
-    ggml_format_name(result, "%s (transposed)", a->name);
+    ggml_set_name_suffix(result, a->name, " (transposed)");
 
     result->ne[0] = a->ne[1];
     result->ne[1] = a->ne[0];
@@ -6740,7 +6765,7 @@ struct ggml_tensor * ggml_sleep(
     GGML_ASSERT(us >= 0);
 
     struct ggml_tensor * result = ggml_view_tensor(ctx, a);
-    ggml_format_name(result, "%s (sleep)", a->name);
+    ggml_set_name_suffix(result, a->name, " (sleep)");
 
     ggml_set_op_params_i32(result, 0, us);
 
@@ -7916,7 +7941,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         GGML_ASSERT(cgraph->n_leafs < cgraph->size);
 
         if (strlen(node->name) == 0) {
-            ggml_format_name(node, "leaf_%d", cgraph->n_leafs);
+            ggml_set_name_index(node, "leaf_", cgraph->n_leafs);
         }
 
         cgraph->leafs[cgraph->n_leafs] = node;
@@ -7925,7 +7950,7 @@ static size_t ggml_visit_parents_graph(struct ggml_cgraph * cgraph, struct ggml_
         GGML_ASSERT(cgraph->n_nodes < cgraph->size);
 
         if (strlen(node->name) == 0) {
-            ggml_format_name(node, "node_%d", cgraph->n_nodes);
+            ggml_set_name_index(node, "node_", cgraph->n_nodes);
         }
 
         cgraph->nodes[cgraph->n_nodes] = node;

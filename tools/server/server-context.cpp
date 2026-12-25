@@ -2022,6 +2022,9 @@ private:
     // from it after the decode with the n_tokens, positions and bytes the separate call would have given it
     bool ckpt_incall = false;
 
+    // LLAMA_ROWS_AHEAD, see llama_set_next_tokens
+    const bool rows_ahead = getenv("LLAMA_ROWS_AHEAD") != nullptr && atoi(getenv("LLAMA_ROWS_AHEAD")) != 0;
+
     // env: LLAMA_PROMPT_ONE_PASS_MIN=<tokens> (default 0 = off), for LLAMA_SERVER_CKPT_INCALL=1, LLAMA_MOE_PROMPT_LEND=1 and a large
     // LLAMA_MOE_LAYER_MAJOR_BATCH: a prompt with at least that many uncached tokens is read in one pass over the layers, a shorter one
     // as without these settings (llama_set_prompt_window): one or two groups of the default n_batch read it, and the memory a larger
@@ -9906,6 +9909,27 @@ private:
                     !llama_set_batch_cuts(ctx_tgt, incall_cuts.data(), (int32_t) incall_cuts.size(), ckpt_incall_slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                 SRV_ERR("%s", "failed to set the in-call checkpoint cuts\n");
                 incall_cuts.clear();
+            }
+        }
+
+        // LLAMA_ROWS_AHEAD: one prompt goes on behind this batch, its next ubatch can find its rows gathered
+        if (rows_ahead && off + batch.view.size() == batch.size()) {
+            server_slot * next = nullptr;
+            int n_prompts = 0;
+            for (auto & slot : slots) {
+                if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                    next = &slot;
+                    n_prompts++;
+                }
+            }
+            if (n_prompts == 1 && next->prompt.n_tokens() > 0) {
+                std::vector<llama_token> toks;
+                const int32_t beg = next->prompt.n_tokens();
+                const int32_t end = std::min<int32_t>(next->task->n_tokens(), beg + llama_n_batch(ctx_tgt));
+                for (int32_t i = beg; i < end && next->task->tokens[i] != LLAMA_TOKEN_NULL; ++i) {
+                    toks.push_back(next->task->tokens[i]);
+                }
+                llama_set_next_tokens(ctx_tgt, next->prompt.tokens.pos_next(), toks.data(), toks.size());
             }
         }
 

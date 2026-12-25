@@ -7,10 +7,12 @@
 #include "llama-ext.h"
 
 #include <algorithm>
+#include <thread>
 #include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -3374,8 +3376,14 @@ static bool lm_host_fast_enabled_kv() {
     return enabled;
 }
 
+// 0: off, 1: on, 2: both paths run and must write the same bytes
+static int kq_mask_fast_mode() {
+    static const int mode = getenv("LLAMA_KQ_MASK_FAST") != nullptr ? atoi(getenv("LLAMA_KQ_MASK_FAST")) : 0;
+    return mode;
+}
+
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
-static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
+static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data, [[maybe_unused]] const bool general = false) {
   //const auto & hparams = args.hparams;
     const auto & ubatch  = args.ubatch;
 
@@ -3477,6 +3485,92 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                     return;
                 }
+            }
+        }
+    }
+
+    // LLAMA_KQ_MASK_FAST=1 (default off): a causal mask without a window, one sequence. The cells are a few runs of positions that grow by one, so a
+    // row is a kept and a dropped part per run. The bytes are those of the general path, which looks at every cell of the ubatch for every token,
+    // written by up to 4 threads.
+    if constexpr (causal && !swa && !alibi) {
+        if (kq_mask_fast_mode() > 0 && !general && !args.block_uniform && n_stream == 1 && n_tps >= 32 && n_kv > 0 && ubatch->n_seqs_unq == 1) {
+            const llama_seq_id seq_id = ubatch->seq_id[0][0];
+            bool ok = true;
+            for (int64_t i = 0; i < n_tps && ok; ++i) {
+                ok = ubatch->seq_id[i][0] == seq_id && ubatch->pos[i] >= 0;
+            }
+            struct run_t {
+                int64_t   c0;
+                int64_t   len;
+                llama_pos p0;
+            };
+            std::vector<run_t> runs;
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            for (int64_t c = 0; c < n_kv && ok; ++c) {
+                const int32_t j = rows_all ? rows_all[c] : (int32_t) c;
+                if (j < 0 || cells.is_empty(j) || !cells.seq_has(j, seq_id)) {
+                    continue;
+                }
+                const llama_pos p0 = cells.pos_get(j);
+                if (!runs.empty() && runs.back().c0 + runs.back().len == c && runs.back().p0 + (llama_pos) runs.back().len == p0) {
+                    runs.back().len++;
+                } else {
+                    runs.push_back({ c, 1, p0 });
+                    ok = runs.size() <= 16;
+                }
+            }
+            if constexpr (is_2d) {
+                // tokens at one position (images) compare their x and y: only for positions that no two cells share
+                for (size_t a = 0; a < runs.size() && ok; ++a) {
+                    for (size_t b = a + 1; b < runs.size() && ok; ++b) {
+                        ok = runs[a].p0 + (llama_pos) runs[a].len <= runs[b].p0 || runs[b].p0 + (llama_pos) runs[b].len <= runs[a].p0;
+                    }
+                }
+                // and the cell at a token's position is the token itself
+                for (int64_t i = 0; i < n_tps && ok; ++i) {
+                    for (const run_t & r : runs) {
+                        const int64_t k = (int64_t) ubatch->pos[i] - r.p0;
+                        if (k >= 0 && k < r.len) {
+                            const int32_t j = rows_all ? rows_all[r.c0 + k] : (int32_t) (r.c0 + k);
+                            ok = !cells.ext_get(j).is_2d_gt(ubatch->pos[i + ubatch->n_tokens*2], ubatch->pos[i + ubatch->n_tokens]);
+                        }
+                    }
+                }
+            }
+            if (ok) {
+                auto fill = [&](int64_t i0, int64_t i1) {
+                    for (int64_t i = i0; i < i1; ++i) {
+                        T * row = data + n_kv*i;
+                        int64_t cur = 0;
+                        for (const run_t & r : runs) {
+                            const int64_t v1 = r.c0 + std::clamp<int64_t>((int64_t) ubatch->pos[i] - r.p0 + 1, 0, r.len);
+                            std::fill(row + cur,  row + r.c0, mask_drop);
+                            std::fill(row + r.c0, row + v1,   mask_keep);
+                            cur = v1;
+                        }
+                        std::fill(row + cur, row + n_kv, mask_drop);
+                    }
+                };
+                const int n_thr = (int) std::min<int64_t>(4, std::max<int64_t>(1, (n_kv*n_tps) >> 21));
+                const int64_t per = (n_tps + n_thr - 1)/n_thr;
+                std::vector<std::thread> workers;
+                for (int t = 1; t < n_thr; ++t) {
+                    workers.emplace_back(fill, std::min<int64_t>(n_tps, t*per), std::min<int64_t>(n_tps, (t + 1)*per));
+                }
+                fill(0, std::min<int64_t>(n_tps, per));
+                for (auto & w : workers) {
+                    w.join();
+                }
+                if (kq_mask_fast_mode() == 2) {
+                    std::vector<T> want(n_kv*n_tps);
+                    set_input_attn_mask_impl<T, causal, swa, is_2d, alibi>(args, want.data(), true);
+                    GGML_ASSERT(std::memcmp(want.data(), data, want.size()*sizeof(T)) == 0 && "LLAMA_KQ_MASK_FAST=2: the masks differ");
+                    static std::atomic<int64_t> n_ok { 0 };
+                    if (++n_ok == 1 || n_ok % 64 == 0) {
+                        LLAMA_LOG_INFO("%s: %" PRId64 " fast masks equal to the general path (%" PRId64 " x %" PRId64 ", %zu runs)\n", __func__, n_ok.load(), n_kv, n_tps, runs.size());
+                    }
+                }
+                return;
             }
         }
     }
