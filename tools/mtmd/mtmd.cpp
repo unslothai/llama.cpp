@@ -333,7 +333,28 @@ struct mtmd_image_tokens {
 
     bool can_batch_with(const mtmd_image_tokens & other) {
         // a canvas chunk holds a whole image group, its layout is not given by nx/ny alone
-        return nx == other.nx && ny == other.ny && pos == other.pos && pos != MTMD_POS_TYPE_CANVAS;
+        if (nx != other.nx || ny != other.ny || pos != other.pos || pos == MTMD_POS_TYPE_CANVAS) {
+            return false;
+        }
+
+        // A flat token count (e.g. Gemma 4) loses the aspect ratio. The vision
+        // graph and its position inputs use the first preprocessed grid throughout.
+        static const bool check_shape = [] {
+            const char * env = std::getenv("MTMD_BATCH_CHECK_SHAPE");
+            return !env || std::strcmp(env, "0") != 0;
+        }();
+        if (!check_shape) {
+            return true;
+        }
+        const auto & a = batch_f32.entries;
+        const auto & b = other.batch_f32.entries;
+        if (a.empty() || b.empty()) {
+            return false;
+        }
+        const auto same_grid = [&](const auto & img) {
+            return img.nx() == a.front().nx() && img.ny() == a.front().ny();
+        };
+        return std::all_of(a.begin(), a.end(), same_grid) && std::all_of(b.begin(), b.end(), same_grid);
     }
 
     mtmd_image_tokens clone() {
