@@ -1110,6 +1110,39 @@ struct vk_quantize_q8_1_push_constants {
     uint32_t num_blocks;
 };
 
+struct vk_op_flash_attn_hot_push_constants {
+    uint32_t n_kv;
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t k_num;
+    uint32_t ratio;
+    uint32_t n_map;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t nem3;
+    uint32_t nbq1;
+    uint32_t nbq2;
+    uint32_t nbq3;
+    uint32_t nbk1;
+    uint32_t nbk2;
+    uint32_t nbk3;
+    uint32_t nbv1;
+    uint32_t nbv2;
+    uint32_t nbv3;
+    uint32_t hk1;
+    uint32_t hk2;
+    uint32_t hv0;
+    uint32_t hv1;
+    uint32_t hv2;
+    uint32_t n_head_log2;
+    float    scale;
+    float    softcap;
+    float    m0;
+    float    m1;
+    uint32_t o_lm;
+};
+static_assert(sizeof(vk_op_flash_attn_hot_push_constants) <= 128, "sizeof(vk_op_flash_attn_hot_push_constants) must be <= 128");
+
 struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t D;
     uint32_t ne1;

@@ -338,6 +338,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-blas.h
     include/ggml-cann.h
     include/ggml-cpp.h
+    include/ggml-fa-hot.h
     include/ggml-cuda.h
     include/ggml-opt.h
     include/ggml-metal.h

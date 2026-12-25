@@ -260,6 +260,26 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // KV window: a cache without a window is made in the better type, so that no recent token is read in the smaller one
+    if (const llama_kv_hot_params * req = llama_kv_hot_scope::request(); req && !other) {
+        hot_id = llama_kv_hot_scope::next_id();
+        hot_why = is_indexer || hparams.n_embd_head_k_full != model.hparams.n_embd_head_k_full ? "it holds the keys of an indexer" :
+            v_trans ? "it needs flash attention" :
+            swa_type != LLAMA_SWA_TYPE_NONE ? "it is a sliding window already" :
+            llama_kv_cache_global_rows_depth > 0 ? "the model writes it with its own row ids" :
+            hot_id < 32 && (req->skip >> hot_id) & 1 ? "the model or the device cannot read two types" :
+            std::max(ggml_row_size(type_k, 1024), ggml_row_size(type_v, 1024)) > ggml_row_size(req->type, 1024) ? "its type is larger than the type of the window" :
+            !llama_kv_hot::saves(*req, kv_size, n_stream, type_k, type_v) ? "a window would not save memory" : nullptr;
+        if (hot_why) {
+            for (ggml_type * t : { &type_k, &type_v }) {
+                if (!v_trans && ggml_row_size(*t, 1024) < ggml_row_size(req->type, 1024)) {
+                    *t = req->type;
+                }
+            }
+            LLAMA_LOG_INFO("%s: KV window: this cache of %u cells is all in %s, %s\n", __func__, kv_size, ggml_type_name(type_k), hot_why);
+        }
+    }
+
     const uint32_t n_layer = hparams.n_layer_all;
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
@@ -764,6 +784,12 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    if (other) {
+        hot = other->hot;
+    } else {
+        hot_init(kv_size, offload, no_alloc);
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
@@ -921,6 +947,10 @@ void llama_kv_cache::clear(bool data) {
 #endif
             ggml_backend_buffer_clear(buf.get(), 0);
         }
+    }
+
+    if (hot && !other) {
+        hot->clear();
     }
 }
 
@@ -1262,6 +1292,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
         ret[buft] += size;
     }
 
+    // the host memory of a KV window is not known before it is used
+    if (hot && !other) {
+        for (const auto & [buft, size] : hot->bufs.memory_breakdown()) {
+            ret[buft] += size;
+        }
+    }
+
     return ret;
 }
 
@@ -1522,6 +1559,9 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
                     ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
                 }
             }
+            if (hot) {
+                hot->copy_stream(ssrc, sdst);
+            }
         }
     }
 
@@ -1557,6 +1597,11 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
             }
 
             updated = true;
+
+            if (hot && !hot_shift_rest(lctx)) {
+                LLAMA_LOG_ERROR("%s: failed to compute K-shift\n", __func__);
+                return updated;
+            }
         }
 
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -1682,6 +1727,20 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                 LLAMA_LOG_DEBUG("%s: stream[%d] min[%d] = %5d, max[%d] = %5d\n", __func__, stream_id, s, cells.seq_pos_min(s), s, cells.seq_pos_max(s));
             }
+        }
+    }
+
+    if (hot && !cont) {
+        slot_info res_hot = hot_find_slot(ubatch);
+        if (!res_hot.empty()) {
+            return res_hot;
+        }
+        if (hot->params.n_full > hot->kv_size && !hot->share_blocks) {
+            return {}; // KV lending: the cache grows first
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_WARN("%s: KV window: no empty block of %d cells left, sequences share blocks now\n", __func__, GGML_FA_HOT_BLOCK);
         }
     }
 
@@ -1970,6 +2029,297 @@ void llama_kv_cache::kv_resident_update(const slot_info & sinfo) {
     }
 }
 
+void llama_kv_cache::hot_init(uint32_t kv_size, bool offload, bool no_alloc) {
+    const llama_kv_hot_params * req = llama_kv_hot_scope::request();
+    if (!req || layers.empty() || hot_why) {
+        return;
+    }
+
+    std::string why;
+    if (kvres.n_cells > 0) {
+        why = "--kv-resident is on";
+    } else if (set_rows_per_stream) {
+        why = "it is written per stream";
+    }
+
+    std::shared_ptr<llama_kv_hot> res;
+    if (why.empty()) {
+        res = std::make_shared<llama_kv_hot>(*req, kv_size, n_stream, no_alloc);
+        for (const auto & layer : layers) {
+            ggml_backend_dev_t dev = offload ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer)) : nullptr;
+            if (!dev) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            }
+            const char * no = ggml_needs_scale(layer.k->type) ? "its type has a scale" :
+                res->check_layer(dev, layer.k, layer.v, hparams.n_embd_head_k(layer.il), hparams.n_embd_head_v(layer.il),
+                        hparams.n_head(layer.il), hparams.n_head_kv(layer.il), req->n_ubatch);
+            if (no) {
+                why = format("layer %u on %s: %s", layer.il, dev ? ggml_backend_dev_name(dev) : "CPU", no);
+                break;
+            }
+        }
+    }
+    if (!why.empty()) {
+        LLAMA_LOG_WARN("%s: KV window off for this %s cache of %u cells: %s\n", __func__,
+                ggml_type_name(layers[0].k->type), kv_size, why.c_str());
+        if (hot_id < 32) {
+            throw llama_kv_hot_unsupported(hot_id, why); // made again in the better type, see llama_kv_hot_create_memory
+        }
+        return;
+    }
+
+    for (const auto & layer : layers) {
+        res->add_layer(layer.il, layer.k, layer.v);
+    }
+    res->alloc();
+    hot = std::move(res);
+    hot->id = hot_id;
+    LLAMA_LOG_INFO("%s: KV window on: the last %u and the first %u tokens of each sequence in %s, older ones in %s (%u of %u blocks of %d cells)\n",
+            __func__, req->n_window, req->n_sinks, ggml_type_name(req->type), ggml_type_name(layers[0].k->type),
+            hot->n_slots, hot->n_blocks*n_stream, GGML_FA_HOT_BLOCK);
+    if (hot->params.n_active < req->n_seq_max) {
+        LLAMA_LOG_INFO("%s: KV window: the pool holds the windows of %u of %u sequences, the others wait in host memory\n", __func__,
+                hot->params.n_active, req->n_seq_max);
+    }
+}
+
+void llama_kv_cache::hot_update(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch) {
+    if (!hot) {
+        return;
+    }
+    hot_plan.n_kv = n_kv;
+    hot_plan.s0   = sinfo.s0;
+    hot_plan.ns   = sinfo.s1 - sinfo.s0 + 1;
+    if (other) { // a cache that views another one does not write
+        for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+            const llama_seq_id seq_id = ubatch.seq_id_unq[s];
+            hot->ensure(v_cells, seq_to_stream[seq_id], { seq_id });
+        }
+        return;
+    }
+    hot->update(v_cells, sinfo.strm, sinfo.idxs, hot_plan);
+    if (!hot_plan.demote.empty() || !hot_plan.promote.empty()) {
+        llama_kv_hot_ubatch_scope::on_failed([this, plan = hot_plan]() { hot_failed(plan); });
+    }
+}
+
+bool llama_kv_cache::window_stats(llama_memory_window_info & info) const {
+    if (!hot) {
+        return false;
+    }
+    info.n_converted = hot->n_demoted;
+    info.n_to_host   = hot->n_spilled;
+    info.n_from_host = hot->n_restored;
+    info.n_forced    = hot->n_forced;
+    info.n_uncovered = hot->n_cold;
+    info.t_move_ms   = hot->t_moves_us/1000.0;
+    info.n_seqs      = hot->params.n_active;
+    return true;
+}
+
+uint32_t llama_kv_cache::window_seqs(uint32_t n_want) {
+    if (!hot) {
+        return 0;
+    }
+    if (n_want > hot->params.n_active) {
+        hot->grow(n_want);
+    }
+    return hot->params.n_active;
+}
+
+// Cells for a ubatch so that no block has cells of sequences with different tokens: each token goes behind the last one of its
+// sequence, a new block is the next empty one behind it. Then the type of a token depends on its own sequence only.
+// Empty if there are not enough empty blocks.
+llama_kv_cache::slot_info llama_kv_cache::hot_find_slot(const llama_ubatch & ubatch) const {
+    typedef llama_kv_cells::seq_set_t seq_set_t;
+    struct cursor {
+        seq_set_t set;
+        int64_t   next;  // cell for the next token, -1: needs a new block
+        int64_t   after; // block of the last token
+    };
+
+    const uint32_t n_seqs = n_stream > 1 ? ubatch.n_seqs_unq : 1;
+    const uint32_t n_tps  = ubatch.n_tokens/n_seqs;
+
+    slot_info res;
+    res.s0 = LLAMA_MAX_SEQ;
+    res.s1 = 0;
+    res.resize(n_seqs);
+
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const uint32_t strm  = seq_to_stream[ubatch.seq_id_unq[s]];
+        const auto &   cells = v_cells[strm];
+        const int64_t  size  = cells.size();
+        const int64_t  n_blk = (size + GGML_FA_HOT_BLOCK - 1)/GGML_FA_HOT_BLOCK;
+
+        res.s0 = std::min<uint32_t>(res.s0, strm);
+        res.s1 = std::max<uint32_t>(res.s1, strm);
+        res.strm[s] = strm;
+        res.idxs[s].reserve(n_tps);
+
+        std::vector<uint8_t> taken(n_blk, 0);
+        const auto all_cells = [&](int64_t b, const auto & fn) {
+            for (int64_t i = b*GGML_FA_HOT_BLOCK; i < std::min<int64_t>((b + 1)*GGML_FA_HOT_BLOCK, size); ++i) {
+                if (!fn((uint32_t) i)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto is_free = [&](int64_t b) {
+            return !taken[b] && all_cells(b, [&](uint32_t i) { return cells.is_empty(i); });
+        };
+
+        std::vector<cursor> cursors;
+        for (uint32_t ii = 0; ii < n_tps; ++ii) {
+            const uint32_t i = s*n_tps + ii;
+            seq_set_t set;
+            for (int32_t k = 0; k < ubatch.n_seq_id[i]; ++k) {
+                set.set(ubatch.seq_id[i][k]);
+            }
+            auto it = std::find_if(cursors.begin(), cursors.end(), [&](const cursor & c) { return c.set == set; });
+            if (it == cursors.end()) {
+                cursor c = { set, -1, -1 };
+                const auto & sp = cells.seq_pos_get(ubatch.seq_id[i][0]);
+                if (!sp.empty()) {
+                    const uint32_t last = sp.rbegin()->second;
+                    c.after = last/GGML_FA_HOT_BLOCK;
+                    if (all_cells(c.after, [&](uint32_t j) { return cells.is_empty(j) || cells.seq_get_all(j) == set; })) {
+                        c.next = last + 1;
+                    }
+                }
+                cursors.push_back(c);
+                it = cursors.end() - 1;
+            }
+            cursor & c = *it;
+            if (c.next < 0 || c.next/GGML_FA_HOT_BLOCK != c.after || c.next >= size || !cells.is_empty(c.next)) {
+                int64_t b = -1;
+                for (int64_t k = 0; k < n_blk && b < 0; ++k) {
+                    const int64_t cand = (c.after + 1 + k) % n_blk;
+                    if (is_free(cand)) {
+                        b = cand;
+                    }
+                }
+                if (b < 0) {
+                    return {};
+                }
+                taken[b] = 1;
+                c.after  = b;
+                c.next   = b*GGML_FA_HOT_BLOCK;
+            }
+            res.idxs[s].push_back((uint32_t) c.next++);
+        }
+    }
+    return res;
+}
+
+// the blocks of cells with tokens of these sequences, in the order of the positions
+void llama_kv_cache::hot_get_blocks(const std::vector<llama_seq_id> & seq_ids, std::vector<std::pair<llama_pos, uint32_t>> & res) const {
+    const auto & cells = v_cells[0];
+    res.clear();
+    for (uint32_t i0 = 0; i0 < cells.used_max_p1(); i0 += GGML_FA_HOT_BLOCK) {
+        for (const llama_seq_id seq_id : seq_ids) {
+            const size_t n = res.size();
+            cells.seq_for_cells(seq_id, i0, i0 + GGML_FA_HOT_BLOCK, [&](uint32_t i) {
+                res.emplace_back(cells.pos_get(i), i0/GGML_FA_HOT_BLOCK);
+                return false;
+            });
+            if (res.size() > n) {
+                break;
+            }
+        }
+    }
+    std::sort(res.begin(), res.end());
+}
+
+// blocks of a sequence whose rows are in host memory were left out of the K-shift: they take turns in the pool
+bool llama_kv_cache::hot_shift_rest(llama_context * lctx) {
+    const auto shifts = [&](int32_t block) {
+        const auto & cells = v_cells[block/hot->n_blocks];
+        for (uint32_t i = (block%hot->n_blocks)*GGML_FA_HOT_BLOCK, k = 0; k < GGML_FA_HOT_BLOCK && i < cells.size(); ++i, ++k) {
+            if (!cells.is_empty(i) && cells.get_shift(i) != 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    hot->ram_drop_copies(); // the rows in the pool have changed
+    std::vector<uint8_t> done(hot->held.size(), 0);
+    for (size_t b = 0; b < done.size(); ++b) {
+        done[b] = hot->held[b] >= 0 || !shifts(b);
+    }
+    std::vector<int32_t> todo = hot->ram_only();
+    todo.erase(std::remove_if(todo.begin(), todo.end(), [&](int32_t b) { return done[b]; }), todo.end());
+
+    auto * sched = lctx->get_sched();
+    while (!todo.empty()) {
+        const size_t n = hot->bring(todo, [&](int32_t b) { return done[b] != 0; });
+        if (n == 0) {
+            return false;
+        }
+        const std::vector<int32_t> part(todo.begin(), todo.begin() + n);
+        todo.erase(todo.begin(), todo.begin() + n);
+
+        ggml_backend_sched_reset(sched);
+        auto * res = lctx->get_gf_res_reserve();
+        res->reset();
+        auto * gf = build_graph_shift(res, lctx, &part);
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+            return false;
+        }
+        res->set_inputs(nullptr);
+        if (lctx->graph_compute(gf, false) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        for (const int32_t b : part) {
+            done[b] = 1;
+            hot->ram_free(b);
+        }
+    }
+    return true;
+}
+
+llama_pos llama_kv_cache::seq_window_start(llama_seq_id seq_id, llama_pos p_end) const {
+    if (!hot || seq_id < 0 || (size_t) seq_id >= seq_to_stream.size()) {
+        return p_end;
+    }
+    const uint32_t strm = seq_to_stream[seq_id];
+    return hot->window_start(v_cells[strm], strm, seq_id, p_end);
+}
+
+void llama_kv_cache::hot_reserve() {
+    if (hot) {
+        hot_plan = hot->plan_max();
+        if (other) {
+            hot_plan.demote.clear(); // a cache that views another one only reads
+        }
+    }
+}
+
+void llama_kv_cache::hot_failed(const llama_kv_hot_plan & plan) {
+    if (!hot || other) {
+        return;
+    }
+    for (const int32_t block : hot->undo(plan)) {
+        auto & cells = v_cells[block/hot->n_blocks];
+        const uint32_t i0 = (block%hot->n_blocks)*GGML_FA_HOT_BLOCK;
+        const uint32_t i1 = std::min<uint32_t>(i0 + GGML_FA_HOT_BLOCK, get_size());
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq_max; ++seq_id) {
+            for (uint32_t i = i0; i < i1; ++i) {
+                if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+                    LLAMA_LOG_WARN("%s: sequence %d is removed: the failed ubatch was converting its older tokens and had taken their place\n", __func__, seq_id);
+                    seq_rm(seq_id, -1, -1);
+                    break;
+                }
+            }
+        }
+    }
+    hot_plan.demote.clear();
+    hot_plan.promote.clear();
+    hot_plan.pad.clear();
+}
+
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -2149,7 +2499,7 @@ bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
     // a smaller cache takes them if no cell in use, and no cell a search would start at, is behind its end
     if ((n_src > n_dst && src.lend_extent() > n_dst) || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
             other != nullptr || src.other != nullptr || !sc_info.empty() || !src.sc_info.empty() ||
-            kvres.n_cells > 0 || src.kvres.n_cells > 0) {
+            kvres.n_cells > 0 || src.kvres.n_cells > 0 || (hot != nullptr) != (src.hot != nullptr)) {
         return false;
     }
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -2175,6 +2525,9 @@ bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
 
 bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
     if (!lend_can_copy_from(src)) {
+        return false;
+    }
+    if (hot && !hot->copy_from(*src.hot)) {
         return false;
     }
 
@@ -2248,6 +2601,14 @@ bool llama_kv_cache::lend_copy_from(const llama_kv_cache & src) {
         v_heads[s] = src.v_heads[s];
     }
 
+    return true;
+}
+
+bool llama_kv_cache::lend_share_blocks() {
+    if (!hot || hot->share_blocks) {
+        return false;
+    }
+    hot->share_blocks = true;
     return true;
 }
 
@@ -2480,6 +2841,20 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const uint32_t n_slices = get_n_kv_slices(ubatch);
 
+    if (hot) {
+        if (get_size() % GGML_FA_HOT_BLOCK != 0) {
+            return 0;
+        }
+        // whole blocks, see hot_get_blocks
+        size_t n_max = 1;
+        std::vector<std::pair<llama_pos, uint32_t>> blocks;
+        for (const auto & slice : get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type)) {
+            hot_get_blocks(slice.seq_ids, blocks);
+            n_max = std::max(n_max, blocks.size());
+        }
+        return n_max*GGML_FA_HOT_BLOCK;
+    }
+
     const auto & cells = v_cells[0];
 
     const uint32_t n_pad_cur = 256;
@@ -2557,6 +2932,10 @@ void llama_kv_cache::get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, ui
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
+    if (hot && llama_kv_hot_graph::current()) {
+        llama_kv_hot_graph::current()->read(*hot, hot_plan);
+    }
+
     auto * k = layers[ikv].k;
 
     const uint64_t kv_size      = get_size();
@@ -2576,6 +2955,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo) const {
     const int32_t ikv = map_layer_ids.at(il);
+
+    if (hot && llama_kv_hot_graph::current()) {
+        llama_kv_hot_graph::current()->read(*hot, hot_plan);
+    }
 
     auto * v = layers[ikv].v;
 
@@ -2719,6 +3102,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     k_cur = ggml_view_2d(ctx, k_cur, n_embd_gqa, n_tokens, k_cur->nb[2], 0);
 
+    if (hot) {
+        GGML_ASSERT(llama_kv_hot_graph::current());
+        return llama_kv_hot_graph::current()->write(*hot, hot_plan, k_cur, k_idxs, layers[ikv].il, false);
+    }
+
     const int64_t n_stream = k->ne[2];
 
     if (n_stream > 1 && set_rows_per_stream) {
@@ -2762,6 +3150,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     // take this branch when FA is enabled (the V cache is not transposed)
     if (!v_trans) {
         v_cur = ggml_view_2d(ctx, v_cur, n_embd_gqa, n_tokens, v_cur->nb[2], 0);
+
+        if (hot) {
+            GGML_ASSERT(llama_kv_hot_graph::current());
+            return llama_kv_hot_graph::current()->write(*hot, hot_plan, v_cur, v_idxs, layers[ikv].il, true);
+        }
 
         if (n_stream > 1 && set_rows_per_stream) {
             ggml_tensor * res = llama_kv_set_rows_per_stream(ctx, v, v_cur, v_idxs, sinfo.strm, v->ne[0], v->ne[1], v->nb[1]);
@@ -2818,6 +3211,10 @@ ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama
     ggml_set_input(k_idxs);
     ggml_set_name(k_idxs, "attn_inp_k_idxs");
 
+    if (hot && llama_kv_hot_graph::current()) {
+        llama_kv_hot_graph::current()->note_idxs(k_idxs, hot.get());
+    }
+
     return k_idxs;
 }
 
@@ -2834,6 +3231,10 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 
     ggml_set_input(v_idxs);
     ggml_set_name(v_idxs, "attn_inp_v_idxs");
+
+    if (hot && llama_kv_hot_graph::current()) {
+        llama_kv_hot_graph::current()->note_idxs(v_idxs, hot.get());
+    }
 
     return v_idxs;
 }
@@ -2861,6 +3262,11 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    if (hot) {
+        hot->fill_idxs(data, sinfo.strm, sinfo.idxs, hot_plan);
+        return;
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         // per-stream writes address one stream's slice, so their row ids are local to it
         const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*get_size();
@@ -2877,6 +3283,11 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
 
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
+
+    if (hot) {
+        hot->fill_idxs(data, sinfo.strm, sinfo.idxs, hot_plan);
+        return;
+    }
 
     if (!v_trans) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
@@ -2916,6 +3327,22 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
             data[s*cells.size() + i] = cells.is_empty(i) ? 0 : cells.get_shift(i);
         }
     }
+}
+
+void llama_kv_cache::set_input_k_shift_hot(ggml_tensor * dst, const std::vector<int32_t> * only) const {
+    std::vector<int32_t> data(ggml_nelements(dst), 0);
+    for (uint32_t slot = 0; slot < hot->n_slots; ++slot) {
+        const int32_t block = hot->owner[slot];
+        if (block < 0 || (only && std::find(only->begin(), only->end(), block) == only->end())) {
+            continue;
+        }
+        const auto &   cells = v_cells[block/hot->n_blocks];
+        const uint32_t i0    = (block%hot->n_blocks)*GGML_FA_HOT_BLOCK;
+        for (uint32_t i = 0; i < GGML_FA_HOT_BLOCK && i0 + i < cells.size(); ++i) {
+            data[size_t(slot)*GGML_FA_HOT_BLOCK + i] = cells.is_empty(i0 + i) ? 0 : cells.get_shift(i0 + i);
+        }
+    }
+    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
 struct args_set_input_attn_mask {
@@ -3357,7 +3784,23 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & cells = v_cells[0];
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
-        cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+        const auto slices = get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type);
+        if (hot) {
+            // all cells of each block, the mask leaves out those of other sequences
+            std::fill(data, data + n_rows*n_slices, -1);
+            std::vector<std::pair<llama_pos, uint32_t>> blocks;
+            for (int64_t s = 0; s < n_slices; ++s) {
+                hot_get_blocks(slices[s].seq_ids, blocks);
+                GGML_ASSERT((int64_t) blocks.size()*GGML_FA_HOT_BLOCK <= n_rows);
+                int32_t * dst = data + s*n_rows;
+                for (const auto & b : blocks) {
+                    std::iota(dst, dst + GGML_FA_HOT_BLOCK, (int32_t) (b.second*GGML_FA_HOT_BLOCK));
+                    dst += GGML_FA_HOT_BLOCK;
+                }
+            }
+        } else {
+            cells.get_seq_cells(slices, data, n_rows);
+        }
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
@@ -3899,6 +4342,8 @@ public:
     void set_input(const llama_ubatch * ubatch) override;
 
     ggml_tensor * k_shift; // I32 [kv_size*n_stream]
+    ggml_tensor * k_shift_hot = nullptr; // I32 [rows of the pool]
+    const std::vector<int32_t> * only = nullptr; // these blocks of the pool, nullptr: all
 
     const llama_kv_cache * kv_self;
 };
@@ -3909,9 +4354,12 @@ void llm_graph_input_k_shift::set_input(const llama_ubatch * ubatch) {
     if (k_shift && k_shift->buffer) {
         kv_self->set_input_k_shift(k_shift);
     }
+    if (k_shift_hot && k_shift_hot->buffer) {
+        kv_self->set_input_k_shift_hot(k_shift_hot, only);
+    }
 }
 
-ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_context * lctx) const {
+ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_context * lctx, const std::vector<int32_t> * hot_only) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     GGML_ASSERT(!other);
 
@@ -3922,6 +4370,11 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 
     inp->k_shift = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) get_size()*n_stream);
     ggml_set_input(inp->k_shift);
+    if (hot) {
+        inp->k_shift_hot = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(hot->n_slots)*GGML_FA_HOT_BLOCK);
+        ggml_set_input(inp->k_shift_hot);
+        inp->only = hot_only;
+    }
 
     const auto & cparams = lctx->get_cparams();
 
@@ -3932,15 +4385,25 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        if (!hot_only) {
+            ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
 
-        ggml_build_forward_expand(gf, cur);
+            ggml_build_forward_expand(gf, cur);
+        }
+
+        if (hot) {
+            ggml_tensor * rows = hot->layers[&layer - layers.data()].k_rows;
+            ggml_build_forward_expand(gf, build_rope_shift(cparams, ctx, rows, inp->k_shift_hot, layer.k_rot, il));
+        }
     }
 
     res->add_input(std::move(inp));
 
     return gf;
 }
+
+// in the stream count of a saved state: it comes from a cache with a KV window, each stream has the runs of cells it was in
+static constexpr uint32_t LLAMA_KV_STATE_WINDOW = 1u << 30;
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -3952,7 +4415,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
-    io.write(&n_stream, sizeof(n_stream));
+    const uint32_t n_stream_flags = n_stream | (hot ? LLAMA_KV_STATE_WINDOW : 0);
+    io.write(&n_stream_flags, sizeof(n_stream_flags));
 
     if (io.layout_only()) {
         io.write(&n_swa, sizeof(n_swa));
@@ -4019,6 +4483,15 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             continue;
         }
 
+        if (hot) {
+            const uint32_t n_runs = cr.data.size();
+            io.write(&n_runs, sizeof(n_runs));
+            for (const auto & range : cr.data) {
+                const uint32_t run[2] = { range.first, range.second };
+                io.write(run, sizeof(run));
+            }
+        }
+
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
     }
@@ -4056,6 +4529,11 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+    const bool has_runs = n_stream_cur & LLAMA_KV_STATE_WINDOW;
+    if (has_runs && !hot) {
+        throw std::runtime_error("the state was saved with a KV window (--kv-window), this cache has none");
+    }
+    n_stream_cur &= ~LLAMA_KV_STATE_WINDOW;
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -4082,8 +4560,34 @@ const slot_info_vec_t *   sinfos_in) {
 
         slot_info sinfo;
 
+        // with a KV window the types are kept per block of cells: use the same cells, or cells a whole number of blocks away
+        slot_info sinfo_runs;
+        if (has_runs) {
+            uint32_t n_runs;
+            io.read(&n_runs, sizeof(n_runs));
+            if (n_runs > cell_count) {
+                throw std::runtime_error("failed to restore kv cache: invalid cell layout");
+            }
+            std::vector<uint32_t> saved;
+            for (uint32_t i = 0; i < n_runs; ++i) {
+                uint32_t run[2];
+                io.read(run, sizeof(run));
+                if (run[0] >= run[1] || run[1] - run[0] > cell_count - saved.size()) {
+                    throw std::runtime_error("failed to restore kv cache: invalid cell layout");
+                }
+                for (uint32_t c = run[0]; c < run[1]; ++c) {
+                    saved.push_back(c);
+                }
+            }
+            if (seq_id != -1 && !sinfos_in && saved.size() == cell_count) {
+                seq_rm(seq_id, -1, -1);
+                sinfo_runs = hot_find_cells(strm, saved);
+            }
+        }
+        const slot_info * sinfo_in = sinfos_in ? &(*sinfos_in)[s] : sinfo_runs.empty() ? nullptr : &sinfo_runs;
+
         bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfo_in);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -4136,6 +4640,11 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 }
 
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    if (hot) {
+        state_write_data_hot(io, cr);
+        return;
+    }
+
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
@@ -4436,6 +4945,259 @@ static std::vector<cell_run> cell_runs(const uint32_t * idxs, uint32_t n) {
     return runs;
 }
 
+llama_kv_cache::slot_info llama_kv_cache::hot_find_cells(uint32_t strm, const std::vector<uint32_t> & saved) const {
+    const auto & cells = v_cells[strm];
+    const int64_t first = saved.front()/GGML_FA_HOT_BLOCK;
+    const int64_t last  = saved.back();
+    // the same cells first, then the other places from the start of the cache
+    // with whole blocks of their own if possible (see hot_find_slot)
+    for (const bool own : { true, false })
+    for (int64_t k = -1; k*GGML_FA_HOT_BLOCK < (int64_t) cells.size(); ++k) {
+        const int64_t offs = k < 0 ? 0 : (k - first)*GGML_FA_HOT_BLOCK;
+        if (last + offs >= (int64_t) cells.size()) {
+            continue;
+        }
+        const auto free = [&](uint32_t c) {
+            if (!own) {
+                return cells.is_empty(c + offs);
+            }
+            const uint32_t i0 = (c + offs)/GGML_FA_HOT_BLOCK*GGML_FA_HOT_BLOCK;
+            for (uint32_t i = i0; i < i0 + GGML_FA_HOT_BLOCK && i < cells.size(); ++i) {
+                if (!cells.is_empty(i)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        uint32_t checked = UINT32_MAX;
+        if (std::all_of(saved.begin(), saved.end(), [&](uint32_t c) {
+                if (own && c/GGML_FA_HOT_BLOCK == checked) {
+                    return true;
+                }
+                checked = c/GGML_FA_HOT_BLOCK;
+                return free(c);
+            })) {
+            slot_info res;
+            res.s0 = strm;
+            res.s1 = strm;
+            res.resize(1);
+            res.strm[0] = strm;
+            for (const uint32_t c : saved) {
+                res.idxs[0].push_back(c + offs);
+            }
+            return res;
+        }
+    }
+    LLAMA_LOG_WARN("%s: no free cells in the layout of the saved state, its KV window can move by part of a block\n", __func__);
+    return {};
+}
+
+// The state of a cache with a KV window: the header has 2 | v_trans, then one byte per cell
+// (0: cold, 1: hot, 2: cold, but the pool still has its rows). Each layer has the rows of the cells 0 and 2 in the type of the cache,
+// then those of the cells 1 and 2 in the type of the pool, first for all K, then for all V.
+void llama_kv_cache::state_write_data_hot(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const uint32_t flags    = 2;
+    const uint32_t n_layer  = layers.size();
+    const int32_t  type_hot = hot->params.type;
+
+    io.write(&flags,   sizeof(flags));
+    io.write(&n_layer, sizeof(n_layer));
+    io.write(&n_rot_k, sizeof(n_rot_k));
+    io.write(&n_rot_v, sizeof(n_rot_v));
+    io.write(&type_hot, sizeof(type_hot));
+
+    // rows of the stream in the cache, rows of the pool or of a block that is in host memory
+    struct run { size_t row; size_t n; int32_t block; };
+    std::vector<uint8_t> is_hot;
+    std::vector<run> runs[2];
+    const auto add = [&](int h, size_t r, int32_t block) {
+        if (!runs[h].empty() && runs[h].back().row + runs[h].back().n == r && runs[h].back().block == block) {
+            runs[h].back().n++;
+        } else {
+            runs[h].push_back({ r, 1, block });
+        }
+    };
+    for (const auto & range : cr.data) {
+        for (uint32_t i = range.first; i < range.second; ++i) {
+            const int32_t block = cr.strm*hot->n_blocks + i/GGML_FA_HOT_BLOCK;
+            const int64_t held  = hot->held_row(cr.strm, i);
+            const uint8_t kind  = !hot->alive(block) ? 0 : hot->is_hot[block] ? 1 : 2;
+            is_hot.push_back(kind);
+            if (kind != 1) {
+                add(0, i, -1);
+            }
+            if (kind != 0) {
+                add(1, held >= 0 ? held : i%GGML_FA_HOT_BLOCK, held >= 0 ? -1 : block);
+            }
+        }
+    }
+    if (!is_hot.empty()) {
+        io.write(is_hot.data(), is_hot.size());
+    }
+    std::vector<uint8_t> rows;
+
+    for (const bool is_v : { false, true }) {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const ggml_tensor * full = is_v ? layers[il].v : layers[il].k;
+            if (!full) {
+                continue;
+            }
+            ggml_tensor * src[2] = {
+                is_v ? layers[il].v_stream[cr.strm] : layers[il].k_stream[cr.strm],
+                is_v ? hot->layers[il].v_rows       : hot->layers[il].k_rows,
+            };
+            const int32_t  type = full->type;
+            const uint64_t row  = full->nb[1];
+            io.write(&type, sizeof(type));
+            io.write(&row,  sizeof(row));
+            for (int h = 0; h < 2; ++h) {
+                for (const auto & r : runs[h]) {
+                    if (r.block < 0) {
+                        io.write_tensor(src[h], r.row*src[h]->nb[1], r.n*src[h]->nb[1]);
+                    } else {
+                        rows.resize(r.n*src[h]->nb[1]);
+                        hot->rows_get(r.block, il, is_v, r.row, r.n, rows.data());
+                        io.write(rows.data(), rows.size());
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::state_read_data_hot(llama_io_read_i & io, uint32_t strm, const slot_info & sinfo, uint32_t flags,
+        uint32_t n_rot_k_ref, uint32_t n_rot_v_ref) {
+    if (flags != 0 && flags != 2) {
+        LLAMA_LOG_ERROR("%s: incompatible V transposition\n", __func__);
+        return false;
+    }
+    if (n_rot_k_ref != n_rot_k || n_rot_v_ref != n_rot_v) {
+        LLAMA_LOG_ERROR("%s: incompatible key or value rotation\n", __func__);
+        return false;
+    }
+
+    const auto & cells = v_cells[strm];
+    const auto & idxs  = sinfo.idxs[0];
+
+    // a state without a window has cold cells only
+    std::vector<uint8_t> is_hot(idxs.size(), 0);
+    if (flags == 2) {
+        int32_t type_hot;
+        io.read(&type_hot, sizeof(type_hot));
+        if (type_hot != (int32_t) hot->params.type) {
+            LLAMA_LOG_ERROR("%s: mismatched type of the KV window (%d instead of %d)\n", __func__, type_hot, (int) hot->params.type);
+            return false;
+        }
+        io.read(is_hot.data(), is_hot.size());
+    }
+
+    // the blocks that get a pool row have to be in the pool; other tokens they already hold move with them
+    std::vector<uint32_t> n_restored(hot->n_blocks, 0);
+    std::vector<uint8_t>  any_hot (hot->n_blocks, 0);
+    std::vector<uint8_t>  all_kept(hot->n_blocks, 1);
+    std::vector<int32_t>  keep;
+    for (size_t i = 0; i < idxs.size(); ++i) {
+        const uint32_t b = idxs[i]/GGML_FA_HOT_BLOCK;
+        n_restored[b]++;
+        any_hot[b]  |= is_hot[i] == 1;
+        all_kept[b] &= is_hot[i] == 2;
+    }
+    const auto first_block = strm*hot->n_blocks;
+    for (uint32_t b = 0; b < hot->n_blocks; ++b) {
+        if (n_restored[b] && (any_hot[b] || all_kept[b])) {
+            keep.push_back(first_block + b);
+        }
+    }
+    hot->sync();
+    for (const int32_t block : keep) {
+        const uint32_t b = block - first_block;
+        uint32_t n_used = 0;
+        for (uint32_t i = b*GGML_FA_HOT_BLOCK; i < std::min<uint32_t>((b + 1)*GGML_FA_HOT_BLOCK, cells.size()); ++i) {
+            n_used += !cells.is_empty(i);
+        }
+        const bool shared = n_used > n_restored[b];
+        const bool was    = hot->alive(block);
+        if (hot->acquire_host(block, shared) && !was && !shared && all_kept[b]) {
+            hot->is_hot[block]    = 0; // it had left the window: read from the cache, the better rows are kept
+            hot->converted[block] = 1;
+            hot->map[block]       = -1;
+        }
+    }
+    for (uint32_t b = 0; b < hot->n_blocks; ++b) {
+        // the rows go to both places only where the block came back as it was; in a block that was in use the pool has them
+        const int32_t block = first_block + b;
+        if (n_restored[b] && hot->alive(block) && !(!hot->is_hot[block] && all_kept[b])) {
+            hot->is_hot[block]    = 1;
+            hot->map[block]       = hot->held[block];
+            hot->converted[block] = 0;
+        }
+    }
+
+    std::vector<uint8_t> src;
+    std::vector<uint8_t> dst;
+    for (const bool is_v : { false, true }) {
+        for (size_t il = 0; il < layers.size(); ++il) {
+            ggml_tensor * cache = is_v ? layers[il].v_stream[strm] : layers[il].k_stream[strm];
+            if (!cache) {
+                continue;
+            }
+            ggml_tensor * pool = is_v ? hot->layers[il].v_rows : hot->layers[il].k_rows;
+            int32_t  type;
+            uint64_t row;
+            io.read(&type, sizeof(type));
+            io.read(&row,  sizeof(row));
+            if (type != (int32_t) cache->type || row != cache->nb[1]) {
+                LLAMA_LOG_ERROR("%s: mismatched %s type or row size (layer %u)\n", __func__, is_v ? "value" : "key", layers[il].il);
+                return false;
+            }
+            for (int h = 0; h < 2; ++h) {
+                ggml_tensor * from = h ? pool : cache; // type of the rows in the state
+                const auto block_of = [&](size_t j) { return (int32_t) (first_block + idxs[j]/GGML_FA_HOT_BLOCK); };
+                const auto in_part = [&](size_t j) { return is_hot[j] == 2 || is_hot[j] == h; };
+                // where row j goes: the better rows of its block (>= 0), the cache (-1), or nowhere (-2) as the other part has the better copy
+                const auto place = [&](size_t j) -> int64_t {
+                    const int32_t block = block_of(j);
+                    const bool    alive = hot->alive(block);
+                    if (is_hot[j] != 2) {
+                        return alive ? block : -1;
+                    }
+                    return h == 0 ? (!alive || !hot->is_hot[block] ? -1 : -2) : (alive ? block : -2);
+                };
+                for (size_t i = 0; i < idxs.size(); ) {
+                    if (!in_part(i)) {
+                        ++i;
+                        continue;
+                    }
+                    const int64_t p0 = place(i);
+                    size_t n = 1;
+                    for (size_t j = i + 1; j < idxs.size() && in_part(j) && idxs[j] == idxs[i] + n &&
+                            place(j) == p0; ++j) {
+                        n++;
+                    }
+                    ggml_tensor * to = p0 >= 0 ? pool : cache;
+                    if (p0 == -1 && to == from) {
+                        io.read_tensor(to, idxs[i]*to->nb[1], n*to->nb[1]);
+                    } else {
+                        src.resize(n*from->nb[1]);
+                        io.read(src.data(), src.size());
+                        if (p0 != -2) {
+                            dst.resize(n*to->nb[1]);
+                            llama_kv_hot::convert(from->type, src.data(), to->type, dst.data(), n, from->ne[0]);
+                            if (p0 >= 0) {
+                                hot->rows_set(p0, il, is_v, idxs[i]%GGML_FA_HOT_BLOCK, n, dst.data());
+                            } else {
+                                ggml_backend_tensor_set(to, dst.data(), idxs[i]*to->nb[1], dst.size());
+                            }
+                        }
+                    }
+                    i += n;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
@@ -4461,6 +5223,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     if (cell_count > cells.size()) {
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
         llama_kv_cache_restore_need = cell_count;
+        return false;
+    }
+
+    if (hot) {
+        return state_read_data_hot(io, strm, sinfo, v_trans, n_rot_k_ref, n_rot_v_ref);
+    }
+
+    if (v_trans > 1) {
+        LLAMA_LOG_ERROR("%s: the state was saved with a KV window (--kv-window), this cache has none\n", __func__);
         return false;
     }
 
@@ -4687,7 +5458,8 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 && !(kv->get_hot() && n_kv % GGML_FA_HOT_BLOCK) ? n_kv : 0;
+    kv->hot_reserve();
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -4749,6 +5521,7 @@ bool llama_kv_cache_context::apply() {
         n_kv = n;
     }
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->hot_update(sinfos[i_cur], n_kv, ubatches[i_cur]);
 
     i_pos_contiguous = SIZE_MAX;
 
@@ -4802,6 +5575,12 @@ uint32_t llama_kv_cache_context::get_n_kv_rows_window(uint32_t n_tokens) const {
 
     // no ubatches: the worst case for the graph reservation, with the list as long as the cache
     return ubatches.empty() || (int64_t) n_kv_rows < (int64_t) n_kv ? n_kv_rows : 0;
+}
+
+void llama_kv_cache_context::note_kv_rows(const ggml_tensor * rows) const {
+    if (kv->get_hot() && llama_kv_hot_graph::current()) {
+        llama_kv_hot_graph::current()->note_rows(rows, kv->get_hot());
+    }
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

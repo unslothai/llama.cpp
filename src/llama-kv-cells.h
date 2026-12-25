@@ -456,6 +456,25 @@ public:
         return -1;
     }
 
+    // call fn(cell) for the cells of seq_id in [i0, i1), i0 and i1 are multiples of 64 (or i1 is past the end), until it returns false
+    template <typename F>
+    void seq_for_cells(llama_seq_id seq_id, uint32_t i0, uint32_t i1, F && fn) const {
+        const auto & bits = seq_bits[seq_id];
+        for (uint32_t w = i0/64; w < (i1 + 63)/64 && w < bits.size(); ++w) {
+            for (uint64_t b = bits[w]; b != 0; b &= b - 1) {
+                if (!fn(64*w + (uint32_t) ctz64(b))) {
+                    return;
+                }
+            }
+        }
+    }
+
+    bool seq_any(llama_seq_id seq_id, uint32_t i0, uint32_t i1) const {
+        bool any = false;
+        seq_for_cells(seq_id, i0, i1, [&](uint32_t) { any = true; return false; });
+        return any;
+    }
+
     // number of cells that contain seq_id
     uint32_t seq_n_cells(llama_seq_id seq_id) const {
         assert(seq_id >= 0);

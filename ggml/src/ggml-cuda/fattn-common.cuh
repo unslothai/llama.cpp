@@ -6,6 +6,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
+#include "ggml-fa-hot.h"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "qsa-topk-sparse.cuh"
@@ -40,6 +41,18 @@ static inline uint32_t ggml_cuda_fattn_fp16_sum_flag() {
 }
 #endif // GGML_USE_HIP
 
+// blocks of cells in a second type (ggml-fa-hot.h), map == nullptr: none
+struct fattn_hot {
+    const char    * K;
+    const char    * V;
+    const int32_t * map;   // pool block of block b of sequence s: map[s*n_map + b], -1: cold
+    int32_t         n_map;
+    int32_t         s11;   // bytes per pool row and per head
+    int32_t         s12;
+    int32_t         s21;
+    int32_t         s22;
+};
+
 struct fattn_bias_indexed {
     const float   * bias;
     const int32_t * bias_idxs;
@@ -59,6 +72,11 @@ struct fattn_bias_indexed {
     __device__ float add(float mask, int query, int key) const {
         return add_bin(mask, query, bias_idxs[query*n_keys + key]);
     }
+};
+
+// for fattn-vec-hot.cu, the other kernels keep their parameters and get K/V staged to f16
+struct fattn_bias_hot : fattn_bias_indexed {
+    fattn_hot hot;
 };
 
 // ggml-cpu returns zero for the 0/0 of a fully masked query.
@@ -96,6 +114,12 @@ using fattn_load_tile_t = void (*)(
     const T_src * __restrict__ KV, T_dst * __restrict__ tile_KV, const int D2, const int stride_KV,
     const int k_VKQ_0, const int i_sup, const int32_t * __restrict__ indices);
 
+// f16 copy of K or V (rows of all heads, densely packed per cell) with the hot blocks taken from the pool (fattn-hot.cu);
+// with rows only the listed cells are converted, to their place in the full copy
+void ggml_cuda_fattn_hot_to_fp16(ggml_backend_cuda_context & ctx, const ggml_tensor * cold, ggml_type hot_type, const char * hot,
+        const int32_t * map, int64_t n_map, half * dst, const int32_t * rows, int64_t n_rows);
+bool ggml_cuda_fattn_hot_supported(const ggml_tensor * dst);
+
 struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t K;
     uintptr_t V;
@@ -117,13 +141,15 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    const bool has_hot = dst->op == GGML_OP_FLASH_ATTN_EXT && dst->src[8];
+
+    if (need_f16_K && (K->type != GGML_TYPE_F16 || has_hot)) {
         data.end = GGML_PAD(data.end, 128);
         data.K   = data.end;
         data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (need_f16_V && (V->type != GGML_TYPE_F16 || has_hot)) {
         if (V_is_K_view) {
             data.V = data.K;
         } else {
@@ -887,9 +913,9 @@ void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
 
-template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
+template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride, typename T_bias = fattn_bias_indexed, typename T_kernel = fattn_kernel_t>
 void launch_fattn(
-    ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
+    ggml_backend_cuda_context & ctx, ggml_tensor * dst, T_kernel fattn_kernel,
     const int nwarps, const size_t nbytes_shared,
     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
@@ -983,7 +1009,32 @@ void launch_fattn(
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    // K/V blocks in a second type: staged to f16 together with the cold ones, or read in place by the vec kernel
+    const ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(dst);
+    const bool stage_hot = hot.type != GGML_TYPE_COUNT && need_f16_K;
+    GGML_ASSERT(hot.type == GGML_TYPE_COUNT || (need_f16_K == need_f16_V && (stage_hot || !kv_rows || hot.block_rows)));
+    if (stage_hot) {
+        const int32_t * hot_rows = rows && K->ne[3] == 1 ? rows : nullptr;
+        ggml_cuda_fattn_hot_to_fp16(ctx, K, hot.type, hot.k, hot.map, hot.n_map, (half *) f16_extra.K, hot_rows, hot_rows ? n_rows : 0);
+        K_data = (const char *) f16_extra.K;
+        nb12   = K->ne[0]*sizeof(half);
+        nb11   = K->ne[2]*nb12;
+        nb13   = K->ne[1]*nb11;
+        if (V_is_K_view) {
+            V_data = K_data;
+            nb21   = nb11;
+            nb22   = nb12;
+            nb23   = nb13;
+        } else {
+            ggml_cuda_fattn_hot_to_fp16(ctx, V, hot.type, hot.v, hot.map, hot.n_map, (half *) f16_extra.V, hot_rows, hot_rows ? n_rows : 0);
+            V_data = (const char *) f16_extra.V;
+            nb22   = V->ne[0]*sizeof(half);
+            nb21   = V->ne[2]*nb22;
+            nb23   = V->ne[1]*nb21;
+        }
+    }
+
+    if (!stage_hot && need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -1018,7 +1069,7 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (!stage_hot && need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;
@@ -1304,6 +1355,22 @@ void launch_fattn(
     }
 #endif
 
+    const fattn_bias_indexed bias_base = {bias_indexed ? (const float   *) bias->data : nullptr,
+        bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
+        bias_indexed ? bias->ne[0] : 0,
+        bias_indexed ? bias_idxs->ne[0] : 0,
+        bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
+        bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)};
+    const T_bias bias_arg = [&] {
+        if constexpr (std::is_same_v<T_bias, fattn_bias_hot>) {
+            GGML_ASSERT(hot.type != GGML_TYPE_COUNT && !stage_hot);
+            return fattn_bias_hot{bias_base, {hot.k, hot.v, hot.map, int32_t(hot.n_map), int32_t(hot.nbk1), int32_t(hot.nbk2), int32_t(hot.nbv1), int32_t(hot.nbv2)}};
+        } else {
+            GGML_ASSERT(hot.type == GGML_TYPE_COUNT || stage_hot);
+            return bias_base;
+        }
+    }();
+
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
     ggml_cuda_kernel_launch(fattn_kernel, launch_params,
         (const float2 *) Q->data,
@@ -1336,12 +1403,7 @@ void launch_fattn(
 #endif // GGML_USE_HIP
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
-        fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
-                           bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
-                           bias_indexed ? bias->ne[0] : 0,
-                           bias_indexed ? bias_idxs->ne[0] : 0,
-                           bias_indexed ? bias->ne[0]*bias->ne[1] : 0,
-                           bias_indexed ? init_fastdiv_values(gqa_ratio) : make_uint3(0, 0, 0)}
+        bias_arg
     );
     CUDA_CHECK(cudaGetLastError());
 

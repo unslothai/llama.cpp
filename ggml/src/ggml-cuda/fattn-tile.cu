@@ -79,6 +79,9 @@ static void ggml_cuda_flash_attn_ext_tile_switch_head_size(ggml_backend_cuda_con
 // otherwise they are converted to FP16 on the host.
 // Quantized data is read in whole blocks. Sparse attention is only implemented for FP16 data.
 bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor * dst) {
+    if (dst->src[8]) {
+        return false; // blocks in a second type (ggml-fa-hot.h) are staged to f16
+    }
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 

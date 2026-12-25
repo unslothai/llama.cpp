@@ -4,6 +4,7 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-fa-hot.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -5971,6 +5972,99 @@ void ggml_flash_attn_ext_add_indexed_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     GGML_ASSERT((bias == NULL) == (bias_idxs == NULL));
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
+}
+
+// blocks of cells in a second K/V type, see ggml-fa-hot.h
+
+#define GGML_FA_HOT_N_ROWS_PARAM     12
+#define GGML_FA_HOT_BLOCK_ROWS_PARAM 13
+
+void ggml_flash_attn_ext_set_hot(
+        struct ggml_tensor * a,
+        struct ggml_tensor * hot,
+        struct ggml_tensor * map,
+        int64_t              n_rows) {
+    const struct ggml_tensor * k = a->src[1];
+    const struct ggml_tensor * v = a->src[2];
+
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[8] == NULL && a->src[9] == NULL);
+    GGML_ASSERT(n_rows > 0 && n_rows % GGML_FA_HOT_BLOCK == 0 && n_rows <= INT32_MAX);
+    GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && map->ne[2] == 1 && map->ne[3] == 1);
+    GGML_ASSERT(map->ne[0] == (k->ne[1] + GGML_FA_HOT_BLOCK - 1)/GGML_FA_HOT_BLOCK && map->ne[1] == k->ne[3]);
+
+    const int64_t n_embd_k  = k->ne[0]*k->ne[2];
+    const int64_t n_embd_v  = v->ne[0]*v->ne[2];
+    const int64_t blck_size = ggml_blck_size(hot->type);
+    GGML_ASSERT(ggml_is_contiguous(hot) && ggml_is_vector(hot));
+    GGML_ASSERT(hot->ne[0] == n_rows*(n_embd_k + n_embd_v) || hot->ne[0] == n_rows*n_embd_k);
+    GGML_ASSERT(k->ne[0] % blck_size == 0 && v->ne[0] % blck_size == 0);
+    GGML_UNUSED(n_embd_v);
+    GGML_UNUSED(blck_size);
+
+    ggml_set_op_params_i32(a, GGML_FA_HOT_N_ROWS_PARAM, (int32_t) n_rows);
+    a->src[8] = hot;
+    a->src[9] = map;
+}
+
+void ggml_get_rows_set_hot(
+        struct ggml_tensor * a,
+        struct ggml_tensor * hot,
+        struct ggml_tensor * map,
+        int64_t              n_head) {
+    GGML_ASSERT(a->op == GGML_OP_GET_ROWS && a->type == GGML_TYPE_F32 && a->src[2] == NULL && a->src[3] == NULL);
+    GGML_ASSERT(n_head > 0 && hot->ne[0] == n_head*a->src[0]->ne[0] && hot->ne[1] % GGML_FA_HOT_BLOCK == 0);
+    GGML_ASSERT(hot->nb[1] == n_head*ggml_row_size(hot->type, a->src[0]->ne[0]));
+    GGML_ASSERT(map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && map->ne[1] == a->src[0]->ne[2]);
+
+    a->src[2] = hot;
+    a->src[3] = map;
+}
+
+void ggml_flash_attn_ext_set_hot_block_rows(struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[8] != NULL && a->src[5] != NULL);
+    GGML_ASSERT(a->src[5]->ne[0] % GGML_FA_HOT_BLOCK == 0);
+
+    ggml_set_op_params_i32(a, GGML_FA_HOT_BLOCK_ROWS_PARAM, 1);
+}
+
+struct ggml_fa_hot ggml_flash_attn_ext_get_hot(const struct ggml_tensor * a) {
+    struct ggml_fa_hot res;
+    memset(&res, 0, sizeof(res));
+    res.type = GGML_TYPE_COUNT;
+
+    if (a->op != GGML_OP_FLASH_ATTN_EXT || a->src[8] == NULL) {
+        return res;
+    }
+
+    const struct ggml_tensor * k   = a->src[1];
+    const struct ggml_tensor * v   = a->src[2];
+    const struct ggml_tensor * hot = a->src[8];
+    const struct ggml_tensor * map = a->src[9];
+
+    const int64_t n_embd_k = k->ne[0]*k->ne[2];
+    const int64_t n_rows   = ggml_get_op_params_i32(a, GGML_FA_HOT_N_ROWS_PARAM);
+
+    res.type   = hot->type;
+    res.n_rows = n_rows;
+    res.k      = (const char *) hot->data;
+    res.nbk1   = ggml_row_size(hot->type, n_embd_k);
+    res.nbk2   = ggml_row_size(hot->type, k->ne[0]);
+    if (hot->ne[0] == n_rows*n_embd_k) {
+        // V is a view of the K rows that starts at element 0 of each head
+        res.v    = res.k;
+        res.nbv1 = res.nbk1;
+        res.nbv2 = res.nbk2;
+    } else {
+        res.v    = res.k + n_rows*res.nbk1;
+        res.nbv1 = ggml_row_size(hot->type, v->ne[0]*v->ne[2]);
+        res.nbv2 = ggml_row_size(hot->type, v->ne[0]);
+    }
+    res.map    = (const int32_t *) map->data;
+    res.n_map  = map->ne[0];
+    res.block_rows = ggml_get_op_params_i32(a, GGML_FA_HOT_BLOCK_ROWS_PARAM) != 0;
+
+    return res;
 }
 
 // ggml_flash_attn_back

@@ -31,3 +31,9 @@ bool ggml_cuda_flash_attn_ext_rdna4_256(ggml_backend_cuda_context & ctx, ggml_te
 // whether the launch would be taken
 bool ggml_cuda_flash_attn_ext_rdna4_256_applies(int device, const ggml_tensor * dst);
 #endif // GGML_USE_HIP
+
+// decode with K/V blocks in two types (ggml-fa-hot.h), both read in place (fattn-vec-hot.cu)
+bool ggml_cuda_fattn_vec_hot_supported(const ggml_tensor * dst);
+void ggml_cuda_fattn_vec_hot(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// false: decoding copies both types to f16, while a cache of the pool's type alone would be read in place
+bool ggml_cuda_fattn_hot_in_place(const ggml_tensor * dst);

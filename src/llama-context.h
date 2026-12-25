@@ -437,6 +437,7 @@ private:
     void     kv_lend_take_dep(size_t delta);
     void     kv_lend_set_budget();
     uint32_t kv_lend_used() const;
+    bool     kv_lend_share_blocks(); // --kv-window: the cache could not grow, see llama_kv_cache::lend_share_blocks
 
 public:
     // the memory at the size of the context (kv_lend.mem_log while the KV tail is lent), for its sizes only

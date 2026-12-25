@@ -493,6 +493,18 @@ llama_model_minimax_m3::graph::graph(const llm_graph_params & params) : llm_grap
                     cur = build_attn_msa_fa(Qcur, kfa, vfa, mfa, Gp, kq_scale, il);
                 } else {
                     // chunk tokens: backend kernels index with int32 and overflow past 2^31 elements
+                    if (mctx_cur->has_window()) {
+                        // each group is a stream of the attention below, which reads recent cells from the window only with all heads of
+                        // a cell in a row: take the rows out here
+                        ggml_tensor * ids = ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) (HKV*n_kv), 1.0f), GGML_TYPE_I32);
+                        if (ns > 1) {
+                            ids = ggml_repeat_4d(ctx0, ids, HKV*n_kv, ns, 1, 1);
+                        }
+                        for (ggml_tensor ** t : { &k, &v }) {
+                            ggml_tensor * all = ggml_get_rows(ctx0, ggml_view_3d(ctx0, *t, D, HKV*n_kv, ns, (*t)->nb[1], (*t)->nb[3], 0), ids);
+                            *t = ggml_reshape_4d(ctx0, ggml_cast(ctx0, all, GGML_TYPE_F16), D, HKV, n_kv, ns);
+                        }
+                    }
                     const int64_t n_chunk = msa_tokens_per_chunk(std::max<int64_t>(n_ps, n_kv)*Hd, n_tps);
                     std::vector<ggml_tensor *> outs;
                     for (int64_t st = 0; st < ns; ++st) {

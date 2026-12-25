@@ -4,6 +4,7 @@
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include "ggml-fa-hot.h"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -610,7 +611,68 @@ void get_rows_cuda(
     }
 }
 
+// rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
+template <typename T>
+static __device__ __forceinline__ float get_rows_hot_value(const char * row, const int i) {
+    if constexpr (std::is_same_v<T, block_q8_0>) {
+        const T & x = ((const T *) row)[i/32];
+        return __half2float(*(const half *) &x.d)*x.qs[i%32];
+    } else if constexpr (std::is_same_v<T, block_q4_0>) {
+        const T & x = ((const T *) row)[i/32];
+        const int q = x.qs[i%16];
+        return __half2float(*(const half *) &x.d)*((i%32 < 16 ? q & 0xF : q >> 4) - 8);
+    } else {
+        return __half2float(((const half *) row)[i]);
+    }
+}
+
+// grid: x = entry of the list, y = stream
+template <typename T_cold, typename T_hot>
+static __global__ void k_get_rows_hot(
+        const char * __restrict__ src0, const int32_t * __restrict__ src1, const char * __restrict__ hot, const int32_t * __restrict__ map,
+        float * __restrict__ dst, const int n, const int n_head, const int n_map,
+        const int64_t nb01, const int64_t nb02, const int64_t s11, const int64_t nbh, const int64_t nbh_head, const int64_t s1, const int64_t s2) {
+    const int     r    = src1[blockIdx.x + blockIdx.y*s11];
+    const int     cell = r/n_head;
+    const int     slot = map[int64_t(blockIdx.y)*n_map + cell/GGML_FA_HOT_BLOCK];
+    const char  * cold_row = src0 + r*nb01 + blockIdx.y*nb02;
+    const char  * hot_row  = hot + (int64_t(slot)*GGML_FA_HOT_BLOCK + cell%GGML_FA_HOT_BLOCK)*nbh + (r%n_head)*nbh_head;
+    float       * out  = dst + blockIdx.x*s1 + blockIdx.y*s2;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        out[i] = slot >= 0 ? get_rows_hot_value<T_hot>(hot_row, i) : get_rows_hot_value<T_cold>(cold_row, i);
+    }
+}
+
+static void ggml_cuda_op_get_rows_hot(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * hot  = dst->src[2];
+    const ggml_tensor * map  = dst->src[3];
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 && src1->ne[2] == 1 && src1->ne[3] == 1);
+    GGML_ASSERT(src1->ne[1] == src0->ne[2] && src1->nb[0] == sizeof(int32_t) && dst->nb[0] == sizeof(float));
+    const int n = src0->ne[0];
+    const auto launch = [&](auto kernel) {
+        kernel<<<dim3(src1->ne[0], src1->ne[1], 1), n <= 64 ? 64 : 128, 0, ctx.stream()>>>(
+            (const char *) src0->data, (const int32_t *) src1->data, (const char *) hot->data, (const int32_t *) map->data, (float *) dst->data,
+            n, int(hot->ne[0]/n), int(map->ne[0]), src0->nb[1], src0->nb[2], src1->nb[1]/sizeof(int32_t),
+            hot->nb[1], ggml_row_size(hot->type, n), dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+        CUDA_CHECK(cudaGetLastError());
+    };
+    const ggml_type c = src0->type;
+    const ggml_type h = hot->type;
+    if      (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_Q8_0) { launch(k_get_rows_hot<block_q4_0, block_q8_0>); }
+    else if (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_F16)  { launch(k_get_rows_hot<block_q4_0, half>); }
+    else if (c == GGML_TYPE_Q8_0 && h == GGML_TYPE_F16)  { launch(k_get_rows_hot<block_q8_0, half>); }
+    else if (c == GGML_TYPE_Q4_0 && h == GGML_TYPE_Q4_0) { launch(k_get_rows_hot<block_q4_0, block_q4_0>); }
+    else if (c == GGML_TYPE_Q8_0 && h == GGML_TYPE_Q8_0) { launch(k_get_rows_hot<block_q8_0, block_q8_0>); }
+    else { GGML_ABORT("fatal error"); }
+}
+
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[2]) {
+        ggml_cuda_op_get_rows_hot(ctx, dst);
+        return;
+    }
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 

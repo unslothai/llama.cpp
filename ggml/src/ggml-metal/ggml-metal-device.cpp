@@ -6,6 +6,7 @@
 #include "ggml-metal-tuning.h"
 
 #include "ggml-impl.h"
+#include "ggml-fa-hot.h"
 
 #include <cassert>
 #include <cstring>
@@ -187,6 +188,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows(ggml_me
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_get_rows_hot(ggml_metal_library_t lib) {
+    const char * name = "kernel_get_rows_hot";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
     return res;
@@ -2175,7 +2187,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_k
 
     char base[256];
 
-    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", ggml_type_name(op->src[1]->type));
+    const bool has_hot = ggml_flash_attn_ext_get_hot(op).type != GGML_TYPE_COUNT;
+
+    snprintf(base, 256, "kernel_flash_attn_ext_kv_%s_f16", has_hot ? "hot" : ggml_type_name(op->src[1]->type));
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
     if (!res.pipeline) {
@@ -2314,6 +2328,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     // indexed bias (FLASH_ATTN_EXT with src[7]): derived from the op, appended to the pipeline name
     const bool has_ib = op->op == GGML_OP_FLASH_ATTN_EXT && op->src[7] != nullptr;
 
+    // K/V blocks of a second type (ggml-fa-hot.h), read in place
+    const bool has_hot  = op->op == GGML_OP_FLASH_ATTN_EXT && ggml_is_quantized(kv_type) && ggml_flash_attn_ext_get_hot(op).type != GGML_TYPE_COUNT;
+    const bool cache_q8 = has_hot && op->src[1]->type == GGML_TYPE_Q8_0;
+    const bool pool_q8  = has_hot && op->src[8]->type == GGML_TYPE_Q8_0;
+
     char base[256];
     char name[256];
 
@@ -2325,7 +2344,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     if (kv_type == op->src[1]->type && op->src[1]->type != op->src[2]->type) {
         snprintf(type, sizeof(type), "%s_%s", ggml_type_name(op->src[1]->type), ggml_type_name(op->src[2]->type));
     } else {
-        snprintf(type, sizeof(type), "%s", ggml_type_name(kv_type));
+        snprintf(type, sizeof(type), "%s", has_hot ? "hot" : ggml_type_name(kv_type));
     }
 
     // do bounds checks for the mask?
@@ -2354,6 +2373,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
     if (gqa_fold > 1) {
         snprintf(name + strlen(name), 256 - strlen(name), "_gqa=%d_gwg=%d_rows=%d", gqa_fold, gqa_nwg, has_rows);
     }
+    if (has_hot) {
+        snprintf(name + strlen(name), 256 - strlen(name), "_q8=%d%d", cache_q8, pool_q8);
+    }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2376,6 +2398,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
         ggml_metal_cv_set_int32(cv, gqa_fold, FC_FLASH_ATTN_EXT + 24);
         ggml_metal_cv_set_int32(cv, gqa_nwg,  FC_FLASH_ATTN_EXT + 25);
         ggml_metal_cv_set_bool (cv, has_rows, FC_FLASH_ATTN_EXT + 26);
+
+        if (has_hot) {
+            ggml_metal_cv_set_bool(cv, cache_q8, FC_FLASH_ATTN_EXT + 27);
+            ggml_metal_cv_set_bool(cv, pool_q8,  FC_FLASH_ATTN_EXT + 28);
+        }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -2527,6 +2554,71 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
         ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_hot(
+        ggml_metal_library_t lib,
+        const ggml_tensor * op,
+        bool    has_mask,
+        bool    has_sinks,
+        bool    has_bias,
+        bool    has_scap,
+        int32_t ne,
+        int32_t nsg,
+        int32_t nwg) {
+    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+
+    const bool has_ib = op->src[7] != nullptr;
+
+    char base[256];
+    char name[256];
+
+    snprintf(base, 256, "kernel_flash_attn_ext_vec_hot_dk%d_dv%d_ne%d", (int) op->src[1]->ne[0], (int) op->src[2]->ne[0], ne);
+    const bool cache_q8 = op->src[1]->type == GGML_TYPE_Q8_0;
+    const bool pool_q8  = op->src[8]->type == GGML_TYPE_Q8_0;
+    const bool has_rows = op->src[5] != nullptr;
+
+    const bool has_tail = (has_rows ? op->src[5]->ne[0] : op->src[1]->ne[1]) % OP_FLASH_ATTN_EXT_VEC_NCPSG != 0;
+
+    // GGML_METAL_FA_HOT_SPLIT=0: one loop for both types
+    static const char * env_split = getenv("GGML_METAL_FA_HOT_SPLIT");
+    const bool split = cache_q8 != pool_q8 && !(env_split && atoi(env_split) == 0);
+
+    snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_nsg=%d_nwg=%d_ib=%d_q8=%d%d_rows=%d_tail=%d_split=%d",
+            base, has_mask, has_sinks, has_bias, has_scap, nsg, nwg, has_ib, cache_q8, pool_q8, has_rows, has_tail, split);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_VEC + 0);
+        ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_VEC + 1);
+        ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT_VEC + 2);
+        ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_VEC + 3);
+        ggml_metal_cv_set_bool(cv, has_ib,    FC_FLASH_ATTN_EXT_VEC + 8);
+
+        ggml_metal_cv_set_bool(cv, cache_q8, FC_FLASH_ATTN_EXT_VEC + 25);
+        ggml_metal_cv_set_bool(cv, pool_q8,  FC_FLASH_ATTN_EXT_VEC + 26);
+        ggml_metal_cv_set_bool(cv, has_rows, FC_FLASH_ATTN_EXT_VEC + 27);
+        ggml_metal_cv_set_bool(cv, has_tail, FC_FLASH_ATTN_EXT_VEC + 28);
+        ggml_metal_cv_set_bool(cv, split,    FC_FLASH_ATTN_EXT_VEC + 29);
+
+        ggml_metal_cv_set_int32(cv, nsg, FC_FLASH_ATTN_EXT_VEC + 22);
+        ggml_metal_cv_set_int32(cv, nwg, FC_FLASH_ATTN_EXT_VEC + 23);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+
+        // one line per process, so that a log shows which kernel ran
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            GGML_LOG_INFO("ggml_metal: decode kernel for a KV cache with a window is on (%s)\n", base);
+        }
     }
 
     return res;

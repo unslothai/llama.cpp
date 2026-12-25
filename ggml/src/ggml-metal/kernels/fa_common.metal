@@ -33,6 +33,21 @@ static inline float flash_attn_ext_rel_load(device const char * rel, int32_t i) 
     return ((device const float *) rel)[i];
 }
 
+// K/V in blocks of 256 cells of two types (ggml-fa-hot.h): off here, kernels/fa_hot.metal has the other version
+struct flash_attn_ext_one_type {
+    static constexpr constant bool enabled = false;
+
+    static inline bool is_q8(bool) {
+        return false;
+    }
+    template <short DK, short C, short NSG, short SH>
+    static inline void scores(bool, device const char *, int, threadgroup const half *, threadgroup half *, threadgroup float *, ushort, ushort) {
+    }
+    template <short DV, short C, short NSG, short SH, short PV>
+    static inline void values(bool, device const char *, int, threadgroup const float *, threadgroup half *, threadgroup float *, ushort, ushort) {
+    }
+};
+
 // ref: https://arxiv.org/pdf/2307.08691.pdf
 template<
     typename q_t,     // query types in shared memory
@@ -51,7 +66,8 @@ template<
     short DV,         // V head size
     short Q,          // queries per threadgroup
     short C,          // cache items per threadgroup
-    short NSG>        // number of simd groups
+    short NSG,        // number of simd groups
+    typename hot_t = flash_attn_ext_one_type> // K/V blocks of two types
 void kernel_flash_attn_ext_impl(
         constant ggml_metal_kargs_flash_attn_ext & args,
         device const char * q,
@@ -67,7 +83,11 @@ void kernel_flash_attn_ext_impl(
         uint3   tgpig,
         ushort  tiisg,
         ushort  sgitg,
-        device const char * ib) {
+        device const char * ib,
+        constant ggml_metal_kargs_flash_attn_ext_hot * args_hot,
+        device const char    * hk,
+        device const char    * hv,
+        device const int32_t * map) {
     using q4_t    = typename value_type_4   <q_t>::type;
     using q8x8_t  = typename value_type_8x8 <q_t>::type;
     using k4x4_t  = typename value_type_4x4 <k_t>::type;
@@ -170,6 +190,12 @@ void kernel_flash_attn_ext_impl(
 
         k += ikv2*args.nb12 + ikv3*args.nb13;
         v += ikv2*args.nb22 + ikv3*args.nb23;
+
+        if (hot_t::enabled) {
+            hk  += ikv2*args_hot->nbk2;
+            hv  += ikv2*args_hot->nbv2;
+            map += ikv3*args_hot->n_map;
+        }
     }
 
     // load heads from Q to shared memory
@@ -354,9 +380,33 @@ void kernel_flash_attn_ext_impl(
                 }
             }
 
+            // a chunk lies in one block of cells, so it has one type
+            int  nbk   = 0;
+            int  nbv   = 0;
+            bool is_q8 = false;
+
+            if (hot_t::enabled) {
+                const int  slot = map[ic/GGML_METAL_FA_HOT_BLOCK];
+                const bool hot  = slot >= 0;
+
+                nbk   = (int) (hot ? args_hot->nbk1 : args.nb11);
+                nbv   = (int) (hot ? args_hot->nbv1 : args.nb21);
+                is_q8 = hot_t::is_q8(hot);
+
+                if (hot) {
+                    const int64_t row = (int64_t) slot*GGML_METAL_FA_HOT_BLOCK + ic%GGML_METAL_FA_HOT_BLOCK;
+
+                    kc = hk + row*nbk;
+                    vc = hv + row*nbv;
+                }
+            }
+
             // Q*K^T
             // this is compile-time check, so it does not have runtime overhead
-            if (is_same<kd4x4_t, k4x4_t>::value) {
+            if (hot_t::enabled) {
+                threadgroup half * sx = shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS;
+                hot_t::template scores<DK, C, NSG, SH>(is_q8, kc, nbk, shmem_f16, sx, (threadgroup float *) ss, tiisg, sgitg);
+            } else if (is_same<kd4x4_t, k4x4_t>::value) {
                 // we can read directly from global memory
                 device      const k_t * pk = (device const k_t *) kc;
                 threadgroup const q_t * pq = sq;
@@ -577,8 +627,11 @@ void kernel_flash_attn_ext_impl(
 
             // O = O + (Q*K^T)*V
             {
-                // we can read directly from global memory
-                if (is_same<vd4x4_t, v4x4_t>::value) {
+                if (hot_t::enabled) {
+                    threadgroup half * sx = shmem_f16 + sgitg*(4*16*KV) + Q*T + Q*TS;
+                    hot_t::template values<DV, C, NSG, SH, PV>(is_q8, vc, nbv, (threadgroup float *) ss, sx, (threadgroup float *) so, tiisg, sgitg);
+                } else if (is_same<vd4x4_t, v4x4_t>::value) {
+                    // we can read directly from global memory
                     static_assert(PV8 % NSG == 0, "");
 
                     constexpr short NO = PV8/NSG;
@@ -838,7 +891,7 @@ kernel void kernel_flash_attn_ext(
 #define FWD_TMPL q_t, k_t, v_t, qk_t, s_t, o_t, kd4x4_t, nl_k, deq_k, vd4x4_t, nl_v, deq_v, DK, DV, Q, C
 #define FWD_ARGS args, q, k, v, mask, sinks, pad, blk, dst, rel, shmem_f16, tgpig, tiisg, sgitg
 // indexed bias: the impl takes the bins last
-#define FWD_ARGS_IB FWD_ARGS, ib
+#define FWD_ARGS_IB FWD_ARGS, ib, nullptr, nullptr, nullptr, nullptr
     switch (FC_flash_attn_ext_nsg) {
       // note: disabled cases to reduce library load time
       //case 1: kernel_flash_attn_ext_impl<FWD_TMPL, 1>(FWD_ARGS_IB); break;

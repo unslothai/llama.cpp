@@ -410,6 +410,9 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+// size of the KV window for every backend: recent tokens of each sequence that stay in the better type (--kv-window on)
+#define LLAMA_KV_WINDOW_DEFAULT 8192
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -664,6 +667,10 @@ struct common_params {
 
     int32_t n_ubatch_stride = 0; // set by common_fit_apply_lm_batch (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): the n_batch before it grew
     int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all
+    int32_t kv_window   = -1; // recent tokens of each sequence kept in type_kv_window, older ones in cache_type_k / cache_type_v, -1 = off, --kv-window on = LLAMA_KV_WINDOW_DEFAULT
+    int32_t kv_window_slots = 2; // sequences whose windows are in device memory at the same time, 0 = all
+    int32_t kv_sinks    = 4;  // first tokens of each sequence kept in type_kv_window as well
+    ggml_type type_kv_window = GGML_TYPE_Q8_0;
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded

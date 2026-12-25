@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+// f16 copy of K or V with blocks of 256 cells in two types (ggml-fa-hot.h): q4_0 or q8_0 in each of the two.
+// Writes [HS, KV, NH, NS] as dequant_transpose.comp does. With a list of rows KV is its length, -1 gives a row of zeros.
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint HS; // multiple of 64
+    uint NH;
+    uint KVn;
+    uint n_map;
+    uint pool0; // start of the pool rows
+    uint nel;
+    // in units of 2 bytes, pool0 too: cell, head and stream of the cache, cell and head of the pool
+    uint c1;
+    uint c2;
+    uint c3;
+    uint h1;
+    uint h2;
+    uint rows; // 1: with a list
+    uint types; // bit 0: the cache is q8_0, bit 1: the pool is q8_0, else q4_0
+} p;
+
+layout (binding = 0) readonly buffer A {uint data_c[];};
+layout (binding = 1) writeonly buffer D {uvec4 data_d[];};
+layout (binding = 2) readonly buffer H {uint data_h[];};
+layout (binding = 3) readonly buffer M {int data_map[];};
+layout (binding = 4) readonly buffer R {int data_rows[];};
+
+// must match the pipeline's wg_denoms
+const uint VALUES_PER_WORKGROUP = 4096;
+
+uint word(const bool hot, const uint i) {
+    return hot ? data_h[i] : data_c[i];
+}
+
+// 8 values from value j of block b of the row that starts at 2*a bytes (8 words of scale and values per type)
+uvec4 load8(const bool hot, const uint a, const uint b, const uint j) {
+    const bool is8 = (p.types & (hot ? 2 : 1)) != 0;
+    const uint o2  = a + b*(is8 ? 17 : 9);
+    const uint o   = o2 >> 1;
+    const bool odd = (o2 & 1) != 0;
+    const uint d0  = word(hot, o);
+    const float d  = unpackHalf2x16(odd ? d0 >> 16 : d0).x;
+    // q8_0: words j/4 and j/4 + 1, q4_0: the same of the first 16 bytes, values 16 to 31 are the high nibbles
+    const uint iw = (is8 ? j : j%16)/4;
+    const uint l0 = word(hot, o + iw);
+    const uint l1 = word(hot, o + iw + 1);
+    const uint l2 = word(hot, o + iw + 2);
+    const uint w0 = odd ? l1 : (l0 >> 16) | (l1 << 16);
+    const uint w1 = odd ? l2 : (l1 >> 16) | (l2 << 16);
+    float x[8];
+    [[unroll]] for (int e = 0; e < 4; ++e) {
+        if (is8) {
+            x[e]     = d*float(bitfieldExtract(int(w0), 8*e, 8));
+            x[e + 4] = d*float(bitfieldExtract(int(w1), 8*e, 8));
+        } else {
+            const int s = 8*e + (j >= 16 ? 4 : 0);
+            x[e]     = d*(float(bitfieldExtract(w0, s, 4)) - 8.0);
+            x[e + 4] = d*(float(bitfieldExtract(w1, s, 4)) - 8.0);
+        }
+    }
+    uvec4 r;
+    [[unroll]] for (uint e = 0; e < 4; ++e) {
+        r[e] = packHalf2x16(clamp(vec2(x[2*e], x[2*e + 1]), vec2(-65504.0), vec2(65504.0)));
+    }
+    return r;
+}
+
+void main() {
+    [[unroll]] for (uint pass = 0; pass < VALUES_PER_WORKGROUP/(256*8); ++pass) {
+        const uint e0 = gl_WorkGroupID.x*VALUES_PER_WORKGROUP + (pass*256 + gl_LocalInvocationID.x)*8;
+        if (e0 >= p.nel) {
+            return;
+        }
+        const uint i    = e0%p.HS;
+        const uint head = (e0/p.HS)%p.NH;
+        const uint col  = (e0/(p.HS*p.NH))%p.KVn;
+        const uint seq  = e0/(p.HS*p.NH)/p.KVn;
+        const uint dst  = i + (col + (head + seq*p.NH)*p.KVn)*p.HS;
+        const int  cell = p.rows != 0 ? data_rows[seq*p.KVn + col] : int(col);
+        if (cell < 0) {
+            data_d[dst/8] = uvec4(0);
+            continue;
+        }
+        const uint strm = p.rows != 0 ? 0 : seq; // the lists read one cache
+        const int  slot = data_map[strm*p.n_map + uint(cell)/256];
+        if (slot < 0) {
+            data_d[dst/8] = load8(false, uint(cell)*p.c1 + head*p.c2 + strm*p.c3, i/32, i%32);
+        } else {
+            data_d[dst/8] = load8(true, p.pool0 + (uint(slot)*256 + uint(cell)%256)*p.h1 + head*p.h2, i/32, i%32);
+        }
+    }
+}

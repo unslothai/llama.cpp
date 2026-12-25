@@ -150,7 +150,8 @@ llama_memory_context_ptr llama_kv_cache_dsa::init_batch(
             break;
         }
 
-        auto sinfos_lid = kv_lid->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_mla->has_window() ? sinfos_mla : kv_lid->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }
@@ -184,10 +185,13 @@ void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 }
 
 void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_mla->state_read(io, seq_id, flags);
+    // both caches have to use the same cells: with a KV window the main one prefers those of the saved blocks
+    std::vector<llama_kv_cache::slot_info> sinfos;
+    const bool window = kv_mla->has_window();
+    kv_mla->state_read_sinfo(io, seq_id, flags, window ? &sinfos : nullptr, nullptr);
 
     try {
-        kv_lid->state_read(io, seq_id, flags);
+        kv_lid->state_read_sinfo(io, seq_id, flags, nullptr, window ? &sinfos : nullptr);
     } catch (...) {
         // the MLA part is already restored - undo it, so that a failed restore leaves nothing behind
         kv_mla->state_clear(seq_id);

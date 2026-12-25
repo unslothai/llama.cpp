@@ -3203,6 +3203,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_seq_resident      = params.kv_unified && params.preempt_ram_mib != 0 ? (uint32_t) std::max(0, params.n_seq_resident) : 0;
 
     cparams.kv_offload_dir = params.kv_offload_dir.empty() ? nullptr : params.kv_offload_dir.c_str();
+    cparams.kv_window           = params.kv_window;
+    cparams.kv_sinks            = (uint32_t) params.kv_sinks;
+    cparams.kv_window_slots     = (uint32_t) params.kv_window_slots;
+    cparams.type_kv_window      = params.type_kv_window;
 
     return cparams;
 }

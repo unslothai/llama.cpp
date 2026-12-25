@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include "ggml-fa-hot.h"
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -2320,6 +2322,380 @@ struct test_flash_attn_ext_kv_rows_padding : public test_flash_attn_ext_kv_rows 
     }
 };
 
+// GGML_OP_FLASH_ATTN_EXT with blocks of 256 cells in a second K/V type (ggml-fa-hot.h), in the layout of a KV cache.
+// type_H = GGML_TYPE_COUNT: the same node without a pool (the plain arm of the timing)
+struct test_flash_attn_ext_hot : public test_case {
+    const int64_t hsk;
+    const int64_t hsv;
+    const int64_t nh;    // KV heads
+    const int64_t nr2;   // query heads per KV head
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_hot; // hot cells
+    const int64_t ns;    // streams
+    const ggml_type type_K;
+    const ggml_type type_H;
+    const int  fill;     // 0: the last n_hot cells are hot, 1: every other block, 2: one stream or all blocks cold, 3: causal timing mask
+    const bool sinks;
+    const float max_bias;
+    const float logit_softcap;
+    const int64_t n_kv_max; // > 0: at most that many visible cells per query (sparse)
+    const int64_t n_bins;   // > 0: indexed bias, a cell's bin is its distance
+    const int rows;         // > 0: one cache for all streams, each reads kv cells through a list: 1 of whole blocks in any order, 2 of any cells
+    const ggml_type type_V; // = type_K unless given
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "FLASH_ATTN_EXT_HOT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR9(hsk, hsv, nh, nr2, kv, nb, n_hot, ns, type_K) + ",type_H=" +
+            (type_H == GGML_TYPE_COUNT ? "none" : ggml_type_name(type_H)) + "," + VARS_TO_STR6(fill, sinks, max_bias, logit_softcap, n_kv_max, n_bins) +
+            (rows ? ",rows=" + std::to_string(rows) : "") + (type_V != type_K ? std::string(",type_V=") + ggml_type_name(type_V) : "");
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2*nh*nr2*nb*(hsk + hsv)*kv*ns;
+    }
+
+    test_flash_attn_ext_hot(int64_t hsk, int64_t hsv, int64_t nh, int64_t nr2, int64_t kv, int64_t nb, int64_t n_hot, int64_t ns,
+            ggml_type type_K, ggml_type type_H, int fill = 0, bool sinks = false, float max_bias = 0.0f, float logit_softcap = 0.0f, int64_t n_kv_max = 0, int64_t n_bins = 0, int rows = 0, ggml_type type_V = GGML_TYPE_COUNT)
+        : hsk(hsk), hsv(hsv), nh(nh), nr2(nr2), kv(kv), nb(nb), n_hot(n_hot), ns(ns), type_K(type_K), type_H(type_H), fill(fill), sinks(sinks),
+          max_bias(max_bias), logit_softcap(logit_softcap), n_kv_max(n_kv_max), n_bins(n_bins), rows(rows), type_V(type_V == GGML_TYPE_COUNT ? type_K : type_V) {}
+
+    int64_t n_blocks() const {
+        return (kv + GGML_FA_HOT_BLOCK - 1)/GGML_FA_HOT_BLOCK;
+    }
+
+    // cells of the cache: with a list 3 blocks more than all lists together
+    int64_t n_cells() const {
+        return rows ? (n_blocks()*ns + 3)*GGML_FA_HOT_BLOCK : kv;
+    }
+
+    // -1 at the end of a list
+    int64_t pad() const {
+        return rows && fill != 3 ? GGML_FA_HOT_BLOCK : 0;
+    }
+
+    bool is_hot(int64_t s, int64_t b) const {
+        switch (fill) {
+            case 1:  return (b + s) % 2 == 0;
+            case 2:  return s == 1;
+            default: return b >= n_blocks() - n_hot/GGML_FA_HOT_BLOCK;
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const bool    mla  = hsk != hsv; // V is the first hsv elements of each K head
+        const int64_t n_kv = n_cells();
+        const int64_t n_st = rows ? 1 : ns;
+
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hsk, nb, nh*nr2, ns);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * kc = ggml_new_tensor_3d(ctx, type_K, hsk*nh, n_kv + 256, n_st);
+        ggml_set_name(kc, "kc");
+        ggml_tensor * vc = mla ? kc : ggml_new_tensor_3d(ctx, type_V, hsv*nh, n_kv + 256, n_st);
+        ggml_set_name(vc, mla ? "kc" : "vc");
+
+        ggml_tensor * k = ggml_view_4d(ctx, kc, hsk, nh, n_kv, n_st, ggml_row_size(type_K, hsk),             kc->nb[1], kc->nb[2], 0);
+        ggml_tensor * v = ggml_view_4d(ctx, vc, hsv, nh, n_kv, n_st, ggml_row_size(type_V, mla ? hsk : hsv), vc->nb[1], vc->nb[2], 0);
+        k = ggml_permute(ctx, k, 0, 2, 1, 3);
+        v = ggml_permute(ctx, v, 0, 2, 1, 3);
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, ns);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * out;
+        if (rows) {
+            ggml_tensor * list = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, ns);
+            ggml_set_name(list, "rows");
+            out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, list, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
+        } else {
+            out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hsk), max_bias, logit_softcap);
+        }
+        if (sinks) {
+            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*nr2);
+            ggml_set_name(s, "s");
+            ggml_flash_attn_ext_set_sinks(out, s);
+        }
+        if (n_bins > 0) {
+            ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*nr2, nb*ns);
+            ggml_set_name(bias, "bias");
+            ggml_tensor * bias_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*ns);
+            ggml_set_name(bias_idxs, "bias_idxs");
+            ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        }
+        ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        if (type_H != GGML_TYPE_COUNT) {
+            // two spare blocks, so that the pool order differs from the order of the cells
+            const int64_t n_map  = rows ? n_kv/GGML_FA_HOT_BLOCK : n_blocks();
+            const int64_t n_rows = (n_map*n_st + 2)*GGML_FA_HOT_BLOCK;
+            const int64_t n_pool = !rows && (fill == 0 || fill == 3) ? (n_hot/GGML_FA_HOT_BLOCK*ns + 2)*GGML_FA_HOT_BLOCK : n_rows;
+            ggml_tensor * hot = ggml_new_tensor_1d(ctx, type_H, n_pool*nh*(hsk + (mla ? 0 : hsv)));
+            ggml_set_name(hot, "hot");
+            ggml_tensor * map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_map, n_st);
+            ggml_set_name(map, "map");
+            ggml_flash_attn_ext_set_hot(out, hot, map, n_pool);
+            if (rows == 1) {
+                ggml_flash_attn_ext_set_hot_block_rows(out);
+            }
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (strcmp(t->name, "bias_idxs") == 0) {
+                std::vector<int32_t> idx(ggml_nelements(t));
+                for (int64_t q = 0; q < t->ne[1]; ++q) {
+                    for (int64_t c = 0; c < kv; ++c) {
+                        idx[q*kv + c] = (int32_t) std::min<int64_t>(std::abs(kv - nb + q % nb - c), n_bins - 1);
+                    }
+                }
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> list(ggml_nelements(t), -1);
+                const int64_t n_all = n_cells()/GGML_FA_HOT_BLOCK;
+                for (int64_t s = 0; s < ns; ++s) {
+                    for (int64_t c = 0; c < kv - pad(); ++c) {
+                        const int64_t block = ((s*n_blocks() + c/GGML_FA_HOT_BLOCK)*5 + 2) % n_all;
+                        list[s*kv + c] = (int32_t) (rows == 1 ? block*GGML_FA_HOT_BLOCK + c%GGML_FA_HOT_BLOCK : (c*37 + s*11 + 5) % n_cells());
+                    }
+                }
+                ggml_backend_tensor_set(t, list.data(), 0, list.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "map") == 0) {
+                std::vector<int32_t> map(ggml_nelements(t), -1);
+                std::vector<int64_t> hot;
+                for (int64_t s = 0; s < t->ne[1]; ++s) {
+                    for (int64_t b = 0; b < t->ne[0]; ++b) {
+                        if (is_hot(s, b)) {
+                            hot.push_back(s*t->ne[0] + b);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < hot.size(); ++i) {
+                    map[hot[i]] = (int32_t) (hot.size() - i); // block 0 stays unused
+                }
+                ggml_backend_tensor_set(t, map.data(), 0, map.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                for (int64_t b = 0; b < t->ne[3]; ++b) {
+                    for (int64_t i = 0; i < t->ne[1]; ++i) {
+                        int64_t n_vis = 0;
+                        for (int64_t c = 0; c < t->ne[0]; ++c) {
+                            bool  keep = (c*7 + i*13 + b*5) % 11 != 0;
+                            float bias = 0.125f*((c + 3*i + 5*b) % 17 - 8);
+                            if (fill == 3) {
+                                keep = c <= kv - nb + i;
+                                bias = 0.0f;
+                            }
+                            if (n_kv_max > 0) {
+                                keep = (c*31 + i*17) % (kv/n_kv_max + 1) == 0 && n_vis < n_kv_max;
+                                n_vis += keep;
+                            }
+                            keep = keep && c < kv - pad();
+                            data[(b*t->ne[1] + i)*t->ne[0] + c] = ggml_fp32_to_fp16(keep ? bias : -INFINITY);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// rows of single heads of a K/V cache with a pool (ggml_get_rows_set_hot)
+struct test_get_rows_hot : public test_case {
+    const int64_t hs;
+    const int64_t nh;
+    const int64_t kv;
+    const int64_t r;  // rows per stream
+    const int64_t ns;
+    const ggml_type type_K;
+    const ggml_type type_H;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GET_ROWS_HOT";
+    }
+
+    test_group group(ggml_tensor *) override { return TEST_GROUP_ATTENTION; } // the rows of a K/V cache with a pool
+
+    std::string vars() override {
+        return VARS_TO_STR7(hs, nh, kv, r, ns, type_K, type_H);
+    }
+
+    test_get_rows_hot(int64_t hs, int64_t nh, int64_t kv, int64_t r, int64_t ns, ggml_type type_K, ggml_type type_H)
+        : hs(hs), nh(nh), kv(kv), r(r), ns(ns), type_K(type_K), type_H(type_H) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_map = kv/GGML_FA_HOT_BLOCK;
+        ggml_tensor * in = ggml_new_tensor_3d(ctx, type_K, hs, nh*kv, ns);
+        ggml_set_name(in, "in");
+        ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, r, ns);
+        ggml_set_name(rows, "rows");
+        ggml_tensor * hot = ggml_new_tensor_2d(ctx, type_H, hs*nh, (n_map*ns/2 + 2)*GGML_FA_HOT_BLOCK);
+        ggml_set_name(hot, "hot");
+        ggml_tensor * map = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_map, ns);
+        ggml_set_name(map, "map");
+        ggml_tensor * out = ggml_get_rows(ctx, in, rows);
+        ggml_get_rows_set_hot(out, hot, map, nh);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const bool is_map = strcmp(t->name, "map") == 0;
+            if (is_map || strcmp(t->name, "rows") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); ++i) {
+                    // every other block is hot, slot 0 stays unused
+                    data[i] = is_map ? (i % 2 ? (int32_t) (data.size()/2 - i/2) : -1) : (int32_t) ((i*7919 + 13) % (nh*kv));
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+static void add_fa_hot_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    const ggml_type F16 = GGML_TYPE_F16;
+    const ggml_type Q8  = GGML_TYPE_Q8_0;
+    const ggml_type Q4  = GGML_TYPE_Q4_0;
+    const ggml_type pairs[][2] = { { Q4, Q8 }, { Q4, F16 }, { Q8, F16 } };
+    for (const auto & p : pairs) {
+        for (int hs : { 64, 128, 256, 512 }) {
+            for (int nr2 : { 1, 2, 4, 6, 8 }) {
+                if (hs == 512 && nr2 == 1) {
+                    continue; // no kernel for this head size without grouped heads
+                }
+                for (int nb : { 1, 2, 3, 8, 64, 512 }) {
+                    for (int fill : { 0, 1 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2304, nb, 512, 1, p[0], p[1], fill));
+                    }
+                }
+            }
+        }
+    }
+    for (ggml_type tk : { Q4, Q8 }) {
+        for (ggml_type th : { Q4, Q8 }) {
+            for (int hs : { 32, 64, 96, 128, 256 }) {
+                for (int ns : { 1, 2 }) {
+                    test_cases.emplace_back(new test_get_rows_hot(hs, 3, 1024, 777, ns, tk, th));
+                }
+            }
+        }
+    }
+    // the other head sizes of the models
+    const int sizes[][2] = { { 32, 32 }, { 96, 64 }, { 96, 96 }, { 128, 96 }, { 160, 160 }, { 192, 128 }, { 192, 192 }, { 320, 256 }, { 576, 512 } };
+    for (const auto & hs : sizes) {
+        for (int nr2 : { 1, 4 }) {
+            for (int nb : { 1, 3, 32 }) {
+                for (int rows : { 0, 1, 2 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_hot(hs[0], hs[1], 3, nr2, 1024, nb, 256, 1, Q4, Q8, 1, false, 0.0f, 0.0f, 0, 0, rows));
+                }
+            }
+        }
+    }
+    for (int hs : { 64, 128 }) {
+        for (int nr2 : { 1, 3, 4, 6, 8 }) {
+            for (int nb : { 1, 2, 4 }) {
+                for (int ns : { 1, 2 }) {
+                    test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2304, nb, 512, ns, Q4, Q8, 1, nr2 == 4, 0.0f, 0.0f, 0, 1024));
+                }
+            }
+        }
+    }
+    // lists of cells of one cache, as for several sequences in one cache. 5 divides no number of blocks here, so the blocks are all different
+    for (int hs : { 64, 128, 256, 512 }) {
+        for (int nr2 : { 2, 4, 8 }) {
+            for (int nb : { 1, 3, 32, 512 }) {
+                for (int ns : { 1, 3 }) {
+                    for (int rows : { 1, 2 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2048, nb, 0, ns, Q4, Q8, 1, false, 0.0f, 0.0f, 0, 0, rows));
+                    }
+                }
+            }
+        }
+    }
+    // K all in q8_0, only V has cells in q4_0
+    for (int hs : { 64, 128, 256, 512 }) {
+        for (int nr2 : { 1, 2, 3, 4, 6, 8 }) {
+            for (int nb : { 1, 3, 32, 512 }) {
+                if (hs == 512 && nr2 == 1) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2304, nb, 512, 1, Q8, Q8, 1, false, 0.0f, 0.0f, 0, 0, 0, Q4));
+                if (nr2 % 2 == 0) {
+                    test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2048, nb, 0, 3, Q8, Q8, 1, false, 0.0f, 0.0f, 0, 0, 1, Q4));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 2, 4, 2304, 1, 512, 1, Q8, Q8, 1, false, 0.0f, 0.0f, 0, 1024, 0, Q4)); // indexed bias
+    for (int nr2 : { 3, 5, 7, 12, 16 }) {
+        for (int hs : { 64, 128, 256, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_hot(hs, hs, 2, nr2, 2304, 4, 512, 1, Q4, Q8, 1));
+        }
+    }
+    for (int nb : { 1, 2, 32 }) {
+        for (int ns : { 1, 2, 3 }) {
+            for (int fill : { 0, 1, 2 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 4, 4, 1024, nb, 256, ns, Q4, Q8, fill));
+                test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 4, 1, 1024, nb, 256, ns, Q4, Q8, fill, true));
+            }
+        }
+        for (int nr2 : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 4, nr2, 1024, nb, 256, 1, Q4, Q8, 1, false, 8.0f));
+            test_cases.emplace_back(new test_flash_attn_ext_hot(256, 256, 4, nr2, 1024, nb, 256, 1, Q4, Q8, 1, false, 0.0f, 50.0f));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_hot(576, 512, 1, 16, 1024, nb, 256, 1, Q4, Q8, 1));
+        test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 2, 8, 16384, nb, 1024, 1, Q4, Q8, 1, false, 0.0f, 0.0f, 512)); // sparse
+        test_cases.emplace_back(new test_flash_attn_ext_hot(128, 128, 2, 8,  1100, nb, 256, 1, Q4, Q8, 0)); // the last block is not full
+    }
+}
+
+static void add_fa_hot_perf_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    const ggml_type Q8 = GGML_TYPE_Q8_0;
+    const ggml_type Q4 = GGML_TYPE_Q4_0;
+    const ggml_type NO = GGML_TYPE_COUNT;
+    struct { int hs, nh, nr2, n_bins; } shapes[] = { { 256, 4, 6, 0 }, { 128, 4, 8, 0 }, { 512, 2, 8, 0 }, { 128, 8, 4, 0 }, { 64, 8, 4, 0 }, { 128, 8, 3, 1024 } };
+    for (const auto & s : shapes) {
+        for (int kv : { 8192, 32768, 102400 }) {
+            for (int nb : { 1, 3, 512 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_hot(s.hs, s.hs, s.nh, s.nr2, kv, nb, 0, 1, Q8, NO, 3, false, 0.0f, 0.0f, 0, s.n_bins));
+                test_cases.emplace_back(new test_flash_attn_ext_hot(s.hs, s.hs, s.nh, s.nr2, kv, nb, 0, 1, Q4, NO, 3, false, 0.0f, 0.0f, 0, s.n_bins));
+                if (kv > 4096) {
+                    test_cases.emplace_back(new test_flash_attn_ext_hot(s.hs, s.hs, s.nh, s.nr2, kv, nb, 4096, 1, Q8, Q8, 3, false, 0.0f, 0.0f, 0, s.n_bins, 0, Q4)); // K all in q8_0
+                }
+                for (int n_hot : { 1024, 4096, 16384 }) {
+                    if (n_hot < kv) {
+                        test_cases.emplace_back(new test_flash_attn_ext_hot(s.hs, s.hs, s.nh, s.nr2, kv, nb, n_hot, 1, Q4, Q8, 3, false, 0.0f, 0.0f, 0, s.n_bins));
+                    }
+                }
+                test_cases.emplace_back(new test_flash_attn_ext_hot(s.hs, s.hs, s.nh, s.nr2, kv, nb, 0, 1, Q8, NO, 3, false, 0.0f, 0.0f, 0, s.n_bins)); // A/A
+            }
+        }
+    }
+}
+
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);
 
@@ -2611,6 +2987,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
 
     add_fa_q8_verify6_cases(test_cases);
+
+    add_fa_hot_cases(test_cases);
 
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
@@ -3973,4 +4351,6 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+
+    add_fa_hot_perf_cases(test_cases);
 }

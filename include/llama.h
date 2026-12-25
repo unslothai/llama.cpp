@@ -426,6 +426,10 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         uint32_t n_ubatch_stride;   // a one-sequence batch is split into ubatches as if submitted in pieces of this many tokens, 0 = off [EXPERIMENTAL]
         uint32_t kv_resident;       // KV cells per sequence of the sparse-attention layers kept in device memory, the rest in host memory, 0 = all in device memory [EXPERIMENTAL]
+        int32_t  kv_window;         // recent positions of each sequence kept in type_kv_window while older ones stay in type_k / type_v, -1 = off [EXPERIMENTAL]
+        uint32_t kv_sinks;          // first positions of each sequence kept in type_kv_window as well
+        uint32_t kv_window_slots;   // sequences whose windows are in device memory at the same time, the others wait in host memory, 0 = all
+        enum ggml_type type_kv_window; // q8_0 or f16
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
@@ -968,6 +972,36 @@ extern "C" {
     LLAMA_API llama_pos llama_memory_seq_pos_max(
             llama_memory_t mem,
               llama_seq_id seq_id);
+
+    // KV window: if the sequence is cut to end at p_end, the position from which it has to be evaluated again so that all of its
+    // window is in type_kv_window, as after a fresh prompt. p_end if nothing is missing or there is no window
+    LLAMA_API llama_pos llama_memory_seq_window_start(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p_end);
+
+    // KV window: what the pool of recent tokens did so far, in blocks of 256 cells
+    struct llama_memory_window_info {
+        uint64_t n_converted; // left the window
+        uint64_t n_to_host;   // moved to host memory, to make room for another sequence
+        uint64_t n_from_host; // moved back
+        uint64_t n_forced;    // converted inside the window, 0 unless the pool was too small
+        uint64_t n_uncovered; // tokens that found no place in the pool, 0 unless it was too small
+        double   t_move_ms;   // time of the moves from and to host memory
+        uint32_t n_seqs;      // windows the pool holds
+    };
+
+    // false if there is no window
+    LLAMA_API bool llama_memory_window_stats(
+            llama_memory_t mem,
+            struct llama_memory_window_info * info);
+
+    // KV window: the number of sequences whose windows can be in device memory at the same time, 0 if there is no window.
+    // A batch may have more, it is computed in parts then, and their windows move between device and host memory for each part.
+    // n_want: make room for that many if there is device memory for it
+    LLAMA_API uint32_t llama_memory_window_seqs(
+            llama_memory_t mem,
+                  uint32_t n_want);
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);

@@ -269,6 +269,10 @@ public:
     // the cuts last until the next init()
     void set_cuts(const std::vector<int32_t> & cuts);
 
+    // the same boundaries wherever more than n_max sequences would come together, for a memory that cannot hold more at a time
+    void set_seq_limit(uint32_t n_max);
+    uint32_t n_seqs() const; // sequences of the batch
+
 private:
     void clear();
 

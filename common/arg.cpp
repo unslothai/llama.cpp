@@ -2992,6 +2992,55 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_RESIDENT"));
     add_opt(common_arg(
+        {"--kv-window"}, "N|on|off",
+        string_format("KV window: keep the last N tokens of each sequence in --kv-window-type and only convert them to the type of the\n"
+        "cache (-ctk / -ctv q4_0) when they get older; needs flash attention (default: off, 'on' = %d)", LLAMA_KV_WINDOW_DEFAULT),
+        [](common_params & params, const std::string & value) {
+            if (value == "on") {
+                params.kv_window = LLAMA_KV_WINDOW_DEFAULT;
+            } else if (value == "off") {
+                params.kv_window = -1;
+            } else {
+                size_t pos = 0;
+                params.kv_window = std::stoi(value, &pos);
+                if (pos != value.size()) {
+                    throw std::invalid_argument("invalid value");
+                }
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW"));
+    add_opt(common_arg(
+        {"--kv-sinks"}, "N",
+        string_format("KV window: the first N tokens of each sequence stay in --kv-window-type as well (default: %d)", params.kv_sinks),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_sinks = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SINKS"));
+    add_opt(common_arg(
+        {"--kv-window-slots"}, "N",
+        string_format("KV window: slots whose recent tokens are in device memory at the same time. Those of a slot that waits go to host memory and\n"
+        "come back unchanged; more slots at once get more device memory if it is free, else they take turns (default: %d, 0 = all slots)", params.kv_window_slots),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.kv_window_slots = value;
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW_SLOTS"));
+    add_opt(common_arg(
+        {"--kv-window-type"}, "TYPE",
+        string_format("KV window: type of the recent tokens, q8_0 or f16 (default: %s)", ggml_type_name(params.type_kv_window)),
+        [](common_params & params, const std::string & value) {
+            params.type_kv_window = kv_cache_type_from_str(value);
+            if (params.type_kv_window != GGML_TYPE_Q8_0 && params.type_kv_window != GGML_TYPE_F16) {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_WINDOW_TYPE"));
+    add_opt(common_arg(
         {"--moe-cache-fit"},
         "pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size",
         [](common_params & params) {

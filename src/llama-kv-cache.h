@@ -2,6 +2,7 @@
 
 #include "llama-batch.h"
 #include "llama-graph.h"
+#include "llama-kv-cache-hot.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
@@ -212,6 +213,7 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
@@ -246,6 +248,8 @@ public:
     // KV lend: the first cell index from which the slot search finds every cell free without wrapping around, the
     // largest over the streams of max(head, last used cell + 1)
     uint32_t lend_extent() const;
+    // no device memory for more cells: sequences may share blocks of a cache with a window; false if there is nothing to change
+    bool lend_share_blocks();
 
     // KV lend: a copy of the cells and setting them back; a cache made to share these cells (a Gemma4 assistant's view)
     // resets them in its constructor, which is harmless only while they are empty
@@ -274,6 +278,10 @@ public:
 
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
+
+    uint32_t window_seqs(uint32_t n_want) override;
+    bool window_stats(llama_memory_window_info & info) const override;
+    bool has_window() const { return hot != nullptr; } // --kv-window
 
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
@@ -374,6 +382,7 @@ public:
     void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const;
 
     void set_input_k_shift(ggml_tensor * dst) const;
+    void set_input_k_shift_hot(ggml_tensor * dst, const std::vector<int32_t> * only) const;
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
@@ -409,6 +418,19 @@ public:
 
     // resident KV window: keep the pages of the cells written by the applied ubatch in device memory
     void kv_resident_update(const slot_info & sinfo);
+
+    // KV window (llama-kv-cache-hot.h): give the cells written by the applied ubatch a place in the pool
+    void hot_update(const slot_info & sinfo, uint32_t n_kv, const llama_ubatch & ubatch);
+    // worst case for the graph reservation
+    void hot_reserve();
+    // free cells for a saved state that keep its blocks, empty if there are none
+    slot_info hot_find_cells(uint32_t strm, const std::vector<uint32_t> & saved) const;
+    // the graph of the last ubatch failed: forget the sequences whose older tokens it was moving
+    void hot_failed(const llama_kv_hot_plan & plan);
+    slot_info hot_find_slot(const llama_ubatch & ubatch) const;
+    void hot_get_blocks(const std::vector<llama_seq_id> & seq_ids, std::vector<std::pair<llama_pos, uint32_t>> & res) const;
+    bool hot_shift_rest(llama_context * lctx);
+    const llama_kv_hot * get_hot() const { return hot.get(); }
 
 private:
     const llama_model & model;
@@ -562,6 +584,13 @@ private:
 
     llama_kv_cells_vec & v_cells;
 
+    // KV window, shared with the caches that view the layers of this one; the plan is of this cache only
+    std::shared_ptr<llama_kv_hot> hot;
+    llama_kv_hot_plan             hot_plan;
+    uint32_t                      hot_id  = 0;
+    const char *                  hot_why = nullptr; // no window for this cache
+    void hot_init(uint32_t kv_size, bool offload, bool no_alloc);
+
     // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
@@ -588,7 +617,7 @@ private:
 
     ggml_cgraph * build_graph_shift(
                llm_graph_result * res,
-                  llama_context * lctx) const;
+                  llama_context * lctx, const std::vector<int32_t> * hot_only = nullptr) const;
 
     struct cell_ranges_t {
         uint32_t strm;
@@ -598,6 +627,8 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data_hot(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    bool state_read_data_hot (llama_io_read_i  & io, uint32_t strm, const slot_info & sinfo, uint32_t flags, uint32_t n_rot_k_ref, uint32_t n_rot_v_ref);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
@@ -657,6 +688,12 @@ public:
     // the row list of a sliding-window cache of one sequence, for a step of n_tokens: 0 = none, because the cells of the window are not
     // fewer than the ones a masked attention reads, or because the step is a prompt
     uint32_t get_n_kv_rows_window(uint32_t n_tokens) const;
+
+    // recent cells are read from another place (--kv-window)
+    bool has_window() const { return kv->has_window(); }
+
+    // the input tensor with the lists of rows of this ubatch
+    void note_kv_rows(const ggml_tensor * rows) const;
     uint32_t get_size() const;
 
     ggml_type type_k() const;

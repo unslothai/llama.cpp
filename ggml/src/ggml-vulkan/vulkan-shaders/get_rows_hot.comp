@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+// GET_ROWS of single heads of a K/V cache with blocks of 256 cells in two types (ggml_get_rows_set_hot): q4_0 or q8_0 in each.
+// Row r of the cache is head r % n_head of cell r / n_head.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint n;
+    uint n_head;
+    uint n_map;
+    uint ne10;
+    uint nel;   // values of the output
+    uint s11;   // entries between the lists of two streams
+    uint s1;    // floats between two rows of the output
+    uint s2;
+    // in bytes
+    uint nb01;
+    uint nb02;
+    uint nbh;   // cell of the pool
+    uint nbh_head;
+    uint types; // bit 0: the cache is q8_0, bit 1: the pool is q8_0, else q4_0
+} p;
+
+layout (binding = 0) readonly buffer A {uint data_a[];};
+layout (binding = 1) readonly buffer B {int data_b[];};
+layout (binding = 2) readonly buffer H {uint data_h[];};
+layout (binding = 3) readonly buffer M {int data_map[];};
+layout (binding = 4) writeonly buffer D {float data_d[];};
+
+uint word(const bool hot, const uint i) {
+    return hot ? data_h[i] : data_a[i];
+}
+
+uint byte_at(const bool hot, const uint o) {
+    return (word(hot, o >> 2) >> (8*(o & 3))) & 0xFF;
+}
+
+void main() {
+    const uint e = gl_WorkGroupID.x*256 + gl_LocalInvocationID.x;
+    if (e >= p.nel) {
+        return;
+    }
+    const uint i    = e%p.n;
+    const uint i10  = (e/p.n)%p.ne10;
+    const uint i11  = e/(p.n*p.ne10);
+    const uint r    = uint(data_b[i11*p.s11 + i10]);
+    const uint cell = r/p.n_head;
+    const int  slot = data_map[i11*p.n_map + cell/256];
+    const bool hot  = slot >= 0;
+    const bool is8  = (p.types & (hot ? 2 : 1)) != 0;
+    // blocks have an even size, the scale never crosses a word
+    const uint o = (hot ? (uint(slot)*256 + cell%256)*p.nbh + (r%p.n_head)*p.nbh_head : r*p.nb01 + i11*p.nb02) + (i/32)*(is8 ? 34 : 18);
+    const float d = unpackHalf2x16(word(hot, o >> 2) >> (8*(o & 2))).x;
+
+    int q;
+    if (is8) {
+        q = bitfieldExtract(int(byte_at(hot, o + 2 + i%32)), 0, 8);
+    } else {
+        const uint b = byte_at(hot, o + 2 + i%16);
+        q = int(i%32 < 16 ? b & 0xF : b >> 4) - 8;
+    }
+    data_d[i11*p.s2 + i10*p.s1 + i] = d*float(q);
+}

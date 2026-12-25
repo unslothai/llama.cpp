@@ -1526,6 +1526,14 @@ struct server_slot {
                 "   graphs reused = %10d\n",
                 llama_perf_context(ctx_tgt).n_reused);
 
+        llama_memory_window_info win;
+        if (llama_memory_window_stats(llama_get_memory(ctx_tgt), &win)) {
+            SLT_INF(*this,
+                    "       KV window = %llu blocks converted, %llu moved to host memory, %llu back (%.1f ms), %llu forced out, %llu tokens without a block, room for %u slots\n",
+                    (unsigned long long) win.n_converted, (unsigned long long) win.n_to_host, (unsigned long long) win.n_from_host, win.t_move_ms,
+                    (unsigned long long) win.n_forced, (unsigned long long) win.n_uncovered, win.n_seqs);
+        }
+
         SLT_INF(*this,
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
@@ -1779,6 +1787,70 @@ static void server_mtp_default_n_max(common_params & params, const llama_model *
                 n_max, params.speculative.draft.n_max, params.speculative.draft.n_max);
         params.speculative.draft.n_max = n_max;
         params.speculative.draft.n_min = std::min(params.speculative.draft.n_min, n_max);
+    }
+}
+
+// KV window (--kv-window) with a drafter on Vulkan: attention with several queries, as drafting needs it, is up to 2 times slower
+// there than over a q8_0 cache. The whole cache is made in the type of the window instead, never in the smaller type.
+// Not on a discrete AMD card: with 2 drafted tokens a call takes 11 to 20% less time there (R9700, Gemma-4-12B, 32K and 100K; Qwen3.5-9B 0 to 13%).
+// LLAMA_KV_WINDOW_VULKAN_DRAFT=1 keeps the window.
+static void kv_window_check_draft(common_params & params) {
+    const auto & types = params.speculative.types;
+    const bool drafts = params.speculative.has_dft() ||
+        std::any_of(types.begin(), types.end(), [](common_speculative_type t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+    if (params.kv_window < 0 || !drafts || params.n_gpu_layers == 0 || params.no_kv_offload) {
+        return;
+    }
+    const char * keep = getenv("LLAMA_KV_WINDOW_VULKAN_DRAFT");
+    if (keep != nullptr && atoi(keep) != 0) {
+        return;
+    }
+    std::vector<ggml_backend_dev_t> devs = params.devices; // empty: the ones the model loader picks, a null entry ends the list
+    if (devs.empty()) {
+        // as llama_prepare_model_devices: an integrated GPU only without a discrete one, a card that two backends see only once
+        std::vector<ggml_backend_dev_t> igpus;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(dev);
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            if (type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                if (igpus.empty() || reg == ggml_backend_dev_backend_reg(igpus.back())) {
+                    igpus.push_back(dev);
+                }
+            } else if (type == GGML_BACKEND_DEVICE_TYPE_GPU && strcmp(ggml_backend_reg_name(reg), "RPC") != 0) {
+                const auto same = [dev](ggml_backend_dev_t other) {
+                    ggml_backend_dev_props a, b;
+                    ggml_backend_dev_get_props(dev, &a);
+                    ggml_backend_dev_get_props(other, &b);
+                    return a.device_id != nullptr && b.device_id != nullptr && strcmp(a.device_id, b.device_id) == 0;
+                };
+                if (std::none_of(devs.begin(), devs.end(), same)) {
+                    devs.push_back(dev);
+                }
+            }
+        }
+        if (devs.empty()) {
+            devs = igpus;
+        }
+    }
+    for (ggml_backend_dev_t dev : devs) {
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0) {
+            continue;
+        }
+        const char * desc = ggml_backend_dev_description(dev);
+        if (desc != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU && (strstr(desc, "AMD") != nullptr || strstr(desc, "Radeon") != nullptr)) {
+            continue;
+        }
+        SRV_WRN("KV window off: with a drafter it is slow on Vulkan (%s), the whole cache is made in %s (LLAMA_KV_WINDOW_VULKAN_DRAFT=1 keeps the window)\n",
+                ggml_backend_dev_name(dev), ggml_type_name(params.type_kv_window));
+        params.kv_window = -1;
+        for (ggml_type * type : { &params.cache_type_k, &params.cache_type_v }) {
+            if (ggml_row_size(*type, 256) < ggml_row_size(params.type_kv_window, 256)) {
+                *type = params.type_kv_window;
+            }
+        }
+        return;
     }
 }
 
@@ -2126,6 +2198,7 @@ private:
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        kv_window_check_draft(params_base);
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -7970,7 +8043,64 @@ private:
         return res;
     }
 
+    // KV window (--kv-window-slots): with more busy slots than windows in device memory the slots take turns, so that the recent
+    // tokens of each move only between turns
+    std::vector<int>     window_turn;      // slots of the current turn
+    std::vector<int64_t> window_last;      // per slot: when its last turn started
+    int64_t              window_turn_t = 0;
+    bool                 window_limited = false;
+
+    void update_window_turn() {
+        std::vector<server_slot *> busy;
+        for (auto & slot : slots) {
+            if (slot.is_processing() && !slot.audio_wait && !slot.preempt_is_out() && slot.state != SLOT_STATE_WAIT_OTHER &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
+                busy.push_back(&slot);
+            }
+        }
+        window_limited = false;
+        if (busy.size() < 2) {
+            return;
+        }
+        const uint32_t n_max = llama_memory_window_seqs(llama_get_memory(ctx_tgt), (uint32_t) busy.size());
+        if (n_max == 0 || busy.size() <= n_max) {
+            return;
+        }
+        window_limited = true;
+
+        static const int64_t turn_us = [] {
+            const char * env = getenv("LLAMA_KV_WINDOW_TURN_MS");
+            return (int64_t) (env ? std::max(0, atoi(env)) : 1000)*1000;
+        }();
+
+        const int64_t t_now = ggml_time_us();
+        window_last.resize(slots.size(), 0);
+        if (t_now - window_turn_t >= turn_us) {
+            window_turn.clear();
+        }
+        window_turn.erase(std::remove_if(window_turn.begin(), window_turn.end(), [&](int id) {
+            return std::none_of(busy.begin(), busy.end(), [&](const server_slot * s) { return s->id == id; });
+        }), window_turn.end());
+        if (window_turn.empty()) {
+            window_turn_t = t_now;
+        }
+        std::stable_sort(busy.begin(), busy.end(), [&](const server_slot * a, const server_slot * b) { return window_last[a->id] < window_last[b->id]; });
+        for (const server_slot * s : busy) {
+            if (window_turn.size() < n_max && std::find(window_turn.begin(), window_turn.end(), s->id) == window_turn.end()) {
+                window_turn.push_back(s->id);
+                window_last[s->id] = t_now;
+                SLT_DBG(*s, "%s", "KV window: turn starts\n");
+            }
+        }
+    }
+
+    bool window_waits(const server_slot & slot) const {
+        return window_limited && std::find(window_turn.begin(), window_turn.end(), slot.id) == window_turn.end();
+    }
+
     void pre_decode() {
+        update_window_turn();
+
         // start populating the batch for this iteration
         batch.clear();
 
@@ -8001,6 +8131,10 @@ private:
             // a prompt has this step for itself
             if (step_kind == SERVER_STEP_PROMPT) {
                 slot.i_batch = -1;
+                return;
+            }
+
+            if (window_waits(slot)) {
                 return;
             }
 
@@ -8283,7 +8417,7 @@ private:
                 }
 
                 // [preempt] a parked slot holds no cells and takes no part in the batch
-                if (slot.preempt_is_out()) {
+                if (slot.preempt_is_out() || window_waits(slot)) {
                     return;
                 }
 
@@ -8537,6 +8671,26 @@ private:
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens() && llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id) == -1) {
                                 SLT_ERR(slot, "no cells for %d of %d cached tokens, the whole prompt is processed again\n", n_past, (int) slot.prompt.tokens.size());
                                 n_past = 0;
+                            }
+
+                            // KV window: after a cut the tokens before it can be left in the smaller type only, evaluate that part again,
+                            // so that the answer does not depend on what the slot held before (LLAMA_KV_WINDOW_REDO=0: keep them as they are)
+                            static const bool window_redo = [] {
+                                const char * env = getenv("LLAMA_KV_WINDOW_REDO");
+                                return env == nullptr || atoi(env) != 0;
+                            }();
+                            if (n_past > 0 && window_redo) {
+                                const llama_pos p_end = slot.prompt.tokens.pos_next(n_past);
+                                const llama_pos p_new = llama_memory_seq_window_start(llama_get_memory(ctx_tgt), slot.id, p_end);
+                                if (p_new < p_end && slot.prompt.tokens.has_mtmd) {
+                                    SLT_WRN(slot, "KV window: %d tokens before the cut stay in the smaller type (prompt with images)\n", (int) (p_end - p_new));
+                                } else if (p_new < p_end) {
+                                    const int n_old = n_past;
+                                    while (n_past > 0 && slot.prompt.tokens.pos_next(n_past) > p_new) {
+                                        n_past--;
+                                    }
+                                    SLT_INF(slot, "KV window: evaluating %d cached tokens again (n_past = %d)\n", n_old - n_past, n_past);
+                                }
                             }
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
