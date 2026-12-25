@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Check that the hipBLASLt kernels of a gfx12 ROCm bundle carry AMD's register waits.
+"""Check that the hipBLASLt kernels of a gfx12 ROCm bundle carry AMD's register waits (`s_wait_alu`).
 
-On gfx1200 / gfx1201 a register that a vector instruction has read must be waited for before it is
-written and read again. hipBLASLt emits these waits (`s_wait_alu`) since ROCm/rocm-libraries#16097
-(2026-11-24). `extop_<gfx>.co` is a small uncompressed code object from the same generator: it has the
-waits in a build with that change and none before it, so it shows which kind of build was bundled.
-
-ROCm 7.13 gives rare wrong 16-bit matrix products on an R9700 (ROCm/rocm-libraries#17314). The waits are
-AMD's repair of a hazard, not a proven cure of those products: nightlies from 20261107 and 20261125 have
-none and gave no wrong product in our test either.
+hipBLASLt emits them since ROCm/rocm-libraries#16097 (2026-11-24). `extop_<gfx>.co` is an uncompressed code
+object of the same generator, so it shows whether the bundled build has that change. The waits mark a new
+enough build; they are not a proven cure for the wrong products of ROCm/rocm-libraries#17314.
 """
 
 from __future__ import annotations

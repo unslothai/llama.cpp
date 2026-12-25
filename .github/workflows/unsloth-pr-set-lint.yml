@@ -28,6 +28,7 @@ on:
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
       - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/check_hipblaslt_waits.py
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh
@@ -70,6 +71,7 @@ on:
       - scripts/unsloth/carry_vintage.py
       - scripts/unsloth/sync_deletes.py
       - scripts/unsloth/relocate_kpack.py
+      - scripts/unsloth/check_hipblaslt_waits.py
       - scripts/unsloth/slice_*.sh
       - scripts/unsloth/slim_source_archive.sh
       - scripts/unsloth/link_bundle_copies.sh

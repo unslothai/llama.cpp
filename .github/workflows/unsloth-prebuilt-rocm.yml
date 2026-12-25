@@ -725,7 +725,7 @@ jobs:
         python kpack-tooling\scripts\unsloth\relocate_kpack.py --bundle llama.cpp\build\bin --kpack-src C:\opt\rocm\.kpack --archs "$env:MAPPED_TARGET"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    # Warns only: Windows is held at nightly 20261107 (unslothai/unsloth#18563), which has no waits; its kernels gave no wrong product in our test.
+    # Warns only: Windows is held at nightly 20261107 (unslothai/unsloth#18563), which has no waits.
     - name: Check the RX 9000 hipBLASLt kernels
       if: ${{ (matrix.slice || 0) == 0 && matrix.gfx_target == 'gfx120X' }}
       run: |
