@@ -158,14 +158,17 @@ struct mailbox {
 #else
     ~mailbox() { free(mb); }
 #endif
-    // play the device: write the job, raise req_seq, wait for done_seq
-    void run(int layer, int n_tokens, int n_ids, const float * x, const int32_t * cpu_ids) {
+    // play the device: write the job and raise req_seq
+    void submit(int layer, int n_tokens, int n_ids, const float * x, const int32_t * cpu_ids) {
         memcpy(mb + ggml_cpu_expert_mb_ids(n_embd, n_ids_max, n_tok_max), cpu_ids, sizeof(int32_t)*n_ids*n_tokens);
         memcpy(mb + ggml_cpu_expert_mb_x(n_embd, n_ids_max, n_tok_max), x, sizeof(float)*n_embd*n_tokens);
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_LAYER)    = layer;
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_N_TOKENS) = n_tokens;
         *(int32_t *) (mb + GGML_CPU_EXPERT_MB_N_IDS)    = n_ids;
         seq_store_release(mb + GGML_CPU_EXPERT_MB_REQ_SEQ, ++seq);
+    }
+    void run(int layer, int n_tokens, int n_ids, const float * x, const int32_t * cpu_ids) {
+        submit(layer, n_tokens, n_ids, x, cpu_ids);
         while (seq_load_acquire(mb + GGML_CPU_EXPERT_MB_DONE_SEQ) != seq) {
         }
     }
@@ -246,6 +249,42 @@ static int test_correctness(ggml_backend_t be, const ggml_cpu_expert_pool_i * ap
             }
         }
     }
+    // Two outstanding requests with different sequence numbers, on the same pool.
+    mailbox other(n_embd, n_ids, n_tok_max);
+    const int ch2 = api->add_channel(pool, other.mb, other.size, n_embd, n_ids, n_tok_max);
+    ggml_cpu_expert_layer layer = { sets[0].gate, sets[0].up, nullptr, sets[0].down, cases[0].glu };
+    const int second = api->add_layer(pool, ch2, &layer);
+    if (ch2 < 0 || second < 0) { fprintf(stderr, "second channel setup failed\n"); abort(); }
+    api->kick(pool);
+    const int32_t id = 0;
+    std::vector<float> x(n_embd, 0.25f);
+    for (int i = 0; i < 128; ++i) {
+        x[0] = float(i);
+        mb.submit(layers[0], 1, 1, x.data(), &id);
+        other.submit(second, 1, 1, x.data(), &id);
+        const int64_t deadline = now_ns() + 5000000000LL;
+        while (seq_load_acquire(mb.mb + GGML_CPU_EXPERT_MB_DONE_SEQ) != mb.seq ||
+               seq_load_acquire(other.mb + GGML_CPU_EXPERT_MB_DONE_SEQ) != other.seq) {
+            if (now_ns() > deadline) { fprintf(stderr, "missing expert pool completion at pair %d\n", i); abort(); }
+        }
+        if (memcmp(mb.y(), other.y(), n_embd*sizeof(float)) != 0) {
+            fprintf(stderr, "expert pool channel mismatch at pair %d\n", i);
+            n_fail++;
+        }
+        n_run++;
+    }
+    // The channel being removed is idle. The other one may be in either phase.
+    mb.submit(layers[0], 1, 1, x.data(), &id);
+    api->remove_channel(pool, ch2);
+    const int64_t deadline = now_ns() + 5000000000LL;
+    while (seq_load_acquire(mb.mb + GGML_CPU_EXPERT_MB_DONE_SEQ) != mb.seq) {
+        if (now_ns() > deadline) { fprintf(stderr, "lost job during channel removal\n"); abort(); }
+    }
+    if (memcmp(mb.y(), other.y(), n_embd*sizeof(float)) != 0) {
+        fprintf(stderr, "expert pool output changed during channel removal\n");
+        n_fail++;
+    }
+    n_run++;
     ggml_cpu_expert_pool_stats st;
     api->get_stats(pool, &st);
     printf("%d of %d cases bit-identical (pool: %d workers, %lld jobs, %lld expert-tokens)\n", n_run - n_fail, n_run, st.n_threads, (long long) st.n_jobs, (long long) st.n_experts);

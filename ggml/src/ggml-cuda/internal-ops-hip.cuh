@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -119,18 +120,32 @@ struct hip_host_worker {
         gen_seen.store(INT64_MAX);
     }
 
-    void add(char * mb) {
+    // false if the system has no thread left: nobody would answer the calls of mb
+    bool add(char * mb) {
         std::lock_guard<std::mutex> one(lifecycle);
         std::lock_guard<std::mutex> lock(mutex);
-        mailboxes.push_back(mb);
-        n_mailboxes.fetch_add(1);
-        gen.fetch_add(1);
         if (!thread.joinable()) {
             stop.store(false);
             gen_seen.store(0);
-            thread = std::thread([this] { run(); });
+            try {
+                thread = std::thread([this] { run(); });
+            } catch (const std::system_error & e) {
+                static const bool fallback = [] {
+                    const char * v = getenv("GGML_CUDA_HOST_MAILBOX_FALLBACK");
+                    return v == nullptr || strcmp(v, "0") != 0;
+                }();
+                if (!fallback) {
+                    throw;
+                }
+                GGML_LOG_WARN("%s: cannot start the thread for the host calls (%s), the device computes the experts of the CPU share\n", __func__, e.what());
+                return false;
+            }
         }
+        mailboxes.push_back(mb);
+        n_mailboxes.fetch_add(1);
+        gen.fetch_add(1);
         cv.notify_one();
+        return true;
     }
 
     // on return the thread does not touch mb any more
@@ -196,7 +211,10 @@ void * ggml_cuda_hip_alloc_coherent(size_t size, void ** dev_ptr) {
         *dev_ptr = dev;
     }
     memset(ptr, 0, size);
-    hip_host_worker::get().add((char *) ptr);
+    if (!hip_host_worker::get().add((char *) ptr)) {
+        (void) hipHostFree(ptr);
+        return nullptr;
+    }
     return ptr;
 }
 
