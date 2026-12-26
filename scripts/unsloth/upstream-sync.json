@@ -18,6 +18,8 @@
     "     `removed_ok` lists upstream repo-metadata files master deleted on purpose (AGENTS.md",
     "     8700cfd7f, CLAUDE.md 4f39f5756, CODEOWNERS 43b49facd, 2026-08-27/31). Only their",
     "     deletion is waived, never an edit.",
+    "     `added_ok` lists the two license texts for Unsloth's own files, which are no source. Only",
+    "     their addition is waived: if upstream gets a file of that name, the check is red again.",
     "",
     "Note for whoever runs the next sync: verify_upstream_sync.py derives its base from",
     "merge-base(--fork, --upstream). Pass a --fork ref whose ancestry is already correct, or it",
@@ -26,5 +28,6 @@
   "tag": "b11887",
   "commit": "6050b467c07a95c7b87debd4ddac2f8ba8d9b807",
   "synced_at": "2026-10-25",
-  "removed_ok": ["AGENTS.md", "CLAUDE.md", "CODEOWNERS"]
+  "removed_ok": ["AGENTS.md", "CLAUDE.md", "CODEOWNERS"],
+  "added_ok": ["licenses/LICENSE-Unsloth-AGPL-3.0", "licenses/README.md"]
 }
