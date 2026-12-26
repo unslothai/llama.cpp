@@ -2489,7 +2489,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (chain_cut.on()) {
                 if (many) {
                     n_send = send_max > 0 ? std::min(send_max, cut_many) : cut_many;
-                } else {
+                } else if (!(sample && params.n_min > 1)) {
+                    // a drawn draft below the minimum length is dropped whole: if the rule ended it there, that would depend on its tokens
                     cut = chain_cut;
                 }
             }
