@@ -29,13 +29,14 @@ struct ggml_cuda_unroll<1> {
     }
 };
 
-// a*b for factors of at most 24 bits including the sign. AMD GPUs need four times as long for the product of two 32 bit integers
+// a*b for factors of at most 24 bits including the sign. AMD GPUs need four times as long for the product of two 32 bit integers.
+// Only the families where it was measured to be faster: a W6800 (RDNA 2) and an RX 9060 XT (RDNA 4). Not faster on a Radeon 8060S (RDNA 3.5).
 static __device__ __forceinline__ int ggml_cuda_mul24(const int a, const int b) {
-#if defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA4))
     return __mul24(a, b);
 #else
     return a*b;
-#endif // defined(GGML_USE_HIP)
+#endif // defined(GGML_USE_HIP) && (defined(RDNA2) || defined(RDNA4))
 }
 
 static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, int c) {
