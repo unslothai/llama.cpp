@@ -903,6 +903,13 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+
+    // an MTP-only file whose output.weight was not loaded because it reads the target's (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1):
+    // where that tensor is in the file, so the draft context can check it against the target's before it borrows it
+    std::string output_shared_path;
+    size_t      output_shared_offs  = 0;
+    size_t      output_shared_bytes = 0;
+    ggml_type   output_shared_type  = GGML_TYPE_COUNT;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 

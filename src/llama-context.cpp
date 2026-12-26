@@ -224,6 +224,46 @@ static const char * llama_one_pass_env(const char * name, const char * measured)
     return LLAMA_PROMPT_ONE_PASS_MIN != nullptr && (strcmp(LLAMA_PROMPT_ONE_PASS_MIN, "auto") == 0 || atoi(LLAMA_PROMPT_ONE_PASS_MIN) > 0) ? measured : nullptr;
 }
 
+// LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: the draft computes its logits with the target's output.weight, so that tensor must be
+// the very bytes its own file holds; read both in chunks (the file at its offset, the target from its backend) and compare
+static void llama_check_shared_output(const llama_model & model, const llama_model & tgt) {
+    const ggml_tensor * out = tgt.output;
+    if (out == nullptr || out->type != model.output_shared_type || ggml_nbytes(out) != model.output_shared_bytes ||
+            out->ne[0] != model.hparams.n_embd) {
+        throw std::runtime_error("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: the target's output.weight differs in type or size from the MTP file's");
+    }
+    const int64_t t0 = ggml_time_us();
+    FILE * f = fopen(model.output_shared_path.c_str(), "rb");
+    if (f == nullptr) {
+        throw std::runtime_error("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: cannot reopen " + model.output_shared_path);
+    }
+    const size_t chunk = 64u << 20;
+    std::vector<uint8_t> a(chunk), b(chunk);
+    bool same = true;
+    size_t done = 0;
+    while (done < model.output_shared_bytes && same) {
+        const size_t n = std::min(chunk, model.output_shared_bytes - done);
+#ifdef _WIN32
+        const bool ok_seek = _fseeki64(f, (__int64) (model.output_shared_offs + done), SEEK_SET) == 0;
+#else
+        const bool ok_seek = fseeko(f, (off_t) (model.output_shared_offs + done), SEEK_SET) == 0;
+#endif
+        if (!ok_seek || fread(a.data(), 1, n, f) != n) {
+            fclose(f);
+            throw std::runtime_error("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: cannot read output.weight from " + model.output_shared_path);
+        }
+        ggml_backend_tensor_get(out, b.data(), done, n);
+        same = memcmp(a.data(), b.data(), n) == 0;
+        done += n;
+    }
+    fclose(f);
+    if (!same) {
+        throw std::runtime_error("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: the MTP file's output.weight is not the target's (different bytes): unset it");
+    }
+    LLAMA_LOG_INFO("%s: NemoChonk MTP draft reads the target's output.weight (%.2f MiB, same bytes, checked in %.0f ms, LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1)\n",
+        __func__, model.output_shared_bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -369,8 +409,10 @@ llama_context::llama_context(
     cparams.tok_embd_tgt = nullptr;
     cparams.output_tgt   = nullptr;
     // a vocab-only model has no tensors at all
-    if (!hparams.vocab_only && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE) &&
-            (model.tok_embd == nullptr || model.output == nullptr)) {
+    // a NemoChonk MTP file loaded without its output.weight (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1) borrows the target's the same way
+    const bool nemochonk_shared_output = model.arch == LLM_ARCH_NEMOCHONK && model.output == nullptr && !model.output_shared_path.empty();
+    if (!hparams.vocab_only && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE ||
+            nemochonk_shared_output) && (model.tok_embd == nullptr || model.output == nullptr)) {
         const llama_model * tgt = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
         if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && tgt == nullptr && model.no_alloc()) {
             // memory fitting measures the head without a live target
@@ -400,6 +442,10 @@ llama_context::llama_context(
             if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !tgt || !tgt->tok_embd || !tgt->output ||
                 tgt->hparams.n_embd != model.hparams.n_embd || tgt->vocab.n_tokens() != model.vocab.n_tokens()) {
                 throw std::runtime_error(model.arch_name() + " head without token_embd/output only works as an MTP draft (--spec-type draft-mtp) of a matching target");
+            }
+            // a measurement next to an allocation-free target (memory fitting) has no bytes to compare
+            if (nemochonk_shared_output && !model.no_alloc() && tgt->output->data != nullptr && tgt->output->buffer != nullptr) {
+                llama_check_shared_output(model, *tgt);
             }
             cparams.model_tgt    = tgt;
             cparams.tok_embd_tgt = tgt->tok_embd;

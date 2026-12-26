@@ -9,6 +9,15 @@
 #include <set>
 #include <utility>
 
+// LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1 (default off): the MTP sidecar borrows the target's output.weight, see load_arch_tensors
+static bool nemochonk_mtp_share_output() {
+    static const bool on = [] {
+        const char * env = getenv("LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT");
+        return env != nullptr && atoi(env) != 0;
+    }();
+    return on;
+}
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -93,9 +102,22 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
-    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
+    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
+    // LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: an MTP-only file (the MTP sidecar) leaves its output.weight in the file and the draft
+    // context reads the target's, after checking that the bytes are the same (llama_context), which saves its device copy
+    const auto * w_out = ml.get_weight(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str());
+    if (nf.trunk && w_out != nullptr && nemochonk_mtp_share_output()) {
+        output_shared_path  = ml.files.at(w_out->idx)->path();
+        output_shared_offs  = w_out->offs;
+        output_shared_bytes = ggml_nbytes(w_out->tensor);
+        output_shared_type  = w_out->tensor->type;
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, TENSOR_SKIP | TENSOR_NOT_REQUIRED);
+        LLAMA_LOG_INFO("%s: NemoChonk MTP file: output.weight (%.2f MiB) is not loaded, the draft reads the target's "
+            "(LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1)\n", __func__, output_shared_bytes/1024.0/1024.0);
+    } else {
+        output   = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
+    }
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
@@ -239,7 +261,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    // a NemoChonk MTP file loaded without its output.weight reads the target's (LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1)
+    res->t_logits = build_lora_mm(model.output ? model.output : cparams.output_tgt, x);
     cb(res->t_logits, "result_output", -1);
 }
 
