@@ -146,6 +146,7 @@
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
 #define FC_QSA_TOPK                    2700
+#define FC_IM2COL                      2800
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -985,6 +986,8 @@ typedef struct {
     int32_t  KH;
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
+    int32_t  OH;
 } ggml_metal_kargs_im2col;
 
 typedef struct {

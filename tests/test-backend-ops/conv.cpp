@@ -984,6 +984,25 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
 void add_perf_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
+    // im2col 1D: audio codecs, vocoders, the first layers of Whisper, a depthwise convolution over the batch
+    for (int k : { 1, 3, 7 }) {
+        test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {245760, 128, 1, 1}, {k, 128, 128, 1}, 1, 0, k/2, 0, 1, 0, false));
+    }
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {61440, 256, 1, 1}, {7, 256, 256, 1}, 1, 0, 27, 0, 9, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {3000,  128, 1, 1}, {3, 128, 1280, 1}, 1, 0, 1, 0, 1, 0, false));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {3000, 1280, 1, 1}, {3, 1280, 1280, 1}, 2, 0, 1, 0, 1, 0, false));
+
+    // im2col 2D: UNet and VAE convolutions, patch embeddings
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {  64,   64, 320, 1}, { 3,  3, 320, 320}, 1, 1, 1, 1, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {  16,   16, 1280, 2}, { 3,  3, 1280, 1280}, 1, 1, 1, 1, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {1024, 1024, 128, 1}, { 3,  3, 128, 128}, 1, 1, 1, 1, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, { 256,  256, 512, 1}, { 1,  1, 512, 512}, 1, 1, 0, 0, 1, 1, true));
+    test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, { 896,  896,   3, 1}, {14, 14,   3, 1152}, 14, 14, 0, 0, 1, 1, true));
+
+    // conv_transpose_1d: upsampling layers of audio decoders
+    test_cases.emplace_back(new test_conv_transpose_1d({800, 512, 1, 1}, {16, 256, 512, 1}, 8));
+    test_cases.emplace_back(new test_conv_transpose_1d({250, 512, 1, 1}, {20, 256, 512, 1}, 10));
+
     // POOL_2D max over MiniMax-M3 indexer block scores:
     // sc is [n_ps, n_head=4, n_tokens] and gets ggml_pool_2d(.., MAX, blk=128, 1, blk=128, 1, 0, 0).
     for (int64_t n_ps : { 8192, 32768 }) {
