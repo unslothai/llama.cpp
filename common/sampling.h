@@ -126,7 +126,13 @@ struct common_sampler_ids_only_scope {
 //
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
 
+// true if the chain's last sampler remembers the token it drew itself (Mirostat 1 and 2, adaptive-p). Rejection sampling
+// may emit another token than that one, so these chains are verified by matching: every emitted token is the chain's own draw.
+// LLAMA_SPEC_STATEFUL_MATCH=0: always false (old behaviour)
+bool common_sampler_draw_has_history(const common_params_sampling & params);
+
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
+// a chain with common_sampler_draw_has_history is verified by matching instead
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]

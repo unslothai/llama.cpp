@@ -350,6 +350,9 @@ set_tests_properties(
     PROPERTIES FIXTURES_SETUP speculative-model
 )
 
+# which samplers remember the token they drew themselves (LLAMA_SPEC_STATEFUL_MATCH), and a copy keeps the state of every sampler
+llama_build_and_test(test-sampler-draw-history.cpp ARGS "${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf")
+
 # rejection verify across checkpoint restores (LLAMA_SPEC_REJECT_RNG_CARRY): the emitted tokens follow the target
 llama_build_and_test(test-spec-reject-rng-carry.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")

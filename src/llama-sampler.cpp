@@ -4406,11 +4406,23 @@ static struct llama_sampler * llama_sampler_adaptive_p_clone(const struct llama_
     auto * result     = llama_sampler_init_adaptive_p(ctx->target, ctx->decay, ctx->seed);
     auto * result_ctx = (llama_sampler_adaptive_p *) result->ctx;
 
-    // copy everything (target, decay, seed, and RNG are already set)
+    // copy everything (target, decay and seed are already set)
     result_ctx->weighted_sum      = ctx->weighted_sum;
     result_ctx->total_weight      = ctx->total_weight;
     result_ctx->pending_token_id  = ctx->pending_token_id;
     result_ctx->pending_token_idx = ctx->pending_token_idx;
+
+    // the RNG too: a new one starts again at the seed, so a speculative checkpoint restore would draw with the same numbers
+    // after every rejected draft. LLAMA_SPEC_STATEFUL_MATCH=0: old behaviour
+    static const bool copy_rng = [] {
+        const char * env = getenv("LLAMA_SPEC_STATEFUL_MATCH");
+        return env == nullptr || strcmp(env, "0") != 0;
+    }();
+    if (copy_rng) {
+        result_ctx->seed_cur       = ctx->seed_cur;
+        result_ctx->rng            = ctx->rng;
+        result_ctx->original_probs = ctx->original_probs;
+    }
 
     return result;
 }
