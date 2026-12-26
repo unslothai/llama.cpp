@@ -7381,8 +7381,27 @@ static bool ggml_backend_cuda_experts_at(ggml_backend_t backend, const ggml_cgra
 #endif
 }
 
+// "ggml_backend_mm_id_join": from now on up to n_max MUL_MAT_ID nodes with the same experts that follow each other in a graph run as one product,
+// 0 or 1: each alone (default). Returns how many products were joined so far
+static int64_t ggml_backend_cuda_mm_id_join(ggml_backend_t backend, int n_max) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(backend, n_max); // tested on NVIDIA only
+    return -1;
+#else
+    if (!ggml_backend_is_cuda(backend)) {
+        return -1;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->mm_id_join = n_max;
+    return cuda_ctx->mm_id_joined;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_mm_id_join") == 0) {
+        return (void *)ggml_backend_cuda_mm_id_join;
+    }
     if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) { // false: decoding copies the cache, one of the better type is read in place
         return (void *)ggml_cuda_fattn_hot_in_place;
     }

@@ -21,6 +21,7 @@
 #include "hc-mix.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
+#include "mmid.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -3772,9 +3773,61 @@ static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggm
     return last - i;
 }
 
+// Off unless the backend was asked to ("ggml_backend_mm_id_join"): MUL_MAT_ID nodes with the same experts that follow each other, the ubatches of a
+// layer-major prompt, in one launch
+static int ggml_cuda_try_join_mul_mat_id(ggml_backend_cuda_context & cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    if (cuda_ctx.mm_id_join < 2 || cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !cuda_ctx.stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx.device].cc;
+    ggml_tensor * parts[GGML_CUDA_MM_IDS_JOIN_MAX];
+    int last[GGML_CUDA_MM_IDS_JOIN_MAX];
+    int n = 0;
+    for (int j = i; j < cgraph->n_nodes && n < std::min(cuda_ctx.mm_id_join, GGML_CUDA_MM_IDS_JOIN_MAX); ++j) {
+        ggml_tensor * node = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        // a short last ubatch takes another kernel: it stays alone
+        if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != cgraph->nodes[i]->src[0] || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                !ggml_cuda_mul_mat_id_takes_mmq(node, cc)) {
+            break;
+        }
+        parts[n]  = node;
+        last[n++] = j;
+    }
+    if (n < 2 || !ggml_cuda_mul_mat_q_join_supported(parts, n, cc)) {
+        return 0;
+    }
+    // no node may read what an earlier one writes
+    for (int m = 1; m < n; ++m) {
+        for (int k = 1; k < GGML_MAX_SRC; ++k) {
+            for (const ggml_tensor * s = parts[m]->src[k]; s != nullptr; s = s->view_src) {
+                if (std::find(parts, parts + m, s) != parts + m) {
+                    return 0;
+                }
+            }
+        }
+    }
+    ggml_cuda_mul_mat_q_join(cuda_ctx, parts, n);
+    if (cuda_ctx.mm_id_joined++ == 0) {
+        int64_t n_tokens = 0;
+        for (int m = 0; m < n; ++m) {
+            n_tokens += parts[m]->ne[2];
+        }
+        GGML_LOG_INFO("%s: %d expert products of %s run as one, %lld tokens (LLAMA_MOE_PROMPT_JOIN)\n", __func__, n, parts[0]->src[0]->name,
+            (long long) n_tokens);
+    }
+    return last[n - 1] - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_U) { // no other fusion reads this layout
         return ggml_cuda_u4_try_fuse(*cuda_ctx, cgraph, i);
+    }
+
+    if (int n = ggml_cuda_try_join_mul_mat_id(*cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (int n = ggml_cuda_try_fuse_moe_ffn_wmma(cuda_ctx, cgraph, i)) {

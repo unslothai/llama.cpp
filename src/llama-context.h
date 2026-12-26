@@ -991,6 +991,9 @@ public:
     static bool cut_filled(const cut_snap & cs);
     static bool cut_eval_cb(ggml_tensor * t, bool ask, void * user_data);
 private:
+    static int lm_join();     // LLAMA_MOE_PROMPT_JOIN
+    void lm_join_set(int n);  // tells the backends how many expert products may be joined
+
     // ubatches processed (0: none), < 0 on error with ret = the decode() return
     int decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
             int64_t & n_tokens_prev, bool & more, int & ret);

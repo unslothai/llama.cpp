@@ -875,3 +875,60 @@ void ggml_cuda_launch_mm_ids_place(ggml_cuda_mm_id_tile_spec * tile_spec, const 
     const int block_size = 256;
     mm_ids_place<<<(n_tiles + block_size - 1)/block_size, block_size, 0, stream>>>(tile_spec, n_tiles, n_experts, table);
 }
+
+static __device__ __forceinline__ int mm_ids_join_part(const ggml_cuda_mm_ids_join_parts & parts, const int it) {
+    int m = 0;
+    while (m + 1 < parts.n && it >= parts.first[m + 1]) {
+        m++;
+    }
+    return m;
+}
+
+static __global__ void mm_ids_join(
+        const ggml_cuda_mm_ids_join_parts parts, int32_t * __restrict__ ids_dst, int32_t * __restrict__ ids_src1, const int n_expert_used, const bool inverse) {
+    const int n_rows = parts.first[parts.n]*n_expert_used;
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n_rows) {
+        return;
+    }
+    const int row = ids_dst[i];
+    const int it  = row / n_expert_used;
+    const int iex = row - it*n_expert_used;
+    const int m   = mm_ids_join_part(parts, it);
+    const int itl = it - parts.first[m];
+    ids_dst[i] = parts.dst[m] + itl*parts.dst_col + iex*parts.dst_channel;
+    if (!inverse) {
+        ids_src1[i] = parts.src1[m] + itl*parts.src1_col + (iex % parts.nchannels_y)*parts.src1_channel;
+    }
+}
+
+void ggml_cuda_launch_mm_ids_join(
+        const ggml_cuda_mm_ids_join_parts & parts, int32_t * ids_dst, int32_t * ids_src1, const int n_expert_used, const bool inverse, cudaStream_t stream) {
+    const int block_size = 256;
+    const int num_blocks = (parts.first[parts.n]*n_expert_used + block_size - 1)/block_size;
+    mm_ids_join<<<num_blocks, block_size, 0, stream>>>(parts, ids_dst, ids_src1, n_expert_used, inverse);
+}
+
+// one block per 64 tokens. Usually nothing is skipped and the blocks only read the ids
+static __global__ void mm_ids_join_zero(
+        const ggml_cuda_mm_ids_join_parts parts, const int32_t * __restrict__ ids, float * __restrict__ dst, const int nrows, const int n_expert_used) {
+    const int it0 = blockIdx.x*64;
+    const int it1 = min(it0 + 64, parts.first[parts.n]);
+    for (int it = it0; it < it1; ++it) {
+        for (int iex = 0; iex < n_expert_used; ++iex) {
+            if (ids[it*n_expert_used + iex] >= 0) {
+                continue;
+            }
+            const int     m   = mm_ids_join_part(parts, it);
+            const int64_t row = parts.dst[m] + (int64_t) (it - parts.first[m])*parts.dst_col + iex*parts.dst_channel;
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                dst[row*GGML_CUDA_MM_IDS_JOIN_UNIT + i] = 0.0f;
+            }
+        }
+    }
+}
+
+void ggml_cuda_launch_mm_ids_join_zero(
+        const ggml_cuda_mm_ids_join_parts & parts, const int32_t * ids, float * dst, const int nrows, const int n_expert_used, cudaStream_t stream) {
+    mm_ids_join_zero<<<(parts.first[parts.n] + 63)/64, 128, 0, stream>>>(parts, ids, dst, nrows, n_expert_used);
+}

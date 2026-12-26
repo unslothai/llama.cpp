@@ -382,6 +382,8 @@ struct ggml_backend_cuda_context {
     ggml_cuda_q8_1_once  q8_1_once;
 
     ggml_cuda_experts_at experts_at;
+    int                  mm_id_join   = 0; // "ggml_backend_mm_id_join": up to so many MUL_MAT_ID with the same experts, one after the other, run as one
+    int64_t              mm_id_joined = 0; // the launches that did
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
