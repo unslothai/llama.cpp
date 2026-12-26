@@ -729,6 +729,21 @@ private:
     struct prompt_up;
     std::unique_ptr<prompt_up> up_dma;
 
+    // LLAMA_MOE_PROMPT_CHAIN (llama-context-prompt-chain.inc)
+    struct prompt_chain;
+    std::unique_ptr<prompt_chain> chain;
+    struct prompt_chain_info {
+        std::unordered_map<const ggml_tensor *, int> layer; // the expert tensors of the model
+        std::unordered_map<const ggml_tensor *, const ggml_tensor *> next; // the tensor copied after this one in the last prompt graph
+        std::unordered_map<const ggml_tensor *, std::vector<uint32_t>> used; // tokens per expert in the last prompt ubatches, newer ones count more
+        const ggml_tensor * last    = nullptr; // copied last in this graph
+        const ggml_tensor * host_of = nullptr; // the tensor of host
+        std::vector<std::pair<size_t, size_t>> host; // its byte ranges that are not in the MoE cache
+        size_t n_guess = 40u << 20; // bytes to upload before the routing is known
+        bool   cuda    = false;
+    };
+    prompt_chain_info chain_info;
+
     size_t n_prompt_down = 0;
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
@@ -737,6 +752,7 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
         std::vector<int32_t> counts; // tokens per expert, empty if the ids were not read
+        std::vector<const ggml_tensor *> union_ids; // LLAMA_MOE_PROMPT_IDS_ONCE: used and counts are those of these ids
         bool                 all = false;
 
         std::vector<std::pair<size_t, size_t>> uploads;
@@ -748,6 +764,7 @@ private:
             ids_data.clear();
             used.clear();
             counts.clear();
+            union_ids.clear();
             all = false;
         }
     };
@@ -845,6 +862,7 @@ private:
     static std::mutex                   lm_ctx_mtx;
     static std::vector<llama_context *> lm_ctxs;
     int64_t lm_n_union = 0;    // copies of the routed union of a group (sync mode)
+    int64_t lm_n_union_kept = 0; // of these, copies that took the union of the copy before them (LLAMA_MOE_PROMPT_IDS_ONCE)
     bool lm_sync_mode = false; // the current group copies host experts when their split starts (no staging slots)
     bool lm_sync_ok   = true;  // LLAMA_MOE_LAYER_MAJOR_SYNC: sync mode allowed when the staging slots do not fit
     // sync mode: the ids of every member reading each host expert tensor of the merged graph, all computed before its first use
