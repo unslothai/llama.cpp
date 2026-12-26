@@ -31,7 +31,7 @@ struct runner {
     llama_batch batch;
     uint64_t hash = 1469598103934665603ull;
     int n_decode = 0;
-    std::vector<int> last; // batch row of the last token of each sequence
+    std::vector<int> last = {}; // batch row of the last token of each sequence
 
     // one batch: n tokens of each listed sequence from pos[s]; hashes the logits of the last token of each sequence
     bool decode(const std::vector<int> & seqs, std::vector<llama_pos> & pos, const std::vector<std::vector<llama_token>> & toks) {

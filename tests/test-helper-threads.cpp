@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+int test_llama_archs_main(int argc, char ** argv);
 #define main test_llama_archs_main
 #include "test-llama-archs.cpp"
 #undef main

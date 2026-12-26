@@ -2,6 +2,7 @@
 // Independent check of common_sampler_sample_and_accept_tree(): arbitrary random trees and arbitrary q (not the shipped builder),
 // two-sample chi2 of the first D tokens against plain one-by-one sampling, for the sampler settings that Unsloth Studio exposes.
 // usage: test-tree-indep <case> [trials] [ctl]   ctl: 0 normal, 1 wrong q, 2 drawn child dropped after its value is seen (both must fail)
+int archs_main(int argc, char ** argv);
 #define main archs_main
 #include "test-llama-archs.cpp"
 #undef main
@@ -51,7 +52,7 @@ int main(int argc, char ** argv) {
     decode(b);
     const llama_token id0 = rng() % 60; const int pos0 = prompt.size();
     // one row of plain logits per prefix, to give q a relation to p
-    std::map<std::vector<llama_token>, int> cnt[2]; double n_tok = 0, n_step = 0, n_drawn = 0, n_fixed = 0, n_rej = 0;
+    std::map<std::vector<llama_token>, int> cnt[2]; double n_tok = 0, n_step = 0, n_drawn = 0, n_fixed = 0;
     auto mk = [&](uint32_t seed) { sp.seed = seed; common_sampler_ptr s(common_sampler_init(model.get(), sp)); for (auto t : prompt) common_sampler_accept(s.get(), t, false); common_sampler_accept(s.get(), id0, false); return s; };
     std::vector<std::vector<llama_token>> seen; // tokens plain sampling likes at each depth, for realistic trees
     for (int arm = 0; arm < 2; ++arm) for (int t = 0; t < n_trials; ++t) {
@@ -89,7 +90,6 @@ int main(int argc, char ** argv) {
             std::vector<int32_t> path; const auto ids = common_sampler_sample_and_accept_tree(s.get(), ctx.get(), 0, tr, path);
             GGML_ASSERT(ids.size() == path.size() && llama_memory_seq_keep_batch(mem, 0, path.data(), path.size()));
             for (size_t i = 1; i < path.size(); ++i) (tr.nodes[path[i - 1]].drawn == path[i] ? n_drawn : n_fixed)++;
-            if (tr.nodes[path.back()].drawn >= 0) n_rej++;
             n_tok += ids.size(); n_step++; np += ids.size(); last = ids.back(); out.insert(out.end(), ids.begin(), ids.end());
         }
         out.resize(D); cnt[arm][out]++;

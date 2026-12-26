@@ -8,6 +8,7 @@
 // With "split": the graph of the group grows the compute buffers by more than LLAMA_MOE_LAYER_MAJOR_GROW_MIB and runs in halves, and the MoE cache serves
 // the few rows of layer 5. Each half runs after a reset of the scheduler, which forgot that their slot lookups belong on the device: on the CPU nothing loaded the
 // missing experts, and the matmuls read slots past the end of the cache
+int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main

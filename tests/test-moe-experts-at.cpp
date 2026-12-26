@@ -9,6 +9,7 @@
 #include "test-moe-prompt-chain.cpp"
 #undef main
 #ifdef TEST_MOE_EXPERTS_AT_MAIN // included by another test
+int TEST_MOE_EXPERTS_AT_MAIN(int argc, char ** argv);
 #define main TEST_MOE_EXPERTS_AT_MAIN
 #endif
 

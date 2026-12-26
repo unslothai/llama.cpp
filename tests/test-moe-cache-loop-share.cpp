@@ -16,6 +16,9 @@
 #include "llama.h"
 #include "llama-cpp.h"
 
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wkeyword-macro"
+#endif
 #define private public
 #include "../src/llama-moe-cache.h"
 #include "../src/llama-model.h"

@@ -2,6 +2,7 @@
 // Based on glimmer-turbo (MIT License, Copyright (c) 2026 The glimmer-turbo authors; https://github.com/NevermindNilas/glimmer-turbo),
 // see licenses/LICENSE-glimmer-turbo.
 // draft tree verification in one llama_decode vs plain one-token-at-a-time decoding (tiny random muse-glimmer, iSWA, FA, quantized KV)
+int archs_main(int argc, char ** argv);
 #define main archs_main
 #include "test-llama-archs.cpp"
 #undef main

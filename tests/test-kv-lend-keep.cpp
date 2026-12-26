@@ -9,6 +9,7 @@
 // usage: test-kv-lend-keep [model.gguf]     (only the metadata of the file is used, with more experts; e.g. a qwen4exp one of
 //                                            test-llama-archs, whose memory has an indexer cache and recurrent states)
 // LLAMA_TEST_FAULT_ALL=1: test-kv-lend-fault.h for every model and lookup, not only for one
+int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #include "../src/llama-ext.h"

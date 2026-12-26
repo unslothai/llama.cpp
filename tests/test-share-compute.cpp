@@ -685,7 +685,7 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
-    bool ok = getenv("LLAMA_TEST_STRESS_ONLY") != nullptr || (check_graph_kinds(true) & check_graph_kinds(false));
+    bool ok = getenv("LLAMA_TEST_STRESS_ONLY") != nullptr || (int(check_graph_kinds(true)) & int(check_graph_kinds(false)));
     ok &= check_draft_logits();
 
     printf("%s\n", ok ? "OK" : "FAIL");
