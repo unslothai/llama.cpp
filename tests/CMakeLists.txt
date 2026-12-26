@@ -214,6 +214,7 @@ llama_build_and_test(test-fa-wmma512.cpp LABEL behavior)
 target_include_directories(test-fa-wmma512 PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
 
 llama_build_and_test(test-hc-prompt-gate.cpp LABEL main)
+llama_build_and_test(test-hc-upmix-tile.cpp LABEL main)
 
 llama_build_and_test(test-fit-loop.cpp  LABEL behavior)
 
@@ -595,6 +596,7 @@ llama_build_and_test(test-moe-prompt-chain.cpp)
 llama_build_and_test(test-moe-experts-at.cpp)
 llama_build_and_test(test-moe-prompt-layer.cpp)
 llama_build_and_test(test-cuda-experts-at.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
+llama_build_and_test(test-cuda-hc-upmix.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)
