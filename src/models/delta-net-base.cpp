@@ -3,6 +3,9 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <atomic>
+#include <cstdlib>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -197,6 +200,40 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     return conv_input;
 }
 
+void llm_build_delta_net_base::build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur) {
+    const char * env = std::getenv("LLAMA_RS_PENDING_FIRST");
+    if (env == nullptr || std::atoi(env) == 0 || inp == nullptr || !cparams.rs_replay) {
+        return;
+    }
+
+    std::vector<ggml_tensor *> rows;
+    for (int il = 0; il < n_layer; ++il) {
+        if (!hparams.is_recr(il)) {
+            continue;
+        }
+        for (ggml_tensor * t : { inp->mctx->get_spk_l(il), inp->mctx->get_spv_l(il), inp->mctx->get_spgb_l(il) }) {
+            // with the layers on several devices the graph would get more splits
+            if (t == nullptr || t->buffer == nullptr ||
+                    ggml_backend_buffer_get_type(t->buffer) != ggml_backend_buffer_get_type((rows.empty() ? t : rows[0])->buffer)) {
+                return;
+            }
+            rows.push_back(t);
+        }
+    }
+
+    // the inputs of the first layer can come from the CPU: keep them in the split before the gathers
+    ggml_build_forward_expand(gf, cur);
+    for (ggml_tensor * t : rows) {
+        rs_pending_rows[t] = build_rs(inp, t, t->ne[0], ubatch.n_seqs, nullptr, true);
+    }
+
+    static std::atomic<bool> logged{false};
+    // a model that only measures its memory (-fit) logs at the debug level: leave the line to the real one
+    if (!rows.empty() && !model.no_alloc() && !logged.exchange(true)) {
+        LLAMA_LOG_INFO("%s: the pending inputs of %zu delta-net layers are gathered before the first layer\n", __func__, rows.size()/3);
+    }
+}
+
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         llm_graph_input_rs * inp,
         ggml_tensor *        ssm_states_all,
@@ -241,7 +278,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+        const auto it = rs_pending_rows.find(rows);
+        ggml_tensor * copy = it != rs_pending_rows.end() ? it->second : build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true);
+        return ggml_reshape_4d(ctx0, copy, c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);

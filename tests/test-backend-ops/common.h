@@ -325,6 +325,11 @@ struct test_case {
 
     static bool is_htp_backend(ggml_backend_t backend);
 
+    // tensors that the graph of the test may have, sentinels included
+    virtual size_t max_tensors() {
+        return 128;
+    }
+
     virtual double max_nmse_err() {
         return 1e-7;
     }

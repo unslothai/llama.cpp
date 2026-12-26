@@ -1189,7 +1189,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     mode = MODE_TEST;
 
     ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+        /* .mem_size = */ ggml_tensor_overhead()*max_tensors() + ggml_graph_overhead(),
         /* .mem_base = */ NULL,
         /* .no_alloc = */ true,
     };

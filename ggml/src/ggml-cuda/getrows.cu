@@ -691,6 +691,97 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
 }
 
+// int4 vectors that one block of k_get_rows_join copies
+#define GET_ROWS_JOIN_CHUNK 512
+
+struct ggml_cuda_get_rows_join_entry {
+    const char * src;
+    int4       * dst;
+    uint32_t     nb1;   // bytes from one source row to the next
+    uint32_t     n;     // int4 vectors per row
+    uint32_t     first; // first block of this gather
+    uint32_t     parts; // blocks per row
+};
+
+struct ggml_cuda_get_rows_join_args {
+    const int32_t *               rows;
+    int32_t                       n;
+    ggml_cuda_get_rows_join_entry e[GGML_CUDA_GET_ROWS_JOIN_MAX];
+};
+
+static_assert(sizeof(ggml_cuda_get_rows_join_args) <= 4096, "kernel arguments are limited to 4 KB");
+
+static __global__ void k_get_rows_join(const ggml_cuda_get_rows_join_args args) {
+    ggml_cuda_pdl_lc();
+
+    // the last gather that starts at or before this block
+    int lo = 0;
+    int hi = args.n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (args.e[mid].first <= blockIdx.x) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    const uint32_t n     = args.e[lo].n;
+    const uint32_t parts = args.e[lo].parts;
+    const uint32_t ib    = blockIdx.x - args.e[lo].first;
+    const uint32_t row   = ib / parts;
+    const uint32_t part  = ib - row*parts;
+
+    int4 * GGML_CUDA_RESTRICT dst = args.e[lo].dst + (size_t) row*n;
+
+    ggml_cuda_pdl_sync();
+    const int4 * GGML_CUDA_RESTRICT src = (const int4 *) (args.e[lo].src + (int64_t) args.rows[row]*args.e[lo].nb1);
+
+    const uint32_t end = part + 1 < parts ? (part + 1)*GET_ROWS_JOIN_CHUNK : n;
+    for (uint32_t i = part*GET_ROWS_JOIN_CHUNK + threadIdx.x; i < end; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+bool ggml_cuda_get_rows_join_supported(const ggml_tensor * node) {
+    if (node->op != GGML_OP_GET_ROWS) {
+        return false;
+    }
+    const ggml_tensor * src  = node->src[0];
+    const ggml_tensor * rows = node->src[1];
+    return node->type == GGML_TYPE_F32 && src->type == GGML_TYPE_F32 && rows->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(node) && ggml_is_contiguous(rows) && ggml_nrows(rows) == 1 && rows->ne[0] <= GGML_CUDA_GET_ROWS_JOIN_MAX_ROWS &&
+        src->ne[2] == 1 && src->ne[3] == 1 && src->nb[0] == sizeof(float) &&
+        src->ne[0] % 4 == 0 && src->ne[0] <= INT32_MAX && src->nb[1] % sizeof(int4) == 0 && src->nb[1] <= UINT32_MAX &&
+        (uintptr_t) src->data % sizeof(int4) == 0 && (uintptr_t) node->data % sizeof(int4) == 0;
+}
+
+void ggml_cuda_op_get_rows_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_GET_ROWS_JOIN_MAX);
+
+    ggml_cuda_get_rows_join_args args = {};
+    args.rows = (const int32_t *) nodes[0]->src[1]->data;
+    args.n    = n;
+
+    uint32_t n_blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * src = nodes[i]->src[0];
+
+        ggml_cuda_get_rows_join_entry & e = args.e[i];
+        e.src   = (const char *) src->data;
+        e.dst   = (int4 *) nodes[i]->data;
+        e.nb1   = (uint32_t) src->nb[1];
+        e.n     = (uint32_t) (src->ne[0] / 4);
+        e.first = n_blocks;
+        e.parts = (e.n + GET_ROWS_JOIN_CHUNK - 1) / GET_ROWS_JOIN_CHUNK;
+
+        n_blocks += e.parts*(uint32_t) nodes[i]->ne[1];
+    }
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{dim3(n_blocks, 1, 1), dim3(128, 1, 1), 0, ctx.stream()};
+    ggml_cuda_kernel_launch(k_get_rows_join, launch_params, args);
+}
+
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // gradients of forward pass output
     const ggml_tensor * src1 = dst->src[1]; // src1 in forward pass

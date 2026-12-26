@@ -8,6 +8,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 
 class llama_memory_hybrid_idx_context;
 
@@ -69,6 +70,14 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              n_seq_tokens,
             int64_t              n_seqs,
             int                  il);
+
+    // LLAMA_RS_PENDING_FIRST=1: gather the pending inputs of all delta-net layers (rs_replay) before the first layer, one gather after
+    // the other. They depend only on the previous step, so a backend can copy them together. Call it right before the layer loop, cur
+    // is the last tensor that the loop starts from. Without the switch, or with the layers on several devices, it adds nothing.
+    void build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur);
+
+    // the rows gathered by build_rs_pending_first, by cache tensor
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> rs_pending_rows;
 
     // run delta-net attention and write the new recurrent state(s) back to ssm_states_all
     // s: (head_v_dim, head_v_dim, num_v_heads, n_seqs); returns output: (head_v_dim, num_v_heads, n_seq_tokens, n_seqs)
