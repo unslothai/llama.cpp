@@ -105,6 +105,15 @@ GGML_API void ggml_gallocr_pause_plans(ggml_gallocr_t galloc, bool pause);
 // the last ggml_gallocr_use_plan found only a plan for a far larger ubatch: the next one is planned for the graph alone
 GGML_API bool ggml_gallocr_wants_compact(ggml_gallocr_t galloc);
 
+// Without GGML_ALLOC_PLANS=1: the plan made last (of a reserve) stays next to that of the last other graph, else each prompt step after a step
+// of another shape is planned again, and all devices wait for it (GGML_ALLOC_KEEP_RESERVED=0: off)
+GGML_API void ggml_gallocr_keep_reserved_plan(ggml_gallocr_t galloc);
+GGML_API bool ggml_gallocr_use_spare_plan(
+    ggml_gallocr_t galloc,
+    struct ggml_cgraph * graph,
+    const int * node_buffer_ids,
+    const int * leaf_buffer_ids);
+
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 // changes whenever a buffer of the allocator is replaced: tensors allocated earlier keep their addresses while it is unchanged
 GGML_API uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc);

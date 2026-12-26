@@ -2427,7 +2427,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     }
 
     // allocate graph
-    if (keep_plans || backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
+    bool allocated = !keep_plans && !backend_ids_changed && ggml_gallocr_alloc_graph(sched->galloc, &sched->graph);
+    if (!allocated && ggml_gallocr_use_spare_plan(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+        // the split inputs are at other addresses than those of the last graph
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+        allocated = ggml_gallocr_alloc_graph(sched->galloc, &sched->graph);
+    }
+    if (!allocated) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: failed to allocate graph, reserving (backend_ids_changed = %d)\n", __func__, backend_ids_changed);
 #endif
@@ -4134,6 +4142,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
             return false;
         }
     }
+    ggml_gallocr_keep_reserved_plan(sched->galloc);
     sched->pf_check = false;
 
     ggml_backend_sched_reset(sched);
