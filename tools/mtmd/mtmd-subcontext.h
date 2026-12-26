@@ -86,15 +86,30 @@ struct mtmd_backends {
     // the reserve splits the graph in place, so the graph to allocate is built again after it
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
+    // LLAMA_MMPROJ_VISIT: asked before anything is allocated on ptrs[0], with the compute buffer the graph needs there and what the backend
+    // takes next to it while it computes. false: alloc_graph() returns nullptr and sets no_room
+    std::function<bool(size_t n_bytes, size_t n_temp)> make_room;
+    bool no_room = false;
+
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, llama_context * text_ctx = nullptr);
+
+    // for one visit of a projector on the CPU (base) to device: it allocates in the compute buffers of parent, or in its own (nullptr)
+    mtmd_backends(const mtmd_backends & base, ggml_backend_dev_t device, ggml_backend_sched_t parent);
     ~mtmd_backends();
+
+    // the subcontexts keep their reference to this object while they run on the backends of the other one
+    void swap_backends(mtmd_backends & other);
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 
     mtmd_backends(const mtmd_backends &) = delete;
     mtmd_backends & operator=(const mtmd_backends &) = delete;
+
+private:
+    void init_backends(ggml_backend_dev_t device);
+    void init_sched(ggml_backend_sched_t parent);
 };
 
 // compute the log-mel of n_frames frames, the waveform must already be padded and window must hold one whole frame

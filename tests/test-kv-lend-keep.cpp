@@ -1287,6 +1287,7 @@ static void test_late_logits(llama_model * model, llama_model * assistant, size_
 }
 #endif
 
+#ifndef TEST_MOCK_CARD_ONLY // test-mmproj-visit takes the mock GPU from here
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     ggml_backend_load_all();
@@ -1457,4 +1458,5 @@ int main(int argc, char ** argv) {
     printf(g_fail == 0 ? "OK\n" : "FAIL: %d\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }
+#endif
 #endif

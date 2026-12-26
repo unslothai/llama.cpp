@@ -2557,6 +2557,9 @@ private:
                     mparams.text_ctx = ctx_tgt;
                 }
             }
+            if (!mparams.use_gpu) {
+                mparams.text_ctx = ctx_tgt; // LLAMA_MMPROJ_VISIT
+            }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());

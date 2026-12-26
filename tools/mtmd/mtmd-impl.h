@@ -1329,5 +1329,15 @@ size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx);
 // whether the encoder computes in the compute buffers of the text context (LLAMA_SHARE_ENCODER_BUFFERS=1), used by tests
 bool mtmd_shares_text_compute(const mtmd_context * ctx);
 
+// LLAMA_MMPROJ_VISIT, used by tests
+struct mtmd_visit_stats {
+    bool   pinned = false; // the projector lies in pinned host memory
+    int    n_gpu  = 0; // encodes on the device
+    int    n_cpu  = 0; // encodes that the device had no room for, or that failed there
+    size_t n_need = 0; // compute buffer of the last encode on the device,
+    size_t n_more = 0; // and the part that the text model did not have
+};
+mtmd_visit_stats mtmd_get_visit_stats(const mtmd_context * ctx);
+
 // number of reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
 int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx);

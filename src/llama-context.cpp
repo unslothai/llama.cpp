@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -43,6 +44,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -1747,6 +1749,87 @@ void llama_context::sched_encoder_claim() {
 
     // a kept graph stays usable: its addresses change only with the buffers, and all its inputs are set again for each ubatch,
     // as between a context and its draft context
+}
+
+ggml_backend_dev_t llama_context::compute_visit_device() const {
+    ggml_backend_dev_t res = nullptr;
+    size_t res_free = 0;
+    for (ggml_backend_t backend : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        size_t n_free = 0, n_total = 0;
+        ggml_backend_dev_memory(dev, &n_free, &n_total);
+        if (res == nullptr || n_free > res_free) {
+            res = dev;
+            res_free = n_free;
+        }
+    }
+    return res;
+}
+
+ggml_backend_sched_t llama_context::compute_visit_begin(ggml_backend_dev_t dev) {
+    // the schedulers must have the same devices: one GPU and the CPU
+    if (!sched || sched_child || opt_ctx || dev == nullptr || model.no_alloc() || cparams.pipeline_parallel ||
+            model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || backend_ptrs.size() != 2 || ggml_backend_get_device(backend_ptrs.front()) != dev ||
+            ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs.back())) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return nullptr;
+    }
+    std::unique_lock<std::mutex> compute_lock(compute_mtx);
+
+    // what the last decodes left in the compute buffers, see sched_encoder_claim
+    lm_kept_drop();
+    compute_bufs_claim(true);
+    ggml_backend_sched_synchronize(sched.get());
+    if (moe_cache) {
+        moe_cache->borrow_invalidate(); // the experts it keeps there are read again
+    }
+
+    visit_sizes.clear();
+    for (ggml_backend_t backend : backend_ptrs) {
+        visit_sizes.push_back(ggml_backend_sched_get_compute_buffer_size(sched.get(), backend));
+    }
+    size_t n_total = 0;
+    ggml_backend_dev_memory(dev, &visit_free, &n_total);
+    compute_lock.release(); // held until compute_visit_end
+    return sched.get();
+}
+
+// some drivers give freed memory back up to about 30 ms late: an allocation right after the release needs both for that time
+void llama_context::visit_release_wait(size_t free) {
+    ggml_backend_sched_release_buffers(sched.get());
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs.front());
+    for (int i = 0; i < 50; ++i) {
+        size_t n_free = 0, n_total = 0;
+        ggml_backend_dev_memory(dev, &n_free, &n_total);
+        if (n_free >= free) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void llama_context::compute_visit_shrink() {
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs.front());
+    size_t n_free = 0, n_total = 0;
+    ggml_backend_dev_memory(dev, &n_free, &n_total);
+    const size_t size = ggml_backend_sched_get_compute_buffer_size(sched.get(), backend_ptrs.front());
+    visit_release_wait(n_free + size - size/8);
+}
+
+void llama_context::compute_visit_end() {
+    // buffers of another size than before: a lent KV and the MoE cache count on the memory next to them
+    if (ggml_backend_sched_get_compute_buffer_size(sched.get(), backend_ptrs.front()) != visit_sizes.front()) {
+        visit_release_wait(visit_free + visit_sizes.front() - visit_sizes.front()/8);
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            if (visit_sizes[i] > 0 && !ggml_backend_sched_alloc_released(sched.get(), backend_ptrs[i], visit_sizes[i])) {
+                LLAMA_LOG_DEBUG("%s: the next graph allocates the compute buffer of %.2f MiB\n", __func__, visit_sizes[i]/1048576.0);
+            }
+        }
+        gf_res_prev_active = nullptr;
+    }
+    compute_mtx.unlock();
 }
 
 void llama_context::sched_sync_family() {
@@ -12642,6 +12725,26 @@ ggml_backend_sched_t llama_compute_encoder_attach(struct llama_context * ctx, gg
 
 void llama_compute_encoder_claim(struct llama_context * ctx) {
     ctx->sched_encoder_claim();
+}
+
+ggml_backend_dev_t llama_compute_visit_device(const struct llama_context * ctx) {
+    return ctx->compute_visit_device();
+}
+
+ggml_backend_sched_t llama_compute_visit_begin(struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->compute_visit_begin(dev);
+}
+
+size_t llama_compute_visit_lend_idle(struct llama_context * ctx) {
+    return ctx->compute_visit_lend_idle();
+}
+
+void llama_compute_visit_shrink(struct llama_context * ctx) {
+    ctx->compute_visit_shrink();
+}
+
+void llama_compute_visit_end(struct llama_context * ctx) {
+    ctx->compute_visit_end();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

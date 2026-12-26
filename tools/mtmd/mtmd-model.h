@@ -1297,6 +1297,7 @@ struct mtmd_model {
     // weights
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    ggml_backend_buffer_ptr buf_small; // see mtmd_model_params::small_apart
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
@@ -1745,6 +1746,9 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    // LLAMA_MMPROJ_VISIT: the vectors up to 64 KiB (norms, biases) in a buffer that is not marked as weights. The scheduler starts a new split at each
+    // weight that it has to copy, and the backend joins nodes only within a split: without this a visit rounds differently than a projector on the device
+    bool small_apart = false;
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };
