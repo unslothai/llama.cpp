@@ -261,6 +261,34 @@ struct ggml_cuda_experts_at {
     int                  n_left = 0;       // products of the graph that have not been launched
 };
 
+// ggml_cuda_mul_mat_q_join: the packed activations of the gate products, kept for the up products that follow directly. Both read the same rows, the sort is
+// stable, so the order of the rows is the same too
+struct ggml_cuda_mm_id_packed {
+    static constexpr int MAX = 16;
+    int              n = 0;
+    const void     * src1[MAX] = {};
+    const void     * ids [MAX] = {};
+    int64_t          tokens[MAX] = {};
+    int64_t          ne10 = 0;
+    int64_t          n_experts = 0;
+    int              layout  = -1;
+    const void     * graph   = nullptr; // where the reader must stand: node i_next of this graph, or (nullptr) the first node of graph number n_graph
+    int              i_next  = -1;
+    int64_t          n_graph = -1;
+    ggml_cuda_pool * pool    = nullptr;
+    char           * ptr     = nullptr;
+    size_t           size    = 0;
+
+    // only while no later allocation of the pool is live
+    void release() {
+        if (ptr != nullptr) {
+            pool->free(ptr, size);
+        }
+        ptr = nullptr;
+        n   = 0;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -384,6 +412,9 @@ struct ggml_backend_cuda_context {
     ggml_cuda_experts_at experts_at;
     int                  mm_id_join   = 0; // "ggml_backend_mm_id_join": up to so many MUL_MAT_ID with the same experts, one after the other, run as one
     int64_t              mm_id_joined = 0; // the launches that did
+    int64_t              mm_id_reused = 0; // of them, those that read the packed activations of the one before
+    int64_t              n_graphs     = 0; // graph computations so far
+    ggml_cuda_mm_id_packed mm_id_packed;
 
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];

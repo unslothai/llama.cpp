@@ -1604,6 +1604,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__,
             (long long) src1_cache.n_hit, (long long) src1_cache.n_miss);
     }
+    if (mm_id_joined > 0) {
+        GGML_LOG_INFO("%s: %lld joined expert products, %lld of them read the packed activations of the one before\n", __func__,
+            (long long) mm_id_joined, (long long) mm_id_reused);
+    }
+    mm_id_packed.release();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
@@ -4893,6 +4898,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_keepalive_touch(ggml_cuda_get_physical_device(cuda_ctx->device));
     cuda_ctx->computes = true;
+    cuda_ctx->n_graphs++;
 
     // the places of the experts change with every call, so such a graph is not captured
     const ggml_tensor * at_w = cuda_ctx->experts_at.w;
@@ -7393,6 +7399,9 @@ static int64_t ggml_backend_cuda_mm_id_join(ggml_backend_t backend, int n_max) {
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->mm_id_join = n_max;
+    if (n_max < 2) {
+        cuda_ctx->mm_id_packed.release();
+    }
     return cuda_ctx->mm_id_joined;
 #endif
 }
