@@ -9218,7 +9218,10 @@ bool llama_context::kv_lend_restore_retry(const char * what) {
     const uint32_t need = llama_kv_cache_restore_need;
     llama_kv_cache_restore_need = 0;
     // cells that fit: the SWA cache had no room, it keeps its size in a growth
-    return (!kv_lend_fits((uint64_t) kv_lend_used() + need) && kv_lend_grow(kv_lend_used() + need, what)) || kv_lend_share_blocks();
+    // With a KV window a sequence needs blocks of its own: enough free cells do not tell that there are any, and in shared blocks the
+    // precision of its rows would depend on another chat
+    const bool grow = memory->window_seqs(0) > 0 || !kv_lend_fits((uint64_t) kv_lend_used() + need);
+    return (grow && kv_lend_grow(kv_lend_used() + need, what)) || kv_lend_share_blocks();
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {

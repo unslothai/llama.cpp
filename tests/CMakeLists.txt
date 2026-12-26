@@ -305,6 +305,9 @@ endif()
 
 llama_build(test-llama-archs.cpp)
 llama_build(test-kv-window.cpp)
+if (NOT WIN32) # internal symbols of the library
+    llama_build_and_test(test-kv-window-shrink.cpp)
+endif()
 llama_build_and_test(test-q4u.cpp)
 llama_build(test-tree.cpp)
 llama_build(test-tree-sampling.cpp)

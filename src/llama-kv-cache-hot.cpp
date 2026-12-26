@@ -345,10 +345,13 @@ bool llama_kv_hot::resize(uint32_t n_new, size_t keep_free, size_t & size) {
     return true;
 }
 
+bool llama_kv_hot::can_copy_from(const llama_kv_hot & src) const {
+    return src.params.n_window == params.n_window && src.params.n_sinks == params.n_sinks && src.params.type == params.type &&
+        src.params.n_seq_max == params.n_seq_max && src.n_stream == n_stream && src.layers.size() == layers.size() && src.n_slots >= n_slots;
+}
+
 bool llama_kv_hot::copy_from(const llama_kv_hot & src) {
-    if (src.params.n_window != params.n_window || src.params.n_sinks != params.n_sinks || src.params.type != params.type ||
-            src.params.n_seq_max != params.n_seq_max || src.n_stream != n_stream || src.n_blocks > n_blocks ||
-            src.layers.size() != layers.size() || src.n_slots < n_slots) {
+    if (!can_copy_from(src)) {
         return false;
     }
     size_t size;
@@ -360,10 +363,13 @@ bool llama_kv_hot::copy_from(const llama_kv_hot & src) {
 
     const auto copy = [&](auto & a, const auto & b) {
         for (uint32_t s = 0; s < n_stream; ++s) {
-            std::copy_n(b.begin() + size_t(s)*src.n_blocks, src.n_blocks, a.begin() + size_t(s)*n_blocks);
+            std::copy_n(b.begin() + size_t(s)*src.n_blocks, std::min(src.n_blocks, n_blocks), a.begin() + size_t(s)*n_blocks);
         }
     };
-    const auto moved = [&](int32_t block) { return block < 0 ? -1 : int32_t(block/src.n_blocks*n_blocks + block%src.n_blocks); };
+    // the block here, -1 (its rows are given up) behind the end of a smaller cache: no cell there is in use
+    const auto moved = [&](int32_t block) {
+        return block < 0 || block%src.n_blocks >= n_blocks ? -1 : int32_t(block/src.n_blocks*n_blocks + block%src.n_blocks);
+    };
     clear();
     copy(map,       src.map);
     copy(is_hot,    src.is_hot);

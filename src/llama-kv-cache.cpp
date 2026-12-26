@@ -2561,7 +2561,7 @@ bool llama_kv_cache::lend_can_copy_from(const llama_kv_cache & src) const {
     // a smaller cache takes them if no cell in use, and no cell a search would start at, is behind its end
     if ((n_src > n_dst && src.lend_extent() > n_dst) || src.n_stream != n_stream || src.layers.size() != layers.size() || src.v_trans != v_trans ||
             other != nullptr || src.other != nullptr || !sc_info.empty() || !src.sc_info.empty() ||
-            kvres.n_cells > 0 || src.kvres.n_cells > 0 || (hot != nullptr) != (src.hot != nullptr)) {
+            kvres.n_cells > 0 || src.kvres.n_cells > 0 || (hot != nullptr) != (src.hot != nullptr) || (hot && !hot->can_copy_from(*src.hot))) {
         return false;
     }
     for (uint32_t s = 0; s < n_stream; ++s) {
