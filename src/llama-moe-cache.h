@@ -104,6 +104,9 @@ public:
     // for borrowed layers, the banks of the graph being built, nullptr if it has none
     ggml_tensor * get_experts(const ggml_tensor * w, int32_t il) const;
 
+    // w is an expert tensor of a layer that is cached in the compute buffer (see borrow): a prompt that needs the buffer finds none of its experts cached
+    bool in_compute_buffer(const ggml_tensor * w) const;
+
     // the experts of w in the caches of all devices
     std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
 

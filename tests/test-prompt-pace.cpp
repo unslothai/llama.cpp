@@ -144,6 +144,19 @@ int main() {
         check(back[0].bytes > 0.70*back[0].fit, "a busy link is not forgotten in the first group after it");
         check(after[0].bytes > 0.93*after[0].fit && after[0].wait < 0.01*after[0].time, "a busy link is not forgotten");
     }
+    {   // LLAMA_MOE_PROMPT_CHAIN_MOVED: a layer without a cached expert needs more than the link carries in time. The first guess is as large as the places
+        // and late: from then on the speed of the link is known. A first guess of 40 MiB would leave most of the link's time unused for a long time
+        card p(true), q(true);
+        p.cap  = q.cap = 288u << 20;
+        p.pace = llama_prompt_pace(SIZE_MAX);
+        const sums a = p.group(4096, 300.0), b = q.group(4096, 300.0), c = p.group(4096, 300.0);
+        show("large layers, the first group", a);
+        show("the same with a first guess of 40 MiB", b);
+        show("large layers, the second group", c);
+        // what is left of the waits: layers of another kind, whose time is not known yet
+        check(a.wait < 0.04*a.time && a.bytes > 0.93*a.fit && b.bytes < 0.93*b.fit, "large layers: the first guess does not show the speed of the link");
+        check(c.wait < 0.01*c.time && c.bytes > 0.93*c.fit, "large layers: guesses that do not fit");
+    }
     {   // the host stands still for 200 ms in one layer
         card p(true);
         p.cap = 307u << 20;

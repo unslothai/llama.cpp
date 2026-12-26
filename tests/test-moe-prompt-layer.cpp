@@ -9,6 +9,11 @@
 #define TEST_MOE_EXPERTS_AT_MAIN test_moe_experts_at_main
 #include "test-moe-experts-at.cpp"
 #undef main
+#ifdef TEST_MOE_PROMPT_LAYER_MAIN // included by another test
+int TEST_MOE_PROMPT_LAYER_MAIN(int argc, char ** argv);
+#define main TEST_MOE_PROMPT_LAYER_MAIN
+#endif
+static void (* g_layer_hooks)() = nullptr; // it changes the mock GPU further
 
 #include <map>
 
@@ -72,6 +77,9 @@ static ggml_backend_t layer_init_backend(ggml_backend_dev_t dev, const char * pa
 static void layer_hooks() {
     g_mock_reg.iface.get_proc_address    = layer_reg_get_proc;
     g_mock_device_obj.iface.init_backend = layer_init_backend;
+    if (g_layer_hooks != nullptr) {
+        g_layer_hooks();
+    }
 }
 
 struct layer_result {

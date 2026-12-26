@@ -147,7 +147,7 @@ static int run_one(const char * path, bool separate_gate, bool group, int n_slot
     GGML_ASSERT(model != nullptr);
 
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx           = 1024;
+    cp.n_ctx           = getenv("TEST_MOE_CTX") ? atoi(getenv("TEST_MOE_CTX")) : 1024;
     cp.n_batch         = 512;
     cp.n_ubatch        = group ? 64 : 256;
     cp.n_threads       = 2;
