@@ -434,3 +434,29 @@ def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monke
     b = chats("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n", "b")
     assert all(x[1] > 0 for x in a)
     assert a == b
+
+
+@pytest.mark.parametrize("params", [{"temperature": 0.0}, {"temperature": 0.8, "mirostat": 2, "mirostat_tau": 1.0}], ids=["greedy", "mirostat"])
+def test_mtp_confidence_after_sampling(monkeypatch, params):
+    # both let the drafter choose its best token: its confidence (p_min) must not be that of the temperature of an earlier request
+    global server
+    server = ServerPreset.small_test()
+    server.n_slots = 1
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = 3
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SAMPLING", "probabilistic")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0.5")
+    server.start()
+
+    def generate(**params):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "<|im_start|>user\nList three colors.<|im_end|>\n<|im_start|>assistant\n",
+            "n_predict": 48, "seed": 42, "ignore_eos": True, "cache_prompt": False, "return_tokens": True, **params,
+        })
+        assert res.status_code == 200
+        timing = res.body["timings"]
+        return res.body["tokens"], timing.get("draft_n", 0), timing.get("draft_n_accepted", 0)
+
+    alone = generate(**params)
+    assert generate(temperature=0.2)[1] > 0
+    assert generate(**params) == alone

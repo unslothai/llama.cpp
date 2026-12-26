@@ -76,6 +76,19 @@ static void spec_retune(
     smpls[seq_id].reset(common_sampler_init(model, sparams));
 }
 
+// A sampler reset keeps the temperature installed by the previous request. Greedy
+// drafts test p_min on the unscaled top ten, as they do on a fresh sequence.
+static bool spec_restore_confidence(const std::vector<common_params_sampling> & cfg, llama_seq_id seq_id, float p_min) {
+    if (p_min <= 0.0f || (size_t) seq_id >= cfg.size() || std::isnan(cfg[seq_id].temp) || cfg[seq_id].temp == 1.0f) {
+        return false;
+    }
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SPEC_RESTORE_CONFIDENCE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
     {"none",           COMMON_SPECULATIVE_TYPE_NONE},
     {"draft-simple",   COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE},
@@ -416,9 +429,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 dp.result_q = nullptr;
             }
 
-            // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+            } else if (spec_restore_confidence(smpls_cfg, seq_id, params.p_min)) {
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, 1.0f, /*seed*/ 0);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -3379,9 +3393,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result_q = nullptr;
             }
 
-            // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+            } else if (spec_restore_confidence(smpls_cfg, seq_id, params.p_min)) {
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, 1.0f, /*seed*/ 0);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
