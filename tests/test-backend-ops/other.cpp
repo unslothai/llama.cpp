@@ -5347,6 +5347,14 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
 void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
+    // a KV cache [head size, heads, positions] that is stored in BF16 or F16 and read as F32, and other whole tensors
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_BF16, GGML_TYPE_F32,  {64, 16, 2048, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F16,  GGML_TYPE_F32,  {64, 16, 2048, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_BF16, {2048, 1, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {245760, 128, 1, 1}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {128, 16, 2048, 1}, {-1,-1,-1,-1}, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_cpy(GGML_TYPE_F32,  GGML_TYPE_F32,  {128, 16, 2048, 1}, {2048, 2048, 1, 1}, {0, 2, 1, 3}));
+
     // short rows gathered for many tokens (router weights, sparse attention block selection)
     for (int n : {1, 4, 16}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, n, 512, 512, 2048, 1, false));

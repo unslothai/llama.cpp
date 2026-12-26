@@ -2897,14 +2897,24 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(ne00 % ggml_blck_size(op->src[0]->type) == 0);
 
-    int64_t nk0 = ne00;
+    // a contiguous copy is one long row, whatever the two shapes are
+    const bool is_row =
+        ggml_blck_size(op->src[0]->type) == 1 && ggml_blck_size(op->type) == 1 &&
+        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op) && ggml_nelements(op) <= INT32_MAX;
+
+    const int32_t n0 = is_row ? ggml_nelements(op) : ne00;
+    const int32_t n1 = is_row ? 1 : ne01;
+    const int32_t n2 = is_row ? 1 : ne02;
+    const int32_t n3 = is_row ? 1 : ne03;
+
+    int64_t nk0 = n0;
     if (ggml_is_quantized(op->src[0]->type)) {
         nk0 = ne00/16;
     } else if (ggml_is_quantized(op->type)) {
         nk0 = ne00/ggml_blck_size(op->type);
     }
 
-    int nth = std::min<int>(nk0*ne01, 256);
+    int nth = std::min<int64_t>(nk0*n1, 256);
 
     // when rows are small, we can batch them together in a single threadgroup
     int nrptg = 1;
@@ -2925,19 +2935,19 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_kargs_cpy args = {
         /*.nk0  =*/ nk0,
-        /*.ne00 =*/ ne00,
-        /*.ne01 =*/ ne01,
-        /*.ne02 =*/ ne02,
-        /*.ne03 =*/ ne03,
-        /*.nb00 =*/ nb00,
+        /*.ne00 =*/ n0,
+        /*.ne01 =*/ n1,
+        /*.ne02 =*/ n2,
+        /*.ne03 =*/ n3,
+        /*.nb00 =*/ is_row ? ggml_type_size(op->src[0]->type) : nb00,
         /*.nb01 =*/ nb01,
         /*.nb02 =*/ nb02,
         /*.nb03 =*/ nb03,
-        /*.ne0  =*/ ne0,
-        /*.ne1  =*/ ne1,
-        /*.ne2  =*/ ne2,
-        /*.ne3  =*/ ne3,
-        /*.nb0  =*/ nb0,
+        /*.ne0  =*/ is_row ? n0 : ne0,
+        /*.ne1  =*/ is_row ? n1 : ne1,
+        /*.ne2  =*/ is_row ? n2 : ne2,
+        /*.ne3  =*/ is_row ? n3 : ne3,
+        /*.nb0  =*/ is_row ? ggml_type_size(op->type) : nb0,
         /*.nb1  =*/ nb1,
         /*.nb2  =*/ nb2,
         /*.nb3  =*/ nb3,
@@ -2954,7 +2964,7 @@ int ggml_metal_op_cpy(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_threadgroup_memory_size(enc, 32*33*sizeof(float), 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, (ne00 + 31)/32, (ne01 + 31)/32, ne02*ne03, 32, 8, 1);
     } else {
-        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(ne01 + nrptg - 1)/nrptg, ne02, ne03, nth, nrptg, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, nw0*(n1 + nrptg - 1)/nrptg, n2, n3, nth, nrptg, 1);
     }
 
     return 1;
