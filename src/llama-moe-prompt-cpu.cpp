@@ -414,7 +414,7 @@ struct llama_moe_prompt_cpu::impl {
         n_rows_max = std::clamp<int64_t>(n_rows_max, 1, std::max(n_batch, n_ubatch));
         n_rows_cur = std::min(n_rows_max, n_ubatch);
         buf_rows.reset(ggml_backend_buft_alloc_buffer(buft, (n_rows_max + 1)*n_embd_new*sizeof(float)));
-        io.reset(ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr));
+        io.reset(ggml_backend_dev_init(ggml_backend_get_device(backend), "copy"));
         ctx.reset(ggml_init({ 2*1024*ggml_tensor_overhead(), nullptr, true }));
         if (!buf_rows || !io || !ctx || !init_cpu()) {
             return false;
