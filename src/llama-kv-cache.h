@@ -295,6 +295,17 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
+    // LLAMA_KV_RANGE=1: the attention reads only the cells from the first to the last one that a token of the ubatch can see, not the cells of
+    // other sequences before and after them (an old chat in another slot of a unified cache). Off where a graph names cells by their index.
+    // place: also keep the cells of a chat together when it is stored (not in a sliding-window cache, its cells go around)
+    void set_kv_range(bool on, bool place) {
+        kv_range       = on && n_stream == 1 && !v_trans;
+        kv_range_place = kv_range && place && swa_type == LLAMA_SWA_TYPE_NONE;
+    }
+
+    // narrow the cells [0, n_kv) of get_n_kv() to [lo, lo + n_kv), lo and n_kv are multiples of the padding of n_kv
+    void get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, uint32_t & n_kv) const;
+
     // active cell count when position p lives in physical cell p; 0 for any non-contiguous layout
     uint32_t get_n_kv_pos_contiguous(const slot_info & sinfo, const llama_ubatch & ubatch) const;
 
@@ -312,8 +323,9 @@ public:
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
     // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
+    // kv_lo: the first cell of the views, see get_kv_range
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo = 0) const;
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo = 0) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -374,8 +386,9 @@ public:
     //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
-    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    // kv_lo: the cell of the first column, see get_kv_range
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent, uint32_t kv_lo = 0) const;
+    void set_input_cell_pos    (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t kv_lo = 0) const;
 
     // idx(i, j) = i*(extent + 1) + rel; out-of-band cells map to the zero column `extent`
     void set_input_pos_rel_flat(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -541,6 +554,10 @@ private:
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
+    // see set_kv_range
+    bool kv_range       = false;
+    bool kv_range_place = false;
+
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 
     llama_kv_cells_vec & v_cells;
@@ -633,6 +650,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    uint32_t get_kv_lo() const { return kv_lo; } // the first of the n_kv cells, see llama_kv_cache::get_kv_range
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
 
@@ -722,6 +740,9 @@ private:
     // a heuristic, to avoid attending the full cache if it is not yet utilized
     // as the cache gets filled, the benefit from this heuristic disappears
     int32_t n_kv;
+
+    // see llama_kv_cache::get_kv_range
+    uint32_t kv_lo = 0;
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;

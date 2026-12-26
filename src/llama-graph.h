@@ -408,7 +408,8 @@ public:
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
-    uint32_t      n_kv = 0;
+    uint32_t      n_kv  = 0;
+    uint32_t      kv_lo = 0; // the cell of the first column, see llama_kv_cache::get_kv_range
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;

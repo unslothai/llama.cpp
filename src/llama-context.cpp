@@ -4012,6 +4012,29 @@ static bool cut_writes(const ggml_tensor * node, const ggml_tensor * t, size_t o
     return offs_n < offs_t + size && offs_t < offs_n + ggml_nbytes(node);
 }
 
+// only the plain memory modules, the others hold several caches that share their cell indices
+static void llama_kv_range_set(llama_memory_i * mem, bool on, bool place) {
+    const std::type_info & t = typeid(*mem);
+    llama_kv_cache      * kv   = nullptr;
+    llama_kv_cache_iswa * iswa = nullptr;
+    if (t == typeid(llama_kv_cache)) {
+        kv = static_cast<llama_kv_cache *>(mem);
+    } else if (t == typeid(llama_kv_cache_iswa)) {
+        iswa = static_cast<llama_kv_cache_iswa *>(mem);
+    } else if (t == typeid(llama_memory_hybrid)) {
+        kv = static_cast<llama_memory_hybrid *>(mem)->get_mem_attn();
+    } else if (t == typeid(llama_memory_hybrid_iswa)) {
+        iswa = static_cast<llama_memory_hybrid_iswa *>(mem)->get_mem_attn();
+    }
+    if (iswa) {
+        iswa->get_base()->set_kv_range(on, place);
+        iswa->get_swa ()->set_kv_range(on, place);
+    }
+    if (kv) {
+        kv->set_kv_range(on, place);
+    }
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     const llama_row_lookahead::use in_use(model.lookahead.get());
 
@@ -4313,6 +4336,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (kv_lend.broken) {
         LLAMA_LOG_ERROR("%s: KV lend: not enough device memory to compute\n", __func__);
         return -2;
+    }
+
+    // LLAMA_KV_RANGE=1 (default off): only the cells of the active chat, see llama_kv_cache::set_kv_range. Set again for each batch, the memory
+    // can be made again (KV lend). The row lists are cell indices of the whole cache, as are the inputs of the models with an indexer, a k-pool
+    // or the relative positions of T5 and Inkling: those read all cells as before. Inkling 2 (n_relative_extent) counts its distances from the
+    // first cell of the views and never reads row lists, also where the backend could (its graph holds no such node, the probe finds nothing)
+    static const bool kv_range = [] { const char * e = getenv("LLAMA_KV_RANGE"); return e != nullptr && atoi(e) != 0; }();
+    if (kv_range) {
+        llama_kv_range_set(memory.get(), cparams.kv_unified && cparams.n_seq_max > 1 && cparams.flash_attn &&
+                (!cparams.fused_kv_rows || hparams.n_relative_extent > 0) && cparams.kv_resident == 0 && hparams.indexer_top_k == 0 &&
+                hparams.n_rel_attn_bkts == 0 && !hparams.use_alibi &&
+                hparams.inkling_rel_extent == 0 && hparams.inkling_rel_extent_swa == 0,
+                !kv_lend.active); // a lent cache grows when a chat goes past its cells: fill the holes first there
     }
 
     llama_memory_context_ptr mctx;
