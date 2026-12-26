@@ -6322,9 +6322,27 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         n_tokens_max = std::max<int64_t>(n_tokens_max, g.ub->n_tokens);
     }
 
+    // the backends that the graph build chose (ggml_backend_sched_set_tensor_backend). A reset of the scheduler forgets them, and every graph of
+    // the group after the first one runs after a reset: a MoE cache lookup then ran on the CPU, where nothing loads the missing experts
+    std::unordered_map<const ggml_tensor *, ggml_backend_t> lm_pins;
+    for (const auto & m : group) {
+        for (int i = 0; i < ggml_graph_n_nodes(m.gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(m.gf, i);
+            if (ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), node)) {
+                lm_pins.emplace(node, backend);
+            }
+        }
+    }
+
     auto run = [&](ggml_cgraph * g) {
         prefetch_n_tokens = n_tokens_max;
         lm_staged.clear();
+        for (int i = 0; i < ggml_graph_n_nodes(g) && !lm_pins.empty(); ++i) {
+            const auto it = lm_pins.find(ggml_graph_node(g, i));
+            if (it != lm_pins.end()) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), ggml_graph_node(g, i), it->second);
+            }
+        }
         if (const llama_moe_prompt_cpu * pc = moe_cache->prompt_cpu()) {
             pc->pin(sched.get(), g);
         }
