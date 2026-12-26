@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "keepalive.cuh"
+#include "keepalive-fill.cuh"
 #include "keepalive-policy.h"
 #include "common.cuh"
 
@@ -284,6 +285,7 @@ static void ggml_cuda_keepalive_stop() {
 
 void ggml_cuda_keepalive_touch(int physical_device) {
     ggml_cuda_keepalive_get().touch(physical_device);
+    ggml_cuda_keepalive_fill_wake(physical_device, true);
 }
 
 void ggml_cuda_keepalive_graph(int physical_device, const ggml_cgraph * cgraph) {
