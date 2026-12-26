@@ -112,6 +112,7 @@ add_library(${TARGET}
     sampling.cpp
     sampling.h
     speculative.cpp
+    draft-chain-cut.h
     speculative.h
     subproc.cpp
     subproc.h

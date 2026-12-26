@@ -620,6 +620,8 @@ llama_build_and_test(test-draft-head-extra.cpp LABEL "main") # test-draft-head-e
 llama_build(test-qsa-kpool-reuse.cpp)
 # needs a qwen4exp model, see tests/test-qsa-pool-inplace.sh
 llama_build(test-qsa-pool-inplace.cpp)
+llama_build_and_test(test-draft-chain-cut.cpp LABEL "main") # LLAMA_DFLASH2_P_CUM
+target_include_directories(test-draft-chain-cut PRIVATE ${PROJECT_SOURCE_DIR}/common)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 # the llama internals (KV cache, graph inputs) are not exported from a Windows DLL
