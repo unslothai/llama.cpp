@@ -8331,6 +8331,62 @@ private:
     std::vector<write_info> winfos;
 };
 
+// what llama_io_write_host writes, but only the bytes [beg, end) of it
+class llama_io_write_part : public llama_io_write_i {
+public:
+    llama_io_write_part(uint8_t * dst, size_t len, size_t beg, size_t end) : dst(dst), len(len), beg(beg), end(end) {}
+
+    void write(const void * src, size_t size) override {
+        const auto [a, b] = next(size);
+        if (a < b) {
+            memcpy(dst + a, (const uint8_t *) src + (a - (pos - size)), b - a);
+        }
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const auto [a, b] = next(size);
+        if (a < b) {
+            tensors.push_back(tensor);
+            offsets.push_back(offset + (a - (pos - size)));
+            sizes.push_back(b - a);
+            data_offsets.push_back(a);
+        }
+    }
+
+    // the tensor data, once all writes are known
+    void copy() {
+        if (!tensors.empty()) {
+            ggml_backend_tensor_get_n(tensors.data(), dst, offsets.data(), sizes.data(), data_offsets.data(), tensors.size());
+        }
+    }
+
+    size_t n_bytes() override {
+        return pos;
+    }
+
+private:
+    // moves on by size bytes, returns the bytes of the state among them that are wanted
+    std::pair<size_t, size_t> next(size_t size) {
+        if (size > len - pos) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        const std::pair<size_t, size_t> res = { std::max(pos, beg), std::min(pos + size, end) };
+        pos += size;
+        return res;
+    }
+
+    uint8_t * dst;
+    const size_t len;
+    const size_t beg;
+    const size_t end;
+    size_t pos = 0;
+
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<size_t> offsets;
+    std::vector<size_t> sizes;
+    std::vector<size_t> data_offsets;
+};
+
 class llama_io_read_host : public llama_io_read_i {
 public:
     llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), base_ptr(p), buf_size(len) {}
@@ -8905,6 +8961,24 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
         io->write(&seq_id, sizeof(seq_id));
 
         return state_seq_write_data(*io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_part(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, size_t beg, size_t end) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        return 0;
+    }
+    llama_io_write_part io(dst, size, beg, end);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        const size_t res = state_seq_write_data(io, seq_id, flags);
+        io.copy();
+        return res;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
         return 0;
@@ -11958,6 +12032,15 @@ size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t s
 
     return ctx->state_seq_get_data(seq_id, dst, size, flags);
 }
+
+size_t llama_state_seq_get_data_part(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, size_t beg, size_t end) {
+    if (!llama_state_prepare(ctx, __func__) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        return 0;
+    }
+
+    return ctx->state_seq_get_data_part(seq_id, dst, size, flags, beg, end);
+}
+
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (!llama_state_prepare(ctx, __func__) && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
         return 0;

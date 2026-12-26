@@ -693,7 +693,43 @@ size_t server_prompt_cache::n_tokens() const {
     return res;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+int server_prompt_cache::get_idle_save() {
+    static const int res = [] { const char * env = getenv("LLAMA_SERVER_IDLE_SAVE"); return env ? atoi(env) : 0; }();
+    return res;
+}
+
+// whether b is the beginning of a, or all of it
+static bool server_prompt_contains(const server_prompt & a, const server_prompt & b) {
+    return a.tokens.get_common_prefix(b.tokens) == b.tokens.size() && are_lora_equal(a.lora, b.lora);
+}
+
+void server_prompt_cache::forget(const server_prompt & prompt) {
+    states.remove_if([&](const server_prompt_cache_state & state) { return server_prompt_contains(prompt, state.prompt); });
+}
+
+bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t state_size) {
+    size_t need = state_size;
+    for (const auto & ckpt : prompt.checkpoints) {
+        need += ckpt->size();
+    }
+    size_t n_tok = prompt.n_tokens();
+    for (const auto & state : states) {
+        if (server_prompt_contains(state.prompt, prompt)) {
+            return false;
+        }
+        if (!server_prompt_contains(prompt, state.prompt)) {
+            need  += state.size();
+            n_tok += state.prompt.n_tokens();
+        }
+    }
+    if (limit_size > 0 ? need > limit_size : limit_tokens > 0 && n_tok > limit_tokens) {
+        return false;
+    }
+    forget(prompt);
+    return true;
+}
+
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, server_prompt_data * ready) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -786,8 +822,16 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    if (idle_save && !ready) {
+        // a copy under way for another slot and the buffers kept for reuse count as well
+        if (n_free() < state_size_new) {
+            staged = {};
+        }
+        common_state_trim(n_free(), { state_size_tgt, state_size_dft });
+    }
+
     // the limit above was set at launch, look at the RAM that is left now
-    if (!make_ram_room(prompt, state_size_tgt + state_size_dft)) {
+    if (!make_ram_room(prompt, ready ? 0 : state_size_tgt + state_size_dft)) {
         return nullptr;
     }
 
@@ -796,6 +840,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 
     // check if we can allocate enough memory for the new state
     try {
+        if (ready) {
+            state_data_tgt = std::move(ready->main);
+            state_data_dft = std::move(ready->drft);
+        }
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
     } catch (const std::bad_alloc & e) {
@@ -835,6 +883,7 @@ static size_t server_prompt_cache_state_held(const server_prompt_cache_state & s
 }
 
 size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cache_state * stay) {
+    staged = {};
     size_t res = common_state_trim();
     size_t n_dropped = 0;
     for (auto it = states.begin(); it != states.end() && res < n_bytes; ) {
@@ -1053,6 +1102,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
 void server_prompt_cache::update() {
     if (limit_size > 0) {
+        if (idle_save) {
+            common_state_trim(n_free()); // the buffers kept for reuse count as well
+        }
+
         while (!states.empty() && size() > limit_size) {
             SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
 

@@ -35,8 +35,10 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -3886,28 +3888,57 @@ static constexpr size_t COMMON_STATE_HUGE_ALIGN = size_t(2) << 20;
 
 // a fault in a MADV_HUGEPAGE range reclaims and compacts memory inline when THP defrag is "always", "madvise" or
 // "defer+madvise"; on a host whose RAM is mostly page cache that stalls each new buffer for up to seconds
-static bool common_state_thp_defrag_inline() {
-    static const bool inline_defrag = [] {
+static const std::string & common_state_thp_defrag() {
+    static const std::string mode = [] {
         std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
         std::string line;
         if (!f || !std::getline(f, line)) {
-            return true;
+            return std::string();
         }
         const size_t l = line.find('[');
         const size_t r = line.find(']', l);
-        if (l == std::string::npos || r == std::string::npos) {
-            return true;
-        }
-        const std::string mode = line.substr(l + 1, r - l - 1);
-        return mode != "defer" && mode != "never";
+        return l == std::string::npos || r == std::string::npos ? std::string() : line.substr(l + 1, r - l - 1);
     }();
-    return inline_defrag;
+    return mode;
+}
+
+static bool common_state_thp_defrag_inline() {
+    return common_state_thp_defrag() != "defer" && common_state_thp_defrag() != "never";
+}
+
+// here also a buffer that did not ask for huge pages waits for them
+static bool common_state_thp_defrag_always() {
+    return common_state_thp_defrag() == "always";
+}
+
+// LLAMA_STATE_BUDDYINFO: another file instead of it, for tests
+static const char * common_state_buddyinfo_path() {
+    const char * env = getenv("LLAMA_STATE_BUDDYINFO");
+    return env ? env : "/proc/buddyinfo";
+}
+
+// threads that make the pages of a fresh state buffer before the copy (default: up to 4)
+// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones. That is the default where
+// /proc/buddyinfo cannot be read, as containers often have it: with small pages checkpoints of 70 to 80 MiB took 3 to 6 ms longer there.
+// LLAMA_STATE_POPULATE=4 there: huge pages only while much memory is free, so no stall of seconds by a compaction
+static int common_state_populate_threads() {
+    static const int n = [] {
+        const char * env = getenv("LLAMA_STATE_POPULATE");
+        if (env == nullptr) {
+            std::ifstream f(common_state_buddyinfo_path());
+            if (!f || f.peek() == std::ifstream::traits_type::eof()) {
+                return 0;
+            }
+        }
+        return env ? std::max(0, atoi(env)) : std::max(1, std::min(4, (int) std::thread::hardware_concurrency() / 2));
+    }();
+    return n;
 }
 
 // bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
 // SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
 static size_t common_state_free_huge_bytes() {
-    std::ifstream f("/proc/buddyinfo");
+    std::ifstream f(common_state_buddyinfo_path());
     std::string line;
     if (!f || f.peek() == std::ifstream::traits_type::eof()) {
         return SIZE_MAX;
@@ -3932,6 +3963,18 @@ static size_t common_state_free_huge_bytes() {
     return total;
 }
 
+// a line of /proc/meminfo in bytes, e.g. "MemAvailable:", SIZE_MAX if it cannot be read
+static size_t common_state_meminfo(const std::string & key) {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        if (line.rfind(key, 0) == 0) {
+            return (size_t) std::strtoull(line.c_str() + key.size(), nullptr, 10) << 10;
+        }
+    }
+    return SIZE_MAX;
+}
+
 static int64_t common_state_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -3949,15 +3992,24 @@ static bool common_state_advise_huge(size_t size) {
         return false;
     }
     const size_t free_huge = common_state_free_huge_bytes();
-    return free_huge == SIZE_MAX || free_huge >= 2*size + (size_t(1) << 30);
+    if (free_huge == SIZE_MAX) {
+        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), and
+        // stopping after the first slow one is too late then. That happens when the RAM is full of file cache, so ask for huge pages
+        // only while an eighth of it is free; without them a buffer costs about twice the time
+        const size_t mem_free  = common_state_meminfo("MemFree:");
+        const size_t mem_total = common_state_meminfo("MemTotal:");
+        return common_state_populate_threads() == 0 || (mem_free != SIZE_MAX && mem_total != SIZE_MAX && mem_free >= 2*size + mem_total/8);
+    }
+    return free_huge >= 2*size + (size_t(1) << 30);
 }
 
 // fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
 // a slower fault means the kernel is reclaiming or compacting inline, so the rest of the buffer and the next fresh
-// buffers for 30 s keep 4 KiB pages: the stall is bounded by one fault
-static void common_state_fault_huge(void * ptr, size_t size) {
+// buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free (common_state_advise_huge)
+// n: how much of it now, the rest is only told about a slow fault. true: these pages are all there
+static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
     const size_t step = COMMON_STATE_HUGE_ALIGN;
-    for (size_t off = 0; off < size; off += step) {
+    for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
         if (common_state_now_us() - t0 > 1000) {
@@ -3965,8 +4017,43 @@ static void common_state_fault_huge(void * ptr, size_t size) {
                 madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
             }
             common_state_thp_backoff_until_us.store(common_state_now_us() + 30*1000*1000, std::memory_order_relaxed);
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+// make the pages that are still missing: 4 KiB faults during the copy cost several times the copy. The kernel makes them here in one call per
+// thread; where it does not know this call (before 5.14) or memory is short, the copy faults them in as before
+static void common_state_populate(void * ptr, size_t size) {
+#ifndef MADV_POPULATE_WRITE
+    constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+    const int n_max = common_state_populate_threads();
+    if (n_max == 0) {
+        return;
+    }
+    const auto populate = [ptr, size](size_t beg, size_t end) {
+        return madvise(static_cast<char *>(ptr) + beg, std::min(end, size) - beg, MADV_POPULATE_WRITE) == 0;
+    };
+    // the first huge page's worth tells whether the call is known, before any thread is started
+    const size_t head = std::min(size, COMMON_STATE_HUGE_ALIGN);
+    if (!populate(0, head) || head == size) {
+        return;
+    }
+    const size_t n_thr = std::min<size_t>(n_max, std::max<size_t>(1, (size - head) >> 24)); // 16 MiB or more for each
+    const size_t part  = GGML_PAD((size - head) / n_thr + 1, COMMON_STATE_HUGE_ALIGN);
+    std::vector<std::thread> workers;
+    for (size_t beg = head + part; beg < size; beg += part) {
+        try {
+            workers.emplace_back(populate, beg, beg + part);
+        } catch (const std::system_error &) {
+            break; // no thread to be had: the copy makes these pages
+        }
+    }
+    populate(head, head + part);
+    for (auto & w : workers) {
+        w.join();
     }
 }
 
@@ -3978,34 +4065,75 @@ struct common_state_pool {
     std::vector<std::pair<void *, size_t>> free_list; // oldest first
     size_t free_bytes = 0;
     size_t limit;
+    bool   limit_env; // the user set it
+
+    // the buffer that common_state_prepare is working on: the pages of the first part_done bytes exist
+    void * part_ptr  = nullptr;
+    size_t part_cap  = 0;
+    size_t part_done = 0;
+    bool   part_huge = false;
+
+    // a buffer serves a size that it holds and that is at least half of it
+    static bool fits(size_t cap, size_t size) {
+        return cap >= size && cap / 2 <= size;
+    }
+
+    static bool fits_any(size_t cap, const std::vector<size_t> & sizes) {
+        return std::any_of(sizes.begin(), sizes.end(), [cap](size_t size) { return fits(cap, size); });
+    }
+
+    // the new buffers that `sizes` take beside the pooled ones; used: the pooled ones that serve the others
+    std::vector<size_t> missing(const std::vector<size_t> & sizes, std::vector<bool> & used) const {
+        std::vector<size_t> res;
+        used.assign(free_list.size(), false);
+        for (const size_t size : sizes) {
+            if (!common_state_use_huge_pages(size)) {
+                continue;
+            }
+            size_t i = 0;
+            while (i < used.size() && (used[i] || !fits(free_list[i].second, size))) {
+                i++;
+            }
+            if (i < used.size()) {
+                used[i] = true;
+            } else {
+                res.push_back(GGML_PAD(size, COMMON_STATE_HUGE_ALIGN));
+            }
+        }
+        return res;
+    }
+
+    // takes pooled buffers that are not used out, oldest first, until at most n_max bytes are left
+    void drop(std::vector<bool> & used, size_t n_max, std::vector<std::pair<void *, size_t>> & release) {
+        for (size_t i = 0; i < free_list.size() && free_bytes > n_max; ) {
+            if (used[i]) {
+                i++;
+                continue;
+            }
+            release.push_back(free_list[i]);
+            free_bytes -= free_list[i].second;
+            capacity.erase(free_list[i].first);
+            free_list.erase(free_list.begin() + i);
+            used.erase(used.begin() + i);
+        }
+    }
 
     // default: 1 GiB, at most 1/32 of physical memory (512 MiB on a 16 GiB machine); LLAMA_STATE_POOL_MIB overrides, 0 disables
     common_state_pool() {
         const char * env = getenv("LLAMA_STATE_POOL_MIB");
+        limit_env = env != nullptr;
         if (env) {
             limit = (size_t) std::max(0, atoi(env)) << 20;
-            return;
-        }
-        limit = size_t(1024) << 20;
-        const long pages     = sysconf(_SC_PHYS_PAGES);
-        const long page_size = sysconf(_SC_PAGESIZE);
-        if (pages > 0 && page_size > 0) {
-            limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+        } else {
+            limit = size_t(1024) << 20;
+            const long pages     = sysconf(_SC_PHYS_PAGES);
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (pages > 0 && page_size > 0) {
+                limit = std::min(limit, (size_t) pages * (size_t) page_size / 32);
+            }
         }
     }
 };
-
-// MemAvailable from /proc/meminfo in bytes, SIZE_MAX if it cannot be read
-static size_t common_state_mem_available() {
-    std::ifstream f("/proc/meminfo");
-    std::string line;
-    while (f && std::getline(f, line)) {
-        if (line.rfind("MemAvailable:", 0) == 0) {
-            return (size_t) std::strtoull(line.c_str() + 13, nullptr, 10) << 10;
-        }
-    }
-    return SIZE_MAX;
-}
 
 static common_state_pool & common_state_get_pool() {
     // never destroyed: state buffers may be freed by other static destructors
@@ -4104,12 +4232,12 @@ static void * common_state_alloc_impl(size_t size) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     {
-        std::lock_guard<std::mutex> lock(pool.mutex);
+        std::unique_lock<std::mutex> lock(pool.mutex);
         // smallest pooled buffer that fits and wastes at most half of itself
         size_t best = pool.free_list.size();
         for (size_t i = 0; i < pool.free_list.size(); ++i) {
             const size_t cap = pool.free_list[i].second;
-            if (cap >= size && cap / 2 <= size && (best == pool.free_list.size() || cap < pool.free_list[best].second)) {
+            if (pool.fits(cap, size) && (best == pool.free_list.size() || cap < pool.free_list[best].second)) {
                 best = i;
             }
         }
@@ -4119,6 +4247,16 @@ static void * common_state_alloc_impl(size_t size) {
             pool.free_list.erase(pool.free_list.begin() + best);
             return ptr;
         }
+        if (pool.part_ptr != nullptr && pool.fits(pool.part_cap, size)) {
+            // a request came before this one was ready: only the rest of its pages is missing
+            char * ptr = static_cast<char *>(std::exchange(pool.part_ptr, nullptr));
+            const size_t done = pool.part_done;
+            const size_t cap  = pool.part_cap;
+            pool.capacity[ptr] = cap;
+            lock.unlock();
+            common_state_populate(ptr + done, cap - done);
+            return ptr;
+        }
     }
 
     const size_t cap = GGML_PAD(size, COMMON_STATE_HUGE_ALIGN);
@@ -4126,8 +4264,14 @@ static void * common_state_alloc_impl(size_t size) {
     if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
         throw std::bad_alloc();
     }
-    if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0 && common_state_thp_defrag_inline()) {
-        common_state_fault_huge(ptr, cap);
+    bool is_ready = false;
+    if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0) {
+        is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap);
+    } else if (common_state_thp_defrag_always() && common_state_populate_threads() > 0) {
+        madvise(ptr, cap, MADV_NOHUGEPAGE);
+    }
+    if (!is_ready) {
+        common_state_populate(ptr, cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
     pool.capacity[ptr] = cap;
@@ -4145,7 +4289,7 @@ void common_state_free(void * ptr, size_t size) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     // keep nothing back when the system is short of memory
-    const bool keep = pool.limit > 0 && common_state_mem_available() >= (size_t(2) << 30);
+    const bool keep = pool.limit > 0 && common_state_meminfo("MemAvailable:") >= (size_t(2) << 30);
     std::vector<void *> release;
     {
         std::lock_guard<std::mutex> lock(pool.mutex);
@@ -4174,18 +4318,102 @@ void common_state_free(void * ptr, size_t size) {
 #endif
 }
 
-size_t common_state_trim() {
+void common_state_set_limit(size_t limit) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    if (!pool.limit_env) {
+        pool.limit = limit;
+    }
+#else
+    GGML_UNUSED(limit);
+#endif
+}
+
+bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & pool = common_state_get_pool();
+    std::unique_lock<std::mutex> lock(pool.mutex);
+    if (pool.limit == 0) {
+        return false; // nothing is kept
+    }
+    if (pool.part_ptr != nullptr && !pool.fits_any(pool.part_cap, sizes)) {
+        free(std::exchange(pool.part_ptr, nullptr)); // for sizes of an earlier call
+    }
+    if (pool.part_ptr == nullptr) {
+        std::vector<bool> used;
+        const auto sizes_new = pool.missing(sizes, used);
+        size_t n_used = 0;
+        for (size_t i = 0; i < used.size(); i++) {
+            n_used += used[i] ? pool.free_list[i].second : 0;
+        }
+        const auto it = std::find_if(sizes_new.begin(), sizes_new.end(), [&](size_t cap) { return n_used <= limit && cap <= limit - n_used; });
+        if (it == sizes_new.end()) {
+            return false;
+        }
+        const size_t cap = *it;
+        std::vector<std::pair<void *, size_t>> release;
+        pool.drop(used, limit - cap, release);
+        for (const auto & buf : release) {
+            free(buf.first);
+        }
+        void * ptr = nullptr;
+        if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
+            return false;
+        }
+        pool.part_huge = common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0;
+        if (!pool.part_huge && common_state_thp_defrag_always()) {
+            madvise(ptr, cap, MADV_NOHUGEPAGE);
+        }
+        pool.part_ptr  = ptr;
+        pool.part_cap  = cap;
+        pool.part_done = 0;
+    }
+
+    char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
+    const size_t left = pool.part_cap - pool.part_done;
+    const size_t n    = std::min(left, size_t(8) << 20);
+    if (pool.part_huge && common_state_thp_defrag_inline()) {
+        common_state_fault_huge(beg, left, n);
+    }
+    common_state_populate(beg, n);
+    for (size_t off = 0; off < n; off += 4096) {
+        static_cast<volatile char *>(beg)[off] = 0; // where the kernel does not know the call above
+    }
+    pool.part_done += n;
+    if (pool.part_done == pool.part_cap) {
+        void * ptr = std::exchange(pool.part_ptr, nullptr);
+        pool.capacity[ptr] = pool.part_cap;
+        pool.free_list.emplace_back(ptr, pool.part_cap);
+        pool.free_bytes += pool.part_cap;
+    }
+    return true;
+#else
+    GGML_UNUSED(sizes);
+    GGML_UNUSED(limit);
+    return false;
+#endif
+}
+
+size_t common_state_trim(size_t keep, const std::vector<size_t> & sizes) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     std::vector<std::pair<void *, size_t>> release;
     size_t res = 0;
     {
         std::lock_guard<std::mutex> lock(pool.mutex);
-        release.swap(pool.free_list);
-        res = pool.free_bytes;
-        pool.free_bytes = 0;
+        std::vector<bool> used;
+        size_t need = 0;
+        for (const size_t cap : pool.missing(sizes, used)) {
+            need += cap;
+        }
+        pool.drop(used, keep - std::min(keep, need), release);
         for (const auto & buf : release) {
-            pool.capacity.erase(buf.first);
+            res += buf.second;
+        }
+        if (pool.part_ptr != nullptr && pool.free_bytes + pool.part_cap > keep && !pool.fits_any(pool.part_cap, sizes)) {
+            res += pool.part_done;
+            release.emplace_back(std::exchange(pool.part_ptr, nullptr), pool.part_cap);
         }
     }
     for (const auto & buf : release) {
@@ -4193,6 +4421,8 @@ size_t common_state_trim() {
     }
     return res;
 #else
+    GGML_UNUSED(keep);
+    GGML_UNUSED(sizes);
     return 0;
 #endif
 }

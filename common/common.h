@@ -1432,7 +1432,13 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 void * common_state_alloc(size_t size);
 void   common_state_free(void * ptr, size_t size);
 // gives the freed buffers that are kept for reuse back to the system, returns their size
-size_t common_state_trim();
+// keep: only until what is kept and the new buffers for `sizes` are at most this many bytes, oldest first, but none that serves one of `sizes`
+size_t common_state_trim(size_t keep = 0, const std::vector<size_t> & sizes = {});
+// how much freed memory is kept for reuse (default: 1 GiB, at most 1/32 of the RAM). LLAMA_STATE_POOL_MIB wins
+void common_state_set_limit(size_t limit);
+// Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.
+// limit: at most this many bytes of kept buffers. One call does a few ms of it; false: all are there, or the limit allows no more.
+bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit);
 
 // Where the time of a slow state copy (checkpoint, prompt cache) went. Construct it before the copy, call report() after it: one
 // warning if the copy took LLAMA_STATE_TRACE_MS (default 500, negative: never) or longer, nothing otherwise.

@@ -102,6 +102,21 @@ struct server_prompt_data {
     }
 };
 
+// the state of an idle slot, copied in steps before anything needs it (LLAMA_SERVER_IDLE_SAVE): it becomes a cache entry when it is complete,
+// and a save that comes earlier only copies the rest
+struct server_prompt_staged {
+    int     id_slot     = -1;
+    int64_t t_last_used = -1;
+    size_t  n_tokens    = 0;
+    size_t  n_done      = 0; // bytes of data.main, then of data.drft
+
+    server_prompt_data data;
+
+    bool matches(int id, int64_t t, size_t n, size_t size_main, size_t size_drft) const {
+        return id_slot == id && t_last_used == t && n_tokens == n && data.main.size() == size_main && data.drft.size() == size_drft;
+    }
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
@@ -209,7 +224,16 @@ struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        if (idle_save && limit_size > 0) {
+            common_state_set_limit(limit_size); // together with the states, see n_free()
+        }
     }
+
+    // LLAMA_SERVER_IDLE_SAVE=1: an idle server copies the chats of its slots here at once, not when another chat starts and waits for it, and keeps
+    // buffers for the next checkpoints ready. All of it counts against limit_size
+    // 2 (test knob): a copy takes three steps and stops after each as if a request had come
+    static int get_idle_save();
+    const int idle_save = get_idle_save();
 
     std::list<server_prompt_cache_state> states;
 
@@ -249,7 +273,22 @@ struct server_prompt_cache {
     // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
     size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    // ready: take these buffers for the state instead of new ones
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr);
+
+    server_prompt_staged staged;
+
+    // whether a state of this size can be added while no request needs the room: the prompt is not cached yet and no other prompt has to go.
+    // the cached prompts that this one contains are removed then
+    bool make_idle_room(const server_prompt & prompt, size_t state_size);
+
+    // removes the cached states of this chat, also those of its earlier turns
+    void forget(const server_prompt & prompt);
+
+    // what is left of limit_size, for buffers that are kept ready
+    size_t n_free() const {
+        return limit_size > 0 ? limit_size - std::min(limit_size, size() + staged.data.size()) : SIZE_MAX;
+    }
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
