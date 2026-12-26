@@ -2276,6 +2276,10 @@ private:
                                 SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size_ctx / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
                                 params_base.fit_params_target[i] += size_ctx;
                                 common_fit_set_sidecar(dev, int64_t(size_ctx));
+                                const auto it = mmproj_usage.backend_mem_shareable.find(dev);
+                                if (it != mmproj_usage.backend_mem_shareable.end() && common_fit_encoder_worth_sharing(int64_t(it->second))) {
+                                    common_fit_set_encoder_compute(dev, int64_t(it->second));
+                                }
                             }
                             break;
                         }
@@ -2427,6 +2431,12 @@ private:
                 }
             }
 
+            // an encode and a decode are never in flight at the same time here (see yield_to_queue)
+            for (const auto & [dev, size] : mmproj_usage.backend_mem_shareable) {
+                if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && common_fit_encoder_worth_sharing(int64_t(size))) {
+                    mparams.text_ctx = ctx_tgt;
+                }
+            }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());

@@ -1309,8 +1309,8 @@ llama_context::~llama_context() {
             if (size_exp == size_act) {
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, matches expectation of %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
-            } else if ((sched_child || !ctx_children.empty()) && size_act > size_exp) {
-                // shared compute buffers also fit the graphs of the parent or child contexts
+            } else if ((sched_child || !ctx_children.empty() || sched_encoder) && size_act > size_exp) {
+                // shared compute buffers also fit the graphs of the parent or child contexts and of an encoder
                 LLAMA_LOG_DEBUG("%s: %10s compute buffer size is %8.4f MiB, shared with the parent or child contexts, expectation %8.4f MiB\n",
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             } else {
@@ -1699,6 +1699,50 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+bool llama_context::sched_encoder_shareable() const {
+    {
+        const char * env = getenv("LLAMA_SHARE_ENCODER_BUFFERS");
+        if (env == nullptr || atoi(env) == 0) {
+            return false;
+        }
+    }
+
+    // the experts that the MoE cache keeps in the compute buffers would be lost with every picture
+    if (moe_cache && moe_cache->borrow_size(nullptr) > 0) {
+        return false;
+    }
+
+    // a lent KV counts on compute buffers that it can free and make again at another size
+    if (kv_lend.active || kv_lend.planned) {
+        return false;
+    }
+
+    // the schedulers must have the same devices: one GPU and the CPU
+    return !cparams.pipeline_parallel && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR && backend_ptrs.size() == 2 &&
+        ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs.back())) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
+ggml_backend_sched_t llama_context::sched_encoder_attach(ggml_backend_dev_t dev) {
+    if (!sched || sched_child || dev == nullptr || !sched_encoder_shareable() || ggml_backend_get_device(backend_ptrs.front()) != dev) {
+        return nullptr;
+    }
+    sched_encoder = true;
+    return sched.get();
+}
+
+void llama_context::sched_encoder_claim() {
+    std::lock_guard<std::mutex> compute_lock(compute_mtx);
+
+    // the logits rows and the expert routing that are not read yet, of this context and of its draft contexts
+    compute_bufs_claim(true);
+
+    // the queued reads of the last decode (sampled tokens, embeddings) and uploads of the next one
+    ggml_backend_sched_synchronize(sched.get());
+
+    // a kept graph stays usable: its addresses change only with the buffers, and all its inputs are set again for each ubatch,
+    // as between a context and its draft context
+}
+
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
@@ -1808,7 +1852,7 @@ void llama_context::sched_reserve() {
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
     // a cache that was made again (KV lending, the layer-major reserve) borrows again, unless a draft context allocates in these buffers
     const bool sched_lent_to_child = std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; });
-    if (!sched_child && !sched_lent_to_child && moe_cache && !moe_cache->borrow_asked() && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
+    if (!sched_child && !sched_lent_to_child && !sched_encoder && moe_cache && !moe_cache->borrow_asked() && memory && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training) {
         borrow_need = moe_cache_borrow_reserve(mctx.get(), sched_created);
     }
 
@@ -12295,6 +12339,18 @@ size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_ba
 
 bool llama_get_compute_shareable(const struct llama_context * ctx) {
     return ctx->sched_shareable();
+}
+
+bool llama_get_compute_encoder_shareable(const struct llama_context * ctx) {
+    return ctx->sched_encoder_shareable();
+}
+
+ggml_backend_sched_t llama_compute_encoder_attach(struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->sched_encoder_attach(dev);
+}
+
+void llama_compute_encoder_claim(struct llama_context * ctx) {
+    ctx->sched_encoder_claim();
 }
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {

@@ -163,6 +163,7 @@ struct llama_device_memory_data {
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
     bool compute_shareable = false; // see llama_get_compute_shareable
+    bool encoder_shareable = false; // see llama_get_compute_encoder_shareable
 };
 
 // TODO: convert to C-style data structure
@@ -215,6 +216,18 @@ LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ct
 // whether the context and one that is paired with it (llama_context_params::ctx_other) on the same devices use the same compute buffers
 // e.g. a draft context and its target, false if the MoE cache keeps experts in them
 LLAMA_API bool llama_get_compute_shareable(const struct llama_context * ctx);
+
+// LLAMA_SHARE_ENCODER_BUFFERS=1 (default 0): the encoder of a projector (libmtmd) allocates its graphs in the compute buffers of the text
+// context, since the two never compute at the same time. False if ctx keeps something there between two decodes or resizes them (experts of
+// the MoE cache, a lent KV), and with more than one GPU
+LLAMA_API bool llama_get_compute_encoder_shareable(const struct llama_context * ctx);
+
+// the scheduler of ctx, as the parent for ggml_backend_sched_new_child of an encoder on dev, nullptr if they do not share
+LLAMA_API ggml_backend_sched_t llama_compute_encoder_attach(struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// call it before the encoder reserves, allocates or computes a graph, with no decode of ctx (or of a context that shares with it) running until
+// the results of the encoder are read: waits for the queued work and moves what the last decodes left in the compute buffers
+LLAMA_API void llama_compute_encoder_claim(struct llama_context * ctx);
 
 // the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
 // Useful for testing purposes.
