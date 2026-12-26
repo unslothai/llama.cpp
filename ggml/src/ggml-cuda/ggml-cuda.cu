@@ -280,7 +280,8 @@ static std::atomic<int64_t> ggml_hip_free_us { 0 }; // the last device free
 // 720 MiB, and with 743 MiB free only 23 were left until the driver took the old one back. So an allocation of 16 MiB or more waits until the
 // driver counts the last big frees, at most GGML_HIP_FREE_WAIT_MS (default 20, 0 = never) after them, plus 12 ms for every GiB above 1 (measured:
 // 2.3 GiB take 29 ms, 6.2 GiB 66 ms), never more than 150 ms. A driver that keeps the memory (HIP on Windows) must not cost this every
-// time: after 3 waits in vain in a row only every 64th free waits, until one of them succeeds.
+// time: after 3 waits in vain in a row only every 64th free waits, until one of them succeeds. A card on which the new buffer leaves
+// GGML_HIP_FREE_WAIT_SPARE free as the driver counts now does not wait at all.
 struct ggml_hip_freed {
     std::mutex mutex;    // not held during a wait
     int64_t    t_us = 0; // the last big free, 0 = nothing to wait for
@@ -290,7 +291,8 @@ struct ggml_hip_freed {
     int        skip = 0; // waits still to leave out
 };
 static ggml_hip_freed ggml_hip_freed_dev[GGML_CUDA_MAX_DEVICES];
-static constexpr size_t GGML_HIP_FREE_WAIT_MIN = 16u << 20;
+static constexpr size_t GGML_HIP_FREE_WAIT_MIN   = 16u << 20;
+static constexpr size_t GGML_HIP_FREE_WAIT_SPARE = 1u << 30;
 
 static int64_t ggml_hip_free_wait_us(size_t size = 0) {
     static const int64_t wait_us = 1000 * (int64_t) std::min(150, std::max(0, ggml_cuda_env_int("GGML_HIP_FREE_WAIT_MS", 20)));
@@ -376,9 +378,25 @@ static void ggml_hip_wait_freed(size_t size) {
             freed = f.size;
             want  = f.want - freed/16; // small allocations since then
         }
-        back = ggml_hip_driver_free(device) >= want;
+        const size_t now = ggml_hip_driver_free(device);
+        back = now >= want;
         if (!back) {
-            if (ggml_time_us() - t_us >= ggml_hip_free_wait_us(freed)) {
+            const bool enough = now >= size + GGML_HIP_FREE_WAIT_SPARE;
+            const bool late   = ggml_time_us() - t_us >= ggml_hip_free_wait_us(freed);
+            if (enough || (late && first)) {
+                std::lock_guard<std::mutex> lock(f.mutex);
+                if (f.t_us == t_us) {
+                    // the free stays noted for the next buffer, which finds this one on the card. One that is over cost nothing and is forgotten
+                    f.want -= std::min(f.want, size);
+                    f.t_us  = late ? 0 : t_us;
+                }
+                if (!first) {
+                    GGML_LOG_DEBUG("%s: %.2f MiB freed %.1f ms ago are back as far as needed after waiting %.2f ms (GGML_HIP_FREE_WAIT_MS)\n", __func__,
+                        freed/1024.0/1024.0, (ggml_time_us() - t_us)/1000.0, (ggml_time_us() - t0)/1000.0);
+                }
+                return;
+            }
+            if (late) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::microseconds(200));
