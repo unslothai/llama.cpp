@@ -4104,13 +4104,15 @@ struct common_state_pool {
     size_t part_done = 0;
     bool   part_huge = false;
 
+    bool exact = false; // see common_state_set_limit
+
     // a buffer serves a size that it holds and that is at least half of it
-    static bool fits(size_t cap, size_t size) {
-        return cap >= size && cap / 2 <= size;
+    bool fits(size_t cap, size_t size) const {
+        return exact ? cap == GGML_PAD(size, COMMON_STATE_HUGE_ALIGN) : cap >= size && cap / 2 <= size;
     }
 
-    static bool fits_any(size_t cap, const std::vector<size_t> & sizes) {
-        return std::any_of(sizes.begin(), sizes.end(), [cap](size_t size) { return fits(cap, size); });
+    bool fits_any(size_t cap, const std::vector<size_t> & sizes) const {
+        return std::any_of(sizes.begin(), sizes.end(), [this, cap](size_t size) { return fits(cap, size); });
     }
 
     // the new buffers that `sizes` take beside the pooled ones; used: the pooled ones that serve the others
@@ -4354,15 +4356,25 @@ void common_state_free(void * ptr, size_t size) {
 #endif
 }
 
-void common_state_set_limit(size_t limit) {
+void common_state_set_limit(size_t limit, bool exact) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
     std::lock_guard<std::mutex> lock(pool.mutex);
+    pool.exact = exact;
     if (!pool.limit_env) {
         pool.limit = limit;
     }
 #else
     GGML_UNUSED(limit);
+    GGML_UNUSED(exact);
+#endif
+}
+
+size_t common_state_buffer_size(size_t size) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    return common_state_use_huge_pages(size) ? GGML_PAD(size, COMMON_STATE_HUGE_ALIGN) : size;
+#else
+    return size;
 #endif
 }
 

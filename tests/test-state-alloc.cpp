@@ -12,6 +12,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <malloc.h>
+#endif
+
+#ifndef TEST_SET_EXACT_LIMIT // for a tree without it
+#define TEST_SET_EXACT_LIMIT(n) common_state_set_limit(n, true)
+#endif
+
 #undef NDEBUG
 #include <cassert>
 
@@ -147,5 +155,23 @@ int main(int argc, char ** argv) {
     }
     assert(common_state_trim() == 0);
     printf("state buffers: OK, %.0f MiB given back\n", common_state_trim() / 1024.0 / 1024.0);
+#if defined(__linux__)
+    // LLAMA_SERVER_IDLE_SAVE: --cache-ram is the limit for states and kept buffers together, so a small state must not take the whole buffer
+    // that a large one has left
+    if (n_steps > 0) {
+        common_state_trim();
+        TEST_SET_EXACT_LIMIT(1024*mib);
+        common_state_free(common_state_alloc(96*mib), 96*mib);
+        void * small = common_state_alloc(50*mib);
+        const size_t held = malloc_usable_size(small);
+        printf("a state of 50 MiB after one of 96 MiB holds %zu MiB\n", held/mib);
+        common_state_free(small, 50*mib);
+        void * again = common_state_alloc(50*mib - 7); // the same size of buffer: it is used again
+        assert(again == small);
+        common_state_free(again, 50*mib - 7);
+        common_state_trim();
+        assert(held <= 52*mib);
+    }
+#endif
     return 0;
 }

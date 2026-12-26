@@ -235,3 +235,28 @@ def test_save_does_not_push_out_another_chat(idle_save):
             assert sizes and max(sizes) <= 1.0
             replies.append(s.replies)
     assert replies[0] == replies[1]
+
+
+# -sm tensor: the rows of the K/V lie on two devices (here two rpc servers on the CPU), and a step ends inside of a row
+@pytest.mark.skipif("LLAMA_TEST_RPC_SERVER" not in os.environ, reason="needs LLAMA_TEST_RPC_SERVER=path of the rpc server")
+def test_split_over_devices(monkeypatch):
+    import subprocess
+    ports = [50152, 50153]
+    procs = [subprocess.Popen([os.environ["LLAMA_TEST_RPC_SERVER"], "-H", "127.0.0.1", "-p", str(p), "-t", "1"]) for p in ports]
+    try:
+        time.sleep(2)
+        monkeypatch.setenv("LLAMA_ARG_RPC", ",".join(f"127.0.0.1:{p}" for p in ports))
+        monkeypatch.setenv("LLAMA_ARG_SPLIT_MODE", "tensor")
+        monkeypatch.setenv("LLAMA_ARG_TENSOR_SPLIT", "1,1")
+        replies = []
+        for idle_save in (0, 1, 2):
+            with Server(idle_save, "llama", 1, n_gpu_layer=99) as s:
+                a = s.ask(A)
+                s.step(3)
+                s.ask(B)
+                s.ask(a + MORE)
+                replies.append(s.replies)
+        assert replies[0] == replies[1] == replies[2]
+    finally:
+        for p in procs:
+            p.kill()
