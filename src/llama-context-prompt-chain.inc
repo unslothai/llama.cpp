@@ -128,7 +128,7 @@ struct llama_context::prompt_chain {
                 return false;
             }
         }
-        queue.reset(released ? ggml_backend_dev_init(dev, nullptr) : nullptr);
+        queue.reset(released ? ggml_backend_dev_init(dev, "copy") : nullptr);
         if (!queue) {
             return false;
         }
@@ -158,7 +158,7 @@ struct llama_context::prompt_chain {
         if (!buffer) {
             return;
         }
-        queue.reset(ggml_backend_dev_init(dev, nullptr));
+        queue.reset(ggml_backend_dev_init(dev, "copy"));
         if (queue) {
             main = b;
             lots.resize(1);
