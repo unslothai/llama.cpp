@@ -124,6 +124,15 @@ static bool server_sampled_nonfinite(common_sampler * smpl) {
     return std::isnan(sel.logit) || std::isnan(sel.p) || sel.logit == -INFINITY;
 }
 
+// LLAMA_SERVER_CACHE_SPEC_STATE=0: a chat that comes back from the prompt cache drafts from the last hidden row of the chat before it
+static bool server_cache_spec_state() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_CACHE_SPEC_STATE");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -636,6 +645,20 @@ struct server_slot {
         return true;
     }
 
+    // The draft KV alone cannot recover the previous hidden row for the next MTP input.
+    bool prompt_save_spec(std::vector<uint8_t> & data) const {
+        if (server_cache_spec_state() && spec != nullptr) {
+            try {
+                common_speculative_sync(spec);
+                common_speculative_get_state(spec, id, data);
+            } catch (const std::bad_alloc &) {
+                SLT_WRN(*this, "%s", "unable to save drafter state, skipping prompt cache entry\n");
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
             return false;
@@ -682,7 +705,11 @@ struct server_slot {
             staged = {}; // of an earlier state of this slot
         }
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        std::vector<uint8_t> data_spec;
+        if (!prompt_save_spec(data_spec)) {
+            return false;
+        }
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, nullptr, std::move(data_spec));
         if (cur == nullptr) {
             return false;
         }
@@ -704,7 +731,16 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
+        std::optional<std::vector<uint8_t>> data_spec;
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &data_spec);
+        if (data_spec && server_cache_spec_state()) {
+            // what the drafter still has is of the chat that was in this slot before
+            if (data_spec->empty()) {
+                common_speculative_clear_state(spec, id);
+            } else {
+                common_speculative_set_state(spec, id, *data_spec);
+            }
+        }
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1681,6 +1717,13 @@ struct server_slot {
         } else {
             other.prompt.tokens.keep_first(n_tokens);
             mem.seq_cp(id, other.id, 0, other.prompt.tokens.pos_next());
+        }
+        // the drafter's last row of the other slot is of its last chat, and the one of this slot is of its last token
+        if (server_cache_spec_state()) {
+            common_speculative_clear_state(spec, other.id);
+            if (n_tokens == prompt.n_tokens()) {
+                copy_spec_state_to(other);
+            }
         }
 
         shares_cells       = true;
@@ -4613,8 +4656,10 @@ private:
             auto & staged = prompt_cache->staged;
             if (!staged.matches(slot.id, slot.t_last_used, slot.prompt.tokens.size(), size_tgt, size_dft)) {
                 staged = {};
+                std::vector<uint8_t> data_spec;
                 if (size_tgt == 0 || (ctx_dft && size_dft == 0) || server_host_ram_missing(size_tgt + size_dft) > 0 ||
-                        !prompt_cache->make_idle_room(slot.prompt, size_tgt + size_dft)) {
+                        !slot.prompt_save_spec(data_spec) ||
+                        !prompt_cache->make_idle_room(slot.prompt, size_tgt + size_dft + data_spec.size())) {
                     slot.t_idle_saved = slot.t_last_used;
                     continue;
                 }
@@ -4626,6 +4671,7 @@ private:
                 try {
                     staged.data.main.resize(size_tgt);
                     staged.data.drft.resize(size_dft);
+                    staged.data.spec = std::move(data_spec);
                 } catch (const std::bad_alloc &) {
                     staged = {};
                     return true;
@@ -5029,6 +5075,10 @@ private:
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+        }
+        if (server_cache_spec_state()) {
+            // the drafter's last row is of the chat that was in this slot before
+            common_speculative_clear_state(spec.get(), slot.id);
         }
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;

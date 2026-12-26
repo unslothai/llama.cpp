@@ -729,7 +729,8 @@ bool server_prompt_cache::make_idle_room(const server_prompt & prompt, size_t st
     return true;
 }
 
-server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, server_prompt_data * ready) {
+server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft, server_prompt_data * ready,
+        std::vector<uint8_t> data_spec) {
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->prompt.tokens.get_common_prefix(prompt.tokens);
@@ -739,6 +740,11 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             return nullptr;
         }
     }
+
+    if (ready) {
+        data_spec = std::move(ready->spec);
+    }
+    const size_t state_size = state_size_tgt + state_size_dft + data_spec.size();
 
     // calculate checkpoints size to see if it will fit with the prompt
     size_t checkpoints_size = 0;
@@ -752,8 +758,8 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     // of them. restoring the entry is exact (state at its last token); only a later divergence before the newest kept
     // checkpoint falls back further.
     size_t n_ckpt_drop = 0;
-    if (ckpt_trim && limit_size > 0 && state_size_tgt + state_size_dft <= limit_size) {
-        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size_tgt + state_size_dft + checkpoints_size > limit_size; ++it) {
+    if (ckpt_trim && limit_size > 0 && state_size <= limit_size) {
+        for (auto it = prompt.checkpoints.begin(); it != prompt.checkpoints.end() && state_size + checkpoints_size > limit_size; ++it) {
             checkpoints_size -= (*it)->size();
             n_ckpt_drop++;
         }
@@ -763,7 +769,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+    const size_t state_size_new = state_size + checkpoints_size;
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -863,6 +869,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.data   =*/ {
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
+            /*.spec =*/ std::move(data_spec),
         },
     });
 
@@ -1008,7 +1015,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return disk && !lora_should_clear_cache(disk->lora, lora_new) && disk->has_better(tokens_new, lcp, n_ctx_slot, f_keep);
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
     auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
@@ -1091,6 +1098,10 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         prompt = std::move(it_best->prompt);
+
+        if (data_spec != nullptr) {
+            *data_spec = std::move(it_best->data.spec);
+        }
 
         states.erase(it_best);
 

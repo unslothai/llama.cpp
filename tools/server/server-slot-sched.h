@@ -97,8 +97,11 @@ struct server_prompt_data {
     common_state_data main;
     common_state_data drft;
 
+    // Extra per-sequence state for RAM restores, such as the last MTP hidden row.
+    std::vector<uint8_t> spec;
+
     size_t size() const {
-        return main.size() + drft.size();
+        return main.size() + drft.size() + spec.size();
     }
 };
 
@@ -274,7 +277,8 @@ struct server_prompt_cache {
     size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
 
     // ready: take these buffers for the state instead of new ones
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr,
+            std::vector<uint8_t> data_spec = {});
 
     server_prompt_staged staged;
 
@@ -300,7 +304,8 @@ struct server_prompt_cache {
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    // data_spec: set if a state was restored, empty if that one has no drafter state (it came from the disk)
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec = nullptr);
 
     void update();
 

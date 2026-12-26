@@ -349,3 +349,88 @@ def test_mtp_repeated_request_is_identical():
     assert res_b.body["tokens"] == res_a.body["tokens"]
     assert res_b.body["timings"]["draft_n"] == res_a.body["timings"]["draft_n"]
     assert res_b.body["timings"]["draft_n_accepted"] == res_a.body["timings"]["draft_n_accepted"]
+
+
+@pytest.mark.parametrize("idle_save", [0, 1, 2])
+def test_mtp_state_comes_back_with_a_cached_prompt(monkeypatch, idle_save):
+    # Compare a continuation with the same one after an unrelated chat used the slot.
+    import time
+    monkeypatch.setenv("LLAMA_SERVER_IDLE_SAVE", str(idle_save))
+
+    def complete(prompt, n):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n, "temperature": 0.0,
+            "cache_prompt": True, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def chats(detour):
+        global server
+        server = ServerPreset.small_test()
+        server.spec_type = "draft-mtp"
+        server.n_slots = 1
+        server.cache_ram = 512
+        server.start()
+        try:
+            out = []
+            for i, topic in ((9, "Say hello in French."), (20, "Write a list of fruits."), (25, "What is a book?")):
+                first = f"<|im_start|>user\n{topic}<|im_end|>\n<|im_start|>assistant\n"
+                head = complete(first, 12)["tokens"]
+                if detour:
+                    if idle_save:
+                        time.sleep(0.2)  # allow idle staging to start
+                    complete(f"Weather report {i}: rain in the north, sun in the south, wind from the west.", 6)
+                res = complete([first, *head, "<|im_end|>\n<|im_start|>user\nGo on.<|im_end|>\n<|im_start|>assistant\n"], 48)
+                assert res["timings"]["cache_n"] >= len(head)  # the first turn was not read again
+                assert res["timings"]["draft_n"] > 0
+                out.append((res["tokens"], res["timings"]["draft_n"], res["timings"]["draft_n_accepted"]))
+        finally:
+            server.stop()
+        return out
+
+    straight, resumed = chats(False), chats(True)
+    assert [r[0] for r in resumed] == [r[0] for r in straight]
+    assert resumed == straight
+
+
+def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monkeypatch):
+    # a state on the disk has no hidden row of the drafter: the drafts must not depend on the chat that was in the slot before
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_P_MIN", "0.5")  # a small change of the drafter's chances shows in the length of the drafts
+    def complete(prompt, n):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n, "temperature": 0.0,
+            "cache_prompt": True, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body
+
+    def chats(before, name):
+        global server
+        server = ServerPreset.small_test()
+        server.spec_type = "draft-mtp"
+        server.n_slots = 1
+        server.cache_ram = 512
+        (tmp_path / name).mkdir()
+        server.cache_disk = str(tmp_path / name)
+        server.cache_disk_min_tokens = 0
+        server.start()
+        try:
+            out = []
+            for topic in ("Say hello in French.", "Write a list of fruits.", "What is a book?", "Name three rivers.", "Count to ten."):
+                first = f"<|im_start|>user\n{topic}<|im_end|>\n<|im_start|>assistant\n"
+                head = complete(first, 12)["tokens"]
+                server.stop()  # writes the idle chat to the disk
+                server.start()
+                complete(before, 6)
+                # all but the last token come from the disk, the drafter reads that one beside its last row
+                res = complete([first, *head], 48)
+                out.append((res["tokens"], res["timings"]["cache_n"], res["timings"]["draft_n"], res["timings"]["draft_n_accepted"]))
+        finally:
+            server.stop()
+        return out
+
+    a = chats("Weather report: rain in the north, sun in the south, wind from the west.", "a")
+    b = chats("def fib(n):\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n", "b")
+    assert all(x[1] > 0 for x in a)
+    assert a == b
