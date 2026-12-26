@@ -853,6 +853,8 @@ struct vk_device_struct {
     bool uma;
     bool rebar;
     bool prefer_host_memory;
+    bool uma_device_local = false;
+    bool uma_async_inputs = false;
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;

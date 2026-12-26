@@ -222,6 +222,16 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
+        } else if (device->uma_device_local) {
+            // Windows pages out CPU-visible allocations of an idle AMD integrated GPU within seconds.
+            // Memory types are ordered, so plain device-local memory is tried before the CPU-visible kind.
+            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            if (size >= ((size_t) 64 << 20)) {
+                GGML_LOG_INFO("ggml_vulkan: %zu MiB device buffer, device-local: %d, CPU-visible: %d, async inputs: %d\n", size >> 20,
+                    (int) bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal),
+                    (int) bool(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible), (int) device->uma_async_inputs);
+            }
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
             // If unavailable, fall back to device-local memory.
