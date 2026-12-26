@@ -831,6 +831,7 @@ private:
     // sync mode: the ids of every member reading each host expert tensor of the merged graph, all computed before its first use
     // (an empty list: some are not, the whole tensor is copied); the copy holds only their union (LLAMA_MOE_LAYER_MAJOR_UNION)
     std::unordered_map<const ggml_tensor *, std::vector<const ggml_tensor *>> lm_union_ids;
+    std::unordered_map<const ggml_tensor *, std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>>> lm_union_readers; // these ids and the MUL_MAT_ID that reads them
     bool   lm_union_ok   = true;
     // the staging slots (whole copies, prefetched) are used only while the MoE cache holds less than this fraction of the host experts,
     // else a sync group copies the routed union, the cached experts on the device (LLAMA_MOE_LAYER_MAJOR_WHOLE_MAX)
