@@ -106,6 +106,7 @@
 #include <cstdint>
 #include <cfloat>
 #include <chrono>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -275,10 +276,138 @@ static int ggml_cuda_op_offload_min_batch() {
 // again every ms, until GGML_HIP_ALLOC_RETRY_MS (default 300, 0 = never) after that free. All other failures return at once.
 static std::atomic<int64_t> ggml_hip_free_us { 0 }; // the last device free
 
+// The same delay makes a buffer that changes its size count twice for a moment: before a prompt group the compute buffer goes from 468 to
+// 720 MiB, and with 743 MiB free only 23 were left until the driver took the old one back. So an allocation of 16 MiB or more waits until the
+// driver counts the last big frees, at most GGML_HIP_FREE_WAIT_MS (default 20, 0 = never) after them, plus 12 ms for every GiB above 1 (measured:
+// 2.3 GiB take 29 ms, 6.2 GiB 66 ms), never more than 150 ms. A driver that keeps the memory (HIP on Windows) must not cost this every
+// time: after 3 waits in vain in a row only every 64th free waits, until one of them succeeds.
+struct ggml_hip_freed {
+    std::mutex mutex;    // not held during a wait
+    int64_t    t_us = 0; // the last big free, 0 = nothing to wait for
+    size_t     want = 0; // free memory once the driver has everything back
+    size_t     size = 0; // of all frees waited for
+    int        vain = 0; // waits in vain in a row
+    int        skip = 0; // waits still to leave out
+};
+static ggml_hip_freed ggml_hip_freed_dev[GGML_CUDA_MAX_DEVICES];
+static constexpr size_t GGML_HIP_FREE_WAIT_MIN = 16u << 20;
+
+static int64_t ggml_hip_free_wait_us(size_t size = 0) {
+    static const int64_t wait_us = 1000 * (int64_t) std::min(150, std::max(0, ggml_cuda_env_int("GGML_HIP_FREE_WAIT_MS", 20)));
+    const int64_t more_mib = (int64_t) (size >> 20) - 1024;
+    return wait_us > 0 && more_mib > 0 ? std::min<int64_t>(150000, wait_us + more_mib*12000/1024) : wait_us;
+}
+
+// what the driver counts as free. On Linux from sysfs, which other programs see too. 0 = unknown
+static size_t ggml_hip_driver_free(int device) {
+#if defined(__linux__)
+    static std::string path[GGML_CUDA_MAX_DEVICES];
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    std::call_once(once[device], [device] {
+        char id[32] = {};
+        if (hipDeviceGetPCIBusId(id, sizeof(id), device) == hipSuccess) {
+            path[device] = std::string("/sys/bus/pci/devices/") + id + "/mem_info_vram_";
+        }
+    });
+    const auto read = [device](const char * name) {
+        size_t v = 0;
+        std::ifstream f(path[device] + name);
+        return !path[device].empty() && f >> v ? v : (size_t) 0;
+    };
+    const size_t total = read("total");
+    const size_t used  = read("used");
+    if (total > used && used > 0) {
+        return total - used;
+    }
+#endif
+    size_t free = 0, total_api = 0;
+    if (cudaMemGetInfo(&free, &total_api) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return free;
+}
+
 static cudaError_t ggml_hip_free(void * ptr) {
+    size_t size   = 0;
+    int    device = -1;
+    if (ptr != nullptr && ggml_hip_free_wait_us() > 0 &&
+            (hipMemPtrGetInfo(ptr, &size) != hipSuccess || size < GGML_HIP_FREE_WAIT_MIN || cudaGetDevice(&device) != cudaSuccess)) {
+        (void)cudaGetLastError();
+        device = -1;
+    }
+    const size_t free0 = device >= 0 && device < GGML_CUDA_MAX_DEVICES ? ggml_hip_driver_free(device) : 0;
     const cudaError_t err = cudaFree(ptr);
-    ggml_hip_free_us = ggml_time_us();
+    const int64_t t_us = ggml_time_us();
+    ggml_hip_free_us = t_us;
+    if (free0 > 0 && err == cudaSuccess) {
+        ggml_hip_freed & f = ggml_hip_freed_dev[device];
+        std::lock_guard<std::mutex> lock(f.mutex);
+        const bool more = f.t_us > 0 && t_us - f.t_us < ggml_hip_free_wait_us(f.size) && free0 < f.want; // the free before this one is still on its way
+        f.want = (more ? f.want : free0) + size;
+        f.size = (more ? f.size : 0) + size;
+        f.t_us = t_us;
+    }
     return err;
+}
+
+static void ggml_hip_wait_freed(size_t size) {
+    int device = 0;
+    if (ggml_hip_free_wait_us() == 0 || size < GGML_HIP_FREE_WAIT_MIN || cudaGetDevice(&device) != cudaSuccess || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    ggml_hip_freed & f = ggml_hip_freed_dev[device];
+    int64_t t_us  = 0;
+    size_t  freed = 0;
+    bool    back  = false;
+    const int64_t t0 = ggml_time_us();
+    for (bool first = true; !back; first = false) {
+        size_t want;
+        {
+            std::lock_guard<std::mutex> lock(f.mutex);
+            if (first && f.t_us != 0 && f.skip > 0) {
+                f.skip--;
+                f.t_us = 0;
+            }
+            if (f.t_us == 0) {
+                return; // nothing to wait for, or another thread has seen the memory come back and takes it now
+            }
+            t_us  = f.t_us;
+            freed = f.size;
+            want  = f.want - freed/16; // small allocations since then
+        }
+        back = ggml_hip_driver_free(device) >= want;
+        if (!back) {
+            if (ggml_time_us() - t_us >= ggml_hip_free_wait_us(freed)) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    const int64_t t1 = ggml_time_us();
+    GGML_LOG_DEBUG("%s: %.2f MiB freed %.1f ms ago %s after waiting %.2f ms (GGML_HIP_FREE_WAIT_MS)\n", __func__, freed/1024.0/1024.0,
+        (t1 - t_us)/1000.0, back ? "are back" : "are not back", (t1 - t0)/1000.0);
+    std::lock_guard<std::mutex> lock(f.mutex);
+    if (f.t_us == t_us) {
+        f.t_us = 0;
+    }
+    if (back) {
+        f.vain = 0;
+        return;
+    }
+    static std::atomic<int> told { 0 };
+    f.vain++;
+    if (f.vain == 1 && told.load() == 0) {
+        told = 1;
+        GGML_LOG_INFO("%s: the driver does not count %.2f MiB as free %.1f ms after they were freed, the next buffer does not wait longer "
+            "(GGML_HIP_FREE_WAIT_MS, said once)\n", __func__, freed/1024.0/1024.0, (t1 - t_us)/1000.0);
+    }
+    if (f.vain >= 3) {
+        f.skip = 63;
+        if (told.exchange(2) != 2) {
+            GGML_LOG_INFO("%s: %d waits in a row were in vain, from now on only every 64th free waits until one succeeds (said once)\n", __func__, f.vain);
+        }
+    }
 }
 #undef  cudaFree
 #define cudaFree ggml_hip_free // every device free below
@@ -333,6 +462,9 @@ static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device)
         }
 #endif // defined(GGML_USE_HIP)
     } else {
+#if defined(GGML_USE_HIP)
+        ggml_hip_wait_freed(size);
+#endif
         err = cudaMalloc(ptr, size);
 #if defined(GGML_USE_HIP)
         err = ggml_hip_malloc_retry(ptr, size, err);
