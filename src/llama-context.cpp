@@ -6643,6 +6643,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         const size_t lend_c_now = kv_lend.active && lend_group_grow ? kv_lend_dev_compute() : 0;
         const size_t lend_grow  = kv_lend.active && lend_group_grow && kv_lend.compute_log > lend_c_now ? kv_lend.compute_log - lend_c_now : 0;
         lm_chain_places(lm_sync_mode && lm_union_ok);
+        chain_info.n_tokens = 0;
+        for (size_t k = a; k < b; ++k) {
+            chain_info.n_tokens += group[k].ub->n_tokens;
+        }
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_grow_lim != lm_grow_max) {

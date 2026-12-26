@@ -5,6 +5,7 @@
 // two, alone, with the products that read the cache at its slots, with the routing read once, and with places as small as one expert.
 // Four controls must change the logits: a wrong byte in a place, a missing wait for the upload, a missing wait for the last read of a place, and
 // a wrong byte in the experts that come back. The switches are read once, so each run is a process of its own
+// LLAMA_MOE_PROMPT_PACE: the size of the guesses, never a value
 #define TEST_MOE_EXPERTS_AT_MAIN test_moe_experts_at_main
 #include "test-moe-experts-at.cpp"
 #undef main
@@ -76,10 +77,12 @@ static void layer_hooks() {
 struct layer_result {
     result    c;
     long long n_places = 0, n_lent = 0, n_back = 0, n_ahead = 0, read = 0;
+    long long n_paced = 0; // guesses with a size of their own
 };
 
-// c: LLAMA_MOE_PROMPT_CHAIN, l: LLAMA_MOE_PROMPT_CHAIN_LAYER, a: LLAMA_MOE_EXPERTS_AT, o: LLAMA_MOE_PROMPT_IDS_ONCE
+// c: LLAMA_MOE_PROMPT_CHAIN, l: LLAMA_MOE_PROMPT_CHAIN_LAYER, a: LLAMA_MOE_EXPERTS_AT, o: LLAMA_MOE_PROMPT_IDS_ONCE, p: LLAMA_MOE_PROMPT_PACE
 static bool layer_run(const char * exe, const char * model, int slots, const char * sw, const char * control, layer_result & r) {
+    set_env("LLAMA_MOE_PROMPT_PACE",        strchr(sw, 'p') ? "1" : "0");
     set_env("LLAMA_MOE_PROMPT_CHAIN_LAYER", strchr(sw, 'l') ? "1" : "0");
     set_env("LLAMA_MOE_EXPERTS_AT",         strchr(sw, 'a') ? "1" : "0");
     const char * chain = strchr(sw, 'c') ? "1" : "0", * once = strchr(sw, 'o') ? "1" : "0";
@@ -89,7 +92,7 @@ static bool layer_run(const char * exe, const char * model, int slots, const cha
     std::ifstream t(std::string("test-moe-prompt-chain.") + model + ".group." + std::to_string(slots) + "." + chain + once + "." + control + ".txt");
     const std::string text((std::istreambuf_iterator<char>(t)), {});
     const size_t p = text.find("PLACES ");
-    GGML_ASSERT(p != std::string::npos && sscanf(text.c_str() + p, "PLACES %lld lent %lld back %lld ahead %lld", &r.n_places, &r.n_lent, &r.n_back, &r.n_ahead) == 4);
+    GGML_ASSERT(p != std::string::npos && sscanf(text.c_str() + p, "PLACES %lld lent %lld back %lld ahead %lld paced %lld", &r.n_places, &r.n_lent, &r.n_back, &r.n_ahead, &r.n_paced) == 5);
     const size_t q = text.find("experts at their slots: ");
     if (q != std::string::npos) {
         long long n = 0;
@@ -106,12 +109,20 @@ static long long count_lines(const char * key) {
     return n;
 }
 
+static long long n_paced() {
+    long long sum = 0, n = 0;
+    for (size_t p = g_log.find("prompt chain: paced "); p != std::string::npos; p = g_log.find("prompt chain: paced ", p + 1)) {
+        sum += sscanf(g_log.c_str() + p, "prompt chain: paced %lld", &n) == 1 ? n : 0;
+    }
+    return sum;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 7 && strcmp(argv[1], "run") == 0) {
         g_hooks = layer_hooks;
         const int rc = test_moe_prompt_chain_main(argc, argv);
-        printf("PLACES %lld lent %lld back %lld ahead %lld\n", count_lines(", in the MoE cache"), count_lines("slots for the uploads of a prompt"),
-            count_lines("prompt loan returned"), g_ahead);
+        printf("PLACES %lld lent %lld back %lld ahead %lld paced %lld\n", count_lines(", in the MoE cache"), count_lines("slots for the uploads of a prompt"),
+            count_lines("prompt loan returned"), g_ahead, n_paced());
         return rc;
     }
     set_env("LLAMA_MOE_LAYER_MAJOR_UB_MAX",    "4"); // several groups per prompt
@@ -134,7 +145,7 @@ int main(int argc, char ** argv) {
             printf("test-moe-prompt-layer: %s, %d slots, without the switch: logits %s, places %lld / %lld, uploads of up or down experts before the routing %lld / %lld\n", model, slots,
                 ref.c.data == one.c.data ? "equal" : "DIFFERENT", ref.n_places + ref.n_lent, one.n_places + one.n_lent, ref.n_ahead, one.n_ahead);
             check(ref.c.data == one.c.data && one.c.known > 0.0 && ref.n_lent + one.n_lent + ref.n_places + one.n_places + ref.n_ahead + one.n_ahead == 0, "the runs without the switch");
-            for (const char * sw : { "cl", "clo", "cla", "claos" }) {
+            for (const char * sw : { "cl", "clo", "cla", "claos", "clp", "claosp" }) {
                 layer_result r;
                 set_env("LLAMA_MOE_CACHE_SEED_CHECK", strchr(sw, 's') ? "1" : "0");
                 if (!layer_run(argv[0], model, slots, sw, "none", r)) {
@@ -143,13 +154,14 @@ int main(int argc, char ** argv) {
                 set_env("LLAMA_MOE_CACHE_SEED_CHECK", "0");
                 const bool same = !ref.c.data.empty() && ref.c.data == r.c.data;
                 printf("test-moe-prompt-layer: %s, %d slots, switches %s: logits %s; %lld groups with places, given %lld times, back %lld times; MiB beside the products %.2f, "
-                       "guessed %.2f (%.2f used), waited %.2f; %lld uploads of up or down experts before the routing; %lld experts read at their slot\n",
-                    model, slots, sw, same ? "equal" : "DIFFERENT", r.n_places, r.n_lent, r.n_back, r.c.known, r.c.guessed, r.c.used, r.c.waited, r.n_ahead, r.read);
+                       "guessed %.2f (%.2f used), waited %.2f; %lld uploads of up or down experts before the routing; %lld experts read at their slot, %lld guesses paced\n",
+                    model, slots, sw, same ? "equal" : "DIFFERENT", r.n_places, r.n_lent, r.n_back, r.c.known, r.c.guessed, r.c.used, r.c.waited, r.n_ahead, r.read, r.n_paced);
                 check(same, "the logits changed");
                 check(r.n_places > 5 && r.n_lent > 1 && r.n_lent < r.n_places && r.n_lent == r.n_back, "the cache gives the places once per prompt and takes them back");
                 check(r.n_ahead > r.n_places, "up and down experts uploaded before their routing");
                 check(r.c.known > 0.0 && r.c.used > 0.0 && r.c.used <= r.c.guessed, "uploaded experts");
                 check((strchr(sw, 'a') != nullptr) == (r.read > 0), "experts read at their slot");
+                check((strchr(sw, 'p') != nullptr) == (r.n_paced > 0), "guesses with a size of their own");
             }
             for (const char * control : { "byte", "ready", "released", "back" }) {
                 layer_result r;
