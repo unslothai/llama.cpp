@@ -7322,7 +7322,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // looped layers share the cache entries of the layer that owns their experts
         const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share);
+        // LLAMA_MOE_CACHE_IDS_IN_PLACE=1 (default off): the lookup reads the selected experts where the top-k left them, no copy of them before it
+        static const bool ids_in_place = [] { const char * env = getenv("LLAMA_MOE_CACHE_IDS_IN_PLACE"); return env != nullptr && atoi(env) != 0; }();
+        ggml_tensor * assign = nullptr;
+        if (ids_in_place && ids != selected_experts) {
+            assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, selected_experts, share);
+            if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
+                assign = nullptr;
+            }
+        }
+        if (assign == nullptr) {
+            assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share);
+        }
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
         }

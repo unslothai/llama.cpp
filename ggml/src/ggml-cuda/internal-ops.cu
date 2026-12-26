@@ -4,6 +4,7 @@
 #include "top-k-mask.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <unordered_set>
@@ -67,6 +68,7 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #define GGML_CUDA_INTERNAL_CACHE_OPS
 #if !defined(GGML_USE_HIP)
 #define GGML_CUDA_INTERNAL_CACHE_ASYNC // ops on side streams
+#define CUDA_CACHE_ASSIGN_WARP // GGML_CUDA_CACHE_ASSIGN_QUICK, needs __match_any_sync
 #endif
 
 #define CUDA_CACHE_BLOCK_SIZE 256
@@ -250,9 +252,12 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 }
 
 // one block, the list updates are serial
+// quick: up to WARP_SIZE ids, the serial scans for the first use of each expert and for the misses are done by one warp at once, same result
+// the ids of token t start at ids + t*stride
+template <bool quick>
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const float promote) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const float promote, const int64_t stride) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -287,14 +292,35 @@ static __global__ void cache_assign(
     // the kernel reads the ids and the state from here on
     ggml_cuda_pdl_sync();
 
+    const int n_row = n_ids/n_tokens;
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int32_t e = ids[i];
+        const int32_t e = ids[(i/n_row)*stride + i%n_row];
         s_ids[i]       = e;
         s_slot[e]      = map[e];
         dst[n_ids + i] = -1;
     }
     __syncthreads();
 
+#if defined(CUDA_CACHE_ASSIGN_WARP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    if constexpr (quick) {
+        if (threadIdx.x < WARP_SIZE) {
+            const int          i      = threadIdx.x;
+            const int32_t      e      = i < n_ids ? s_ids[i] : -1 - i; // no other lane has the value of a lane without an id
+            const unsigned int same   = __match_any_sync(0xffffffff, e);
+            const bool         first  = i < n_ids && __ffs(same) - 1 == i;
+            const unsigned int firsts = __ballot_sync(0xffffffff, first);
+            const int          k      = __popc(firsts & ((1u << i) - 1u));
+            if (first) {
+                s_uniq[k]  = e;
+                s_pos[k]   = i;
+                s_first[e] = k + 1;
+            }
+            if (i == 0) {
+                n_uniq = __popc(firsts);
+            }
+        }
+    } else
+#endif
     if (threadIdx.x == 0) {
         int n = 0;
         for (int i = 0; i < n_ids; ++i) {
@@ -317,10 +343,33 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
+    int n_miss_quick = 0;
+#if defined(CUDA_CACHE_ASSIGN_WARP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    if constexpr (quick) {
+        if (threadIdx.x < WARP_SIZE) {
+            const int          k      = threadIdx.x;
+            const int32_t      e      = k < n_uniq ? s_uniq[k] : 0;
+            const int32_t      s      = k < n_uniq ? s_slot[e] : 0;
+            const unsigned int below  = (1u << k) - 1u;
+            const unsigned int misses = __ballot_sync(0xffffffff, k < n_uniq && s < 0);
+            const unsigned int hits   = __ballot_sync(0xffffffff, k < n_uniq && s >= 0);
+            if (k < n_uniq && s < 0) {
+                s_miss[__popc(misses & below)] = k;
+            } else if (k < n_uniq) {
+                const int h = __popc(hits & below);
+                st.log[3 + 2*h + 0] = e;
+                st.log[3 + 2*h + 1] = s;
+            }
+            n_miss_quick = __popc(misses);
+        }
+        __syncthreads();
+    }
+#endif
+
     if (threadIdx.x == 0) {
-        int n     = 0;
+        int n     = n_miss_quick;
         int n_hit = 0;
-        for (int k = 0; k < n_uniq; ++k) {
+        for (int k = quick ? n_uniq : 0; k < n_uniq; ++k) {
             const int32_t s = s_slot[s_uniq[k]];
             if (s < 0) {
                 s_miss[n++] = k;
@@ -513,7 +562,13 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         }
     }
 
-    return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
+    // the ids of the tokens may be rows of a wider tensor, as the top-k leaves them
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const bool ids_ok = ggml_is_contiguous(ids);
+#else
+    const bool ids_ok = ggml_is_contiguous(ids) || (ggml_is_matrix(ids) && ids->nb[0] == sizeof(int32_t) && ids->nb[1] % sizeof(int32_t) == 0 && ids->nb[1] >= ids->ne[0]*sizeof(int32_t));
+#endif
+    return ids->type == GGML_TYPE_I32 && ids_ok && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
         op->ne[0] == n_ids && op->ne[1] == (carry != nullptr ? 5 : 4) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
@@ -528,6 +583,17 @@ static float promote_of(const ggml_tensor * op) {
     return p > 0.0f && p < 1e30f ? p : 0.0f;
 }
 
+// GGML_CUDA_CACHE_ASSIGN_QUICK=1 (default off): the lookup of up to 32 selected experts without serial scans (NVIDIA Volta and newer)
+static bool ggml_cuda_cache_assign_quick(const int device) {
+#ifdef CUDA_CACHE_ASSIGN_WARP
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_CACHE_ASSIGN_QUICK"); return env != nullptr && atoi(env) != 0; }();
+    return enabled && ggml_cuda_info().devices[device].cc >= GGML_CUDA_CC_VOLTA;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids   = dst->src[0];
     const ggml_tensor * carry = dst->src[7];
@@ -536,10 +602,20 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
-    ggml_cuda_kernel_launch(cache_assign, launch_params,
+    const bool    quick  = ggml_cuda_cache_assign_quick(ctx.device) && ggml_nelements(ids) <= WARP_SIZE;
+    const int64_t stride = ggml_is_contiguous(ids) ? ids->ne[0] : (int64_t) (ids->nb[1]/sizeof(int32_t));
+    if (quick || !ggml_is_contiguous(ids)) {
+        static std::atomic<uint32_t> logged{0};
+        const uint32_t form = (quick ? 1 : 0) + (ggml_is_contiguous(ids) ? 0 : 2);
+        if ((logged.fetch_or(1u << form) & (1u << form)) == 0) {
+            GGML_LOG_INFO("%s: lookup of %d experts%s%s\n", __func__, (int) ggml_nelements(ids), quick ? ", scans by one warp (GGML_CUDA_CACHE_ASSIGN_QUICK=1)" : "",
+                ggml_is_contiguous(ids) ? "" : ", ids read where the top-k left them (LLAMA_MOE_CACHE_IDS_IN_PLACE=1)");
+        }
+    }
+    ggml_cuda_kernel_launch(quick ? cache_assign<true> : cache_assign<false>, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], promote_of(dst));
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], promote_of(dst), stride);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
