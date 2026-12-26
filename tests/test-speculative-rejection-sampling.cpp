@@ -1,9 +1,11 @@
 #include "sampling.h"
+#include "spec-tree.h"
 #include "llama.h"
 #include "common.h"
 #include "arg.h"
 #include "log.h"
 
+#include <algorithm>
 #include <clocale>
 #include <cmath>
 #include <cstdlib>
@@ -217,6 +219,54 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         return 1;
     }
 
+    // One NaN in a verified row must end the whole block, also when the row still gives the drafted token and a later row is healthy.
+    common_batch verify = common_batch_get_one(ctx_tgt, llama_tokens{ 1, 2, 3 });
+    GGML_ASSERT(verify.set_output(0, true) && verify.set_output(1, true));
+    GGML_ASSERT(llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, verify.get()) == 0);
+    for (bool rejection : { false, true }) {
+        common_params_sampling sparams;
+        sparams.top_k    = 1;
+        sparams.temp     = rejection ? 1.0f : 0.0f;
+        sparams.samplers = { rejection ? COMMON_SAMPLER_TYPE_TOP_K : COMMON_SAMPLER_TYPE_TEMPERATURE };
+        for (int bad : { -1, 0, 1, 2 }) {
+            for (int i = 0; i < 3; ++i) {
+                float * row = llama_get_logits_ith(ctx_tgt, i);
+                std::fill_n(row, n_vocab, -1.0f);
+                row[4] = 10.0f;
+                if (i == bad) {
+                    row[1] = NAN;
+                }
+            }
+            for (bool check : { false, true }) {
+                common_sampler_ptr probe(common_sampler_init(model_tgt, sparams));
+                const llama_tokens ids = rejection
+                    ? common_sampler_sample_and_accept_n_rejection(probe.get(), ctx_tgt, { 0, 1, 2 }, { 4, 4 }, { { { 4, 0.0f, 1.0f } }, { { 4, 0.0f, 1.0f } } }, false, check)
+                    : common_sampler_sample_and_accept_n(probe.get(), ctx_tgt, { 0, 1, 2 }, { 4, 4 }, false, check);
+                LOG("verify rows: rejection %d, NaN in row %2d, check %d: %zu tokens\n", rejection, bad, check, ids.size());
+                // the same rows as a tree: the root and one child after another
+                common_draft_tree tree;
+                tree.nodes.resize(3);
+                for (int32_t i = 1; i < 3; ++i) {
+                    tree.nodes[i].id     = 4;
+                    tree.nodes[i].parent = i - 1;
+                    if (rejection) {
+                        tree.nodes[i - 1].drawn = i;
+                        tree.nodes[i - 1].q     = { { 4, 0.0f, 1.0f } };
+                    }
+                }
+                common_sampler_ptr probe_tree(common_sampler_init(model_tgt, sparams));
+                std::vector<int32_t> path;
+                GGML_ASSERT(common_sampler_sample_and_accept_tree(probe_tree.get(), ctx_tgt, 0, tree, path, nullptr, false, check) == ids);
+                if (check && bad >= 0) {
+                    GGML_ASSERT(ids.empty());
+                } else {
+                    GGML_ASSERT(ids == llama_tokens({ 4, 4, 4 }));
+                    // after the block only the last row can still be checked
+                    GGML_ASSERT(common_sampler_sampled_nonfinite(probe.get()) == (bad == 2));
+                }
+            }
+        }
+    }
     return 0;
 }
 
