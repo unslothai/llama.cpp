@@ -670,7 +670,7 @@ public:
 
         pos[i] = p;
 
-        used.insert(i);
+        used.insert(used.end(), i);
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -794,7 +794,8 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+        // the tokens of a prompt come in order: the end is tried first, any other place is found as without the hint
+        seq_pos[s].insert(seq_pos[s].end(), { pos[i], i });
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);
@@ -805,18 +806,20 @@ private:
 
     // remove cell i
     void seq_pos_rm(uint32_t i) {
-        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        for (size_t s = 0, n = seq[i].count(); n > 0; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_dec(s, i);
+                seq_pos_dec((llama_seq_id) s, i);
+                --n;
             }
         }
     }
 
     // add cell i
     void seq_pos_add(uint32_t i) {
-        for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        for (size_t s = 0, n = seq[i].count(); n > 0; ++s) {
             if (seq[i].test(s)) {
-                seq_pos_inc(s, i);
+                seq_pos_inc((llama_seq_id) s, i);
+                --n;
             }
         }
     }

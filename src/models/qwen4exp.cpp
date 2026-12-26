@@ -884,6 +884,33 @@ static bool qsa_compact_indexer_enabled() {
     return enabled;
 }
 
+// LLAMA_QSA_PROMPT_RANGE=1 (default off): the ubatches of a prompt give the indexer the range of pools each token sees, two numbers
+// per token, in place of the dense mask of [n_pool, n_tokens] fp16 values. The PC writes and uploads that mask for every
+// ubatch while the card waits (2048 tokens at position 24K: 28 MB), and a prompt group holds one copy per ubatch on the card.
+// Unlike LLAMA_QSA_COMPACT_INDEXER=1 the graph stays the same otherwise: no scoring in chunks, and the short ubatches of a
+// reply keep the dense mask and with it their own kernel. Same scores: from 8 tokens on both masks take the same kernel,
+// which adds 0 or -inf. CUDA and ROCm only, as the other backends read an fp16 mask (=2, a test: on every device)
+static bool qsa_prompt_range(const llama_model & model, int64_t n_tokens) {
+    static const int mode = [] {
+        const char * e = std::getenv("LLAMA_QSA_PROMPT_RANGE");
+        return e != nullptr ? std::atoi(e) : 0;
+    }();
+    constexpr int64_t n_min = 64;
+    if (mode <= 0 || n_tokens < n_min) {
+        return false;
+    }
+    for (const auto & d : model.devices) {
+        if (mode == 2) {
+            break;
+        }
+        const char * name = d.dev == nullptr ? "" : ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev));
+        if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // LLAMA_QSA_COMPACT_ALLFIT=0 turns the all-fit graph off while LLAMA_QSA_COMPACT_INDEXER=1 is on (the behavior before the
 // all-fit mask could be filled from the compact range mask). Default on. Read once per process.
 static bool qsa_compact_allfit_env() {
@@ -970,6 +997,10 @@ public:
             static bool logged = false;
             if (!logged) {
                 logged = true;
+                if (!qsa_compact_indexer_enabled()) {
+                    LLAMA_LOG_INFO("%s: prompt ubatches give the indexer the range of pools of each token, no dense mask "
+                            "(LLAMA_QSA_PROMPT_RANGE=1)\n", __func__);
+                } else
                 LLAMA_LOG_INFO("%s: compact QSA indexer in use: I32 pool range mask, chunked scoring and re-pooling "
                         "(LLAMA_QSA_COMPACT_INDEXER=1)\n", __func__);
             }
@@ -999,7 +1030,7 @@ public:
     // plus the tail cells, both only below n_kv (padding and missing cells are the n_kv sentinel)
     void set_input_allfit_mask() {
         GGML_ASSERT(ggml_backend_buffer_is_host(allfit_mask->buffer));
-        // LLAMA_QSA_COMPACT_INDEXER=1: the pool mask holds one I32 [lo, hi) range of visible blocks per token
+        // LLAMA_QSA_COMPACT_INDEXER=1, LLAMA_QSA_PROMPT_RANGE=1: the pool mask holds one I32 [lo, hi) range of visible blocks per token
         if (pool_mask->type == GGML_TYPE_I32) {
             set_input_allfit_mask_range();
             return;
@@ -1205,7 +1236,7 @@ public:
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], or I32 [2, n_tokens] ranges
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -1246,7 +1277,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = compact_idx
+    inp->pool_mask  = compact_idx || qsa_prompt_range(model, n_tokens)
         ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens)
         : ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);

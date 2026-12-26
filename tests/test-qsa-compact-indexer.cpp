@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// Decodes a fixed token schedule on a qwen4exp (QSA) model and prints one hash over every logit it reads.
+// Decodes a fixed token schedule on a qwen4exp (QSA) model and prints one hash over the logits of every token.
 // Run it with LLAMA_QSA_COMPACT_INDEXER unset (off) and =1 (on): the hashes must match (tests/test-qsa-compact-indexer.sh).
 // The schedule is long enough that, with the switch on, the indexer scoring runs in chunks (the I32 pool range mask, the
 // chunked score / top-k / selection and their concat), first for one sequence, then for two sequences of a unified
@@ -33,7 +33,7 @@ struct runner {
     int n_decode = 0;
     std::vector<int> last = {}; // batch row of the last token of each sequence
 
-    // one batch: n tokens of each listed sequence from pos[s]; hashes the logits of the last token of each sequence
+    // one batch: n tokens of each listed sequence from pos[s]; hashes the logits of every token
     bool decode(const std::vector<int> & seqs, std::vector<llama_pos> & pos, const std::vector<std::vector<llama_token>> & toks) {
         batch.n_tokens = 0;
         last.assign(seqs.size(), 0);
@@ -44,7 +44,7 @@ struct runner {
                 batch.pos[j]       = pos[k] + (llama_pos) i;
                 batch.n_seq_id[j]  = 1;
                 batch.seq_id[j][0] = seqs[k];
-                batch.logits[j]    = i + 1 == toks[k].size();
+                batch.logits[j]    = 1;
                 last[k] = j;
             }
         }
@@ -54,7 +54,9 @@ struct runner {
         n_decode++;
         for (size_t k = 0; k < seqs.size(); ++k) {
             pos[k] += (llama_pos) toks[k].size();
-            hash = fnv(hash, llama_get_logits_ith(ctx, last[k]), sizeof(float)*n_vocab);
+        }
+        for (int j = 0; j < batch.n_tokens; ++j) {
+            hash = fnv(hash, llama_get_logits_ith(ctx, j), sizeof(float)*n_vocab);
         }
         return true;
     }
