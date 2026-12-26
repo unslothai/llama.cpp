@@ -1271,7 +1271,125 @@ static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml
     return true;
 }
 
+// GGML_CUDA_MOE_STEP_TAIL=1 (default off): the end of the expert block of a step in one kernel, same bits:
+//   [ADD(hits, misses) of the two passes of the MoE cache ->] expert reduction -> [gate product ->] SIGMOID -> MUL(shexp) -> ADD
+// Up to 3 tokens the gate product is in the range, as in the fused MoE tail. From 4 tokens on it runs in cuBLAS, whose order of summation the fused kernel
+// cannot repeat: ggml_cuda_shexp_stream_plan puts that product next to the shared expert, off the path of the experts, and the kernel reads its value.
+bool ggml_cuda_moe_step_tail_enabled(const int device) {
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_MOE_STEP_TAIL"); return env != nullptr && atoi(env) != 0; }();
+    return enabled && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[device].cc) && ggml_cuda_moe_tail_enabled();
+}
+
+struct ggml_cuda_moe_step_tail_match {
+    ggml_cuda_moe_tail_match tail;             // red, shexp, dst; gate_w and x if the gate product is in the range
+    const ggml_tensor *      misses = nullptr; // the experts are tail.red.experts + misses
+    const ggml_tensor *      gate   = nullptr; // the gate value, computed before the range
+    int                      node_count = 0;
+};
+
+static bool ggml_cuda_match_moe_step_tail(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i,
+                                          ggml_cuda_moe_step_tail_match & m, const bool planning) {
+    const ggml_tensor * first = cgraph->nodes[i];
+    if ((first->op != GGML_OP_ADD && first->op != GGML_OP_MUL) || !ggml_cuda_moe_step_tail_enabled(ctx->device)) {
+        return false;
+    }
+    int r = i; // the first node of the reduction
+    if (first->op == GGML_OP_ADD) {
+        const ggml_tensor * a = first->src[0];
+        const ggml_tensor * b = first->src[1];
+        for (const ggml_tensor * t : { first, a, b }) {
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, first)) {
+                return false;
+            }
+        }
+        if (a->op != GGML_OP_MUL_MAT_ID || b->op != GGML_OP_MUL_MAT_ID || !ggml_node_has_n_uses(cgraph, i, 1)) {
+            return false;
+        }
+        for (++r; r < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[r]); ++r) {
+        }
+        if (r >= cgraph->n_nodes || cgraph->nodes[r]->op != GGML_OP_MUL) {
+            return false;
+        }
+    }
+
+    m = {};
+    int last = -1;
+    if (r != i && ggml_cuda_match_moe_tail(ctx, cgraph, r, m.tail, planning)) {
+        last = r + m.tail.node_count - 1;
+    } else {
+        m.tail = {};
+        ggml_cuda_moe_weighted_reduction_match & red = m.tail.red;
+        if (!ggml_cuda_match_moe_weighted_reduction(cgraph, r, red)) {
+            return false;
+        }
+        const int j = r + red.node_count;
+        const int n = red.node_count + 3;
+        if (j + 2 >= cgraph->n_nodes || n >= 32) {
+            return false;
+        }
+        const ggml_tensor * sig = cgraph->nodes[j];
+        const ggml_tensor * mul = cgraph->nodes[j + 1];
+        ggml_tensor *       add = cgraph->nodes[j + 2];
+        if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+            return false;
+        }
+        const ggml_tensor * gate  = sig->src[0];
+        const ggml_tensor * shexp = mul->src[0] == sig ? mul->src[1] : mul->src[1] == sig ? mul->src[0] : nullptr;
+        const bool add_ok = (add->src[0] == red.dst && add->src[1] == mul) || (add->src[0] == mul && add->src[1] == red.dst);
+        if (gate == nullptr || shexp == nullptr || shexp == sig || !add_ok) {
+            return false;
+        }
+        const int64_t n_tokens = red.dst->ne[1];
+        for (const ggml_tensor * t : { (const ggml_tensor *) red.dst, gate, sig, shexp, mul, (const ggml_tensor *) add }) {
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+                return false;
+            }
+        }
+        if (n_tokens < 1 || n_tokens > MMVF_MAX_BATCH_SIZE || gate->ne[0] != 1 || gate->ne[1] != n_tokens || ggml_nelements(gate) != n_tokens ||
+                !ggml_are_same_shape(shexp, red.dst) || !ggml_are_same_shape(mul, red.dst) || !ggml_are_same_shape(add, red.dst)) {
+            return false;
+        }
+        const int outputs[] = { j + 2 };
+        ggml_op ops[32];
+        for (int k = 0; k < n; ++k) {
+            ops[k] = cgraph->nodes[r + k]->op;
+        }
+        if (!ggml_can_fuse_subgraph(cgraph, r, n, ops, outputs, 1)) {
+            return false;
+        }
+        m.gate       = gate;
+        m.tail.shexp = shexp;
+        m.tail.dst   = add;
+        last         = j + 2;
+    }
+
+    if (r != i) {
+        if (m.tail.red.experts != first) {
+            return false;
+        }
+        m.tail.red.experts = first->src[0];
+        m.misses           = first->src[1];
+    }
+    if (!planning) {
+        // the opt-in GGML_CUDA_GRAPH_OPT regions may put the fused nodes on different streams
+        if (!ctx->stream_context().concurrent_events.empty()) {
+            return false;
+        }
+        // the output may alias no input of the fused range
+        const int outputs[] = { last };
+        if (m.tail.dst->buffer == nullptr || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, last - i + 1, outputs, 1)) {
+            return false;
+        }
+    }
+    m.node_count = last - i + 1;
+    return true;
+}
+
 int ggml_cuda_moe_tail_nodes(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_moe_step_tail_match s;
+    if (ggml_cuda_match_moe_step_tail(cuda_ctx, cgraph, i, s, /*planning =*/ false)) {
+        return s.node_count;
+    }
     ggml_cuda_moe_tail_match m;
     return ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ false) ? m.node_count : 0;
 }
@@ -1291,7 +1409,10 @@ bool ggml_cuda_fusion_spans_join(ggml_backend_cuda_context * cuda_ctx, const ggm
 void ggml_cuda_moe_tail_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_moe_tail_match m;
-        if (!ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ true)) {
+        ggml_cuda_moe_step_tail_match s;
+        if (ggml_cuda_match_moe_step_tail(cuda_ctx, cgraph, i, s, /*planning =*/ true)) {
+            m.node_count = s.node_count;
+        } else if (!ggml_cuda_match_moe_tail(cuda_ctx, cgraph, i, m, /*planning =*/ true)) {
             continue;
         }
         // keep every input of the fused range allocated until its output is computed, so the output aliases none of them
@@ -3601,6 +3722,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // the same with the sum of the two expert passes and / or a gate value that is ready (GGML_CUDA_MOE_STEP_TAIL)
+    if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
+        ggml_cuda_moe_step_tail_match m;
+        if (ggml_cuda_match_moe_step_tail(cuda_ctx, cgraph, i, m, /*planning =*/ false)) {
+            const ggml_cuda_moe_weighted_reduction_match & red = m.tail.red;
+            if (m.gate != nullptr) {
+                ggml_cuda_op_moe_tail_gate(*cuda_ctx, red.experts, m.misses, red.expert_scale, red.weights, m.gate, m.tail.shexp, m.tail.dst);
+            } else {
+                ggml_cuda_op_moe_tail(*cuda_ctx, red.experts, red.expert_scale, red.weights, m.tail.gate_w, m.tail.x, m.tail.shexp, m.tail.dst, m.misses);
+            }
+            static std::atomic<uint32_t> logged{0};
+            const uint32_t form = m.gate != nullptr ? (m.misses != nullptr ? 1 : 2) : 4;
+            if ((logged.fetch_or(form) & form) == 0) {
+                GGML_LOG_INFO("%s: MoE step tail: %s%sreduction and shared expert of %lld tokens in one kernel (GGML_CUDA_MOE_STEP_TAIL=1)\n", __func__,
+                    m.misses != nullptr ? "sum of the two passes, " : "", m.gate != nullptr ? "" : "gate, ", (long long) m.tail.dst->ne[1]);
+            }
+            return m.node_count - 1;
+        }
+    }
 
     // MoE tail: expert reduction + sigmoid-gated shared expert in one kernel (before the plain reduction below)
     if (node->op == GGML_OP_MUL) {

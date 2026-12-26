@@ -4989,7 +4989,22 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
                 p = f; // the fork node below is the last host call, the lines after it are unchanged
             }
         }
-        const int n_shexp = id - s + 1;
+        // GGML_CUDA_MOE_STEP_TAIL: the 1-row product of the shared expert's gate reads only x too. Where it runs in cuBLAS it goes with the shared expert,
+        // so that the nodes after the experts are one kernel (the fused tail computes the gate itself where the product is the 1-row MMVF kernel)
+        if (id + 3 < cgraph->n_nodes && ggml_cuda_moe_step_tail_enabled(cuda_ctx->device)) {
+            const ggml_tensor * g   = nodes[id + 1];
+            const ggml_tensor * sig = nodes[id + 2];
+            const ggml_tensor * mul = nodes[id + 3];
+            const int cc   = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            const int warp = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+            if (g->op == GGML_OP_MUL_MAT && g->src[1] == x && g->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && g->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_nrows(g->src[0]) == 1 && ggml_nrows(x) <= MMVF_MAX_BATCH_SIZE && sig->op == GGML_OP_UNARY && sig->src[0] == g &&
+                    mul->op == GGML_OP_MUL && ((mul->src[0] == d && mul->src[1] == sig) || (mul->src[1] == d && mul->src[0] == sig)) &&
+                    !ggml_cuda_should_use_mmvf(g->src[0], x->type, g->type, cc, warp, ggml_nrows(x), /*mul_mat_id =*/ false)) {
+                ++id;
+            }
+        }
+        const int n_shexp = id - s + 1; // with the product of the gate
         std::rotate(nodes + p + 1, nodes + s, nodes + id + 1);
         params->add_alloc_dep(params->user_data, x, nodes[id]);
         for (int j = p + 1; j <= p + n_shexp; ++j) {

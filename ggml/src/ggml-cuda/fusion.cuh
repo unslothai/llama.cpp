@@ -35,6 +35,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 // number of nodes the fused MoE tail (expert reduction + sigmoid-gated shared expert) takes at node i, 0 if it does not apply
 int ggml_cuda_moe_tail_nodes(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
 
+// GGML_CUDA_MOE_STEP_TAIL: the fused tail also takes the sum of the two expert passes and a gate value that the shared-expert stream made
+bool ggml_cuda_moe_step_tail_enabled(int device);
+
 // whether the fusion that starts at node i also takes join_node (then the streams must join before it)
 bool ggml_cuda_fusion_spans_join(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i, const ggml_tensor * join_node);
 
