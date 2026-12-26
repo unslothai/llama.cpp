@@ -1436,7 +1436,7 @@ void llama_kv_hot_graph::finish() {
             const bool same_v = l->v ? root(v) == l->v : root(v) == l->k;
             const ggml_tensor * rows = node->src[5];
             // lists of whole blocks come from the cache, others from the graph (selected cells of a sparse attention)
-            const bool block_rows = rows && std::any_of(rows_of.begin(), rows_of.end(), [&](const auto & p) { return p.first == rows && p.second == e->hot; });
+            const bool block_rows = rows && std::any_of(rows_of.begin(), rows_of.end(), [&, &e = e](const auto & p) { return p.first == rows && p.second == e->hot; });
             if (node->src[8] || !same_v || k->ne[1] != e->plan->n_kv || k->ne[3] != e->plan->ns ||
                     k->ne[0]*k->ne[2] != l->k->ne[0] || (l->v && v->ne[0]*v->ne[2] != l->v->ne[0]) ||
                     k->view_offs != e->plan->s0*l->k->nb[2] || (l->v && v->view_offs != e->plan->s0*l->v->nb[2])) {
