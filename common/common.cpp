@@ -2540,6 +2540,11 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 static bool common_warmup_both_widths(const common_params & params) {
     const char * env = getenv("GGML_VK_PREPARE_KERNELS");
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("Vulkan");
+    // devices that the user chose (a null entry ends the list, --device none has no other): one of them must be of Vulkan
+    if (!params.devices.empty() && std::none_of(params.devices.begin(), params.devices.end(), [reg](ggml_backend_dev_t dev) {
+                return dev != nullptr && ggml_backend_dev_backend_reg(dev) == reg; })) {
+        return false;
+    }
     return (env == nullptr || atoi(env) != 0) && params.n_gpu_layers != 0 && params.n_batch >= 2 && params.n_ubatch >= 2 &&
         reg != nullptr && ggml_backend_reg_dev_count(reg) > 0;
 }
