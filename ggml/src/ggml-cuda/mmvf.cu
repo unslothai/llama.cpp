@@ -8,6 +8,9 @@
 #include "unary.cuh"
 #include "mmvf.cuh"
 #include "convert.cuh"
+#include "hip-step.h"
+
+#include <atomic>
 
 #if defined(GGML_USE_HIP)
 // Flash-Next BF16 HC up, K=320. Each wave replays five 32-lane reductions
@@ -45,6 +48,91 @@ static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y
             dst[row] = v;
         }
     }
+}
+
+// One step of a reduce-scatter over the lanes of a wave: 2*n values per lane become n, the other half goes to lane ^ off.
+template <int off, int n>
+static __device__ __forceinline__ void mmvf_scatter_step(float (&v)[32], const int lane) {
+    const bool upper = lane & off;
+#pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const float send = upper ? v[i] : v[i + n];
+        const float keep = upper ? v[i + n] : v[i];
+        v[i] = keep + __shfl_xor(send, off, 32);
+    }
+}
+
+// mul_mat_vec_f<float, float, ncols_dst, 256> with R rows per block: the lanes and waves take the same columns and all sums run in the same order, so
+// the same bits. The rows of a block share the loads of y, the loads of 4 K steps are in flight together and all rows are reduced at once.
+template <int ncols_dst, int R>
+static __global__ void __launch_bounds__(256, 1) mul_mat_vec_f32_rows_hip(const float * x, const float * y, float * dst, const int ncols2,
+        const int nrows, const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst) {
+#if defined(RDNA3) || defined(RDNA4)
+    static_assert(R*ncols_dst <= 32, "one value per lane after the reduction");
+    constexpr int nk = 4;
+
+    __shared__ float red[8][32];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    const int row0 = blockIdx.x*R;
+
+    float v[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        v[i] = 0.0f;
+    }
+    for (int base = 0; base < ncols2; base += nk*256) {
+        float2 xv[nk][R];
+        float2 yv[nk][ncols_dst];
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+            const int col2 = base + k*256 + tid;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                xv[k][r] = ((const float2 *) (x + min(row0 + r, nrows - 1)*stride_row))[col2];
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                yv[k][j] = ((const float2 *) (y + j*stride_col_y))[col2];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < nk; ++k) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) {
+                    ggml_cuda_mad(v[r*ncols_dst + j], xv[k][r].x, yv[k][j].x);
+                    ggml_cuda_mad(v[r*ncols_dst + j], xv[k][r].y, yv[k][j].y);
+                }
+            }
+        }
+    }
+
+    // lanes 1, 2, 4, 8 and 16 apart, the order of warp_reduce_sum; lane l keeps value bit_reverse(l)
+    mmvf_scatter_step< 1, 16>(v, lane);
+    mmvf_scatter_step< 2,  8>(v, lane);
+    mmvf_scatter_step< 4,  4>(v, lane);
+    mmvf_scatter_step< 8,  2>(v, lane);
+    mmvf_scatter_step<16,  1>(v, lane);
+    const int j = ((lane & 1) << 4) | ((lane & 2) << 2) | (lane & 4) | ((lane & 8) >> 2) | ((lane & 16) >> 4);
+    red[tid / 32][j] = v[0];
+    __syncthreads();
+
+    if (tid < R*ncols_dst) {
+        const int r = tid / ncols_dst;
+        const int c = tid % ncols_dst;
+        if (row0 + r < nrows) {
+            const float s03 = (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+            const float s47 = (red[4][tid] + red[5][tid]) + (red[6][tid] + red[7][tid]);
+            dst[c*stride_col_dst + row0 + r] = (s03 + s47) + 0.0f;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols2, nrows, stride_row, stride_col_y, stride_col_dst);
+    NO_DEVICE_CODE;
+#endif // defined(RDNA3) || defined(RDNA4)
 }
 #endif // defined(GGML_USE_HIP)
 
@@ -703,6 +791,23 @@ void launch_mul_mat_vec_f_cuda(
                 ggml_cuda_kernel_launch(mmvf_hc_up_gfx1201, p, x, y, dst);
                 return;
             }
+        }
+    }
+#endif // defined(GGML_USE_HIP)
+
+#if defined(GGML_USE_HIP)
+    if constexpr (ncols_dst >= 2 && !is_multi_token_id && std::is_same_v<T, float> && std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
+        const int cc = ggml_cuda_info().devices[device].cc;
+        if (ggml_hip_step_part(GGML_HIP_STEP_ROUTER) && (GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) && warp_size == 32 && !ids &&
+                nchannels_dst == 1 && nsamples_or_ntokens == 1 && ncols % 2048 == 0 && ncols <= 8192 && nrows <= 1024) {
+            constexpr int R = 4;
+            const ggml_cuda_kernel_launch_params p = {dim3((nrows + R - 1) / R), dim3(256), 0, stream};
+            ggml_cuda_kernel_launch(mul_mat_vec_f32_rows_hip<ncols_dst, R>, p, x, y, dst, ncols/2, nrows, stride_row, stride_col_y, stride_col_dst);
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) {
+                GGML_LOG_INFO("%s: F32 mat-vecs with %d rows per block (GGML_HIP_STEP_FUSE=1)\n", __func__, R);
+            }
+            return;
         }
     }
 #endif // defined(GGML_USE_HIP)

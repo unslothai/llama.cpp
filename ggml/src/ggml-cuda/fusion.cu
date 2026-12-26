@@ -3,6 +3,7 @@
 #include "common-context.cuh"
 #include "fusion.cuh"
 #include "hc-prompt-gate.h"
+#include "hip-step.h"
 #include "graph.cuh"
 #include "gemma4-fuse.cuh"
 #include "binbcast.cuh"
@@ -2711,7 +2712,7 @@ static bool ggml_cuda_hc_prompt_mmq_type_supported(const ggml_tensor * mm, const
 static bool ggml_cuda_match_hc_prompt(
         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!ggml_cuda_hc_prompt_fuse_device_ok(device) && !ggml_cuda_hc_step_fuse_enabled(cc)) {
+    if (!ggml_cuda_hc_prompt_fuse_device_ok(device) && !ggml_cuda_hc_step_fuse_enabled(cc) && !ggml_hip_step_part(GGML_HIP_STEP_POST)) {
         return false;
     }
 
@@ -2934,12 +2935,76 @@ static bool ggml_cuda_match_hc_prompt(
     return true;
 }
 
+#if defined(GGML_USE_HIP)
+// GGML_HIP_STEP_FUSE: the match with a DSV4_HC_POST for up to 5 tokens in the two kernels of ggml_cuda_try_fuse_hc_mix2
+static int ggml_hip_try_fuse_hc_post_mix2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i, const ggml_cuda_hc_prompt_match & m) {
+    const int device = cuda_ctx->device;
+    if (m.hc_post == nullptr || !ggml_hip_step_part(GGML_HIP_STEP_POST) ||
+            !ggml_cuda_hc_mix2_supported(device, m.x_in->ne[0], m.x_in->ne[1], m.mm_up->src[0]->ne[0], m.x_in->ne[2]) ||
+            !ggml_cuda_hc_mix2_weight_ok(m.mm_down, device, false) || !ggml_cuda_hc_mix2_weight_ok(m.mm_up, device, true)) {
+        return 0;
+    }
+    const ggml_tensor * w_down = m.mm_down->src[0];
+    const ggml_tensor * w_up   = m.mm_up->src[0];
+    const ggml_tensor * lo     = m.silu->src[0]; // SCALE or the view of its first values
+    if (w_down->ne[1] <= w_up->ne[0] || lo->view_offs != 0 || lo->ne[0] != w_up->ne[0]) {
+        return 0;
+    }
+
+    // only the residual stream, the scaled rows of the down product and the mixed input stay
+    ggml_op ops[16];
+    int outputs[3];
+    int n_out = 0;
+    GGML_ASSERT(m.n_nodes <= 16);
+    for (int k = 0; k < m.n_nodes; ++k) {
+        const ggml_tensor * node = cgraph->nodes[i + k];
+        ops[k] = node->op;
+        if (node == m.hc_post || node == m.sc_down || node == m.hc_pre) {
+            outputs[n_out++] = i + k;
+        }
+    }
+    if (n_out != 3 || !ggml_can_fuse_subgraph(cgraph, i, m.n_nodes, ops, outputs, n_out)) {
+        return 0;
+    }
+
+    // the first kernel reads all of these in every block while it writes hc_post, the second one reads hc_post while it writes sc_down and hc_pre
+    const ggml_tensor * hc_post = m.hc_post;
+    for (const ggml_tensor * src : { (const ggml_tensor *) hc_post->src[0], (const ggml_tensor *) hc_post->src[1], m.post_raw, m.w_norm }) {
+        if (ggml_cuda_tensors_overlap(src, hc_post)) {
+            return 0;
+        }
+    }
+    for (const ggml_tensor * dst : { (const ggml_tensor *) m.sc_down, (const ggml_tensor *) m.hc_pre }) {
+        if (ggml_cuda_tensors_overlap(hc_post, dst) || ggml_cuda_tensors_overlap(m.w_norm, dst)) {
+            return 0;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(m.sc_down, m.hc_pre)) {
+        return 0;
+    }
+    for (const ggml_tensor * t : { hc_post, (const ggml_tensor *) hc_post->src[0], (const ggml_tensor *) hc_post->src[1], m.w_norm }) {
+        if (!ggml_cuda_is_aligned(t, 16)) {
+            return 0;
+        }
+    }
+
+    ggml_hip_op_hc_post_mix2(*cuda_ctx, m.hc_post, m.sc_in, m.sc_out, m.post_raw, m.norm, m.w_norm, m.mm_down, m.sc_down, m.mm_up, m.hc_pre);
+    return m.n_nodes - 1;
+}
+#endif // defined(GGML_USE_HIP)
+
 static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const int device = cuda_ctx->device;
     ggml_cuda_hc_prompt_match m;
     if (!ggml_cuda_match_hc_prompt(cgraph, i, device, m)) {
         return 0;
     }
+
+#if defined(GGML_USE_HIP)
+    if (int n = ggml_hip_try_fuse_hc_post_mix2(cuda_ctx, cgraph, i, m)) {
+        return n;
+    }
+#endif // defined(GGML_USE_HIP)
 
     const int     cc = ggml_cuda_info().devices[device].cc;
     const int64_t nt = m.x_in->ne[2];

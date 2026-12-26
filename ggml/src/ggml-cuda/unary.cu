@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
+#include "hip-step.h"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -471,11 +472,60 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+#if defined(GGML_USE_HIP)
+// unary_gated_op_kernel (F32) that also writes dst as q8_1 blocks in the order of its values: the lanes, reductions and expressions of quantize_q8_1
+template <float (*op)(float)>
+static __global__ void unary_gated_op_q8_1_kernel(const float * x, const float * g, float * dst, void * vy, const int64_t k, const int64_t n,
+        const int64_t o0, const int64_t o1) {
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) { // k is a multiple of QK8_1
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    const float xi = op(x[j0]) * g[j1];
+    dst[i] = xi;
+
+    block_q8_1 * y   = (block_q8_1 *) vy + i / QK8_1;
+    const int    iqs = i % QK8_1;
+
+    const float  amax = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float  d    = amax / 127.0f;
+    const int8_t q    = amax == 0.0f ? 0 : roundf(xi / d);
+    const int    sum  = warp_reduce_sum<QK8_1, true>((int) q);
+
+    y->qs[iqs] = q;
+    if (iqs == 0) {
+        y->ds = make_half2(d, d * sum);
+    }
+}
+#endif // defined(GGML_USE_HIP)
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
+}
+
+// out: the tensor behind dst. GGML_HIP_STEP_FUSE: the same kernel writes the q8_1 rows for the mat-vecs that read out
+template <float (*op)(float)>
+static void unary_gated_cuda_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * out, const float * x, const float * g, float * dst,
+        const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+#if defined(GGML_USE_HIP)
+    static_assert(CUDA_GLU_BLOCK_SIZE % QK8_1 == 0, "a warp must cover whole q8_1 blocks");
+    if (void * vy = n % QK8_1 == 0 && ggml_hip_step_part(GGML_HIP_STEP_Q8_1) ? ggml_cuda_q8_1_once_put(ctx, out) : nullptr) {
+        const ggml_cuda_kernel_launch_params launch_params((dim3) ((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+        ggml_cuda_kernel_launch(unary_gated_op_q8_1_kernel<op>, launch_params, x, g, dst, vy, k, n, o0, o1);
+        return;
+    }
+#else
+    GGML_UNUSED(out);
+#endif // defined(GGML_USE_HIP)
+    unary_gated_cuda<op>(x, g, dst, k, n, o0, o1, ctx.stream());
 }
 
 template <float (*op)(float)>
@@ -537,7 +587,7 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        unary_gated_cuda_f32<op>(ctx, dst, src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float));
     }
 }
 
@@ -890,9 +940,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
                              (nv_bfloat16 *) mul_node->data, k, nc,
                              unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
     } else {
-        unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
+        unary_gated_cuda_f32<op>(ctx, mul_node, (const float *) unary_src->data, (const float *) other_src->data,
                              (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+                             unary_stride / sizeof(float), other_stride / sizeof(float));
     }
 }
 
