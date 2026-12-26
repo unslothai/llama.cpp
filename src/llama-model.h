@@ -886,6 +886,9 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // size of the CPU weights that are read straight from the mapped model file
+    size_t n_bytes_cpu_mapped() const;
+
     // total number of parameters in the model
     uint64_t n_elements() const;
 
