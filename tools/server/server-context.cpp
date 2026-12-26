@@ -3829,7 +3829,7 @@ private:
 
     bool process_token(completion_token_output & result, server_slot & slot, int32_t n_ahead = 0) {
         // remember which tokens were sampled - used for repetition penalties during sampling
-        const std::string token_str = result.text_to_send;
+        std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
 
         slot.generated.append(token_str, result.tok);
@@ -3841,6 +3841,31 @@ private:
         // check if there is incomplete UTF-8 character at the end
         const size_t valid = validate_utf8(slot.generated.text);
         bool incomplete = valid < slot.generated.text.size();
+
+        // Plain completions have one probability row (and optionally one ID) per token.
+        // Across a UTF-8 boundary, the display chunk and this token's bytes differ.
+        // Keep stop filtering in charge of held text when a stop string is configured.
+        static const bool token_pieces = [] {
+            const char * env = getenv("LLAMA_SERVER_TOKEN_PIECES");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        const auto & params = slot.task->params;
+        const bool native = params.res_type == TASK_RESPONSE_TYPE_NONE;
+        const bool split_piece = token_pieces && (params.sampling.n_probs > 0 || (native && params.stream && params.return_tokens)) &&
+                (native || params.res_type == TASK_RESPONSE_TYPE_OAI_CMPL) && params.antiprompt.empty() &&
+                (incomplete || slot.n_sent_text + token_str.size() < slot.generated.text.size());
+
+        auto emit_split_piece = [&](size_t n_text) {
+            // Store the original token and send only the complete display bytes.
+            // Restore the display string for the newline and time checks below.
+            result.text_to_send.swap(token_str);
+            slot.add_token(result);
+            if (params.stream) {
+                send_partial_response(slot, result, false, false, n_text);
+            }
+            result.text_to_send.swap(token_str);
+        };
+
         static const bool flush_tail = [] {
             const char * env = getenv("LLAMA_SERVER_STOP_TAIL");
             return env == nullptr || std::strcmp(env, "0") != 0;
@@ -3886,9 +3911,13 @@ private:
                 pending_stop = flush_tail && slot.task->params.stream;
             }
 
-            slot.add_token(result);
-            if (slot.task->params.stream && !pending_stop) {
-                send_partial_response(slot, result, false);
+            if (split_piece) {
+                emit_split_piece(result.text_to_send.size());
+            } else {
+                slot.add_token(result);
+                if (slot.task->params.stream && !pending_stop) {
+                    send_partial_response(slot, result, false);
+                }
             }
         }
 
@@ -3934,11 +3963,14 @@ private:
         const bool flush_valid = incomplete && slot.task->params.stream && valid > slot.n_sent_text &&
                                  (slot.task->params.antiprompt.empty() ? flush_utf8 : flush_tail) &&
                                  (hit_token_or_context_limit || (flush_utf8 && llama_vocab_is_eog(vocab, result.tok)));
-        if (pending_stop || flush_valid) {
-            if (hit_token_or_context_limit || flush_valid) {
-                result.text_to_send = slot.generated.text.substr(slot.n_sent_text, valid - slot.n_sent_text);
-                slot.n_sent_text = valid;
-            }
+        if ((pending_stop && hit_token_or_context_limit) || flush_valid) {
+            result.text_to_send = slot.generated.text.substr(slot.n_sent_text, valid - slot.n_sent_text);
+            slot.n_sent_text = valid;
+        }
+
+        if (incomplete && split_piece) {
+            emit_split_piece(flush_valid ? result.text_to_send.size() : 0);
+        } else if (pending_stop || flush_valid) {
             send_partial_response(slot, result, false);
         }
 
@@ -4196,7 +4228,8 @@ private:
         }
     }
 
-    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+    void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
+                               bool is_begin = false, size_t n_text = std::string::npos) {
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -4228,7 +4261,10 @@ private:
         if (is_begin) {
             res->is_begin = true;
         } else {
-            res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
+            if (n_text == std::string::npos) {
+                n_text = tkn.text_to_send.size();
+            }
+            res->content = slot.generated.substr(slot.n_sent_text - n_text, n_text);
             res->tokens.assign(1, tkn.tok);
         }
 
