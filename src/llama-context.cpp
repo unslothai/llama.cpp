@@ -5269,19 +5269,24 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     if (lm_refused_min <= 2) {
         return 0;
     }
-    // looped layers: later passes read other experts from the same copy
+    // looped layers: later passes read other experts from the same copy, unless each visit counts as a weight of its own (host_weight
+    // below). LLAMA_MOE_LAYER_MAJOR_LOOP=1 (default off): prompt groups for them
+    static const bool lm_loop = getenv("LLAMA_MOE_LAYER_MAJOR_LOOP") != nullptr && atoi(getenv("LLAMA_MOE_LAYER_MAJOR_LOOP")) != 0;
+    const bool is_loop     = model.arch == LLM_ARCH_INKLING2_LOOP;
+    const bool refuse_loop = is_loop && !lm_loop;
+    const bool visit_views = is_loop && lm_loop;
     // a sampler reads the outputs of its own graph: an all-outputs batch would need one in every member
     const bool all_out_sampler = !sampling.samplers.empty() && n_outputs_all == n_tokens_all;
     // the server extensions (MTP nextn rows, backend samplers, DFlash layer inputs) only take cases out of the plain refusal
     bool refuse = false;
     if (!moe_cache || cparams.embeddings || cparams.embeddings_nextn || cparams.embeddings_nextn_dev || !cparams.causal_attn ||
             !sampling.samplers.empty() || layer_inp_dev != nullptr ||
-            model.arch == LLM_ARCH_INKLING2_LOOP ||
+            refuse_loop ||
             std::any_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool b) { return b; }) ||
             n_tokens_all - n_tokens_prev <= (int64_t) cparams.n_ubatch + llama_moe_cache::n_small_max || !eligible(mctx->get_ubatch())) {
         refuse = !moe_cache || cparams.embeddings || ((cparams.embeddings_nextn || cparams.embeddings_nextn_dev) && !lm_nextn) || !cparams.causal_attn ||
             (!sampling.samplers.empty() && !lm_samplers) || all_out_sampler || (layer_inp_dev != nullptr && !lm_layer_inp) ||
-            model.arch == LLM_ARCH_INKLING2_LOOP ||
+            refuse_loop ||
             // layer inputs written to the device buffer by set_rows at batch rows (a DFlash target): members write disjoint rows,
             // the read-event wait is before the ubatch loop and the written-event record after it, as in decode(); host extraction refuses
             ((!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr || !lm_layer_inp) &&
@@ -5896,8 +5901,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }
     }
 
-    auto host_weight = [](const ggml_tensor * t) -> const ggml_tensor * {
-        while (t->view_src != nullptr) {
+    // a later visit of a looped layer reads the weight through its own view of the whole tensor (llama_model_shared_host_views, op NONE):
+    // with visit_views it counts as a weight of its own, so each visit gets its cut, its copy and its list of routed experts
+    auto host_weight = [visit_views](const ggml_tensor * t) -> const ggml_tensor * {
+        while (t->view_src != nullptr && !(visit_views && t->op == GGML_OP_NONE && t->buffer != nullptr && ggml_nbytes(t) == ggml_nbytes(t->view_src))) {
             t = t->view_src;
         }
         return t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
