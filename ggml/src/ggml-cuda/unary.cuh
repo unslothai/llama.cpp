@@ -31,6 +31,10 @@ void ggml_cuda_op_gelu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// scaled = SCALE(x) and silu = SILU(first values of the rows of scaled) in one kernel that also writes silu as the padded q8_1 rows of mul_mat_vec_q to vy
+bool ggml_cuda_op_scale_silu_q8_1_supported(const ggml_tensor * scaled, const ggml_tensor * silu);
+void ggml_cuda_op_scale_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * scaled, ggml_tensor * silu, void * vy, bool store_silu);
+
 void ggml_cuda_op_silu_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_gelu_erf(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

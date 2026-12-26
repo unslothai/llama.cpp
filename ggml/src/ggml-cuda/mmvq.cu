@@ -2984,9 +2984,99 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+bool ggml_cuda_q8_1_once_enabled() {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return false;
+#else
+    static const bool enabled = [] { const char * env = getenv("GGML_CUDA_Q8_1_ONCE"); return env != nullptr && atoi(env) != 0; }();
+    return enabled;
+#endif
+}
+
+// the tensor whose values src1 has in the same order, when its q8_1 rows need no padding: src1 itself or the source of a reshape of all of it
+static const ggml_tensor * mmvq_q8_1_once_producer(const ggml_tensor * src1) {
+    if (src1->type != GGML_TYPE_F32 || src1->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+    const ggml_tensor * t = src1;
+    while (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) {
+        t = t->src[0];
+        if (t == nullptr) {
+            return nullptr;
+        }
+    }
+    return t->type == GGML_TYPE_F32 && t->data == src1->data && ggml_nelements(t) == ggml_nelements(src1) && ggml_is_contiguous(t) &&
+        t->ne[0] % QK8_1 == 0 ? t : nullptr;
+}
+
+void * ggml_cuda_q8_1_once_put(ggml_backend_cuda_context & ctx, const ggml_tensor * out) {
+    ggml_cuda_q8_1_once & once = ctx.q8_1_once;
+    if (once.cgraph == nullptr || once.failed) {
+        return nullptr;
+    }
+    if (!once.scanned) {
+        once.scanned = true;
+        const int cc = ggml_cuda_info().devices[ctx.device].cc;
+        for (int i = 0; i < once.cgraph->n_nodes; ++i) {
+            const ggml_tensor * t = once.cgraph->nodes[i];
+            if ((t->op != GGML_OP_MUL_MAT && t->op != GGML_OP_MUL_MAT_ID) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                continue;
+            }
+            const int64_t ncols = t->src[1]->ne[t->op == GGML_OP_MUL_MAT ? 1 : 2];
+            if (ggml_cuda_should_use_mmvq(t->src[0]->type, cc, ncols)) {
+                if (const ggml_tensor * p = mmvq_q8_1_once_producer(t->src[1])) {
+                    once.rows.emplace(p, nullptr);
+                }
+            }
+        }
+    }
+    const auto it = once.rows.find(out);
+    if (it == once.rows.end()) {
+        return nullptr;
+    }
+    if (it->second == nullptr) {
+        const size_t size = GGML_PAD(ggml_nelements(out) / QK8_1 * sizeof(block_q8_1), 256);
+        if (once.used + size > ggml_cuda_q8_1_once::SIZE) {
+            return nullptr;
+        }
+        if (once.data == nullptr) {
+            void * ptr = nullptr;
+            if (cudaMalloc(&ptr, ggml_cuda_q8_1_once::SIZE) != cudaSuccess) {
+                (void) cudaGetLastError();
+                once.failed = true;
+                return nullptr;
+            }
+            once.data = (char *) ptr;
+        }
+        it->second = once.data + once.used;
+        once.used += size;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            GGML_LOG_INFO("%s: the kernel of %s also writes its q8_1 rows (GGML_CUDA_Q8_1_ONCE=1)\n", __func__, out->name);
+        }
+    }
+    return it->second;
+}
+
+const void * ggml_cuda_q8_1_once_get(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    const ggml_cuda_q8_1_once & once = ctx.q8_1_once;
+    if (once.cgraph == nullptr || once.used == 0) {
+        return nullptr;
+    }
+    const ggml_tensor * p = mmvq_q8_1_once_producer(src1);
+    if (p == nullptr) {
+        return nullptr;
+    }
+    const auto it = once.rows.find(p);
+    return it == once.rows.end() ? nullptr : it->second;
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream,
         const bool reuse = true) {
+    if (const void * src1_q8_1_d = ggml_cuda_q8_1_once_get(ctx, src1)) {
+        return src1_q8_1_d;
+    }
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
         return src1_q8_1_d;
     }
@@ -3153,7 +3243,7 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, const void * src1_q8_1_ext) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -3251,7 +3341,8 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-    const void * src1_q8_1_d = mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream, /*reuse =*/ ids == nullptr);
+    const void * src1_q8_1_d = src1_q8_1_ext != nullptr ? src1_q8_1_ext :
+        mmvq_get_src1_q8_1(ctx, src1, src1_q8_1, stream, /*reuse =*/ ids == nullptr);
 
     const int64_t s01 = src0->nb[1] / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
@@ -3493,9 +3584,16 @@ void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, const int n,
     const size_t  nbytes_q8_1 = ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     // one column: reuse the q8_1 copy of src1 that a mat-vec before made, as a single mul_mat_vec_q would, where the build has a src1 cache
     bool   src1_q8_1_cached = false;
-    void * src1_q8_1_reuse  = ne11 == 1 ? mmvq_multi_src1_cache_get(ctx, src1, nbytes_q8_1, &src1_q8_1_cached) : nullptr;
+    const void * src1_q8_1_once = ggml_cuda_q8_1_once_get(ctx, src1);
+    void * src1_q8_1_reuse  = ne11 == 1 && !src1_q8_1_once ? mmvq_multi_src1_cache_get(ctx, src1, nbytes_q8_1, &src1_q8_1_cached) : nullptr;
     ggml_cuda_pool_alloc<char> src1_q8_1_own(ctx.pool());
-    char * src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_q8_1);
+    char * src1_q8_1 = nullptr;
+    if (src1_q8_1_once) {
+        src1_q8_1        = (char *) const_cast<void *>(src1_q8_1_once);
+        src1_q8_1_cached = true;
+    } else {
+        src1_q8_1 = src1_q8_1_reuse ? (char *) src1_q8_1_reuse : src1_q8_1_own.alloc(nbytes_q8_1);
+    }
     const int64_t s11 = src1->nb[1] / sizeof(float);
     if (!src1_q8_1_cached) {
         quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1, ne10, s11, s11*ne11, s11*ne11, ne10_padded, ne11, 1, 1, stream);
