@@ -6641,8 +6641,10 @@ int ggml_metal_op_snake_fused(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * a = (x == mul0->src[0]) ? mul0->src[1] : mul0->src[0];
     const ggml_tensor * inv_b = (mul1->src[0] == sqr) ? mul1->src[1] : mul1->src[0];
 
-    const int T     = (int) x->ne[0];
-    const int C     = (int) x->ne[1];
+    const bool channels_first = !(a->ne[0] == 1 && a->ne[1] == x->ne[1]);
+
+    const int T     = (int) x->ne[channels_first ? 1 : 0];
+    const int C     = (int) x->ne[channels_first ? 0 : 1];
     const int total = T * C;
 
     // the encode loop pre-checked the leading mul only, check the rest of the chain
@@ -6654,7 +6656,7 @@ int ggml_metal_op_snake_fused(ggml_metal_op_t ctx, int idx) {
         }
     }
 
-    auto pipeline = ggml_metal_library_get_pipeline_snake(lib, x->type);
+    auto pipeline = ggml_metal_library_get_pipeline_snake(lib, x->type, channels_first, mul1->op == GGML_OP_DIV);
 
     ggml_metal_kargs_snake args = {
         /*.T =*/ T,
