@@ -3700,9 +3700,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // a small ubatch reads the whole MoE cache (and its graph is chosen now): a prompt loan of cache slots goes back first
     if (moe_cache && ubatch.n_tokens <= llama_moe_cache::n_small_max && moe_cache->prompt_loaned()) {
-        // the grown h_nextn rows are read after this decode: until then keep room for the CUDA graphs of the small ubatches
+        // the grown h_nextn rows are read after this decode: until then keep room for the CUDA graphs of the small ubatches, and for the compute
+        // buffers of the draft context that a group took and that come back when it reads the rows (137 MiB for Qwen4). A one-pass prompt keeps what
+        // its groups keep: with 192 MiB alone a 16 GB card went to 175 MiB free here, 384 MiB of rows beside a full cache
         if (h_nextn_grown) {
-            moe_cache->prompt_return((size_t) 192 << 20);
+            static const char * floor_env = llama_one_pass_env("LLAMA_MOE_PROMPT_LEND_FLOOR_MIB", "400");
+            static const size_t floor     = floor_env != nullptr ? (size_t) std::max(0, atoi(floor_env)) << 20 : 0;
+            moe_cache->prompt_return(std::max((size_t) 192 << 20, floor));
         } else
         moe_cache->prompt_return();
     }

@@ -2316,6 +2316,17 @@ struct llama_moe_cache::impl {
         stage_places.clear();
         size_t held = 0;
         size_t restored = 0, remapped = 0, still = 0;
+        if (lend_reserve > 0) {
+            // the large windows first: what the reserve holds back is then small, and few experts are missing in the next small ubatch
+            auto bytes = [](const llama_moe_cache_lend_window & w) {
+                size_t n = 0;
+                for (const auto & r : w.ranges) {
+                    n += r.second;
+                }
+                return n;
+            };
+            std::stable_sort(lend.win.begin(), lend.win.end(), [&](const auto & x, const auto & y) { return bytes(x) > bytes(y); });
+        }
         for (auto it = lend.win.begin(); it != lend.win.end(); ) {
             group & g = groups[it->ig];
             ggml_backend_buffer_t buf = g.banks[0]->buffer;
@@ -2344,6 +2355,9 @@ struct llama_moe_cache::impl {
             remapped += total;
             restored += restore_window(g, *it);
             it = lend.win.erase(it);
+        }
+        if (held > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: prompt loan: %.2f MiB stay lent for one more ubatch, %.2f MiB are kept free for the h_nextn rows\n", held/1048576.0, lend_reserve/1048576.0);
         }
         if (held > 0 && remapped == 0 && still == 0) {
             return false; // nothing changed
