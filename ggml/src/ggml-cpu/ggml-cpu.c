@@ -1250,6 +1250,12 @@ static inline void ggml_deinterleave_f32(
 #endif
 static int ggml_cpu_fp4_rows4_state = -1;
 
+static int ggml_cpu_fp4_rows4_config(void) {
+    const char * env = getenv("GGML_CPU_FP4_ROWS4");
+    const int st = env != NULL ? atoi(env) : 0;
+    return st < 0 || st > 4 ? 1 : st;
+}
+
 // 0 = keep the 1-row dot, 1 = 4-row native body, 2 = 4-row 256-bit body
 static int ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) {
 #if defined(__ARM_NEON)
@@ -1262,12 +1268,15 @@ static int ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) {
     }
     int st = ggml_cpu_fp4_rows4_state;
     if (st < 0) {
-        const char * env = getenv("GGML_CPU_FP4_ROWS4");
-        st = env != NULL ? atoi(env) : 0;
-        if (st < 0 || st > 4) {
-            st = 1;
+#if defined(_MSC_VER)
+        static __declspec(thread) int local_mode = -1;
+#else
+        static _Thread_local int local_mode = -1;
+#endif
+        if (local_mode < 0) {
+            local_mode = ggml_cpu_fp4_rows4_config();
         }
-        ggml_cpu_fp4_rows4_state = st;
+        st = local_mode;
     }
     switch (st) {
         case 0: return 0;
@@ -5090,6 +5099,17 @@ void ggml_cpu_init(void) {
     static bool is_first_call = true;
 
     if (is_first_call) {
+#if defined(__AVX2__) || defined(__ARM_NEON)
+        // Publish the dot options under the CPU init lock, before graph workers start.
+        // With eager reads disabled, cache on first use per worker instead.
+        const char * dot_init = getenv("GGML_CPU_DOT_INIT");
+        if (!dot_init || strcmp(dot_init, "0") != 0) {
+            ggml_cpu_fp4_rows4_state = ggml_cpu_fp4_rows4_config();
+#if defined(__AVX2__)
+            ggml_cpu_init_iq2_s_gather();
+#endif
+        }
+#endif
         {
             const char * env = getenv("GGML_CPU_MMID_LOCAL");
             if (env && !getenv("GGML_CPU_TILED_MM_FORCE")) {

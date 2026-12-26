@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+#if defined(__AVX2__)
+void ggml_cpu_init_iq2_s_gather(void);
+#endif
+
 // Quantization
 void quantize_row_q1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
