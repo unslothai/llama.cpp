@@ -1079,6 +1079,8 @@
     "unslothai#997": "on, only for a Qwen4 picture that the micro-batch cuts, LLAMA_PLE_IMAGE_HISTORY=0 = before; text prompts take the same path",
     "unslothai#998": "on, LLAMA_BATCH_EMBD_DEV=1 = the way of llama.cpp: only requests with pictures, text prompts take the same path",
     "unslothai#999": "on, LLAMA_SERVER_MEDIA_ROOM=0, LLAMA_SERVER_MEDIA_LORA=0 and LLAMA_SERVER_MEDIA_LAST=1 = as before: only requests with pictures or sounds, text prompts take the same path",
-    "unslothai#1000": "comment lines and license files only"
+    "unslothai#1000": "comment lines and license files only",
+    "unslothai#1001": "a correction for the builds with clang (macOS, Linux arm64): the same machine code with g++",
+    "unslothai#1002": "a correction without a switch: only --split-mode tensor stops being refused, a device with a registry gives the same name as before"
   }
 }

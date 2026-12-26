@@ -689,6 +689,12 @@
       "replaces": "unslothai#536",
       "lines": 16,
       "why": "the state buffers are filled by several threads, can be made ready before, and stop asking for huge pages where that stalls; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#1001",
+      "replaces": "unslothai#977",
+      "lines": 1,
+      "why": "the same comparison with an init capture: clang takes a captured structured binding as a C++20 extension and the packages build with -Werror"
     }
   ]
 }
