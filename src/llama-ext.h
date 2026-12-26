@@ -188,6 +188,10 @@ LLAMA_API size_t llama_model_lookahead_n_tokens(const struct llama_model * model
 // the n_prev tokens before them (at most 2 are used) select rows too, LLAMA_TOKEN_NULL = an image token
 LLAMA_API void llama_model_lookahead(const struct llama_model * model, llama_seq_id seq_id, llama_pos pos, const llama_token * tokens, size_t n_tokens, size_t n_prev);
 
+// LLAMA_ROWS_AHEAD: the prompt tokens that follow the batch of the next decode, from position pos on, so that the first ubatch of the batch
+// after it finds its rows too. A hint for one decode: other tokens than these cost time only
+LLAMA_API void llama_set_next_tokens(struct llama_context * ctx, llama_pos pos, const llama_token * tokens, size_t n_tokens);
+
 // LLAMA_LAZY_READ_ONCE: read the whole lazily read table once in the background if the RAM has room for it, does not wait
 // call it when everything else is allocated. Does nothing if it is off, or if the model has no such table
 LLAMA_API void llama_model_lookahead_read_once(const struct llama_model * model);

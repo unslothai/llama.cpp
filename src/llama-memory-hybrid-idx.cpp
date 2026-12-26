@@ -14,6 +14,7 @@
 #include <cstring>
 #include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -1383,28 +1384,41 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // a pool is visible when it belongs to the token's sequence and ends at or before it
-    auto fill_mask = [&](auto * data) {
+    auto fill_mask_rows = [&](auto * data, uint32_t i_beg, uint32_t i_end) {
         using T = std::remove_pointer_t<decltype(data)>;
         const T keep = llama_cast<T>(0.0f);
         const T drop = llama_cast<T>(-INFINITY);
 
-        for (uint32_t i = 0; i < n_tokens; ++i) {
+        // the tokens of a prompt come in order: the pools a token sees start with those of the token before it
+        llama_seq_id s_prev  = -1;
+        llama_pos    p_prev  = 0;
+        uint32_t     nv_prev = 0;
+        for (uint32_t i = i_beg; i < i_end; ++i) {
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
             const uint32_t p0 = seq_pool_start[s];
             const uint32_t np = (uint32_t) lay.seqs[s].pools.size();
             const llama_pos * pe = lists ? lay.seqs[s].pool_end.data() : pool_end.data() + p0;
-            const uint32_t nv = by_order ? std::min(np, (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(pe, pe + np, p) - pe);
+            uint32_t nv = 0;
+            if (by_order) {
+                nv = std::min(np, (uint32_t) ((rank[i] + 1)/kpool));
+            } else {
+                const uint32_t beg = s == s_prev && p >= p_prev ? nv_prev : 0;
+                nv = beg == np || pe[beg] > p ? beg : (uint32_t) (std::upper_bound(pe + beg, pe + np, p) - pe);
+            }
+            s_prev  = s;
+            p_prev  = p;
+            nv_prev = nv;
             if (mask_range) {
                 int32_t * r = (int32_t *) pool_mask->data + 2*(size_t) i;
                 r[0] = (int32_t) p0;
                 r[1] = (int32_t) (p0 + nv);
             } else {
                 T * row = data + (size_t) i*n_pool;
-                std::fill(row, row + n_pool, drop);
-                std::fill(row + p0, row + p0 + nv, keep);
+                std::fill(row,           row + p0,      drop);
+                std::fill(row + p0,      row + p0 + nv, keep);
+                std::fill(row + p0 + nv, row + n_pool,  drop);
             }
 
             // Finite visible pools occupy the first min(nv, n_top) ranked slots.
@@ -1416,6 +1430,21 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
+    // the dense mask of a prompt has n_pool values per token, 16 MiB for 1024 tokens at 32K: the rows are independent
+    auto fill_mask = [&](auto * data) {
+        static const uint32_t n_cpu = std::max(1u, std::thread::hardware_concurrency());
+        const size_t   size = mask_range ? 0 : ggml_nbytes(pool_mask);
+        const uint32_t n_th = std::min<uint32_t>(std::min(4u, std::max(1u, n_cpu/2)), 1 + (uint32_t) (size >> 20));
+        const uint32_t per  = (n_tokens + n_th - 1)/n_th;
+        std::vector<std::thread> workers;
+        for (uint32_t t = 1; t < n_th; ++t) {
+            workers.emplace_back([&, t] { fill_mask_rows(data, std::min(n_tokens, t*per), std::min(n_tokens, (t + 1)*per)); });
+        }
+        fill_mask_rows(data, 0, std::min(n_tokens, per));
+        for (auto & w : workers) {
+            w.join();
+        }
+    };
     if (pool_mask->type == GGML_TYPE_F16 || mask_range) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
@@ -1423,6 +1452,26 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;
+    // the first cell at or after a position, tried first beside the cell found last: the tokens of a prompt come in order
+    llama_seq_id s_last = -1;
+    size_t       i_last = 0;
+    auto find_cell = [&](llama_seq_id s, const auto & cells, llama_pos pt) {
+        if (s == s_last) {
+            for (size_t j = i_last > kpool ? i_last - kpool : 0; j < std::min(cells.size(), i_last + 2); ++j) {
+                if (cells[j].first >= pt) {
+                    if (j > 0 && cells[j - 1].first >= pt) {
+                        break; // it is further back
+                    }
+                    i_last = j;
+                    return cells.begin() + j;
+                }
+            }
+        }
+        const auto it = std::lower_bound(cells.begin(), cells.end(), std::make_pair(pt, 0u));
+        s_last = s;
+        i_last = it - cells.begin();
+        return it;
+    };
     for (uint32_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id s = ubatch->seq_id[i][0];
         const llama_pos    p = ubatch->pos[i];
@@ -1441,7 +1490,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                 real = true;
             } else if (k < n_tail) {
                 const llama_pos pt = p - (llama_pos) k;
-                auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
+                const auto it = find_cell(s, sq.cells, pt);
                 if (it != sq.cells.end() && it->first == pt) {
                     cell = (int32_t) it->second;
                     real = true;

@@ -1763,6 +1763,7 @@ void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
     }
+    lm_kept_drop();
 
     // a reservation can reallocate the compute buffers, also between two decodes (KV growth before a state is restored)
     compute_bufs_claim(true);
@@ -3554,8 +3555,41 @@ void llama_context::compute_bufs_claim(bool self) {
     }
 }
 
+// LLAMA_ROWS_AHEAD: the tokens of the batch, for the rows of its later ubatches
+void llama_context::rows_ahead_batch() {
+    const llama_batch & b = balloc->get_batch();
+    bool ok = b.token != nullptr && b.n_tokens > (int32_t) llama_rows_ahead::n_min;
+    if (ok && !rows_ahead_checked) {
+        // one device that computes, else the reader of the rows is not known
+        ggml_backend_t backend = nullptr;
+        int n = 0;
+        for (auto & it : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(it.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                backend = it.get();
+                n++;
+            }
+        }
+        rows_ahead_checked = true;
+        if (n == 1) {
+            rows_ahead = llama_rows_ahead::create(model, backend, cparams.n_ubatch);
+        }
+    }
+    if (!rows_ahead) {
+        return;
+    }
+    for (int32_t i = 0; ok && i < b.n_tokens; ++i) {
+        ok = b.n_seq_id[i] == 1 && b.seq_id[i][0] == b.seq_id[0][0] && (i == 0 || b.pos[i] > b.pos[i - 1]);
+    }
+    rows_ahead->batch(b.token, b.pos, ok ? b.n_tokens : 0);
+    if (ok && next_tokens_pos == b.pos[b.n_tokens - 1] + 1) {
+        rows_ahead->batch_add(next_tokens.data(), next_tokens_pos, next_tokens.size());
+    }
+    next_tokens_pos = -1;
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     compute_bufs_claim(false);
+    lm_kept_drop();
 
     // the graph kinds of a draft context alternate every draft step, see sched_slots
     const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.ctx_other != nullptr;
@@ -3598,7 +3632,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    if (rows_ahead) {
+        rows_ahead->begin();
+        gparams.rows_ahead = rows_ahead.get();
+    }
 
     // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
     // the seed mode changes the copy plan only when the experts may be copied whole
@@ -3678,6 +3716,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    if (rows_ahead) {
+        rows_ahead->next(ubatch, 1);
+    }
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -3686,6 +3728,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     hot_scope.done();
+
+    if (rows_ahead) {
+        rows_ahead->queued();
+    }
 
     ret = GGML_STATUS_SUCCESS;
 
@@ -4495,6 +4541,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         break;
     }
 
+    if (llama_rows_ahead::enabled()) {
+        rows_ahead_batch();
+    }
+
     // reserve output buffer
     if (output_reserve(n_outputs_all, sampled_ids, sampled_probs) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
@@ -5098,6 +5148,72 @@ static bool llama_kv_lend_group_staging() {
     return on;
 }
 
+// the device memory that a layer-major group grew goes back
+void llama_context::lm_release_group_buffers() {
+    ggml_backend_sched_release_buffers(sched.get());
+    if (moe_cache) {
+        moe_cache->borrow_invalidate();
+    }
+    if (lm_release_to_reserve) {
+        // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
+        // buffer at the size its KV length needs and grows it again (a free and a larger allocation per ubatch, whose
+        // freed memory amdgpu returns some ms late, so used VRAM briefly holds both)
+        for (const auto & [b, size] : lm_buf_normal_dev) {
+            if (size > 0 && !ggml_backend_sched_alloc_released(sched.get(), b, size) && lm_verbose) {
+                LLAMA_LOG_INFO("%s: compute buffer of %.2f MiB not allocated again after the group\n", __func__, size/1048576.0);
+            }
+        }
+    }
+}
+
+// LLAMA_MOE_PROMPT_KEEP=1 (default off): the compute buffers, staging slots and the input arena of a group stay for the next group of the prompt.
+// =2: also without a prompt loan; after a prompt that ends with a group they go back with the next decode.
+// Not where another context allocates in them, nor with a lent KV (it sizes itself by the free memory), nor below
+// LLAMA_MOE_PROMPT_KEEP_FREE_MIB (default 384) free: a draft context computes between two groups
+bool llama_context::lm_keep_wanted() const {
+    static const int mode = getenv("LLAMA_MOE_PROMPT_KEEP") != nullptr ? atoi(getenv("LLAMA_MOE_PROMPT_KEEP")) : 0;
+    if (mode == 0 || !moe_cache || (mode == 1 && !moe_cache->prompt_loaned()) || kv_lend.active || sched_child ||
+            std::any_of(ctx_children.begin(), ctx_children.end(), [](const llama_context * c) { return c->sched_child; })) {
+        return false;
+    }
+    static const size_t free_keep = (size_t) (getenv("LLAMA_MOE_PROMPT_KEEP_FREE_MIB") ? std::max(0, atoi(getenv("LLAMA_MOE_PROMPT_KEEP_FREE_MIB"))) : 384) << 20;
+    for (const auto & bk : backend_ptrs) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(bk);
+        if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            size_t fr = 0, tot = 0;
+            ggml_backend_dev_memory(dev, &fr, &tot);
+            if (fr < free_keep) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// the prompt is over or continues without a group: before any other graph and before the prompt loan goes back
+void llama_context::lm_kept_drop() {
+    if (!lm_kept && !lm_kept_host) {
+        return;
+    }
+    ggml_backend_sched_synchronize(sched.get());
+    if (lm_kept) {
+        ggml_backend_sched_reset(sched.get());
+        lm_release_group_buffers();
+        gf_res_prev_active = nullptr;
+    }
+    if (lm_kept_host) {
+        lm_arena.reset();
+        lm_res.clear();
+#if defined(__GLIBC__)
+        malloc_trim(0);
+#endif
+    }
+    if (lm_verbose) {
+        LLAMA_LOG_INFO("%s: the buffers kept between the groups of the prompt are free (LLAMA_MOE_PROMPT_KEEP)\n", __func__);
+    }
+    lm_kept = lm_kept_host = false;
+}
+
 int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_outputs_all, int64_t n_tokens_all, int64_t & n_outputs_prev,
         int64_t & n_tokens_prev, bool & more, int & ret) {
     const int64_t n_vocab = model.vocab.n_tokens();
@@ -5546,6 +5662,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 
     lm_arena_used = 0;
     lm_arena_old.clear();
+    if (rows_ahead) {
+        rows_ahead->begin();
+    }
     int64_t n_outputs_group = 0;
     int64_t n_tokens_group  = 0;
     int64_t t_build_us = 0, t_set_us = 0;
@@ -5615,6 +5734,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         static const bool lm_embd_host = getenv("LLAMA_MOE_LAYER_MAJOR_EMBD_HOST") == nullptr || atoi(getenv("LLAMA_MOE_LAYER_MAJOR_EMBD_HOST")) != 0;
         auto build_member = [&]() -> ggml_cgraph * {
             llm_graph_params gp = graph_params(res, ub, mctx, gtype);
+            gp.rows_ahead = rows_ahead.get();
             if (lm_embd_host) {
                 gp.cparams.embeddings_input_dev = false;
             }
@@ -6585,6 +6705,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_set_eval_callback(sched.get(), cut_eval_cb, this);
     }
 
+    if (rows_ahead) {
+        rows_ahead->next(*group.back().ub, group.size());
+    }
+
     if (gm != nullptr) {
         status = run_range(0, group.size());
         lm_n_graphs += n_sub;
@@ -6634,6 +6758,9 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    if (rows_ahead) {
+        rows_ahead->queued();
+    }
     // A whole copy also follows a transient fallback (the scheduler dropped its prefetch for lack of device memory): the prefetch is
     // re-armed and layer-major turns off only after LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS (default 2) such groups in a row, at once
     // where there is nothing to re-arm (llama-lm-auto-off.h; 0 = never off). With LLAMA_MOE_LAYER_MAJOR_AUTO_OFF_TRIPS=1 the rule
@@ -6776,19 +6903,13 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         ggml_backend_sched_reset(sched.get());
         // the device memory the group grew goes back (the next graphs allocate what they need), so a group borrows free memory
         // only while it runs and decode keeps the headroom it had before the prompt
-        if (lm_release && buf_after > buf_before + (16u << 20)) {
-            ggml_backend_sched_release_buffers(sched.get());
-            moe_cache->borrow_invalidate();
-            if (lm_release_to_reserve) {
-                // back to the first-reserve size, which every usual graph fits in: otherwise each later ubatch plans its compute
-                // buffer at the size its KV length needs and grows it again (a free and a larger allocation per ubatch, whose
-                // freed memory amdgpu returns some ms late, so used VRAM briefly holds both)
-                for (const auto & [b, size] : lm_buf_normal_dev) {
-                    if (size > 0 && !ggml_backend_sched_alloc_released(sched.get(), b, size) && lm_verbose) {
-                        LLAMA_LOG_INFO("%s: compute buffer of %.2f MiB not allocated again after the group\n", __func__, size/1048576.0);
-                    }
-                }
-            }
+        // LLAMA_MOE_PROMPT_KEEP=1: the next group of the prompt needs the same buffers. They are kept while a prompt loan is out, as the loan
+        // goes back before the first small ubatch and the buffers with it (lm_kept_drop)
+        const bool keep = lm_keep_wanted();
+        lm_kept = lm_kept || (keep && lm_release && buf_after > buf_before + (16u << 20));
+        if (lm_release && !keep && (lm_kept || buf_after > buf_before + (16u << 20))) {
+            lm_release_group_buffers();
+            lm_kept = false;
         }
         static const bool lm_host_fast_keep = []() {
             const char * v = getenv("LLAMA_LM_HOST_FAST");
@@ -6796,6 +6917,15 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         }();
         lm_arena_old.clear();
         lm_arena_used = 0;
+        // the kept pages of the arena are written again without a page fault each
+        lm_kept_host = keep && lm_arena;
+        if (lm_kept_host) {
+            for (auto & r : lm_res) {
+                if (r) {
+                    r->reset();
+                }
+            }
+        } else
         if (lm_host_fast_keep && lm_arena && ggml_backend_buffer_get_size(lm_arena.get()) <= (256u << 20)) {
             for (auto & r : lm_res) {
                 if (r) {
@@ -6810,6 +6940,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             malloc_trim(0);
 #endif
         }
+    } else {
+        lm_kept = lm_kept_host = false; // the recorded routing still lives in the buffers and results: they stay as without the switch
     }
 
     return (int) group.size();
@@ -7609,6 +7741,7 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.rows_ahead  =*/ nullptr,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -8238,10 +8371,33 @@ void llama_context::moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_ou
     moe_cache_pos_next = pos_max + 1;
 }
 
+// ggml_format_name(cur, "%s-%d", name, il) for il >= 0, without vsnprintf
+static void set_name_layer(ggml_tensor * cur, const char * name, int il) {
+    char num[12];
+    char * p = num + sizeof(num) - 1;
+    *p = '\0';
+    do {
+        *--p = (char) ('0' + il%10);
+        il /= 10;
+    } while (il > 0);
+    *--p = '-';
+
+    size_t n = 0;
+    for (const char * s : { name, (const char *) p }) {
+        for (; n < sizeof(cur->name) - 1 && *s != '\0'; ++s) {
+            cur->name[n++] = *s;
+        }
+    }
+    cur->name[n] = '\0';
+}
+
 llm_graph_cb llama_context::graph_get_cb() const {
-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+    // the callback runs for every tensor of a graph: count the layers of the model once
+    const bool full_offload = model.n_gpu_layers() > model.n_layer_weights();
+
+    return [this, full_offload](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
-            ggml_format_name(cur, "%s-%d", name, il);
+            set_name_layer(cur, name, il);
         } else {
             ggml_set_name(cur, name);
         }
@@ -8249,7 +8405,6 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > model.n_layer_weights();
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
@@ -10490,6 +10645,7 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
         }
         return 0;
     }
+    lm_kept_drop();
     if (moe_cache->prompt_loaned() && !moe_cache->prompt_return()) {
         return 0;
     }
@@ -11097,6 +11253,7 @@ void llama_context::opt_epoch_iter(
             res->reset();
 
             moe_cache_ids.clear();
+            lm_kept_drop();
             if (moe_cache && moe_cache->prompt_loaned()) {
                 moe_cache->prompt_return();
             }
@@ -12085,6 +12242,12 @@ size_t llama_state_seq_get_data(llama_context * ctx, uint8_t * dst, size_t size,
 
 size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id) {
     return llama_state_seq_set_data_ext(ctx, src, size, seq_id, 0);
+}
+
+void llama_set_next_tokens(llama_context * ctx, llama_pos pos, const llama_token * tokens, size_t n_tokens) {
+    if (llama_rows_ahead::enabled()) {
+        ctx->set_next_tokens(pos, tokens, n_tokens);
+    }
 }
 
 bool llama_set_batch_cuts(llama_context * ctx, const int32_t * cuts, int32_t n_cuts, llama_seq_id seq_id, llama_state_seq_flags flags) {
