@@ -849,3 +849,29 @@ void ggml_cuda_launch_mm_ids_helper(
 }
 
 #undef MM_IDS_SWITCH
+
+struct mm_ids_place_table {
+    int32_t at[GGML_CUDA_MM_IDS_PLACE_MAX];
+};
+static_assert(sizeof(mm_ids_place_table) + 32 <= 4096, "more than the kernel parameters of every device");
+
+static __global__ void mm_ids_place(ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_tiles, const int n_experts, const mm_ids_place_table place) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n_tiles) {
+        return;
+    }
+    // -1: the tiles of the skipped slots, they are empty
+    const int expert = tile_spec[i].expert;
+    if (expert >= 0 && expert < n_experts) {
+        tile_spec[i].expert = place.at[expert];
+    }
+}
+
+void ggml_cuda_launch_mm_ids_place(ggml_cuda_mm_id_tile_spec * tile_spec, const int n_tiles, const int32_t * place, const int n_experts, cudaStream_t stream) {
+    GGML_ASSERT(n_experts <= GGML_CUDA_MM_IDS_PLACE_MAX);
+    mm_ids_place_table table;
+    std::copy(place, place + n_experts, table.at);
+    std::fill(table.at + n_experts, table.at + GGML_CUDA_MM_IDS_PLACE_MAX, 0);
+    const int block_size = 256;
+    mm_ids_place<<<(n_tiles + block_size - 1)/block_size, block_size, 0, stream>>>(tile_spec, n_tiles, n_experts, table);
+}

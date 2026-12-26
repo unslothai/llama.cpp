@@ -575,6 +575,8 @@ llama_build_and_test(test-moe-cache-loop-logits.cpp)
 llama_build_and_test(test-moe-prompt-by-member.cpp)
 llama_build_and_test(test-lm-few-rows.cpp)
 llama_build_and_test(test-moe-prompt-chain.cpp)
+llama_build_and_test(test-moe-experts-at.cpp)
+llama_build_and_test(test-cuda-experts-at.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)

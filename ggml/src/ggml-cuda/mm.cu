@@ -750,6 +750,22 @@ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
     return true;
 }
 
+// the branches of ggml_cuda_mul_mat_id in the same order
+bool ggml_cuda_mul_mat_id_takes_mmq(const ggml_tensor * dst, const int cc) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (!ggml_is_quantized(src0->type) || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+            (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
+        return false;
+    }
+    if (ggml_cuda_should_use_mmq_few(src0, src1, dst->src[2], dst, cc) ||
+            (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE && dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) ||
+            ggml_cuda_should_use_mmid_gemm(dst, cc)) {
+        return false;
+    }
+    return ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2]);
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];

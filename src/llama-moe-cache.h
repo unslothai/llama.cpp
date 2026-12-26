@@ -155,6 +155,11 @@ public:
     // must be called for each expert tensor of the layer after dst is filled, the slots are filled from dst
     void seed(ggml_backend_t backend, const ggml_tensor * w, const ggml_tensor * dst, const std::vector<int32_t> & counts, const std::vector<bool> & staged);
 
+    // seed() for a caller that writes the new experts into their slots itself, called before it copies anything of w: fills has (expert, slot).
+    // The slots can hold experts that copy_experts gave for this copy. No fills where seed() would do nothing
+    void seed_slots(ggml_backend_t backend, const ggml_tensor * w, const std::vector<int32_t> & counts, const std::vector<bool> & staged,
+            std::vector<std::pair<int32_t, int32_t>> & fills);
+
     void seed_end();
 
     // the most experts of the layer of w that a seed admits

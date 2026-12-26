@@ -43,6 +43,7 @@
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/keepalive.cuh"
 #include "ggml-cuda/mm.cuh"
+#include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvq-wide.h"
@@ -4692,6 +4693,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     ggml_cuda_keepalive_touch(ggml_cuda_get_physical_device(cuda_ctx->device));
     cuda_ctx->computes = true;
 
+    // the places of the experts change with every call, so such a graph is not captured
+    const ggml_tensor * at_w = cuda_ctx->experts_at.w;
+    int n_at = 0;
+    for (int i = 0; at_w != nullptr && i < cgraph->n_nodes; ++i) {
+        n_at += cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID && cgraph->nodes[i]->src[0] == at_w;
+    }
+    const int n_at_left = cuda_ctx->experts_at.n_left - n_at;
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     uint64_t graph_key = 0;
@@ -4702,7 +4711,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && n_at == 0) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -4762,6 +4771,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     ggml_cuda_keepalive_graph(ggml_cuda_get_physical_device(cuda_ctx->device), cgraph);
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+    // a product on another path would have read w->data, where not every expert is
+    GGML_ASSERT(cuda_ctx->experts_at.n_left == n_at_left);
 
     ggml_cuda_depth_mix_shadow_flush(cuda_ctx, cgraph);
 
@@ -7103,6 +7115,65 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 #endif
 }
 
+// "ggml_backend_experts_at": the expert products of graph with the weights w (a MUL_MAT_ID source) read expert e at
+// base + place[e]*w->nb[2] instead of w->data + e*w->nb[2], for one computation of the graph, in one piece or in several views.
+// The places must stay as they are until the products are done; place[e] >= 0, also for an expert without tokens, which is not read.
+// base == nullptr: returns whether every product with w in graph can do this. graph == nullptr: forgets the last call.
+// The MMQ kernels take the expert of a tile from a list, only the numbers in this list change (ggml_cuda_launch_mm_ids_place)
+static bool ggml_backend_cuda_experts_at(ggml_backend_t backend, const ggml_cgraph * graph, const ggml_tensor * w, const void * base, const int32_t * place) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(backend, graph, w, base, place); // tested on NVIDIA only
+    return false;
+#else
+    if (!ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_experts_at & at = cuda_ctx->experts_at;
+    at.w      = nullptr;
+    at.n_left = 0;
+    if (graph == nullptr) {
+        return true;
+    }
+    // NVFP4: the kernel also takes the scale by the expert. A row that is no multiple of the padding is read past the end of the expert
+    if (w->data == nullptr || w->ne[2] > GGML_CUDA_MM_IDS_PLACE_MAX || w->ne[3] != 1 || w->type == GGML_TYPE_NVFP4 || w->ne[0] % MATRIX_ROW_PADDING != 0) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    int n = 0;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] != w) {
+            return false; // two expert tensors in one graph: a fusion of both products would read w->data
+        }
+        for (int k = 0; k < GGML_MAX_SRC; ++k) {
+            const ggml_tensor * s = node->src[k];
+            if (s == nullptr || (s != w && s->view_src != w)) {
+                continue;
+            }
+            if (k != 0 || s != w || node->op != GGML_OP_MUL_MAT_ID || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_cuda_mul_mat_id_takes_mmq(node, cc)) {
+                return false;
+            }
+            n++;
+        }
+    }
+    if (n == 0 || base == nullptr) {
+        return n > 0;
+    }
+    // the kernels compute the offset of an expert in blocks with int
+    const int64_t stride = w->nb[2]/ggml_type_size(w->type);
+    for (int64_t e = 0; e < w->ne[2]; ++e) {
+        GGML_ASSERT(place[e] >= 0 && (place[e] + (int64_t) 1)*stride <= INT32_MAX);
+    }
+    at.w    = w;
+    at.base = (const char *) base;
+    at.place.assign(place, place + w->ne[2]);
+    at.n_left = n;
+    return true;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) { // false: decoding copies the cache, one of the better type is read in place
@@ -7110,6 +7181,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
         return (void *)ggml_flash_attn_ext_get_hot;
+    }
+    if (strcmp(name, "ggml_backend_experts_at") == 0) {
+        return (void *)ggml_backend_cuda_experts_at;
     }
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
