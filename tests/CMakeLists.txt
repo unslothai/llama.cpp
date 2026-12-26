@@ -139,6 +139,7 @@ endfunction()
 # a draft context in the compute buffers of its target
 llama_build_and_test(test-share-compute.cpp)
 llama_build_and_test(test-state-alloc.cpp)
+llama_build_and_test(test-meta-one-device.cpp)
 llama_test(test-state-alloc NAME test-state-alloc-hidden ARGS hidden)
 
 # build test-tokenizer-0 target once and add many tests
