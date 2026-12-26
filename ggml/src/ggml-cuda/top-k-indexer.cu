@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+// Parts from top-k.cu of llama.cpp (MIT license)
 #include "top-k-indexer.cuh"
 #include "common-arch.cuh"
 #include "common-reduce.cuh"

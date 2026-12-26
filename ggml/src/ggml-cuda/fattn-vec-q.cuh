@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 #pragma once
 
 // Decode kernel for a q8_0 or q4_0 K/V cache: up to 4 query tokens, one per block, NH Q heads per block that share one K/V head.

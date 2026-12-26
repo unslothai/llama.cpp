@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 // KV-tail lending (LLAMA_KV_LEND): the logits of a context that allocates fewer KV cells than its context and grows
 // them on demand (state save, make the memory again, state restore) must be bit-identical to a plain context.
 // With a qwen4exp model (llama_memory_hybrid_idx: recurrent states, attention KV and a QSA indexer cache whose k-pool
