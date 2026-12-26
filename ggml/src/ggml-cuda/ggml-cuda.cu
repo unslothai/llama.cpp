@@ -32,6 +32,7 @@
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/diffusion-sampling.cuh"
 #include "ggml-cuda/fattn.cuh"
+#include "ggml-fa-hot.h"
 #include "ggml-cuda/fattn-banded.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
@@ -6076,6 +6077,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             {
+                if (op->src[2]) { // rows of a K/V cache and its pool, the pairs of ggml_cuda_op_get_rows_hot
+                    const ggml_type c = op->src[0]->type;
+                    const ggml_type h = op->src[2]->type;
+                    return op->type == GGML_TYPE_F32 && (c == GGML_TYPE_Q4_0 || c == GGML_TYPE_Q8_0) &&
+                        (h == GGML_TYPE_F16 || h == GGML_TYPE_Q8_0 || (h == GGML_TYPE_Q4_0 && c == GGML_TYPE_Q4_0));
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F16:
                     case GGML_TYPE_F32:
@@ -6888,6 +6895,12 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) { // false: decoding copies the cache, one of the better type is read in place
+        return (void *)ggml_cuda_fattn_hot_in_place;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
+        return (void *)ggml_flash_attn_ext_get_hot;
+    }
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
     }

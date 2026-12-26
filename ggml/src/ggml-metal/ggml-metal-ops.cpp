@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "ggml-impl.h"
+#include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
 
 #include "ggml-metal-impl.h"
@@ -1291,7 +1292,9 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
+    const ggml_tensor * hot = op->src[2]; // blocks of a K/V cache in a second type
+
+    auto pipeline = hot ? ggml_metal_library_get_pipeline_get_rows_hot(lib) : ggml_metal_library_get_pipeline_get_rows(lib, op->src[0]->type);
 
     ggml_metal_kargs_get_rows args = {
         /*.ne00t =*/ ggml_is_quantized(op->src[0]->type) ? ne00/16 : ne00,
@@ -1317,6 +1320,22 @@ int ggml_metal_op_get_rows(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+    if (hot) {
+        const ggml_tensor * map = op->src[3];
+
+        ggml_metal_kargs_get_rows_hot args_hot = {
+            /*.nbh0     =*/ ggml_row_size(hot->type, ne00),
+            /*.nbh1     =*/ hot->nb[1],
+            /*.n_head   =*/ (int32_t) (hot->ne[0]/ne00),
+            /*.n_map    =*/ (int32_t) map->ne[0],
+            /*.cache_q8 =*/ op->src[0]->type == GGML_TYPE_Q8_0,
+            /*.pool_q8  =*/ hot->type == GGML_TYPE_Q8_0,
+        };
+
+        ggml_metal_encoder_set_bytes (enc, &args_hot, sizeof(args_hot), 4);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(hot), 5);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(map), 6);
+    }
 
     ggml_metal_encoder_dispatch_threadgroups(enc, nw0*ne10, ne11, ne12, nth, 1, 1);
 
@@ -3909,6 +3928,23 @@ static bool ggml_metal_op_flash_attn_ext_rows_direct_ok(const ggml_tensor * op) 
         v->nb[2] == ggml_row_size(v->type, v->ne[0]) && v->nb[1] == v->nb[2]*v->ne[2];
 }
 
+static bool ggml_metal_op_flash_attn_ext_has_hot(const ggml_tensor * op);
+
+// K/V blocks of a second type: the 8x8 simdgroup kernel reads both types in place too (kernels/fa_hot.metal), for small batches and whole
+// chunks of cells like the plain quantized kernels. GGML_METAL_FA_HOT_TILE=0: off, single tokens take the vec kernel, others an F16 copy
+static bool ggml_metal_op_flash_attn_ext_hot_tile_ok(const ggml_tensor * op) {
+    static const bool enabled = []() {
+        const char * env = getenv("GGML_METAL_FA_HOT_TILE");
+        return !(env && atoi(env) == 0);
+    }();
+    const int64_t dk = op->src[1]->ne[0];
+    const int64_t dv = op->src[2]->ne[0];
+
+    return enabled && op->src[5] == nullptr && op->src[0]->ne[1] < 32 && op->src[1]->ne[1] % OP_FLASH_ATTN_EXT_NCPSG == 0 && (
+        (dk == dv && (dk == 32 || dk == 64 || dk == 96 || dk == 128 || dk == 192 || dk == 256)) ||
+        (dk == 96 && dv == 64) || (dk == 128 && dv == 96) || (dk == 192 && dv == 128) || (dk == 320 && dv == 256));
+}
+
 // power-of-two GQA head fold factor F dividing both gqa = ne02 / ne12 and nqptg, or 1 when off / ineligible
 static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int32_t nqptg) {
     if (!ggml_metal_fa_gqa_matrix_enabled() || op->op != GGML_OP_FLASH_ATTN_EXT) {
@@ -3916,6 +3952,10 @@ static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int
     }
     // biases keep the kernels they have
     if (op->src[6] != nullptr || op->src[7] != nullptr || (op->src[5] != nullptr && !ggml_metal_op_flash_attn_ext_rows_direct_ok(op))) {
+        return 1;
+    }
+    // a window: without a tile kernel for both types, the vec kernel is better than an F16 copy of the whole cache per token
+    if (ggml_metal_op_flash_attn_ext_has_hot(op) && !ggml_metal_op_flash_attn_ext_hot_tile_ok(op)) {
         return 1;
     }
     float max_bias = 0.0f;
@@ -3996,6 +4036,11 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
+    // K/V blocks of a second type: the vec kernel reads lists of whole blocks, any other list is gathered from the F16 copy
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] && op->src[8] && !ggml_flash_attn_ext_get_hot(op).block_rows) {
+        return false;
+    }
+
     if ((ne01 < 20) && (ne00 % 32 == 0)) {
         const int32_t fold = ggml_metal_op_flash_attn_ext_gqa_fold(op, OP_FLASH_ATTN_EXT_NQPSG);
         if (fold > 1) {
@@ -4008,6 +4053,11 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
 }
 
 static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op);
+
+// K/V blocks of a second type (ggml-fa-hot.h): read in place for small batches, larger ones read an F16 copy
+static bool ggml_metal_op_flash_attn_ext_has_hot(const ggml_tensor * op) {
+    return op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_get_hot(op).type != GGML_TYPE_COUNT;
+}
 
 static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool has_tensor) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
@@ -4084,6 +4134,10 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
 
     // K/V row lists are handled by the dense kernels, not by the sparse path
     if (op->src[5] != nullptr || op->src[1]->type != op->src[2]->type) {
+        return 0;
+    }
+
+    if (ggml_metal_op_flash_attn_ext_has_hot(op)) {
         return 0;
     }
 
@@ -4186,6 +4240,10 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
     // the sparse path dequantizes the KV inline in the vec kernel
     if (ggml_metal_op_flash_attn_ext_n_kv_max_sparse(op) != 0) {
         return type;
+    }
+
+    if (ggml_metal_op_flash_attn_ext_has_hot(op)) {
+        return ggml_metal_op_flash_attn_ext_use_vec(op) || ggml_metal_op_flash_attn_ext_hot_tile_ok(op) ? type : GGML_TYPE_F16;
     }
 
     // depending on compute/bandwidth ratio, dequant to f16 kv is not always beneficial
@@ -4587,6 +4645,36 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     }
     ggml_metal_buffer_id bid_ib   = has_ib    ? ggml_metal_get_buffer_id(bias_idxs)  : bid_src0;
 
+    // K/V blocks of a second type (ggml-fa-hot.h)
+    const bool has_hot = ggml_metal_op_flash_attn_ext_has_hot(op);
+
+    ggml_metal_kargs_flash_attn_ext_hot args_hot = {};
+    ggml_metal_buffer_id bid_hot_k = {};
+    ggml_metal_buffer_id bid_hot_v = {};
+    ggml_metal_buffer_id bid_map   = {};
+
+    if (has_hot) {
+        static_assert(GGML_METAL_FA_HOT_BLOCK == GGML_FA_HOT_BLOCK, "block size");
+
+        const ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(op);
+
+        args_hot.nbk1  = hot.nbk1;
+        args_hot.nbk2  = hot.nbk2;
+        args_hot.nbv1  = hot.nbv1;
+        args_hot.nbv2  = hot.nbv2;
+        args_hot.n_map = (int32_t) hot.n_map;
+
+        args_hot.cache_q8 = op->src[1]->type == GGML_TYPE_Q8_0;
+        args_hot.pool_q8  = hot.type == GGML_TYPE_Q8_0;
+
+        bid_hot_k = ggml_metal_get_buffer_id(op->src[8]);
+        bid_hot_v = bid_hot_k;
+        bid_hot_k.offs += hot.k - (const char *) op->src[8]->data;
+        bid_hot_v.offs += hot.v - (const char *) op->src[8]->data;
+
+        bid_map = ggml_metal_get_buffer_id(op->src[9]);
+    }
+
     ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(op);
 
     ggml_metal_buffer_id bid_pad = bid_dst;
@@ -4643,6 +4731,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     if (dequant_kv) {
         assert(ggml_metal_op_flash_attn_ext_extra_kv_f16(op) != 0);
 
+        if (has_hot && ne01 == 1) {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_WARN("ggml_metal: single tokens convert the whole KV cache with a window to F16, this is slow (head size %d)\n", ne00);
+            }
+        }
+
         const bool v_is_view_of_k = ggml_metal_op_flash_attn_ext_v_is_view_of_k(op);
 
         const int64_t nblocks1_64 = (ne10/ggml_blck_size(op->src[1]->type))*(int64_t) ne11*ne12*ne13;
@@ -4672,6 +4768,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_bytes   (enc, &args_k, sizeof(args_k), 0);
         ggml_metal_encoder_set_buffer  (enc, bid_src1,        1);
         ggml_metal_encoder_set_buffer  (enc, bid_kv_f16, 2);
+        if (has_hot) {
+            ggml_metal_encoder_set_bytes (enc, &args_hot, sizeof(args_hot), 3);
+            ggml_metal_encoder_set_buffer(enc, bid_hot_k, 4);
+            ggml_metal_encoder_set_buffer(enc, bid_map,   5);
+        }
 
         ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks1 + nth - 1)/nth, 1, 1, nth, 1, 1);
 
@@ -4697,6 +4798,15 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_bytes   (enc, &args_v, sizeof(args_v), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src2,        1);
             ggml_metal_encoder_set_buffer  (enc, bid_v_f16,       2);
+            if (has_hot) {
+                ggml_metal_kargs_flash_attn_ext_hot args_hot_v = args_hot;
+                args_hot_v.nbk1 = args_hot.nbv1;
+                args_hot_v.nbk2 = args_hot.nbv2;
+
+                ggml_metal_encoder_set_bytes (enc, &args_hot_v, sizeof(args_hot_v), 3);
+                ggml_metal_encoder_set_buffer(enc, bid_hot_v, 4);
+                ggml_metal_encoder_set_buffer(enc, bid_map,   5);
+            }
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (nblocks2 + nth - 1)/nth, 1, 1, nth, 1, 1);
         }
@@ -5181,6 +5291,20 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, gqa_nwg > 1 ? bid_tmp : bid_dst,  8);
         ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
         ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
+        if (has_hot && !dequant_kv) {
+            ggml_metal_encoder_set_bytes (enc, &args_hot, sizeof(args_hot), 11);
+            ggml_metal_encoder_set_buffer(enc, bid_hot_k, 12);
+            ggml_metal_encoder_set_buffer(enc, bid_hot_v, 13);
+            ggml_metal_encoder_set_buffer(enc, bid_map,   14);
+
+            // one line per process and kind, so that a log shows which kernel ran
+            static bool logged[2] = { false, false };
+            if (!logged[ne01 == 1]) {
+                logged[ne01 == 1] = true;
+                GGML_LOG_INFO("ggml_metal: tile kernel for a KV cache with a window is on for %s (head size %d, %d query heads per tile)\n",
+                        ne01 == 1 ? "single tokens" : "small batches", ne00, gqa_fold);
+            }
+        }
         if (rows_direct) {
             ggml_metal_encoder_set_buffer(enc, bid_rows, 10); // the folded kernels have no indexed bias
         }
@@ -5202,9 +5326,24 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ? ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20)
                 : ggml_metal_tuning::fa_vec_pick(
                           props_dev->gpu_family,
-                          (int) op->src[1]->type,
+                          (int) (has_hot ? GGML_TYPE_Q8_0 : op->src[1]->type),
                           (int) ne00, (int) ne20,   // dk, dv (ne00 == dk for FA)
-                          ne11, ne01);
+                          ne11, has_hot ? 1 : ne01);
+
+        // a window: one query per threadgroup only
+        if (has_hot && cfg.Q != 1) {
+            cfg = ggml_metal_tuning::fa_vec_baseline_cfg((int) ne00, (int) ne20);
+        }
+
+        if (has_hot) {
+            // GGML_METAL_FA_HOT_NE=1|2|4: cells per simdgroup and step, where the head size allows it
+            static const char * env_ne = getenv("GGML_METAL_FA_HOT_NE");
+            for (int ne : ggml_metal_tuning::fa_vec_legal_ne((int) ne00, (int) ne20)) {
+                if (env_ne && atoi(env_ne) == ne) {
+                    cfg.NE = (int8_t) ne;
+                }
+            }
+        }
 
         int nqptg = cfg.Q; // queries per threadgroup
 
@@ -5217,7 +5356,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         bool need_sync = false;
 
-        const bool has_kvpad = !use_sparse && ne11_attn % ncpsg != 0;
+        // the window kernel stops at the last cell by itself
+        const bool has_kvpad = !use_sparse && !has_hot && ne11_attn % ncpsg != 0;
 
         if (use_sparse) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
@@ -5370,7 +5510,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         };
         ggml_metal_op_flash_attn_ext_set_ib(args, ib_tab, ne01);
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20, has_rel, rel_type);
+        auto pipeline = has_hot ?
+            ggml_metal_library_get_pipeline_flash_attn_ext_vec_hot(lib, op, has_mask, has_sinks, has_bias, has_scap, cfg.NE, nsg, nwg) :
+            ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20, has_rel, rel_type);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -5381,9 +5523,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
         ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
-        ggml_metal_encoder_set_buffer  (enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
-        ggml_metal_encoder_set_buffer  (enc, bid_rel,  9);
-        ggml_metal_encoder_set_buffer  (enc, bid_ib,  10);
+        if (has_hot) {
+            ggml_metal_encoder_set_buffer(enc, nwg == 1 ? bid_dst : bid_tmp, 6);
+            ggml_metal_encoder_set_buffer(enc, bid_rel,   7);
+            ggml_metal_encoder_set_buffer(enc, bid_ib,    8);
+            ggml_metal_encoder_set_bytes (enc, &args_hot, sizeof(args_hot), 9);
+            ggml_metal_encoder_set_buffer(enc, bid_hot_k, 10);
+            ggml_metal_encoder_set_buffer(enc, bid_hot_v, 11);
+            ggml_metal_encoder_set_buffer(enc, bid_map,   12);
+            ggml_metal_encoder_set_buffer(enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_map, 13);
+        } else {
+            ggml_metal_encoder_set_buffer(enc, use_sparse ? bid_idx : (has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0), 8);
+            ggml_metal_encoder_set_buffer(enc, bid_rel,  9);
+            ggml_metal_encoder_set_buffer(enc, bid_ib,  10);
+            ggml_metal_encoder_set_buffer(enc, bid_pad,  6);
+            ggml_metal_encoder_set_buffer(enc, nwg == 1 ? bid_dst : bid_tmp, 7);
+        }
 
         const size_t smem = fa_vec_smem(nsg, nqptg);
 
@@ -5391,9 +5546,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         if (nwg == 1) {
             // using 1 workgroup -> write the result directly into dst
-            ggml_metal_encoder_set_buffer(enc, bid_pad, 6);
-            ggml_metal_encoder_set_buffer(enc, bid_dst, 7);
-
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
@@ -5405,9 +5557,6 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             GGML_ASSERT((uint64_t)ne1*ne2*ne3 <= (1u << 31));
 
             // write the results from each workgroup into a temp buffer
-            ggml_metal_encoder_set_buffer(enc, bid_pad, 6);
-            ggml_metal_encoder_set_buffer(enc, bid_tmp, 7);
-
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
             ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
 

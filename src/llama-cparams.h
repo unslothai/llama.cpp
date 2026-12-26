@@ -73,6 +73,13 @@ struct llama_cparams {
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
+    int32_t   kv_window; // see llama_context_params, -1 = off
+    mutable uint32_t kv_window_skip = 0; // caches (bit = order of creation) that some layer reads or writes in its own way
+    uint32_t  kv_sinks;
+    uint32_t  kv_window_slots;
+    uint32_t  kv_window_n_ctx = 0; // KV lending: the full size of a cache that is made smaller at first, 0 = it has its full size
+    ggml_type type_kv_window;
+
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input

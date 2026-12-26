@@ -446,7 +446,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llama_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
-    ms.add_kv(LLM_KV_CONTEXT_LENGTH,            n_ctx);
+    // a table of learned positions, test-kv-window feeds more tokens than n_ctx
+    const bool has_pos_table = arch == LLM_ARCH_GPT2 || arch == LLM_ARCH_STARCODER || arch == LLM_ARCH_MPT;
+    ms.add_kv(LLM_KV_CONTEXT_LENGTH,            has_pos_table ? uint32_t(8192) : uint32_t(n_ctx));
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);

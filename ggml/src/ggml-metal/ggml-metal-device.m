@@ -2,6 +2,7 @@
 #import "ggml-metal-fusion.h"
 
 #import "ggml-impl.h"
+#import "ggml-fa-hot.h"
 #import "ggml-backend-impl.h"
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
@@ -117,6 +118,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
+    X(FA_HOT,          fa_hot)         \
     X(FA_Q4_0,         fa_q4_0)        \
     X(FA_Q4_1,         fa_q4_1)        \
     X(FA_Q5_0,         fa_q5_0)        \
@@ -124,6 +126,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
+    X(FA_VEC_HOT,      fa_vec_hot)     \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
     X(FA_VEC_Q4_0,     fa_vec_q4_0)    \
@@ -1587,6 +1590,38 @@ static bool ggml_metal_fa_kv_mixed_ok(const struct ggml_tensor * op) {
         op->src[1]->ne[0] == op->src[2]->ne[0] && (op->src[1]->ne[0] == 64 || op->src[1]->ne[0] == 128);
 }
 
+// a K/V cache with a window: cache and pool in q4_0 or q8_0, both read in place for small batches (kernels/fa_vec_hot.metal)
+// and through an F16 copy for larger ones
+static bool ggml_metal_fa_hot_ok(const struct ggml_tensor * op) {
+    const struct ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(op);
+
+    const struct ggml_tensor * k   = op->src[1];
+    const struct ggml_tensor * v   = op->src[2];
+    const struct ggml_tensor * map = op->src[9];
+
+    // lists of cells: one per stream, all read one cache; the bins of an indexed bias belong to cells, not to list entries
+    const struct ggml_tensor * rows = op->src[5];
+    if (rows && (op->src[7] || !op->src[3] || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
+            k->ne[3] != 1 || rows->ne[1] != op->src[0]->ne[3])) {
+        return false;
+    }
+
+    // heads of 256 and 512 only (M5 Max, whole models, against a plain q8_0 cache): 256 takes 3 to 8% less time per token and its prompts are
+    // within 1%. 128 is faster per token too, but prompts of 100K tokens take 1.4% longer. The other sizes are not measured
+    // GGML_METAL_FA_HOT_SMALL=1: allow all sizes, for tests. 0: heads of 512 only
+    if (k->ne[0] < 512) {
+        const char * e = getenv("GGML_METAL_FA_HOT_SMALL");
+        if (e ? atoi(e) == 0 : k->ne[0] != 256) {
+            return false;
+        }
+    }
+
+    return op->op == GGML_OP_FLASH_ATTN_EXT && (hot.type == GGML_TYPE_Q8_0 || hot.type == GGML_TYPE_Q4_0) &&
+        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && v->type == k->type &&
+        map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) &&
+        k->ne[0] % 32 == 0 && v->ne[0] % 32 == 0;
+}
+
 // the layouts the banded and mixed K/V FA launches can address (the plain same-type path keeps upstream's rules):
 // K/V share rows and heads (the launcher asserts ne11 == ne21, ne12 == ne22), fewer than 65536 queries, Q rows
 // loaded as float4, F32/F16/BF16 K/V rows on 4-element boundaries (the vec kernels address them as 4-vectors and
@@ -1615,7 +1650,7 @@ static bool ggml_metal_fa_layout_ok(const struct ggml_tensor * op) {
             return false;
         }
     }
-    return !mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] == k->ne[1] && mask->ne[1] >= q->ne[1]);
+    return !mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] == (op->src[5] ? op->src[5]->ne[0] : k->ne[1]) && mask->ne[1] >= q->ne[1]);
 }
 
 static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
@@ -2033,6 +2068,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
+            // K/V blocks of a second type (ggml-fa-hot.h)
+            if (ggml_flash_attn_ext_get_hot(op).type != GGML_TYPE_COUNT) {
+                return ggml_metal_fa_hot_ok(op) && ggml_metal_fa_layout_ok(op) && has_simdgroup_mm;
+            }
             if (op->src[1]->type != op->src[2]->type) {
                 return ggml_metal_fa_kv_mixed_ok(op) && ggml_metal_fa_layout_ok(op) && has_simdgroup_mm;
             }
@@ -2257,6 +2296,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
+            if (op->src[2]) { // rows of a K/V cache and its pool (ggml_get_rows_set_hot)
+                const enum ggml_type t0 = op->src[0]->type;
+                const enum ggml_type t2 = op->src[2]->type;
+                return op->src[3] && op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
+                    (t0 == GGML_TYPE_Q4_0 || t0 == GGML_TYPE_Q8_0) && (t2 == GGML_TYPE_Q4_0 || t2 == GGML_TYPE_Q8_0) &&
+                    op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1;
+            }
             return op->src[0]->type != GGML_TYPE_TQ1_0 &&
                    op->src[0]->type != GGML_TYPE_PTQ1_0;
         case GGML_OP_SET_ROWS:

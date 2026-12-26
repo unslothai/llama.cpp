@@ -728,6 +728,27 @@ void llama_batch_allocr::set_cuts(const std::vector<int32_t> & cuts) {
     this->state_reads = cuts;
 }
 
+void llama_batch_allocr::set_seq_limit(uint32_t n_max) {
+    seq_set_t cur;
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const seq_set_t next = cur | seq_set[i];
+        if (next.count() > n_max && cur.any()) {
+            cuts.push_back(i);
+            cur = seq_set[i];
+        } else {
+            cur = next;
+        }
+    }
+}
+
+uint32_t llama_batch_allocr::n_seqs() const {
+    seq_set_t all;
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        all |= seq_set[i];
+    }
+    return all.count();
+}
+
 uint32_t llama_batch_allocr::split_limit() const {
     if (cuts.empty()) {
         return get_n_tokens();

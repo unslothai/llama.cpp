@@ -419,6 +419,19 @@ typedef struct {
     int32_t  nblocks;
 } ggml_metal_kargs_flash_attn_ext_kv_f16;
 
+// K/V blocks of a second type (ggml-fa-hot.h): rows of the pool
+#define GGML_METAL_FA_HOT_BLOCK 256
+
+typedef struct {
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbv1;
+    uint64_t nbv2;
+    int32_t  n_map;    // blocks of cells per stream
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_flash_attn_ext_hot;
+
 // gather the K/V cache rows referenced by the kv_rows lists into contiguous F16 buffers
 typedef struct {
     int32_t  ne11;      // number of rows per list (n_kv_rows)
@@ -1252,6 +1265,16 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
 } ggml_metal_kargs_get_rows;
+
+// rows of a K/V cache and its pool (ggml_get_rows_set_hot)
+typedef struct {
+    uint64_t nbh0;     // head of a pool row
+    uint64_t nbh1;     // cell of the pool
+    int32_t  n_head;
+    int32_t  n_map;
+    int32_t  cache_q8; // q8_0, else q4_0
+    int32_t  pool_q8;
+} ggml_metal_kargs_get_rows_hot;
 
 typedef struct {
     int32_t  nk0;

@@ -1,3 +1,4 @@
+#include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
 
@@ -4334,6 +4335,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce_bf16, "split_k_reduce_bf16", split_k_reduce_bf16_len, split_k_reduce_bf16_data, "main", 3, sizeof(vk_matmul_reduce_bf16_push_constants), {256 * 4, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup_bf16, "stream_k_fixup_bf16", stream_k_fixup_bf16_len, stream_k_fixup_bf16_data, "main", 3, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
+    }
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose_hot, "dequant_transpose_hot", dequant_transpose_hot_len, dequant_transpose_hot_data, "main", 5, 13 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_hot, "get_rows_hot", get_rows_hot_len, get_rows_hot_data, "main", 5, 13 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
+    for (auto & it : device->pipeline_fa_hot) {
+        const std::vector<uint32_t> spec(it.first.begin(), it.first.end());
+        ggml_vk_create_pipeline(device, it.second, "fa_hot", fa_hot_len, fa_hot_data, "main", 10, sizeof(vk_op_flash_attn_hot_push_constants), {1, 1, 1}, spec, 1, true, true, spec[4]);
     }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
 
@@ -11529,6 +11536,200 @@ static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params&
     }
 }
 
+// K/V with blocks of cells in two types (ggml-fa-hot.h)
+
+static uint32_t ggml_vk_fa_hot_subgroup_size(const vk_device & device) {
+    if (!device->subgroup_size_control) {
+        return device->subgroup_size;
+    }
+    return std::max(device->subgroup_min_size, std::min(device->subgroup_max_size, 32u));
+}
+
+static bool ggml_vk_fa_hot_device_support(const vk_device & device) {
+    const uint32_t sg = ggml_vk_fa_hot_subgroup_size(device);
+    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_basic && device->subgroup_arithmetic &&
+           device->subgroup_shuffle && device->subgroup_vote && device->subgroup_require_full_support && sg >= 4 && sg <= 128;
+}
+
+// bit 0: the cache is q8_0, bit 1: the pool is q8_0, else q4_0
+static uint32_t ggml_vk_fa_hot_types(const ggml_tensor * op) {
+    return (op->src[1]->type == GGML_TYPE_Q8_0 ? 1 : 0) | (op->src[8]->type == GGML_TYPE_Q8_0 ? 2 : 0);
+}
+
+// types and head sizes of the window
+static bool ggml_vk_fa_hot_shape(const ggml_tensor * op) {
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    auto type_ok = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
+    return type_ok(k->type) && v->type == k->type && type_ok(op->src[8]->type) &&
+           k->ne[0] % 32 == 0 && k->ne[0] <= 1024 && v->ne[0] % 32 == 0 && v->ne[0] <= 1024;
+}
+
+// flash_attn_hot.comp reads both types in place: all cells, or a list of whole blocks
+static bool ggml_vk_fa_hot_in_place(const ggml_tensor * op) {
+    return op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8] != nullptr && ggml_vk_fa_hot_shape(op) &&
+           (op->src[5] == nullptr || (ggml_flash_attn_ext_get_hot(op).block_rows && !op->src[7]));
+}
+
+// columns of the mask: cells of the cache, or entries of the list of rows
+static uint64_t ggml_vk_fa_hot_n_kv(const ggml_tensor * op) {
+    return op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
+}
+
+// room for the f16 copy of all columns (dequant_transpose_hot.comp)
+static bool ggml_vk_fa_hot_can_stage(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const auto & limits = device->properties.limits;
+    const uint64_t cols  = ggml_vk_fa_hot_n_kv(op)*op->src[0]->ne[3];
+    const uint64_t k_nel = cols*k->ne[0]*k->ne[2];
+    const uint64_t v_nel = cols*v->ne[0]*v->ne[2];
+    const uint64_t k_sz  = ROUNDUP_POW2(k_nel*sizeof(ggml_fp16_t), limits.minStorageBufferOffsetAlignment);
+    const uint64_t v_sz  = v_nel*sizeof(ggml_fp16_t);
+    const uint64_t max_groups = limits.maxComputeWorkGroupCount[0];
+    return std::max(k_nel, v_nel) <= UINT32_MAX && std::max(k_sz, v_sz) <= limits.maxStorageBufferRange &&
+           CEIL_DIV(std::max(k_nel, v_nel), 4096) <= max_groups &&
+           k_sz + v_sz <= std::min<uint64_t>({device->max_buffer_size, device->max_memory_allocation_size, SIZE_MAX});
+}
+
+static bool ggml_vk_fa_hot_supported(const vk_device & device, const ggml_tensor * op) {
+    if (!ggml_vk_fa_hot_device_support(device)) {
+        return false;
+    }
+    // a list of any cells is always copied to f16, the rest of the shapes is the same
+    const bool any_rows = op->src[5] && !ggml_flash_attn_ext_get_hot(op).block_rows;
+    if (any_rows ? op->src[7] || !ggml_vk_fa_hot_can_stage(device, op) || !ggml_vk_fa_hot_shape(op) : !ggml_vk_fa_hot_in_place(op)) {
+        return false;
+    }
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    if (q->ne[2] % k->ne[2] != 0 || q->ne[2] % v->ne[2] != 0 || k->ne[2] != v->ne[2] ||
+        k->ne[3] != (op->src[5] ? 1 : q->ne[3]) || v->ne[3] != k->ne[3]) {
+        return false;
+    }
+    // the shaders count in units of 2 bytes
+    for (const ggml_tensor * t : { k, v }) {
+        if ((t->nb[1] | t->nb[2] | t->nb[3]) % 2 != 0) {
+            return false;
+        }
+    }
+    const ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(op);
+    return ggml_nbytes(op->src[8]) <= device->properties.limits.maxStorageBufferRange && (hot.nbk1 | hot.nbk2 | hot.nbv1 | hot.nbv2) % 2 == 0;
+}
+
+static void ggml_vk_flash_attn_hot(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const vk_device & device = ctx->device;
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const bool bias_indexed   = ggml_flash_attn_ext_bias_is_indexed(dst);
+    const ggml_tensor * bias  = bias_indexed ? dst->src[6] : nullptr;
+    const ggml_tensor * bins  = bias_indexed ? dst->src[7] : nullptr;
+    const ggml_fa_hot   hot   = ggml_flash_attn_ext_get_hot(dst);
+
+    const ggml_tensor * rows  = dst->src[5]; // whole blocks, all lists read one cache
+    const uint32_t DK = k->ne[0], DV = v->ne[0], n_kv = ggml_vk_fa_hot_n_kv(dst);
+    const uint32_t n_q = q->ne[1], n_head = q->ne[2], ns = q->ne[3];
+    const uint32_t ratio = n_head/k->ne[2];
+
+    float scale    = ggml_get_op_params_f32(dst, 0);
+    float max_bias = ggml_get_op_params_f32(dst, 1);
+    float softcap  = ggml_get_op_params_f32(dst, 2);
+    if (softcap != 0.0f) {
+        scale /= softcap;
+    }
+
+    // Q heads per workgroup: they share one read of K/V. Several queries per workgroup were no faster, and slower for large heads.
+    static const uint32_t nh_env = getenv("GGML_VK_FA_HOT_HEADS") ? std::stoul(getenv("GGML_VK_FA_HOT_HEADS")) : 0;
+    uint32_t nh = 1;
+    if (!mask || mask->ne[2] == 1) {
+        nh = nh_env ? nh_env : DV >= 512 ? 4 : 8;
+        while (ratio % nh != 0) {
+            --nh;
+        }
+    }
+
+    constexpr uint32_t wg = 128;
+    const uint32_t sg     = ggml_vk_fa_hot_subgroup_size(device);
+    const uint32_t blocks = DK/32;
+    const uint32_t s      = std::min({ blocks & (~blocks + 1), sg, 8u });
+    const uint32_t nv     = std::min((DV/8) & (~(DV/8) + 1), sg);
+    auto shmem = [&](uint32_t nh) { return 4*(nh*DK/2 + 2*nh*blocks + wg*nh + wg*(DV/nv)); };
+    while (nh > 1 && shmem(nh) > device->properties.limits.maxComputeSharedMemorySize) {
+        do { --nh; } while (ratio % nh != 0);
+    }
+
+    const bool halves = (k->nb[1] | k->nb[2] | v->nb[1] | v->nb[2] | hot.nbk1 | hot.nbk2 | hot.nbv1 | hot.nbv2 | (hot.v - hot.k)) % 4 != 0;
+    const uint32_t flags = (mask ? 1 : 0) | (n_kv % wg != 0 ? 2 : 0) | (softcap != 0.0f ? 4 : 0) | (max_bias != 0.0f ? 8 : 0) | (rows ? 16 : 0) | (halves ? 32 : 0);
+    const std::array<uint32_t, 10> key = { wg, nh, DK, DV, sg, s, nv, flags, bias ? (uint32_t) bias->ne[0] : 0, ggml_vk_fa_hot_types(dst) };
+    vk_pipeline pipeline = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(device->compile_mutex);
+        auto & p = device->pipeline_fa_hot[key];
+        if (!p) {
+            p = std::make_shared<vk_pipeline_struct>();
+        }
+        pipeline = p;
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, device->pipeline_flash_attn_split_k_reduce, 1);
+
+    // parts of the cells, so that every shader core has work
+    static const uint32_t wgs_env = getenv("GGML_VK_FA_HOT_WGS") ? std::stoul(getenv("GGML_VK_FA_HOT_WGS")) : 4;
+    const uint32_t cores = device->shader_core_count ? device->shader_core_count : 16;
+    const uint32_t tiles = CEIL_DIV(n_kv, wg);
+    const uint32_t k_num = std::max(1u, std::min(tiles, cores*wgs_env/(n_q*(n_head/nh)*ns)));
+
+    const uint64_t o_lm = (uint64_t) DV*n_q*n_head*ns*k_num;
+    const uint64_t size = (o_lm + 2ull*n_q*n_head*ns*k_num)*sizeof(float);
+    if (size > device->properties.limits.maxStorageBufferRange) {
+        GGML_ABORT("Requested preallocation size is too large");
+    }
+    if (ctx->prealloc_size_split_k < size) {
+        ctx->prealloc_size_split_k = size;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    if (ctx->prealloc_split_k_need_sync) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    const uint32_t n_head_log2 = 1u << (uint32_t) floorf(log2f((float) n_head));
+    const vk_op_flash_attn_hot_push_constants pc = {
+        n_kv, n_head, n_q, k_num, ratio, rows ? 0 : (uint32_t) hot.n_map,
+        mask ? (uint32_t) mask->ne[1] : n_q, mask ? (uint32_t) mask->ne[2] : 1, mask ? (uint32_t) mask->ne[3] : 1,
+        uint32_t(q->nb[1]/4), uint32_t(q->nb[2]/4), uint32_t(q->nb[3]/4),
+        uint32_t(k->nb[1]/2), uint32_t(k->nb[2]/2), rows ? 0 : uint32_t(k->nb[3]/2),
+        uint32_t(v->nb[1]/2), uint32_t(v->nb[2]/2), rows ? 0 : uint32_t(v->nb[3]/2),
+        uint32_t(hot.nbk1/2), uint32_t(hot.nbk2/2), uint32_t((hot.v - hot.k)/2), uint32_t(hot.nbv1/2), uint32_t(hot.nbv2/2),
+        n_head_log2, scale, softcap,
+        powf(2.0f, -(max_bias       )/n_head_log2),
+        powf(2.0f, -(max_bias / 2.0f)/n_head_log2),
+        (uint32_t) o_lm,
+    };
+
+    vk_subbuffer q_buf  = ggml_vk_tensor_subbuffer(ctx, q);
+    vk_subbuffer parts  = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { q_buf, ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, v), mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf,
+          ggml_vk_tensor_subbuffer(ctx, dst->src[8]), ggml_vk_tensor_subbuffer(ctx, dst->src[9]), parts,
+          bias ? ggml_vk_tensor_subbuffer(ctx, bias) : q_buf, bins ? ggml_vk_tensor_subbuffer(ctx, bins) : q_buf, rows ? ggml_vk_tensor_subbuffer(ctx, rows) : q_buf },
+        pc, { n_q*k_num, n_head/nh, ns });
+    ggml_vk_sync_buffers(ctx, subctx);
+    const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { DV, n_head, n_q, ns, k_num, sinks != nullptr };
+    ggml_vk_dispatch_pipeline(ctx, subctx, device->pipeline_flash_attn_split_k_reduce,
+        { parts, sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf, ggml_vk_tensor_subbuffer(ctx, dst) }, pc2, { n_head, DV, n_q*ns });
+    ctx->prealloc_split_k_need_sync = true;
+
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        GGML_LOG_INFO("%s: decode kernel for a KV cache with a window is on (head size %u, %u heads per workgroup, subgroup size %u)\n", __func__, DK, nh, sg);
+    }
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -11601,6 +11802,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                t->nb[1] == t->nb[2] * t->ne[2] &&
                (t->ne[3] == 1 || t->nb[3] == t->nb[1] * t->ne[1]);
     };
+    // blocks of cells in a second type (ggml-fa-hot.h): converted to f16 with the others for prompts, read in place otherwise
+    const ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(dst);
+    const bool has_hot = hot.type != GGML_TYPE_COUNT;
     const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
     const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
     const bool kv_raw = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_BF16) && k->type == v->type;
@@ -11657,7 +11861,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
     // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
-    const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
+    const bool dequant_cache = kv_rows && !has_hot && !rows_compact && k_quant && v_quant &&
                                (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
     // rows per head in the f16 scratch
     const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
@@ -11678,8 +11882,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     auto pack_fits = [&](const vk_pipeline & pipeline, uint64_t n_el) {
         return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
     };
+    const bool hot_dequant = has_hot && (neq1 >= 32 || (kv_rows && !hot.block_rows)) && ggml_vk_fa_hot_can_stage(ctx->device, dst);
+    if (has_hot && !hot_dequant) {
+        ggml_vk_flash_attn_hot(ctx, subctx, dst);
+        return;
+    }
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool use_dequant_kv = hot_dequant || ((fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -11692,7 +11901,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  kv_f8 ||
                                  (ctx->device->coopmat_support && ctx->device->architecture != vk_device_architecture::INTEL_XE1)) &&
                                 // the F8 copy beats the cm2 decode callback at any reuse
-                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8));
+                                (dequant_cache || !ctx->device->coopmat2 || cm2_dequant_kv || rows_compact || kv_f8)));
     const bool use_kv_rows = kv_rows && (!use_dequant_kv || dequant_cache);
     const bool compact_kv = kv_rows && use_dequant_kv && !dequant_cache;
     // RDNA4 direct flip is slower on the head-major scratch
@@ -12179,7 +12388,23 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
         vk_subbuffer k_dst = vk_subbuffer{ ctx->prealloc_x, 0,    k_sz };
         vk_subbuffer v_dst = vk_subbuffer{ ctx->prealloc_x, v_scratch_offset, v_sz };
-        if (copy_dense_kv) {
+        if (hot_dequant) {
+            vk_pipeline & pack = ctx->device->pipeline_dequant_transpose_hot;
+            ggml_pipeline_request_descriptor_sets(ctx, pack, 2);
+            if (ctx->prealloc_x_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            const vk_subbuffer hot_buf = ggml_vk_tensor_subbuffer(ctx, dst->src[8]);
+            const vk_subbuffer map_buf = ggml_vk_tensor_subbuffer(ctx, dst->src[9]);
+            const uint32_t types = ggml_vk_fa_hot_types(dst);
+            const uint32_t rows  = kv_rows ? 1 : 0;
+            { const std::vector<uint32_t> pc = { HSK, (uint32_t)nek2, KV, (uint32_t)hot.n_map, 0, (uint32_t)k_nel,
+                uint32_t(nbk1/2), uint32_t(nbk2/2), uint32_t(nbk3/2), uint32_t(hot.nbk1/2), uint32_t(hot.nbk2/2), rows, types };
+              ggml_vk_dispatch_pipeline(ctx, subctx, pack, { k_buf, k_dst, hot_buf, map_buf, indices_buf }, pc, { (uint32_t)k_nel, 1, 1 }); }
+            { const std::vector<uint32_t> pc = { HSV, (uint32_t)nev2, KV, (uint32_t)hot.n_map, uint32_t((hot.v - hot.k)/2), (uint32_t)v_nel,
+                uint32_t(nbv1/2), uint32_t(nbv2/2), uint32_t(nbv3/2), uint32_t(hot.nbv1/2), uint32_t(hot.nbv2/2), rows, types };
+              ggml_vk_dispatch_pipeline(ctx, subctx, pack, { v_buf, v_dst, hot_buf, map_buf, indices_buf }, pc, { (uint32_t)v_nel, 1, 1 }); }
+        } else if (copy_dense_kv) {
             vk_pipeline cp_k = ggml_vk_get_cpy_pipeline(ctx, k, nullptr, k->type);
             vk_pipeline cp_v = ggml_vk_get_cpy_pipeline(ctx, v, nullptr, v->type);
             ggml_pipeline_request_descriptor_sets(ctx, cp_k, 1);
@@ -14039,7 +14264,49 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     }
 }
 
+// rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
+static bool ggml_vk_get_rows_hot_supported(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * hot  = op->src[2];
+    const ggml_tensor * map  = op->src[3];
+    auto type_ok = [](ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; };
+    if (!hot || !map || op->type != GGML_TYPE_F32 || !type_ok(src0->type) || !type_ok(hot->type) || src0->ne[3] != 1 || src1->type != GGML_TYPE_I32 ||
+        src1->nb[0] != sizeof(int32_t) || src1->ne[1] != src0->ne[2] || src1->ne[2] != 1 || src1->ne[3] != 1 || op->nb[0] != sizeof(float)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { src0, src1, hot, map, op }) {
+        if ((vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+            return false;
+        }
+    }
+    return std::max(ggml_nbytes(src0), ggml_nbytes(hot)) <= std::min<uint64_t>(UINT32_MAX, device->properties.limits.maxStorageBufferRange) &&
+           CEIL_DIV((uint64_t) ggml_nelements(op), 256) <= device->properties.limits.maxComputeWorkGroupCount[0];
+}
+
+static void ggml_vk_get_rows_hot(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * hot  = dst->src[2];
+    const ggml_tensor * map  = dst->src[3];
+    const uint32_t n   = src0->ne[0];
+    const uint32_t nel = ggml_nelements(dst);
+    const uint32_t types = (src0->type == GGML_TYPE_Q8_0 ? 1 : 0) | (hot->type == GGML_TYPE_Q8_0 ? 2 : 0);
+    const std::vector<uint32_t> pc = { n, uint32_t(hot->ne[0]/n), (uint32_t) map->ne[0], (uint32_t) src1->ne[0], nel,
+        uint32_t(src1->nb[1]/sizeof(int32_t)), uint32_t(dst->nb[1]/sizeof(float)), uint32_t(dst->nb[2]/sizeof(float)),
+        (uint32_t) src0->nb[1], (uint32_t) src0->nb[2], (uint32_t) hot->nb[1], (uint32_t) ggml_row_size(hot->type, n), types };
+    vk_pipeline pipeline = ctx->device->pipeline_get_rows_hot;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, hot),
+          ggml_vk_tensor_subbuffer(ctx, map), ggml_vk_tensor_subbuffer(ctx, dst) }, pc, { nel, 1, 1 });
+}
+
 void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (dst->src[2]) {
+        ggml_vk_get_rows_hot(ctx, subctx, dst);
+        return;
+    }
     const uint32_t src0_type_size = ggml_type_size(src0->type);
     const uint32_t src1_type_size = ggml_type_size(src1->type);
     const uint32_t dst_type_size = ggml_type_size(dst->type);
@@ -21809,6 +22076,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->src[1]->ne[1] == 0 || (op->src[5] && op->src[5]->ne[0] == 0)) {
                     return false;
                 }
+                if (op->src[8] && !ggml_vk_fa_hot_supported(device, op)) {
+                    return false;
+                }
                 for (const ggml_tensor * t : op->src) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
                         return false;
@@ -21906,6 +22176,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_GET_ROWS:
             {
+                if (op->src[2]) { // rows of a K/V cache and its pool
+                    return ggml_vk_get_rows_hot_supported(device, op);
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
@@ -22615,6 +22888,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot") == 0) { // ggml-fa-hot.h
+        return (void *) ggml_flash_attn_ext_get_hot;
+    }
+    if (strcmp(name, "ggml_backend_fa_hot_in_place") == 0) {
+        return (void *) ggml_vk_fa_hot_in_place;
     }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {

@@ -1059,6 +1059,13 @@ ggml_backend_buffer_t ggml_backend_dev_buffer_from_host_ptr(ggml_backend_dev_t d
 
 bool ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(device);
+    // K/V blocks in a second type (ggml-fa-hot.h): only where the backend says it reads them
+    if ((op->op == GGML_OP_FLASH_ATTN_EXT && op->src[8] != NULL) || (op->op == GGML_OP_GET_ROWS && op->src[2] != NULL)) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+        if (reg == NULL || ggml_backend_reg_get_proc_address(reg, "ggml_backend_fa_hot") == NULL) {
+            return false;
+        }
+    }
     return device->iface.supports_op(device, op);
 }
 

@@ -62,6 +62,9 @@ public:
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
+    llama_pos seq_window_start(llama_seq_id seq_id, llama_pos p_end) const override { return kv_dsa->seq_window_start(seq_id, p_end); }
+    uint32_t window_seqs(uint32_t n_want) override { return kv_dsa->window_seqs(n_want); }
+    bool window_stats(llama_memory_window_info & info) const override { return kv_dsa->window_stats(info); }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 

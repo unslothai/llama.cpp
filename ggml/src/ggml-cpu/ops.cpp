@@ -1,5 +1,7 @@
 #include "ops.h"
 
+#include "ggml-fa-hot.h"
+
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "binary-ops.h"
@@ -5609,9 +5611,53 @@ static void ggml_compute_forward_get_rows_f32(
     }
 }
 
+// rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
+static void ggml_compute_forward_get_rows_hot(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * hot  = dst->src[2];
+    const ggml_tensor * map  = dst->src[3];
+
+    const int64_t n      = src0->ne[0];
+    const int64_t n_head = hot->ne[0]/n;
+    const int64_t nr     = ggml_nelements(src1);
+    const int64_t dr     = (nr + params->nth - 1)/params->nth;
+
+    const auto to_f32 = [n](ggml_type type, const char * src, float * out) {
+        if (type == GGML_TYPE_F32) {
+            memcpy(out, src, n*sizeof(float));
+        } else {
+            ggml_get_type_traits(type)->to_float(src, out, n);
+        }
+    };
+
+    for (int64_t i = dr*params->ith; i < std::min(dr*(params->ith + 1), nr); ++i) {
+        const int64_t i12 = i/(src1->ne[1]*src1->ne[0]);
+        const int64_t i11 = (i - i12*src1->ne[1]*src1->ne[0])/src1->ne[0];
+        const int64_t i10 = i - i12*src1->ne[1]*src1->ne[0] - i11*src1->ne[0];
+        const int64_t r   = *(const int32_t *) ((const char *) src1->data + i10*src1->nb[0] + i11*src1->nb[1] + i12*src1->nb[2]);
+        GGML_ASSERT(r >= 0 && r < src0->ne[1]);
+
+        const int64_t cell = r/n_head;
+        const int64_t slot = ((const int32_t *) map->data)[i11*map->ne[0] + cell/GGML_FA_HOT_BLOCK];
+        float * out = (float *) ((char *) dst->data + i10*dst->nb[1] + i11*dst->nb[2] + i12*dst->nb[3]);
+        if (slot >= 0) {
+            to_f32(hot->type, (const char *) hot->data + (slot*GGML_FA_HOT_BLOCK + cell%GGML_FA_HOT_BLOCK)*hot->nb[1] +
+                    (r%n_head)*ggml_row_size(hot->type, n), out);
+        } else {
+            to_f32(src0->type, (const char *) src0->data + r*src0->nb[1] + i11*src0->nb[2] + i12*src0->nb[3], out);
+        }
+    }
+}
+
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+
+    if (dst->src[2]) {
+        ggml_compute_forward_get_rows_hot(params, dst);
+        return;
+    }
 
     const ggml_tensor * src0 = dst->src[0];
 
@@ -9021,6 +9067,15 @@ static inline int64_t ggml_flash_attn_ext_banded_dist(const ggml_tensor * dst, i
     return kp < 0 ? -1 : int64_t(qp) - kp;
 }
 
+// pool row of cell ic of stream s (ggml-fa-hot.h), -1 if the cell is cold
+static inline int64_t ggml_fa_hot_row(const ggml_fa_hot & hot, int64_t ic, int64_t s) {
+    if (hot.type == GGML_TYPE_COUNT) {
+        return -1;
+    }
+    const int64_t block = hot.map[s*hot.n_map + ic/GGML_FA_HOT_BLOCK];
+    return block < 0 ? -1 : block*GGML_FA_HOT_BLOCK + ic%GGML_FA_HOT_BLOCK;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
@@ -9107,6 +9162,17 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
     ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
 
+    // cells in a second type: their rows need Q in the vec_dot type of the pool: Q itself for F32, else the second half of Q_q's DK floats
+    const ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(dst);
+    const bool        has_hot            = hot.type != GGML_TYPE_COUNT;
+    ggml_type         const kh_vec_dot_type = has_hot ? ggml_get_type_traits_cpu(hot.type)->vec_dot_type : k_vec_dot_type;
+    ggml_from_float_t const qh_to_vec_dot   = has_hot ? ggml_get_type_traits_cpu(kh_vec_dot_type)->from_float : nullptr;
+    ggml_vec_dot_t    const khq_vec_dot     = has_hot ? ggml_get_type_traits_cpu(hot.type)->vec_dot : nullptr;
+    ggml_to_float_t   const vh_to_float     = has_hot ? ggml_get_type_traits(hot.type)->to_float : nullptr;
+    const bool              qh_same         = kh_vec_dot_type == k_vec_dot_type;
+    GGML_ASSERT(!has_hot || (khq_vec_dot && vh_to_float && (qh_same || kh_vec_dot_type == GGML_TYPE_F32 ||
+        (ggml_row_size(k_vec_dot_type, DK) <= DK*sizeof(ggml_fp16_t) && ggml_row_size(kh_vec_dot_type, DK) <= DK*sizeof(ggml_fp16_t)))));
+
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
 
@@ -9154,6 +9220,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const float * pq = (const float *) ((char *) q->data + (iq1*nbq1 + iq2*nbq2 + iq3*nbq3));
         q_to_vec_dot(pq, Q_q, DK);
+        const void * Qh_q = qh_same ? (const void *) Q_q : pq;
+        if (!qh_same && kh_vec_dot_type != GGML_TYPE_F32) {
+            qh_to_vec_dot(pq, Q_q + DK, DK);
+            Qh_q = Q_q + DK;
+        }
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
@@ -9191,8 +9262,13 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
             float s; // KQ value
 
-            const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
-            kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            const int64_t hot_row = ggml_fa_hot_row(hot, ik1, ik3);
+            if (hot_row >= 0) {
+                khq_vec_dot(DK, &s, 0, hot.k + hot_row*hot.nbk1 + ik2*hot.nbk2, 0, Qh_q, 0, 1);
+            } else {
+                const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
+                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            }
 
             s = s*scale; // scale KQ value
 
@@ -9215,7 +9291,8 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float ms = 1.0f; // upon new higher max val, scale VKQ and KQ sum with this value
             float vs = 1.0f; // post-softmax KQ value, expf(s - M)
 
-            const char * v_data = ((const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3));
+            const char * v_data = hot_row >= 0 ? hot.v + hot_row*hot.nbv1 + iv2*hot.nbv2 :
+                ((const char *) v->data + (ik1*nbv1 + iv2*nbv2 + iv3*nbv3));
 
             if (s > M) {
                 // s is new maximum, ms < 1.0f, vs == expf(s - s) == 1.0f
@@ -9230,7 +9307,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             // V += v*expf(s - M)
-            if (v->type == GGML_TYPE_F16) {
+            if (hot_row >= 0) {
+                vh_to_float(v_data, V32, DV);
+                ggml_vec_mad_f32(DV, VKQ32, V32, vs);
+            } else if (v->type == GGML_TYPE_F16) {
                 ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
             } else if (v_to_float) {
                 v_to_float(v_data, V32, DV);
@@ -9376,6 +9456,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     ggml_to_float_t const k_to_float = ggml_get_type_traits(k_type)->to_float;
     ggml_to_float_t const v_to_float = ggml_get_type_traits(v_type)->to_float;
 
+    // cells in a second type (ggml-fa-hot.h)
+    const ggml_fa_hot     hot         = ggml_flash_attn_ext_get_hot(dst);
+    ggml_to_float_t const h_to_float  = hot.type != GGML_TYPE_COUNT ? ggml_get_type_traits(hot.type)->to_float : nullptr;
+    GGML_ASSERT(hot.type == GGML_TYPE_COUNT || h_to_float);
+
 
     // broadcast factors
     const int64_t rk2 = neq2/nek2;
@@ -9411,7 +9496,7 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
         const char * s = std::getenv("GGML_CPU_FA_PACK_K8");
         return s && !std::strcmp(s, "trace") ? 2 : s && !std::strcmp(s, "1") ? 1 : 0;
     }();
-    const bool pack_k = pack_mode && (DK == 256 || DK == 512);
+    const bool pack_k = pack_mode && (DK == 256 || DK == 512) && !dst->src[8];
     const ggml_fp16_t * k8[8];
     bool report_pack = pack_mode == 2 && ith == 0;
 #endif
@@ -9545,6 +9630,14 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             // Pack K tile transposed: K_f32[dk][kv] so KV_TILE is contiguous (SIMD dim)
             // Zero-pad the last tile so the GEMM always operates on KV_TILE_SZ columns
             for (int tk = 0; tk < kv_tile; tk++) {
+                const int64_t hot_row = ggml_fa_hot_row(hot, kv_row(ic + tk), ik3);
+                if (hot_row >= 0) {
+                    h_to_float(hot.k + hot_row*hot.nbk1 + ik2*hot.nbk2, k_tmp, DK);
+                    for (int64_t dk = 0; dk < DK; dk++) {
+                        K_f32[dk * KV_TILE_SZ + tk] = k_tmp[dk];
+                    }
+                    continue;
+                }
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (k_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
@@ -9636,6 +9729,11 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
             // V accumulation: VKQ32 += softmax(KQ) * V
             // Pack V tile to contiguous F32, zero-padded
             for (int tk = 0; tk < kv_tile; tk++) {
+                const int64_t hot_row = ggml_fa_hot_row(hot, kv_row(ic + tk), iv3);
+                if (hot_row >= 0) {
+                    h_to_float(hot.v + hot_row*hot.nbv1 + iv2*hot.nbv2, V32 + tk * DV, DV);
+                    continue;
+                }
                 const char * v_data = (const char *)v->data + kv_row(ic + tk)*nbv1 + iv2*nbv2 + iv3*nbv3;
                 if (v_type == GGML_TYPE_F16) {
                     ggml_cpu_fp16_to_fp32((const ggml_fp16_t *)v_data, V32 + tk * DV, DV);
@@ -10284,7 +10382,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const ggml_tensor * kv_rows = dst->src[5];
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
-    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
+    const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && !ggml_flash_attn_ext_get_hot(dst).map;
     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
@@ -10342,7 +10440,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #if GGML_FA_DR_SUPPORTED
         // GGML_CPU_FA_DECODE_ROWS: group the few-query rows that share a K/V head (see the kernel above)
         if (ggml_fa_decode_rows_mode() != 0 && nth > 1 && !disable_chunking && !use_ref &&
-                dst->op == GGML_OP_FLASH_ATTN_EXT && q->type == GGML_TYPE_F32 &&
+                dst->op == GGML_OP_FLASH_ATTN_EXT && q->type == GGML_TYPE_F32 && !dst->src[8] &&
                 k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
                 neq1 < (int64_t) ggml_fa_tile_config::Q && DK <= 512 && DV <= 512 &&
                 DK % 16 == 0 && DV % 16 == 0 &&
