@@ -422,6 +422,18 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the same with kept plans: they are off by default, and each state operation must give the same result with them
+llama_test(
+    test-llama-context
+    NAME test-llama-context-alloc-plans
+    LABEL "main behavior backend"
+    ARGS --models "${MODEL_DIR}" --test "swa_window_rows|rf|clear|rollback_beside"
+)
+set_tests_properties(test-llama-context-alloc-plans PROPERTIES
+    FIXTURES_REQUIRED generate-models
+    ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1;GGML_ALLOC_PLANS=1;GGML_ALLOC_PLANS_COMPACT=64"
+)
+
 llama_build(test-fusion.cpp)
 
 # resident KV window equivalence, needs a CUDA device and a model: test-kv-resident MODEL.gguf [f16|q8_0|q4_0]
