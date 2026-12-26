@@ -85,7 +85,6 @@ jobs:
           # A path listed in `removed_ok` may be absent from master (upstream repo metadata the fork
           # deleted on purpose). Only a deletion is waived: if one of them reappears with fork edits,
           # its status is no longer "removed" and it fails like any other source divergence.
-          # `added_ok` is the same for files only this fork has (license texts, no source).
           STRAY="$(jq -r --slurpfile cfg "$FILE" '($cfg[0].removed_ok // []) as $gone | ($cfg[0].added_ok // []) as $new
                    | .files[] | select((.status == "removed" and (.filename | IN($gone[])))
                                     or (.status == "added" and (.filename | IN($new[]))) | not) | .filename' <<<"$RESP" \
