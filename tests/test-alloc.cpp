@@ -2442,6 +2442,70 @@ static void test_sched_share_buffers_stale_plan() {
     }
 }
 
+// steps of another shape between prompt steps that grow: the plan of the reserve is used again, also with the input copies of a pipeline
+static void test_sched_keeps_reserved_plan(bool parallel) {
+    const auto on = [](const char * name, bool unset) { const char * s = getenv(name); return s ? atoi(s) != 0 : unset; };
+    if (on("GGML_ALLOC_PLANS", false) || !on("GGML_ALLOC_CHECK_GRAPH", true)) {
+        return;
+    }
+    const bool keeps = on("GGML_ALLOC_KEEP_RESERVED", true);
+
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 256, parallel, false));
+
+    int n_plans = 0;
+    ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) { ++*(int *) data; }, &n_plans);
+
+    // the first half on one backend, the rest on the other
+    const auto step = [&](int n_nodes, int64_t size, bool reserve) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x = make_input_1d(ctx, size);
+        for (int i = 0; i < n_nodes; i++) {
+            x = ggml_scale(ctx, x, 2.0f);
+        }
+        ggml_set_output(x);
+        ggml_build_forward_expand(graph, x);
+        ggml_backend_sched_reset(sched.get());
+        for (int i = 0; i < n_nodes; i++) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), graph->nodes[i], backends[i >= n_nodes/2]);
+        }
+        if (reserve) {
+            GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+            return;
+        }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const ggml_tensor * t = graph->nodes[i];
+            GGML_ASSERT(t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == bufts[i >= n_nodes/2]);
+            GGML_ASSERT((const char *) t->data + ggml_nbytes(t) <=
+                (const char *) ggml_backend_buffer_get_base(t->buffer) + ggml_backend_buffer_get_size(t->buffer));
+        }
+    };
+
+    step(20, 256, true);
+    step(20, 32, false);
+    GGML_ASSERT(n_plans == 0);
+    for (int64_t size : { 48, 64, 96, 128, 256 }) {
+        step(24, 8, false);
+        step(20, size - 8, false);
+        step(20, size, false);
+    }
+    GGML_ASSERT(keeps ? n_plans == 1 : n_plans > 10);
+
+    // larger than the reserve: a plan of its own, in larger buffers
+    step(20, 1024, false);
+    step(24, 8, false);
+    step(20, 256, false);
+    GGML_ASSERT(!keeps || n_plans <= 4);
+
+    ggml_backend_sched_release_buffers(sched.get());
+    step(24, 8, false);
+    step(20, 256, false);
+}
+
 static void test_sched_keeps_plans() {
     // read when a scheduler is created
     const char * env_before = getenv("GGML_ALLOC_PLANS");
@@ -3116,6 +3180,8 @@ int main() {
     run("test_failed_reserve", test_failed_reserve);
     run("test_kept_plans", test_kept_plans);
     run("test_sched_keeps_plans", test_sched_keeps_plans);
+    run("test_sched_keeps_reserved_plan", []() { test_sched_keeps_reserved_plan(false); });
+    run("test_sched_keeps_reserved_plan(parallel)", []() { test_sched_keeps_reserved_plan(true); });
     run("test_sched_compact_plans", test_sched_compact_plans);
     run("test_kept_plans_base_is_dropped", test_kept_plans_base_is_dropped);
     run("test_kept_plans_same_sources", test_kept_plans_same_sources);

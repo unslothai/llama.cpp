@@ -538,6 +538,7 @@ struct gallocr_plan {
     int * hold;                 // plan_one, [n_nodes + n_leafs]: the last node that can read the tensor, INT_MAX if it stays
     int * root;                 // plan_one, [n_nodes + n_leafs]: the tensor itself or the one it is a view of, -1 if that is allocated elsewhere
     char * moved;               // plan_one, [n_nodes + n_leafs]: a view of another tensor than in the plan, see ggml_gallocr_plan_holds
+    bool reserved;              // plan_one, plan_spare: made by ggml_backend_sched_reserve for the largest graph
     int  grow;                  // the first entry of plan_grow that can still fit the buffers
     size_t room;                // the sum of the room of its tensors
 };
@@ -588,6 +589,8 @@ struct ggml_gallocr {
     bool keep_plans;
     bool check_graph;               // GGML_ALLOC_CHECK_GRAPH=0: off
     struct gallocr_plan * plan_one; // without kept plans: the plan in node_allocs and leaf_allocs with the graph it was made for, NULL if not known
+    struct gallocr_plan * plan_spare; // a second plan next to plan_one, see ggml_gallocr_use_spare_plan
+    bool keep_reserved;             // GGML_ALLOC_KEEP_RESERVED=0: off
     bool other_graph;               // the last graph did not fit because it reads a tensor longer than the plan keeps it
     bool plans_paused; // see ggml_gallocr_pause_plans
     bool trace_plans;
@@ -694,6 +697,8 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->compact_grow = compact_grow ? (atoi(compact_grow) >= 8 ? 0 : atoi(compact_grow) >= 2 ? 1 : PLAN_GROW_NONE - 1) : 1;
     const char * check = getenv("GGML_ALLOC_CHECK_GRAPH");
     galloc->check_graph = !check || atoi(check) != 0;
+    const char * keep_reserved = getenv("GGML_ALLOC_KEEP_RESERVED");
+    galloc->keep_reserved = !keep_reserved || atoi(keep_reserved) != 0;
     const char * trace = getenv("GGML_ALLOC_PLANS_TRACE");
     galloc->trace_plans = trace && atoi(trace) != 0;
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
@@ -801,6 +806,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     }
     ggml_gallocr_drop_plans(galloc);
     ggml_gallocr_plan_free(galloc->plan_one);
+    ggml_gallocr_plan_free(galloc->plan_spare);
 
     if (galloc->pool != NULL) {
         ggml_gallocr_buf_pool_release(galloc->pool);
@@ -2070,7 +2076,12 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
-    ggml_gallocr_plan_free(galloc->plan_one);
+    if (galloc->plan_one != NULL && galloc->plan_one->reserved) {
+        ggml_gallocr_plan_free(galloc->plan_spare);
+        galloc->plan_spare = galloc->plan_one;
+    } else {
+        ggml_gallocr_plan_free(galloc->plan_one);
+    }
     galloc->plan_one = NULL;
     if (galloc->check_graph && !ggml_gallocr_keeps_plans(galloc)) { // also while the kept plans are paused
         galloc->plan_one = ggml_gallocr_plan_make(galloc, graph, node_buffer_ids, leaf_buffer_ids, 0);
@@ -2207,8 +2218,14 @@ static bool ggml_gallocr_trace_chunks(void) {
 // every planned chunk must still exist and be large enough before the offsets of the plan are used again
 static bool ggml_gallocr_chunks_lost(ggml_gallocr_t galloc) {
     for (int i = 0; i < galloc->n_buffers; i++) {
-        for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
-            const size_t need = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+        // buf_tallocs hold the plan made last, which is not plan_one after ggml_gallocr_use_spare_plan
+        const size_t * planned = galloc->plan_one != NULL ? galloc->plan_one->chunk_sizes + i*GGML_VBUFFER_MAX_CHUNKS : NULL;
+        const int n_chunks = planned != NULL ? GGML_VBUFFER_MAX_CHUNKS : galloc->buf_tallocs[i]->n_chunks;
+        for (int c = 0; c < n_chunks; c++) {
+            const size_t need = planned != NULL ? planned[c] : ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+            if (planned != NULL && need == 0) {
+                continue;
+            }
             const size_t have = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
             if (galloc->buffers[i]->chunks[c] == NULL || need > have) {
                 if (ggml_gallocr_trace_chunks()) {
@@ -2293,6 +2310,50 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     return false;
+}
+
+void ggml_gallocr_keep_reserved_plan(ggml_gallocr_t galloc) {
+    ggml_gallocr_plan_free(galloc->plan_spare);
+    galloc->plan_spare = NULL;
+    if (galloc->plan_one != NULL) {
+        galloc->plan_one->reserved = galloc->keep_reserved;
+    }
+}
+
+bool ggml_gallocr_use_spare_plan(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    struct gallocr_plan * p = galloc->plan_spare;
+    if (p == NULL || ggml_gallocr_keeps_plans(galloc) || p->n_nodes != graph->n_nodes || p->n_leafs != graph->n_leafs ||
+            !ggml_gallocr_plan_in_buffers(galloc, p)) {
+        return false;
+    }
+    for (int i = 0; i < graph->n_leafs; i++) {
+        if (galloc->bufts[p->leafs[i].want_id] != galloc->bufts[get_node_buffer_id(leaf_buffer_ids, i)]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < graph->n_nodes; i++) {
+        if (galloc->bufts[p->nodes[i].want_id] != galloc->bufts[get_node_buffer_id(node_buffer_ids, i)]) {
+            return false;
+        }
+    }
+
+    struct gallocr_plan * one = galloc->plan_one;
+    const bool other_graph = galloc->other_graph;
+    galloc->plan_one = p;
+    ggml_gallocr_plan_load(galloc, p);
+    galloc->plan_loaded = NULL; // only for the plans of GGML_ALLOC_PLANS
+    if (ggml_gallocr_needs_realloc(galloc, graph)) {
+        galloc->plan_one    = one;
+        galloc->other_graph = other_graph;
+        galloc->n_nodes     = 0; // neither plan fits: the caller reserves
+        galloc->n_leafs     = 0;
+        return false;
+    }
+    galloc->plan_spare = one;
+    if (galloc->trace_plans) {
+        GGML_LOG_INFO("ggml_gallocr: spare plan used, %d nodes\n", graph->n_nodes);
+    }
+    return true;
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
