@@ -2459,7 +2459,6 @@ static void test_sched_keeps_reserved_plan(bool parallel) {
     int n_plans = 0;
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * data) { ++*(int *) data; }, &n_plans);
 
-    // the first half on one backend, the rest on the other
     const auto step = [&](int n_nodes, int64_t size, bool reserve) {
         auto [ctx, graph, ctx_ptr] = make_context();
         ggml_tensor * x = make_input_1d(ctx, size);
@@ -2495,7 +2494,6 @@ static void test_sched_keeps_reserved_plan(bool parallel) {
     }
     GGML_ASSERT(keeps ? n_plans == 1 : n_plans > 10);
 
-    // larger than the reserve: a plan of its own, in larger buffers
     step(20, 1024, false);
     step(24, 8, false);
     step(20, 256, false);

@@ -108,7 +108,6 @@ GGML_API bool ggml_gallocr_wants_compact(ggml_gallocr_t galloc);
 // Without GGML_ALLOC_PLANS=1: the plan made last (of a reserve) stays next to that of the last other graph, else each prompt step after a step
 // of another shape is planned again, and all devices wait for it (GGML_ALLOC_KEEP_RESERVED=0: off)
 GGML_API void ggml_gallocr_keep_reserved_plan(ggml_gallocr_t galloc);
-// true if the graph fits the plan that was not in use: the tensors of the last graph had other addresses
 GGML_API bool ggml_gallocr_use_spare_plan(
     ggml_gallocr_t galloc,
     struct ggml_cgraph * graph,

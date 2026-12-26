@@ -538,7 +538,7 @@ struct gallocr_plan {
     int * hold;                 // plan_one, [n_nodes + n_leafs]: the last node that can read the tensor, INT_MAX if it stays
     int * root;                 // plan_one, [n_nodes + n_leafs]: the tensor itself or the one it is a view of, -1 if that is allocated elsewhere
     char * moved;               // plan_one, [n_nodes + n_leafs]: a view of another tensor than in the plan, see ggml_gallocr_plan_holds
-    bool reserved;              // plan_one, plan_spare: made by ggml_backend_sched_reserve for the largest graph
+    bool reserved;
     int  grow;                  // the first entry of plan_grow that can still fit the buffers
     size_t room;                // the sum of the room of its tensors
 };
@@ -589,8 +589,8 @@ struct ggml_gallocr {
     bool keep_plans;
     bool check_graph;               // GGML_ALLOC_CHECK_GRAPH=0: off
     struct gallocr_plan * plan_one; // without kept plans: the plan in node_allocs and leaf_allocs with the graph it was made for, NULL if not known
-    struct gallocr_plan * plan_spare; // a second plan next to plan_one, see ggml_gallocr_use_spare_plan
-    bool keep_reserved;             // GGML_ALLOC_KEEP_RESERVED=0: off
+    struct gallocr_plan * plan_spare;
+    bool keep_reserved;
     bool other_graph;               // the last graph did not fit because it reads a tensor longer than the plan keeps it
     bool plans_paused; // see ggml_gallocr_pause_plans
     bool trace_plans;
@@ -2345,7 +2345,7 @@ bool ggml_gallocr_use_spare_plan(ggml_gallocr_t galloc, struct ggml_cgraph * gra
     if (ggml_gallocr_needs_realloc(galloc, graph)) {
         galloc->plan_one    = one;
         galloc->other_graph = other_graph;
-        galloc->n_nodes     = 0; // neither plan fits: the caller reserves
+        galloc->n_nodes     = 0;
         galloc->n_leafs     = 0;
         return false;
     }
