@@ -198,6 +198,35 @@ class OfferTest(unittest.TestCase):
                 self.assertEqual(self.go(), 0)
                 self.assertEqual(len(self.p.edits), 2)
 
+    def test_a_release_taken_back_is_not_offered_again(self):
+        self.hold(tree=TREE_OLD)
+        self.assertEqual(self.go(), 0)
+        self.assertEqual(self.p.edits, self.OFFERED)
+        self.p.edits.clear()
+        notes = "**Known problem.**\n\nwithdrawn: pictures are read wrongly\n"
+        self.p.lists[offer.LLAMA_REPO][-1].update(prerelease=True, body=notes)
+        self.assertEqual((self.go(), self.go(force=True)), (0, 0))
+        self.assertEqual(self.p.edits, [])
+
+    def test_a_whisper_release_taken_back_is_not_offered_again(self):
+        for word in ("hold", "withdrawn"):
+            with self.subTest(word):
+                self.setUp()
+                at = "2026-12-24T15:00:00Z"
+                self.p.whisper("w22", OLD, TREE_OLD, at, prerelease=True, body=f"{word}: crashes")
+                self.assertEqual((self.go(), self.p.edits), (0, []))
+                # The release before it pairs with the next llama.cpp release.
+                self.hold(tree=TREE_OLD)
+                self.assertEqual((self.go(), self.p.edits), (0, self.OFFERED))
+
+    def test_a_new_llama_waits_while_its_whisper_partner_is_held(self):
+        self.hold()
+        at = "2026-12-24T15:00:00Z"
+        self.p.whisper("w22", NEW, TREE_NEW, at, prerelease=True, body="hold: tests")
+        self.assertEqual((self.go(), self.p.edits), (1, []))
+        self.p.lists[offer.WHISPER_REPO][-1]["body"] = ""
+        self.assertEqual((self.go(), len(self.p.edits)), (0, 2))
+
     def test_a_hold_set_while_waiting_ends_the_wait(self):
         self.hold()
 
@@ -320,6 +349,10 @@ class OfferTest(unittest.TestCase):
             ),
             "taken back": lambda: self.p.lists[offer.LLAMA_REPO][-1].update(prerelease=True),
             "held": lambda: self.p.lists[offer.LLAMA_REPO][-1].update(body="hold: test"),
+            "whisper held": lambda: self.p.lists[offer.WHISPER_REPO][-1].update(body="hold: test"),
+            "only whisper, held": lambda: self.p.lists.update(
+                {offer.WHISPER_REPO: [{**self.p.lists[offer.WHISPER_REPO][-1], "body": "hold: x"}]}
+            ),
         }
         for name, change in changes.items():
             with self.subTest(name):
