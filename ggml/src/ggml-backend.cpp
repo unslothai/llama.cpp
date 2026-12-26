@@ -1086,8 +1086,8 @@ bool ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_te
 // Backend (reg)
 
 const char * ggml_backend_reg_name(ggml_backend_reg_t reg) {
-    GGML_ASSERT(reg);
-    return reg->iface.get_name(reg);
+    // the meta device of a tensor split has no registry
+    return reg ? reg->iface.get_name(reg) : "";
 }
 
 size_t ggml_backend_reg_dev_count(ggml_backend_reg_t reg) {
