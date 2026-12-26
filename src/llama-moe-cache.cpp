@@ -1117,10 +1117,31 @@ struct moe_cache_reader {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
             }
         }
-        for (int32_t i = 0; i < n_threads; ++i) {
-            workers.emplace_back([this] { worker(); });
+        // A failed start must not unwind past workers waiting on cv_work. Jobs are taken from
+        // one queue, so any nonempty subset can serve every slot. With none, fall back to mmap.
+        static const bool fallback = [] {
+            const char * e = getenv("LLAMA_MOE_CACHE_READER_FALLBACK");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (fallback && stages.empty()) {
+            return;
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        for (int32_t i = 0; i < n_threads; ++i) {
+            try {
+                workers.emplace_back([this] { worker(); });
+            } catch (const std::exception & err) {
+                if (!fallback) {
+                    throw;
+                }
+                LLAMA_LOG_WARN("%s: started %d of %d direct I/O workers: %s%s\n", __func__, i, n_threads,
+                        err.what(), i == 0 ? ", reading experts through mmap" : "");
+                if (i == 0) {
+                    return;
+                }
+                break;
+            }
+        }
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, (int) workers.size(), n_slots, slot_size/1024/1024);
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -3526,7 +3547,7 @@ struct llama_moe_cache::impl {
                         }
                     }
                     reader = std::make_unique<moe_cache_reader>(model, cache_backends);
-                    if (reader->stages.empty()) {
+                    if (reader->stages.empty() || reader->workers.empty()) {
                         reader.reset();
                     }
                 }
