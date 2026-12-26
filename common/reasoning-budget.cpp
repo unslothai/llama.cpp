@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -65,6 +67,8 @@ struct common_reasoning_budget_ctx {
 
     common_reasoning_budget_state state;
 
+    std::string utf8_tail;    // up to three bytes preceding the next piece, only at an incomplete boundary
+
     // for forcing
     size_t force_pos;         // next position in forced_tokens to force
 
@@ -107,8 +111,22 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
 
             bool utf8_complete = true;
             if (ctx->vocab != nullptr) {
-                const std::string piece = common_token_to_piece(ctx->vocab, token, false);
+                static const bool track_utf8 = [] {
+                    const char * value = std::getenv("LLAMA_REASONING_BUDGET_UTF8");
+                    return !value || std::strcmp(value, "0") != 0;
+                }();
+                std::string piece = common_token_to_piece(ctx->vocab, token, false);
+                // A continuation-only piece may finish the previous token's code point.
+                // common_utf8_is_complete inspects at most the last four bytes.
+                if (track_utf8 && !ctx->utf8_tail.empty() && piece.size() < 4) {
+                    piece.insert(0, ctx->utf8_tail);
+                }
                 utf8_complete = common_utf8_is_complete(piece);
+                if (track_utf8 && !utf8_complete) {
+                    ctx->utf8_tail.assign(piece, piece.size() > 3 ? piece.size() - 3 : 0);
+                } else if (!ctx->utf8_tail.empty()) {
+                    ctx->utf8_tail.clear();
+                }
             }
 
             if (ctx->state == REASONING_BUDGET_WAITING_UTF8) {
@@ -156,6 +174,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 ctx->remaining = ctx->budget;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
+                ctx->utf8_tail.clear();
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
 
                 if (ctx->remaining <= 0) {
@@ -198,6 +217,7 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    ctx->utf8_tail.clear();
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
@@ -257,6 +277,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .budget        = */ budget,
             /* .remaining     = */ budget,
             /* .state         = */ initial_state,
+            /* .utf8_tail     = */ {},
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
         }
@@ -316,10 +337,11 @@ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
         return false;
     }
 
-    ctx->state = REASONING_BUDGET_FORCING;
+    ctx->state = ctx->utf8_tail.empty() ? REASONING_BUDGET_FORCING : REASONING_BUDGET_WAITING_UTF8;
     ctx->force_pos = 0;
     ctx->end_matcher.reset();
-    COM_TRC("%s", "forced into forcing state (manual transition)\n");
+    COM_TRC("%s", ctx->state == REASONING_BUDGET_FORCING ?
+            "forced into forcing state (manual transition)\n" : "manual reasoning end waiting for UTF-8\n");
 
     return true;
 }

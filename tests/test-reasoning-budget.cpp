@@ -375,7 +375,41 @@ static void test_utf8_boundary_detection() {
     GGML_ASSERT(common_utf8_is_complete(std::string("hello\xC3\xA9", 7)));    // ASCII + complete 2-byte
 }
 
-int main(void) {
+static void test_split_utf8(const char * path) {
+    auto params = llama_model_default_params();
+    params.vocab_only = true;
+    params.n_gpu_layers = 0;
+    auto * model = llama_model_load_from_file(path, params);
+    GGML_ASSERT(model);
+    const auto * vocab = llama_model_get_vocab(model);
+    // Qwen3.5 encodes U+200D as E2 80 | 8D.
+    const auto ids = common_tokenize(vocab, "\xE2\x80\x8D", false, false);
+    GGML_ASSERT(ids.size() == 2);
+    for (int budget : {1, 2, 3}) {
+        auto * s = common_reasoning_budget_init(vocab, {{10}}, {{11}}, {11}, budget, REASONING_BUDGET_COUNTING);
+        llama_sampler_accept(s, ids[0]);
+        if (budget == 3) {
+            GGML_ASSERT(common_reasoning_budget_force(s));
+        }
+        GGML_ASSERT(!common_reasoning_budget_is_forcing(s));
+        auto * copy = llama_sampler_clone(s);
+        llama_sampler_reset(s);
+        llama_sampler_accept(s, 10);
+        GGML_ASSERT(common_reasoning_budget_force(s));
+        GGML_ASSERT(common_reasoning_budget_is_forcing(s));
+        llama_sampler_accept(copy, ids[1]);
+        GGML_ASSERT(common_reasoning_budget_is_forcing(copy));
+        llama_sampler_free(copy);
+        llama_sampler_free(s);
+    }
+    llama_model_free(model);
+}
+
+int main(int argc, char ** argv) {
+    if (argc > 1) {
+        test_split_utf8(argv[1]);
+    }
+
     // Reasoning budget sampler tests
     printf("Testing reasoning budget sampler... ");
 
