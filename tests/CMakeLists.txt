@@ -661,6 +661,7 @@ llama_build_and_test(test-lm-batch-cap.cpp)
 llama_build_and_test(test-lm-auto-off.cpp)
 llama_build_and_test(test-moe-cache-lend.cpp)
 llama_build_and_test(test-lm-lend-size.cpp)
+llama_build_and_test(test-kv-lend-step.cpp)
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
