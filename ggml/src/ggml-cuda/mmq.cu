@@ -175,7 +175,8 @@ static bool ggml_cuda_mmq_pipe_id_dispatch(const mmqp::id_args & p, const int J,
     return false;
 }
 
-static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream) {
+// max_j_min: a caller that knows its product to be faster with wider tiles raises the limit
+static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream, const int max_j_min = 0) {
     const bool iq3 = args.type_x == GGML_TYPE_IQ3_XXS || args.type_x == GGML_TYPE_IQ3_S;
     const bool iq2 = args.type_x == GGML_TYPE_IQ2_XXS || args.type_x == GGML_TYPE_IQ2_XS || args.type_x == GGML_TYPE_IQ2_S;
     if (args.type_x != GGML_TYPE_Q4_K && args.type_x != GGML_TYPE_Q5_K && args.type_x != GGML_TYPE_Q6_K &&
@@ -194,7 +195,7 @@ static bool ggml_cuda_mmq_pipe_id_try(const mmq_args & args, cudaStream_t stream
     const int min_rows = ggml_cuda_mmq_pipe_id_min_rows();
     static const int min_k = ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_MIN_K", 1024);
     static const int max_j = std::min(64, ggml_cuda_mmq_pipe_id_env("GGML_CUDA_MMQ_PIPE_ID_MAX_J", 32));
-    if (min_rows < 0 || args.ncols_dst < min_rows || args.ncols_x < min_k || args.J_best > max_j) {
+    if (min_rows < 0 || args.ncols_dst < min_rows || args.ncols_x < min_k || args.J_best > std::max(max_j, max_j_min)) {
         return false;
     }
     const int id = ggml_cuda_get_device();
@@ -863,12 +864,20 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
 
     // GGML_CUDA_MMID_JOIN_J=<n>: the narrowest tile of at least n columns. Tiles of up to 32 columns can take the pipelined product (ggml_cuda_mmq_pipe_id_try),
     // wider ones read the weights fewer times. Unset: the widest that the rows per expert fill, as for one ubatch
+    // RTX 4060 Ti, 4,096 rows on 256 experts: the gate and up products of Q4_K / Q5_K take 2.12 / 2.24 ms as pipelined product with 64 columns, 2.18 / 2.36 with 32
+    // and 2.46 / 2.61 with the 128 columns of the plain kernel; IQ3_XXS, IQ3_S and all down products are fastest with 128. Not measured on RTX 30 and RTX 50
     static const int J_env = [] {
         const char * e = getenv("GGML_CUDA_MMID_JOIN_J");
         return e ? atoi(e) : 0;
     }();
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const bool pipe64 = J_env == 0 && cc == GGML_CUDA_CC_ADA_LOVELACE && ne00 >= 1024 && ne01 % 128 == 0 && n_rows > 48*ne02 &&
+        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K);
+#else
+    const bool pipe64 = false;
+#endif
     int nthreads = 0;
-    const int J = ggml_cuda_mmq_get_J_best(src0->type, J_env > 0 ? J_env : (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);
+    const int J = ggml_cuda_mmq_get_J_best(src0->type, J_env > 0 ? J_env : pipe64 ? 64 : (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);
     GGML_ASSERT(J > 0);
     const size_t chunk   = nthreads*sizeof(int);
     const size_t padding = (J*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
@@ -957,6 +966,11 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
         ne02, 1, s02, s12, unit,
         1,    1, 0,   s12, unit,
         ntj, J, {}};
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (pipe64 && ggml_cuda_mmq_pipe_id_try(args, stream, 64)) {
+        return;
+    }
+#endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, GGML_PREC_Q8);
     CUDA_CHECK(cudaGetLastError());
 }
