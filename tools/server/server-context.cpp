@@ -1714,7 +1714,25 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     return 0;
 }
 
-// returns 0 on success
+// LLAMA_SERVER_MEDIA_ROOM=0: a picture or a sound that finds no free cells ends its request, also when idle slots hold them
+static bool server_media_make_room() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_MEDIA_ROOM");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// LLAMA_SERVER_MEDIA_LORA=0: a picture or a sound is read with the adapters of the batch before it
+static bool server_media_own_lora() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_SERVER_MEDIA_LORA");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// returns 0 on success, 1 if the KV cache has no room
 // caller need to update prompt.tokens after a successful call to keep track of the processing progress
 // note: this is not a member of server_slot because we want to run it inside yield_to_queue
 //       slot is passed as const to avoid accidental modification of the slot state
@@ -3556,6 +3574,17 @@ private:
 
         if (!task.tokens.validate(ctx_tgt)) {
             send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+
+        // a picture or a sound is decoded on its own and leaves no output, so the reply needs a text token behind it: without one the reply would
+        // start from the last token of another slot in the batch, or abort the server with an empty batch
+        // (only add_prompt_mixed() can end with media). LLAMA_SERVER_MEDIA_LAST=1: not checked
+        static const bool media_last_ok = getenv("LLAMA_SERVER_MEDIA_LAST") != nullptr && atoi(getenv("LLAMA_SERVER_MEDIA_LAST")) != 0;
+        if (!media_last_ok && !task.tokens.empty() && task.tokens[task.tokens.size() - 1] == LLAMA_TOKEN_NULL && !is_enc_dec &&
+                task.type != SERVER_TASK_TYPE_TTS && task.type != SERVER_TASK_TYPE_REALTIME && task.type != SERVER_TASK_TYPE_TRANSCRIBE_RT &&
+                !(use_mixed_batch() && !task_can_split(task, ctx_tgt))) {
+            send_error(task, "The prompt ends with an image or audio input, add a text after it", ERROR_TYPE_INVALID_REQUEST);
             return false;
         }
 
@@ -8952,9 +8981,23 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        const llama_pos pos_media = slot.prompt.tokens.pos_next();
+                        // the chunk is decoded here and not with the batch, so the context still has the adapters of the last batch, which can be
+                        // another request's
+                        if (server_media_own_lora()) {
+                            common_set_adapter_lora(ctx_tgt, slot.lora);
+                        }
+                        while (true) {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            });
+                            // no free cells: an idle slot gives its own, as for a text batch. The chunk stays encoded, and what a first batch of
+                            // it has written goes; a recurrent state that has read a part of the chunk cannot go back, that stays an error
+                            if (res != 1 || !server_media_make_room() || !slot.mem.try_seq_rm(slot.id, pos_media, -1) || !try_clear_idle_slots()) {
+                                break;
+                            }
+                            SLT_WRN(slot, "no free space in the KV cache for the media chunk at %d, trying again after purging an idle slot\n", (int) cur_token_idx);
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
