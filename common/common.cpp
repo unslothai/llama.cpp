@@ -4078,8 +4078,8 @@ static void common_state_populate(void * ptr, size_t size) {
     for (size_t beg = head + part; beg < size; beg += part) {
         try {
             workers.emplace_back(populate, beg, beg + part);
-        } catch (const std::system_error &) {
-            break; // no thread to be had: the copy makes these pages
+        } catch (const std::exception &) {
+            break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
         }
     }
     populate(head, head + part);
@@ -4305,7 +4305,12 @@ static void * common_state_alloc_impl(size_t size) {
         common_state_populate(ptr, cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
-    pool.capacity[ptr] = cap;
+    try {
+        pool.capacity[ptr] = cap;
+    } catch (...) {
+        free(ptr);
+        throw;
+    }
     return ptr;
 #else
     return nullptr;

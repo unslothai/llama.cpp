@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-ext.h"
 #include "llama-graph.h"
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -49,8 +50,9 @@ void llama_row_lookahead::read_once(size_t n_mapped) {
         once_pos = once_check = 0;
         once_need = ggml_nbytes(tensor) + n_mapped + read_once_reserve();
         t_once   = ggml_time_us();
-        if (!thread.joinable()) {
-            thread = std::thread([this] { run(); });
+        if (!thread.joinable() && !llama_thread_start(thread, [this] { run(); })) {
+            LLAMA_LOG_WARN("%s: no thread to read '%s' ahead, its pages are read as they are used\n", __func__, tensor->name);
+            return;
         }
     }
     cv.notify_one();
@@ -152,7 +154,12 @@ void llama_row_lookahead::push(llama_seq_id owner, llama_pos pos, size_t n_token
         queue.push_back({ owner, pos, pos + (llama_pos) n_tokens, std::move(rows) });
         if (!thread.joinable()) {
             LLAMA_LOG_INFO("%s: reading the rows of '%s' up to %zu prompt tokens ahead (LLAMA_LAZY_LOOKAHEAD)\n", __func__, tensor->name, n_max());
-            thread = std::thread([this] { run(); });
+            if (!llama_thread_start(thread, [this] { run(); })) {
+                LLAMA_LOG_WARN("%s: no thread to read rows ahead, they are read as they are used\n", __func__);
+                n_dropped += queue.back().rows.size();
+                queue.clear();
+                return;
+            }
         }
     }
     cv.notify_one();
@@ -419,15 +426,7 @@ void llama_rows_ahead::gather(slot & s, part p, int n_threads) {
             memcpy(dst + i*n_width, f + (paired ? (ids[i] & 1)*n_width : 0), n_width*sizeof(float));
         }
     };
-    std::vector<std::thread> workers;
-    const size_t per = (ids.size() + n_threads - 1)/n_threads;
-    for (int t = 1; t < n_threads; ++t) {
-        workers.emplace_back(part, std::min(ids.size(), t*per), std::min(ids.size(), (t + 1)*per));
-    }
-    part(0, std::min(ids.size(), per));
-    for (auto & w : workers) {
-        w.join();
-    }
+    llama_parallel_parts((int64_t) ids.size(), n_threads, part);
 }
 
 void llama_rows_ahead::finish(slot * s, part p, const std::vector<int32_t> & ids) {
@@ -494,11 +493,12 @@ void llama_rows_ahead::next(const llama_ubatch & ubatch, size_t n_ahead) {
         beg += n;
         {
             std::lock_guard<std::mutex> lock(mutex);
+            if (!thread.joinable() && !llama_thread_start(thread, [this] { run(); })) {
+                s->pos = -1; // nobody gathers them ahead, finish() does
+                return;
+            }
             s->busy = true;
             work.push_back(s);
-            if (!thread.joinable()) {
-                thread = std::thread([this] { run(); });
-            }
         }
         cv.notify_all();
     }

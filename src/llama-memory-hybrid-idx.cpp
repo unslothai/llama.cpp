@@ -1,5 +1,6 @@
 #include "llama-memory-hybrid-idx.h"
 
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
@@ -1435,15 +1436,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         static const uint32_t n_cpu = std::max(1u, std::thread::hardware_concurrency());
         const size_t   size = mask_range ? 0 : ggml_nbytes(pool_mask);
         const uint32_t n_th = std::min<uint32_t>(std::min(4u, std::max(1u, n_cpu/2)), 1 + (uint32_t) (size >> 20));
-        const uint32_t per  = (n_tokens + n_th - 1)/n_th;
-        std::vector<std::thread> workers;
-        for (uint32_t t = 1; t < n_th; ++t) {
-            workers.emplace_back([&, t] { fill_mask_rows(data, std::min(n_tokens, t*per), std::min(n_tokens, (t + 1)*per)); });
-        }
-        fill_mask_rows(data, 0, std::min(n_tokens, per));
-        for (auto & w : workers) {
-            w.join();
-        }
+        llama_parallel_parts(n_tokens, (int) n_th, [&](int64_t beg, int64_t end) { fill_mask_rows(data, (uint32_t) beg, (uint32_t) end); });
     };
     if (pool_mask->type == GGML_TYPE_F16 || mask_range) {
         fill_mask((ggml_fp16_t *) pool_mask->data);

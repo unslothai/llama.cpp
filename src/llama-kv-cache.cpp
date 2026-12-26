@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "llama-helper-threads.h"
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-model.h"
@@ -3611,15 +3612,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 };
                 const int n_thr = (int) std::min<int64_t>(4, std::max<int64_t>(1, (n_kv*n_tps) >> 21));
-                const int64_t per = (n_tps + n_thr - 1)/n_thr;
-                std::vector<std::thread> workers;
-                for (int t = 1; t < n_thr; ++t) {
-                    workers.emplace_back(fill, std::min<int64_t>(n_tps, t*per), std::min<int64_t>(n_tps, (t + 1)*per));
-                }
-                fill(0, std::min<int64_t>(n_tps, per));
-                for (auto & w : workers) {
-                    w.join();
-                }
+                llama_parallel_parts(n_tps, n_thr, fill);
                 if (kq_mask_fast_mode() == 2) {
                     std::vector<T> want(n_kv*n_tps);
                     set_input_attn_mask_impl<T, causal, swa, is_2d, alibi>(args, want.data(), true);
