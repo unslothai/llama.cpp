@@ -111,6 +111,7 @@ add_library(${TARGET}
     reasoning-budget.h
     sampling.cpp
     sampling.h
+    dflash-prompt-tail.h
     speculative.cpp
     draft-chain-cut.h
     speculative.h

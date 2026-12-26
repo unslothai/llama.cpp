@@ -113,7 +113,8 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 bool common_speculative_is_model_draft(common_speculative_type type);
 
 // optionally call while a prompt is read: pos_end is the position after its last token (-1: not known). A drafter may then leave out
-// prompt tokens that its drafts hardly use (LLAMA_MTP_PROMPT_TAIL). common_speculative_begin() ends the prompt
+// prompt tokens that its drafts hardly use (LLAMA_MTP_PROMPT_TAIL) or cannot see (LLAMA_DFLASH_PROMPT_TAIL). common_speculative_begin()
+// ends the prompt
 void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos pos_end);
 
 // return true when common_speculative_process() will read nothing of this batch from the target context

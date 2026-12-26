@@ -389,6 +389,7 @@ llama_build_and_test(test-dflash2-batch-lengths.cpp ARGS
 set_tests_properties(test-dflash2-batch-lengths PROPERTIES FIXTURES_REQUIRED speculative-model)
 
 # lookup extension after a model draft (LLAMA_SPEC_EXTEND): the lookup and the row policy, off and on
+llama_build_and_test(test-dflash-prompt-tail.cpp LABEL behavior)
 llama_build_and_test(test-speculative-extend.cpp LABEL behavior)
 llama_test(test-speculative-extend NAME test-speculative-extend-on ARGS on)
 set_tests_properties(test-speculative-extend-on PROPERTIES ENVIRONMENT "LLAMA_SPEC_EXTEND=16")
