@@ -4163,8 +4163,13 @@ static bool ggml_cuda_graph_oom_fallback() {
     return enabled;
 }
 
-// how long an executable must be unused to be destroyed for another one, and how long a graph that did not fit runs without a new capture
-static constexpr int64_t GGML_CUDA_GRAPH_OOM_WAIT_US = 1000*1000;
+// how long an executable must be unused to be destroyed for another one, and how long a graph that did not fit runs without a new capture:
+// GGML_CUDA_GRAPH_OOM_WAIT_MS (default 1000). A new reply finds only executables of the last one, all younger than a second, so on a full
+// card its first second ran without captures: Qwen4 35B whole on an RTX 5090 wrote 228 instead of 375 tokens/s there with 100
+static int64_t ggml_cuda_graph_oom_wait_us() {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_WAIT_MS"); // read only where a capture is due and memory is short
+    return (int64_t) std::max(env != nullptr && *env != '\0' ? atoi(env) : 1000, 0)*1000;
+}
 
 // a new capture leaves GGML_CUDA_GRAPH_RESERVE_MIB (default 128) free for other programs as long as there are unused executables to
 // recycle. The graphs in use can go further down, since a decode without captures is much slower: to GGML_CUDA_GRAPH_RESERVE_MIN and
@@ -4212,7 +4217,7 @@ static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, con
         auto best = cuda_ctx->cuda_graphs.end();
         for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ++it) {
             const ggml_cuda_graph * graph = it->second.get();
-            if (graph != keep && (!graph->instances.empty() || !graph->stable.variants.empty()) && now - graph->last_used_time >= GGML_CUDA_GRAPH_OOM_WAIT_US &&
+            if (graph != keep && (!graph->instances.empty() || !graph->stable.variants.empty()) && now - graph->last_used_time >= ggml_cuda_graph_oom_wait_us() &&
                     (best == cuda_ctx->cuda_graphs.end() || graph->last_used_time < best->second->last_used_time)) {
                 best = it;
             }
@@ -4242,7 +4247,7 @@ static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, g
     if (ggml_cuda_prompt_lent[ggml_cuda_get_physical_device(cuda_ctx->device)].load() > 0) {
         return false; // what looks free is lent: the graph runs without a capture until the prompt has given it back
     }
-    if (graph->oom_time != 0 && ggml_time_us() - graph->oom_time < GGML_CUDA_GRAPH_OOM_WAIT_US) {
+    if (graph->oom_time != 0 && ggml_time_us() - graph->oom_time < ggml_cuda_graph_oom_wait_us()) {
         return false;
     }
     // measured on an RTX 4090: 2 to 8 KiB per node, in steps of 2 or 4 MiB
