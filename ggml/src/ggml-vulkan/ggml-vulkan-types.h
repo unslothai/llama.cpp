@@ -321,10 +321,13 @@ struct vk_pipeline_struct {
     bool compile_pending {};
     // set to true when the shader has been compiled
     std::atomic<bool> compiled {};
+    // mat-vec kernels: the same kernel for the other numbers of columns was asked for (ggml_vk_prepare_mat_vec)
+    std::atomic<bool> widths_prepared {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
-    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    // The creation settings, so that codegen can create variants of the pipeline the same way, also before it is compiled.
+    // Set together with `initialized` and not changed after that.
     const char * shader_data {};
     size_t shader_size {};
     std::string entrypoint;
@@ -1216,9 +1219,15 @@ struct vk_device_struct {
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
-    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature.
+    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature. The first thread that asks for
+    // a variant adds its entry and builds it, the others wait until it is done.
+    struct generated_pipeline {
+        vk_pipeline pipeline; // null: failed, no fusion
+        bool        done = false;
+    };
     std::mutex generated_pipelines_mutex;
-    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::condition_variable generated_pipelines_cv;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, generated_pipeline>> generated_pipelines;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
     size_t generated_pipeline_count {};
 
