@@ -5,6 +5,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama.h"
 #include "llama-cpp.h"
@@ -162,6 +163,48 @@ static void prompt_masks(llm_arch arch, uint32_t n_tokens) {
     CHECK(logits[1] == logits[0] && logits[2] == logits[0]);
 }
 
+// the threads that compute the graphs, as a pool of the program and for one graph (OpenMP brings threads of its own)
+static void case_cpu_pool() {
+    ggml_context_ptr ctx(ggml_init({ size_t(4) << 20, nullptr, false }));
+    ggml_tensor * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 512, 256);
+    for (int64_t i = 0; i < ggml_nelements(a); ++i) {
+        ((float *) a->data)[i] = (float) i;
+    }
+    ggml_tensor * b = ggml_add(ctx.get(), a, a);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), 8, false);
+    ggml_build_forward_expand(gf, b);
+    ggml_backend_ptr cpu(ggml_backend_cpu_init());
+    ggml_backend_cpu_set_n_threads(cpu.get(), 4);
+    for (int n = 0; n < 4; ++n) {
+        ggml_threadpool_params tpp = ggml_threadpool_params_default(4);
+        n_refused = 0;
+        n_threads_left = n;
+        ggml_threadpool_t tp = ggml_threadpool_new(&tpp);
+        n_threads_left = -1;
+        CHECK((tp == nullptr) == (n_refused > 0));
+        ggml_threadpool_free(tp);
+        if (n == 0 && tp != nullptr) {
+            printf("the threads of this build come from OpenMP\n");
+            return;
+        }
+
+        const int n_pool = n_refused;
+        n_refused = 0;
+        n_threads_left = n;
+        ggml_status res = ggml_backend_graph_compute(cpu.get(), gf);
+        n_threads_left = -1;
+        if (n_pool > 0) {
+            CHECK((res == GGML_STATUS_FAILED) == (n_refused > 0));
+            res = ggml_backend_graph_compute(cpu.get(), gf); // the threads are there again
+        }
+        CHECK(res == GGML_STATUS_SUCCESS);
+        for (int64_t i = 0; i < ggml_nelements(a); ++i) {
+            CHECK(((float *) b->data)[i] == 2.0f*(float) i);
+        }
+        printf("a pool of 4 threads with %d to be had: %s\n", n, n_pool ? "refused, the process goes on" : "made");
+    }
+}
+
 int main() {
     setenv("LLAMA_STATE_POPULATE", "4", 1);
     setenv("LLAMA_STATE_HUGEPAGE", "1", 1);
@@ -171,6 +214,7 @@ int main() {
     const struct { const char * name; std::function<void()> fn; } cases[] = {
         { "state buffer",                  case_state_buffer },
         { "rows of a host table",          case_host_rows },
+        { "CPU threads",                   case_cpu_pool },
         { "attention mask",                [] { prompt_masks(LLM_ARCH_LLAMA, 2048); } },
         { "blocks of the Qwen4 attention", [] { prompt_masks(LLM_ARCH_QWEN4EXP, 4096); } },
     };
