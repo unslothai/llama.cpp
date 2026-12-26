@@ -282,8 +282,8 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
             sumi_m = ggml_cuda_dp4a(0x01010101, u[VDR_Q2_K_Q8_1_MMVQ*i + j], sumi_m); // sum of q8_1 values
         }
 
-        sumf_d += d8[i] * (sumi_d * (sc & 0xF));
-        sumf_m += d8[i] * (sumi_m * ((sc >> 4) & 0xF)); // multiply constant q2_K part with sum of q8_1 values
+        sumf_d += d8[i] * ggml_cuda_mul24(sumi_d, sc & 0xF);
+        sumf_m += d8[i] * ggml_cuda_mul24(sumi_m, (sc >> 4) & 0xF); // multiply constant q2_K part with sum of q8_1 values
     }
 
     const float2 dm2f = __half22float2(dm2);
@@ -318,7 +318,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
             sumi = ggml_cuda_dp4a(0xFCFCFCFC, u[VDR_Q3_K_Q8_1_MMVQ*i + j], sumi);
         }
 
-        sumf += d8[i] * (sumi * sc);
+        sumf += d8[i] * ggml_cuda_mul24(sumi, sc);
     }
 
     return d3 * sumf;
@@ -342,8 +342,8 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v1i, u[2*i+1], ggml_cuda_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+1], ggml_cuda_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        sumf_d += d8[i] * ggml_cuda_mul24(dot1, sc[i]);
+        sumf_m += d8[i] * ggml_cuda_mul24(dot2, m[i]);  // multiply constant part of q4_K with sum of q8_1 values
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -375,8 +375,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v0i, u[2*i+0], ggml_cuda_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2*i+0], ggml_cuda_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * ggml_cuda_mul24(dot1, sc[i]);
+        sumf_m += d8[i] * ggml_cuda_mul24(dot2, m[i]);
 
     }
 
@@ -409,7 +409,7 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
             sumi = ggml_cuda_dp4a(0xE0E0E0E0, u[VDR_Q6_K_Q8_1_MMVQ*i + j], sumi);
         }
 
-        sumf += d8[i] * (sumi * sc);
+        sumf += d8[i] * ggml_cuda_mul24(sumi, sc);
     }
 
     return d*sumf;
@@ -987,7 +987,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     }
 
     const int ls = aux32 >> 27 | 1; // (scale * 2 + 1)
-    sumi *= ls;
+    sumi = ggml_cuda_mul24(sumi, ls);
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
@@ -1027,7 +1027,7 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = sumi0*(2*ls0 + 1) + sumi1*(2*ls1 + 1);
+    const int sumi = ggml_cuda_mul24(sumi0, 2*ls0 + 1) + ggml_cuda_mul24(sumi1, 2*ls1 + 1);
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
 }
@@ -1073,7 +1073,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
             sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
         }
     }
-    const int sumi = sumi0*(2*ls0 + 1) + sumi1*(2*ls1 + 1);
+    const int sumi = ggml_cuda_mul24(sumi0, 2*ls0 + 1) + ggml_cuda_mul24(sumi1, 2*ls1 + 1);
 
     const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds) * 0.125f;
     return d * sumi;
@@ -1111,7 +1111,7 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     }
 
     const int ls = aux32 >> 28;
-    sumi *= 2*ls + 1;
+    sumi = ggml_cuda_mul24(sumi, 2*ls + 1);
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds) * 0.25f;
     return d * sumi;
 }
@@ -1152,7 +1152,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
         sumi = ggml_cuda_dp4a(grid_h, u1, sumi);
     }
 
-    sumi *= 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F);
+    sumi = ggml_cuda_mul24(sumi, 1 + 2*((bq3->scales[iqs/4] >> ((iqs << 1) & 0x04)) & 0x0F));
 
     const float d = __half2float(bq3->d) * __low2float(bq8_1[iqs/2].ds);
     return d * sumi;
@@ -1384,7 +1384,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     }
 
     const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
-    sumi *= ls - 32;
+    sumi = ggml_cuda_mul24(sumi, ls - 32);
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;

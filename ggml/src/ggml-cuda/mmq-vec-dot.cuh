@@ -775,7 +775,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 for (int l = 0; l < tile_C::ne; ++l) {
                     const int i = i0 + n*tile_C::I + tile_C::get_i(l);
                     const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += ggml_cuda_mul24(C.x[l], sc[k01/4]) * x_df[i*sram_stride] * dB;
                 }
             }
         }
@@ -937,7 +937,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                             }
                         }
                     }
-                    sumf_d += y_df[j*MMQ_TILE_Y_K + (k01 + k02)/QI8_1] * (sc_reg[k02/4 + 0]*sumi_d[0] + sc_reg[k02/4 + 1]*sumi_d[1]);
+                    sumf_d += y_df[j*MMQ_TILE_Y_K + (k01 + k02)/QI8_1] * (ggml_cuda_mul24(sumi_d[0], sc_reg[k02/4 + 0]) + ggml_cuda_mul24(sumi_d[1], sc_reg[k02/4 + 1]));
                 }
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += x_df[i*sram_stride] * sumf_d;
             }
