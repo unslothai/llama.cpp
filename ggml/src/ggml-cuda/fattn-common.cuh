@@ -6,11 +6,14 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
+#include "fattn-skip.h"
 #include "ggml-fa-hot.h"
 #include "cp-async.cuh"
 #include "mma.cuh"
 #include "qsa-topk-sparse.cuh"
 
+#include <atomic>
+#include <cinttypes>
 #include <cstdint>
 
 #define FATTN_KQ_STRIDE       256
@@ -38,6 +41,30 @@ static inline uint32_t ggml_cuda_fattn_fp16_sum_flag() {
         return env != nullptr && strcmp(env, "1") == 0;
     }();
     return fp16_sum ? FATTN_FP16_SUM_BIT : 0;
+}
+
+// the kernels of fattn-skip.cu
+static constexpr bool ggml_cuda_fattn_skip_types(const ggml_type type_K, const ggml_type type_V) {
+    return type_K == type_V && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0);
+}
+
+// GGML_HIP_FA_STEP_SKIP=1: does this attention take the kernels that leave out masked cells? See fattn-skip.h. Logged at the 1st, 2nd, 4th, ... launch.
+static inline bool ggml_cuda_fattn_skip_masked(const ggml_tensor * dst, const int n_embd_head) {
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    float max_bias = 0.0f;
+    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
+    if (!ggml_hip_fa_skip_masked() || !mask || !fattn_skip_wanted(Q->ne[1], K->ne[1], mask->type == GGML_TYPE_F16, mask->ne[0], mask->ne[2],
+            (size_t) mask->data, mask->nb[1], mask->nb[3], max_bias)) {
+        return false;
+    }
+    static std::atomic<int64_t> n_launch{0};
+    const int64_t n = ++n_launch;
+    if ((n & (n - 1)) == 0) {
+        GGML_LOG_INFO("%s: GGML_HIP_FA_STEP_SKIP=1, launch %" PRId64 " (head %d, n_q=%d, n_kv=%d)\n", __func__, n, n_embd_head, int(Q->ne[1]), int(K->ne[1]));
+    }
+    return true;
 }
 #endif // GGML_USE_HIP
 
@@ -108,6 +135,12 @@ using fattn_kernel_t = void (*)(
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
         const fattn_bias_indexed bias);
+
+#ifdef GGML_USE_HIP
+// fattn-skip.cu
+template <int D, int ncols1, int ncols2, bool bias_indexed, ggml_type type_KV> fattn_kernel_t ggml_hip_fattn_tile_skip_kernel();
+template <ggml_type type_KV> fattn_kernel_t ggml_hip_fattn_vec_skip_kernel();
+#endif // GGML_USE_HIP
 
 template <typename T_src, typename T_dst>
 using fattn_load_tile_t = void (*)(
@@ -921,6 +954,7 @@ void launch_fattn(
     const int warp_size = WARP_SIZE, const bool async_kv_preload = false
 #ifdef GGML_USE_HIP
     , const uint32_t n_head_log2_flags = 0 // or-ed into the n_head_log2 of the kernel
+    , T_kernel kernel_blocks = nullptr // the cells are cut into as many blocks as for this kernel, nullptr: fattn_kernel
 #endif // GGML_USE_HIP
 ) {
     constexpr int ncols = ncols1 * ncols2;
@@ -1205,7 +1239,11 @@ void launch_fattn(
 
     const dim3 block_dim(warp_size, nwarps, 1);
     int max_blocks_per_sm = 1; // Max. number of active blocks limited by occupancy.
+#ifdef GGML_USE_HIP
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, kernel_blocks ? kernel_blocks : fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+#else
     CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&max_blocks_per_sm, fattn_kernel, block_dim.x * block_dim.y * block_dim.z, nbytes_shared));
+#endif // GGML_USE_HIP
     GGML_ASSERT(max_blocks_per_sm > 0);
     int parallel_blocks = max_blocks_per_sm;
 

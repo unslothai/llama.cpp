@@ -2167,6 +2167,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
+#ifdef GGML_USE_HIP
+    // Inkling 2 on RDNA4 writes with 3 and 4 tokens per step in the kernel that can leave out masked cells, the WMMA kernel reads them all
+    if (bias_indexed && !kv_rows && Q->ne[0] == 128 && Q->ne[1] <= 4 && ggml_hip_fa_skip_masked()) {
+        return BEST_FATTN_KERNEL_TILE;
+    }
+#endif // GGML_USE_HIP
+
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * ncols2 > (Q->ne[0] <= 128 ? 8 : 16)) {
