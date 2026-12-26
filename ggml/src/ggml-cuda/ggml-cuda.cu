@@ -90,6 +90,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/kv-resident.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/qsa-topk-sparse.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/input-batch.cuh"
 #include "ggml.h"
@@ -4436,6 +4437,7 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 decltype(cuda_ctx->li_gather)                                  li_gather;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 dspark_pair                                                    pair;
+                ggml_cuda_qsa_plans                                            qsa;
 #endif
             } chunk;
             const auto chunk_start = [&](int i) {
@@ -4445,6 +4447,9 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 chunk.li_gather       = cuda_ctx->li_gather;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 chunk.pair            = pair;
+                if (use_cuda_graph && i > 0) {
+                    ggml_cuda_qsa_checkpoint(chunk.qsa, false);
+                }
 #endif
             };
             const auto chunk_restart = [&]() {
@@ -4458,6 +4463,7 @@ static void ggml_cuda_graph_evaluate(ggml_backend_cuda_context * cuda_ctx, ggml_
                 cuda_ctx->li_gather       = chunk.li_gather;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
                 pair                      = chunk.pair;
+                ggml_cuda_qsa_checkpoint(chunk.qsa, true);
 #endif
 #ifdef GGML_CUDA_HAS_MOE_DOWN
                 down_join                 = -1;

@@ -39,10 +39,28 @@ static int64_t qsa_topk_sparse_max_nkv() {
 }
 
 // per host thread: graphs are evaluated on one thread, the plan is made and consumed in the same evaluation
-static thread_local std::unordered_map<const ggml_tensor *, ggml_tensor *> qsa_plans; // attention node -> TOP_K_MASK node
+static thread_local ggml_cuda_qsa_plans                                    qsa_plans; // attention node -> TOP_K_MASK node
 static thread_local std::unordered_set<const ggml_tensor *>                qsa_skip;
 static thread_local const ggml_tensor *                                     qsa_gather_mask = nullptr;
 static thread_local const ggml_tensor *                                     qsa_gather_topk = nullptr;
+
+// TOP_K_MASK can be in an earlier, already launched chunk. Capturing its attention consumes the plan
+// even if the executable cannot be instantiated. The eager retry needs the plans at the cut again.
+// Only qsa_plans crosses a node boundary: skip and gather are consumed within their respective ops.
+void ggml_cuda_qsa_checkpoint(ggml_cuda_qsa_plans & saved, bool restore) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_QSA_OOM_RETRY");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!enabled || (saved.empty() && qsa_plans.empty())) {
+        return;
+    }
+    if (restore) {
+        qsa_plans.swap(saved);
+    } else {
+        saved = qsa_plans;
+    }
+}
 
 static bool qsa_is_view(const ggml_tensor * t) {
     return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
