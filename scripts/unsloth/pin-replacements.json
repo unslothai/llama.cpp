@@ -413,6 +413,282 @@
       "replaces": "unslothai#517",
       "lines": 1,
       "why": "the graph of a prompt group member is built by one call for both cases (with and without samplers), with the same parameters, except that picture data is a host input."
+    },
+    {
+      "pin": "unslothai#971",
+      "replaces": "unslothai#944",
+      "lines": 1,
+      "why": "the MTP file can also take the output matrix of the model"
+    },
+    {
+      "pin": "unslothai#973",
+      "replaces": "unslothai#796",
+      "lines": 4,
+      "why": "a lent KV grows only when the cells do not fit; the same line with one more condition"
+    },
+    {
+      "pin": "unslothai#973",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "a lent KV grows only when the cells do not fit; the same line with one more condition"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#378",
+      "lines": 1,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#386",
+      "lines": 4,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#678",
+      "lines": 1,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#974",
+      "replaces": "unslothai#761",
+      "lines": 4,
+      "why": "the K/V views and the masks start at the first cell of the active chats; cell 0 unless LLAMA_KV_RANGE=1"
+    },
+    {
+      "pin": "unslothai#975",
+      "replaces": "unslothai#941",
+      "lines": 21,
+      "why": "the kept plans also know layer groups and short steps; the plan search is the same with the new switches unset"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#887",
+      "lines": 7,
+      "why": "the state buffers are filled by several threads and can be made ready before; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "the state buffers are filled by several threads and can be made ready before; the copy itself is the same"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#431",
+      "lines": 2,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#626",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#796",
+      "lines": 9,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#802",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#814",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#939",
+      "lines": 1,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#978",
+      "replaces": "unslothai#796",
+      "lines": 1,
+      "why": "the compute buffers can also be used by the picture encoder; unchanged with the switch off"
+    },
+    {
+      "pin": "unslothai#979",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the KV step also counts the room for the reply"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#651",
+      "lines": 1,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#684",
+      "lines": 2,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#706",
+      "lines": 1,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#854",
+      "lines": 3,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#980",
+      "replaces": "unslothai#901",
+      "lines": 2,
+      "why": "the same lines with the kept buffers and the gathered rows beside them; the release of the group buffers moved into a function"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#416",
+      "lines": 1,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#523",
+      "lines": 2,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#534",
+      "lines": 6,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#675",
+      "lines": 19,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#981",
+      "replaces": "unslothai#784",
+      "lines": 2,
+      "why": "the fusion matcher and the kernels take more shapes; the old shapes give the same launch"
+    },
+    {
+      "pin": "unslothai#988",
+      "replaces": "unslothai#905",
+      "lines": 1,
+      "why": "a DFlash2 draft can end earlier; unchanged with the variable unset"
+    },
+    {
+      "pin": "unslothai#989",
+      "replaces": "unslothai#517",
+      "lines": 3,
+      "why": "prompt groups also accept looped layers; unchanged with the switch off"
+    },
+    {
+      "pin": "unslothai#990",
+      "replaces": "unslothai#668",
+      "lines": 1,
+      "why": "the up copies of a prompt group ask the new chain first; without LLAMA_MOE_PROMPT_CHAIN=1 it answers no and the old line runs"
+    },
+    {
+      "pin": "unslothai#965",
+      "replaces": "unslothai#651",
+      "lines": 1,
+      "why": "the list of ids is still used, but only with the ids of the matmuls that run on a device"
+    },
+    {
+      "pin": "unslothai#977",
+      "replaces": "unslothai#973",
+      "lines": 3,
+      "why": "the same lines with the KV window beside them; without --kv-window the old path runs"
+    },
+    {
+      "pin": "unslothai#983",
+      "replaces": "unslothai#799",
+      "lines": 2,
+      "why": "the lookup reads the ids where they are only with LLAMA_MOE_CACHE_IDS_IN_PLACE=1; else the copy of before"
+    },
+    {
+      "pin": "unslothai#984",
+      "replaces": "unslothai#537",
+      "lines": 2,
+      "why": "the pass of the copied experts is queued on its own stream only with GGML_CUDA_MOE_MISS_STREAM=1; else the order of before"
+    },
+    {
+      "pin": "unslothai#986",
+      "replaces": "unslothai#584",
+      "lines": 13,
+      "why": "the matcher of the expert tail also takes the whole tail of a short step; without GGML_CUDA_MOE_STEP_TAIL=1 the same nodes match as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#563",
+      "lines": 1,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#617",
+      "lines": 1,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#822",
+      "lines": 2,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#987",
+      "replaces": "unslothai#981",
+      "lines": 2,
+      "why": "only a HIP build with GGML_HIP_STEP_FUSE=1 takes the new way; any other build or setting matches the same nodes as before"
+    },
+    {
+      "pin": "unslothai#967",
+      "replaces": "unslothai#568",
+      "lines": 1,
+      "why": "test only: when the indices differ, the scores of the picks are compared, equal scores may take each other's place"
+    },
+    {
+      "pin": "unslothai#975",
+      "replaces": "unslothai#960",
+      "lines": 6,
+      "why": "with kept plans on, the scheduler asks for a compact plan of the graph; without them the check of another graph as before, and the check also runs while the plans are paused"
+    },
+    {
+      "pin": "unslothai#992",
+      "replaces": "unslothai#990",
+      "lines": 4,
+      "why": "the same check also accepts the names of the ROCm backend; on CUDA it gives the same answer"
+    },
+    {
+      "pin": "unslothai#995",
+      "replaces": "unslothai#965",
+      "lines": 4,
+      "why": "test only: test-lm-few-rows takes an argument and also runs with a split group"
+    },
+    {
+      "pin": "unslothai#976",
+      "replaces": "unslothai#536",
+      "lines": 16,
+      "why": "the state buffers are filled by several threads, can be made ready before, and stop asking for huge pages where that stalls; the copy itself is the same"
     }
   ]
 }
