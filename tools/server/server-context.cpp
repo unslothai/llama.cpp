@@ -10438,6 +10438,23 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
+                // A zero-length completion fills the prompt cache. Finish only once its last row has been decoded.
+                if (slot.n_predict_max == 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION &&
+                        (slot.task->params.res_type == TASK_RESPONSE_TYPE_NONE || slot.task->params.res_type == TASK_RESPONSE_TYPE_OAI_CMPL)) {
+                    static const bool prompt_only = [] {
+                        const char * env = getenv("LLAMA_SERVER_ZERO_PREDICT");
+                        return env == nullptr || std::strcmp(env, "0") != 0;
+                    }();
+                    if (prompt_only) {
+                        slot.i_batch = -1;
+                        slot.stop = STOP_TYPE_LIMIT_TOKEN;
+                        slot.print_timings();
+                        send_final_response(slot);
+                        slot.release();
+                        return;
+                    }
+                }
+
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 
