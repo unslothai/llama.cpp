@@ -141,7 +141,7 @@ check("marker separated by code is refused",
       flagged("# lint:network-retry-allow reason here\necho hi\ncurl -sS https://e.com"))
 
 print("check_workflow_network_retries: downloading actions")
-CCACHE = "hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03"
+CCACHE = "hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af"
 bare = {"jobs": {"a": {"steps": [{"name": "ccache", "uses": CCACHE}]}}}
 check("bare ccache-action is flagged", bool(check_doc(bare)))
 coe = {"jobs": {"a": {"steps": [{"name": "ccache", "uses": CCACHE, "continue-on-error": True}]}}}
