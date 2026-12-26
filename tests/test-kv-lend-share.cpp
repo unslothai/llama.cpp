@@ -84,13 +84,13 @@ static llama_context_params context_params() {
     return cp;
 }
 
-static bool decode(llama_context * ctx, int n_vocab, int pos, int n, std::vector<float> * out) {
+static bool decode(llama_context * ctx, int n_vocab, int pos, int n, std::vector<float> * out, llama_seq_id seq = 0) {
     llama_batch batch = llama_batch_init(n, 0, 1);
     for (int i = 0; i < n; i++) {
         batch.token[i]     = (pos + i)*31 % n_vocab;
         batch.pos[i]       = pos + i;
         batch.n_seq_id[i]  = 1;
-        batch.seq_id[i][0] = 0;
+        batch.seq_id[i][0] = seq;
         batch.logits[i]    = i == n - 1;
     }
     batch.n_tokens = n;
@@ -162,7 +162,7 @@ static bool check(const char * name, const run & r, const run & ref, bool lends,
 }
 
 // Gemma 4 and its assistant: the draft has no KV of its own, it reads the cells of its target, so every growth has to give it the new ones
-static gguf_context_ptr gemma4_meta(bool assistant) {
+static gguf_context_ptr gemma4_meta(bool assistant, uint32_t n_swa = 64) {
     gguf_context_ptr meta(gguf_init_empty());
     const std::string arch = assistant ? "gemma4-assistant" : "gemma4";
     auto u32 = [&](const char * key, uint32_t v) { gguf_set_val_u32(meta.get(), (arch + key).c_str(), v); };
@@ -179,7 +179,7 @@ static gguf_context_ptr gemma4_meta(bool assistant) {
     u32(".attention.value_length",           16);
     u32(".attention.key_length_swa",         16);
     u32(".attention.value_length_swa",       16);
-    u32(".attention.sliding_window",         64);
+    u32(".attention.sliding_window",         n_swa);
     u32(".embedding_length_per_layer_input", 0);
     u32(".rope.dimension_count",             16);
     u32(".rope.dimension_count_swa",         16);
@@ -290,6 +290,78 @@ static bool check_view(const char * name) {
     return ok;
 }
 
+// an SWA cache with cells for one window (n_seq_resident) beside two running sequences: a batch or a restore that finds no room there is refused
+// as without lending, and the lent KV does not grow for it: the SWA cache would keep its size, and the MoE cache would lose the memory for nothing
+static bool check_window(const char * name) {
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    gguf_context_ptr meta = gemma4_meta(false, 128);
+    llama_model_ptr model(llama_model_init_from_user(meta.get(), set_tensor, nullptr, mp));
+    if (!model) {
+        printf("%-34s FAIL: no model\n", name);
+        return false;
+    }
+    bool ok = true;
+    std::vector<float> logits[3];
+    std::string        steps [3];
+    int n_grow[3][3] = {}; // after the refused batch, the refused restore, and at the end
+    for (int arm = 0; arm < 3; arm++) { // no lending, lending, lending with a growth for every refusal
+        set_env("LLAMA_KV_LEND",            arm > 0 ? "768" : "");
+        set_env("LLAMA_KV_LEND_ANY_DEVICE", arm > 0 ? "1"   : "");
+        set_env("LLAMA_KV_LEND_GROW_ANY",   arm > 1 ? "1"   : "");
+        const int grow0 = g_n_grow;
+        llama_context_params cp = context_params();
+        cp.swa_full       = false;
+        cp.n_seq_max      = 3;
+        cp.n_seq_resident = 1;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        if (!ctx || llama_n_seq_resident(ctx.get()) != 1) {
+            printf("%-34s FAIL: no context for one resident sequence\n", name);
+            return false;
+        }
+        const auto step = [&](llama_seq_id seq, int pos, int n) {
+            const bool res = decode(ctx.get(), 128, pos, n, &logits[arm], seq);
+            steps[arm] += res ? '+' : '-';
+            return res;
+        };
+        // 256 SWA cells: the window of the first sequence and 128 tokens of the second, the next ones have no room
+        for (int pos = 0; pos < 256; pos += 64) {
+            step(0, pos, 64);
+        }
+        step(1, 0, 64);
+        step(1, 64, 64);
+        ok = ok && !step(1, 128, 64);
+        n_grow[arm][0] = g_n_grow - grow0;
+
+        // a third window has no room either
+        std::vector<uint8_t> state(llama_state_seq_get_size(ctx.get(), 1));
+        ok = ok && llama_state_seq_get_data(ctx.get(), state.data(), state.size(), 1) == state.size();
+        ok = ok && llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 2) == 0;
+        n_grow[arm][1] = g_n_grow - grow0;
+
+        // the first sequence is gone: the restore has room
+        ok = ok && llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+        ok = ok && llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 2) == state.size();
+        step(2, 128, 1);
+
+        // so has the refused batch, and the KV grows when its cells run out
+        ok = ok && llama_memory_seq_rm(llama_get_memory(ctx.get()), 2, -1, -1);
+        for (int pos = 128; pos < 1024; pos += 64) {
+            step(1, pos, 64);
+        }
+        n_grow[arm][2] = g_n_grow - grow0;
+        set_env("LLAMA_KV_LEND",            "");
+        set_env("LLAMA_KV_LEND_ANY_DEVICE", "");
+        set_env("LLAMA_KV_LEND_GROW_ANY",   "");
+    }
+    const bool same = logits[0] == logits[1] && logits[0] == logits[2] && steps[0] == steps[1] && steps[0] == steps[2];
+    ok = ok && same && n_grow[0][2] == 0 && n_grow[1][0] == 0 && n_grow[1][1] == 0 && n_grow[1][2] == 1 && n_grow[2][0] > 0;
+    printf("%-34s %s: growths %d/%d/%d, for every refusal %d/%d/%d, steps %s %s %s, logits %s\n", name, ok ? "OK" : "FAIL",
+        n_grow[1][0], n_grow[1][1], n_grow[1][2], n_grow[2][0], n_grow[2][1], n_grow[2][2],
+        steps[0].c_str(), steps[1].c_str(), steps[2].c_str(), same ? "equal" : "DIFFER");
+    return ok;
+}
+
 // what the memory fitting reads: a model without allocations
 static bool check_fit(const char * name, const gguf_context * meta, const char * lend, const char * share, bool shares) {
     llama_model_params mp = llama_model_default_params();
@@ -337,6 +409,7 @@ int main() {
         ok &= check("lending, sharing off",     run_pair(model.get(), "256", "0"), ref, true,  false);
     }
     ok &= check_view("a draft that reads the target's KV");
+    ok &= check_window("no room in the SWA cache");
     ok &= check_fit("fit: default",                    meta.get(), "",    "unset", false);
     ok &= check_fit("fit: sharing",                    meta.get(), "",    "",  true);
     ok &= check_fit("fit: lending",                    meta.get(), "256", "",  false);

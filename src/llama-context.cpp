@@ -4345,8 +4345,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
-                    // KV lend: the allocated cells are fragmented or the batch counted short: grow and retry
-                    if (kv_lend.active && kv_lend.n_phys < kv_lend.n_logical &&
+                    // KV lend: the allocated cells are fragmented or the batch counted short: grow and retry. A batch that fits behind the last
+                    // cell was refused by a part that keeps its size in a growth (the windows of an SWA cache, the recurrent rows): no growth helps
+                    if (kv_lend.active && kv_lend.n_phys < kv_lend.n_logical && !kv_lend_fits((uint64_t) kv_lend_extent() + balloc->get_n_tokens()) &&
                             kv_lend_grow(std::max(2*kv_lend.n_phys, kv_lend_used() + balloc->get_n_tokens()), "no memory slot")) {
                         continue;
                     }
@@ -8766,6 +8767,9 @@ bool llama_context::kv_lend_restore_retry(const char * what) {
     }
     const uint32_t need = llama_kv_cache_restore_need;
     llama_kv_cache_restore_need = 0;
+    if (kv_lend_fits((uint64_t) kv_lend_used() + need)) {
+        return false; // the SWA cache had no room: it keeps its size in a growth
+    }
     return kv_lend_grow(kv_lend_used() + need, what);
 }
 
@@ -9491,6 +9495,13 @@ uint32_t llama_context::kv_lend_used() const {
         return 0;
     }
     return (uint32_t) std::max<int32_t>(0, kv->n_cells_used(nullptr, 0, nullptr));
+}
+
+// whether the allocated cells hold n of them: a memory that refuses all the same is not helped by a growth
+// (LLAMA_KV_LEND_GROW_ANY=1: never, every refusal grows the KV, up to the whole context)
+bool llama_context::kv_lend_fits(uint64_t n) const {
+    const char * env = getenv("LLAMA_KV_LEND_GROW_ANY");
+    return n <= kv_lend.n_phys && (env == nullptr || atoi(env) == 0);
 }
 
 static void llama_kv_lend_log_drop(ggml_log_level, const char *, void *) {}
