@@ -69,6 +69,10 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #if !defined(GGML_USE_HIP)
 #define GGML_CUDA_INTERNAL_CACHE_ASYNC // ops on side streams
 #define CUDA_CACHE_ASSIGN_WARP // GGML_CUDA_CACHE_ASSIGN_QUICK, needs __match_any_sync
+// a build only for older cards runs on newer ones too, but its kernels have no warp scan: they take the serial one
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+#define CUDA_CACHE_ASSIGN_WARP_HERE
+#endif
 #endif
 
 #define CUDA_CACHE_BLOCK_SIZE 256
@@ -301,7 +305,7 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
-#if defined(CUDA_CACHE_ASSIGN_WARP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
     if constexpr (quick) {
         if (threadIdx.x < WARP_SIZE) {
             const int          i      = threadIdx.x;
@@ -344,7 +348,7 @@ static __global__ void cache_assign(
     __syncthreads();
 
     int n_miss_quick = 0;
-#if defined(CUDA_CACHE_ASSIGN_WARP) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
     if constexpr (quick) {
         if (threadIdx.x < WARP_SIZE) {
             const int          k      = threadIdx.x;
@@ -369,7 +373,12 @@ static __global__ void cache_assign(
     if (threadIdx.x == 0) {
         int n     = n_miss_quick;
         int n_hit = 0;
-        for (int k = quick ? n_uniq : 0; k < n_uniq; ++k) {
+#ifdef CUDA_CACHE_ASSIGN_WARP_HERE
+        const int k_serial = quick ? n_uniq : 0; // the warp has sorted all of them
+#else
+        const int k_serial = 0;
+#endif
+        for (int k = k_serial; k < n_uniq; ++k) {
             const int32_t s = s_slot[s_uniq[k]];
             if (s < 0) {
                 s_miss[n++] = k;
@@ -608,7 +617,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
         static std::atomic<uint32_t> logged{0};
         const uint32_t form = (quick ? 1 : 0) + (ggml_is_contiguous(ids) ? 0 : 2);
         if ((logged.fetch_or(1u << form) & (1u << form)) == 0) {
-            GGML_LOG_INFO("%s: lookup of %d experts%s%s\n", __func__, (int) ggml_nelements(ids), quick ? ", scans by one warp (GGML_CUDA_CACHE_ASSIGN_QUICK=1)" : "",
+            GGML_LOG_INFO("%s: lookup of %d experts%s%s\n", __func__, (int) ggml_nelements(ids), quick ? ", scans by one warp if this build has them for the card (GGML_CUDA_CACHE_ASSIGN_QUICK=1)" : "",
                 ggml_is_contiguous(ids) ? "" : ", ids read where the top-k left them (LLAMA_MOE_CACHE_IDS_IN_PLACE=1)");
         }
     }
