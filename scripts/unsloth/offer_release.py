@@ -6,7 +6,8 @@
 Until they pair, both stay pre-releases, which Studio skips. To hold a release back, add
 `hold: <reason>` to its notes, or set RELEASE_HOLD before it is published. To take one back,
 add `withdrawn: <reason>` to its notes first, then mark both as pre-releases again: it is not
-offered again, and Studio moves PCs that have it to the release that is the latest instead.
+offered again, and Studio offers PCs that have it the way back to the latest release. Both lines
+also count in the notes of a whisper.cpp release, for that release alone.
 """
 
 from __future__ import annotations
@@ -76,6 +77,11 @@ def hold_reason(release: dict) -> str | None:
     return (line.group(1) or "no reason given") + " (release notes)" if line else None
 
 
+def whisper_releases() -> list[dict]:
+    """Without the held ones: users get the release before, so that one has to pair."""
+    return [r for r in releases(WHISPER_REPO) if hold_reason(r) is None]
+
+
 def absent_assets(release: dict, manifest: dict) -> list[str]:
     held = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
     named = {a.get("asset_name") or a.get("asset") for a in manifest.get("artifacts") or []}
@@ -119,7 +125,7 @@ def why_not_paired(tag: str, tree: str, manifest: dict) -> str | None:
 
 
 def check(tag: str, tree: str, seen: dict[str, str]) -> dict | None:
-    public = releases(WHISPER_REPO)
+    public = whisper_releases()
     if not public:
         return None
     # Only the newest counts: outside macOS the installer looks at no other.
@@ -157,7 +163,7 @@ def offer(tag: str, partner: dict | None) -> None:
 def finish_partner(release: dict, dry_run: bool) -> int:
     """Clear a mark left on the partner of an offered release, e.g. one offered by hand."""
     tag = release["tag_name"]
-    whisper = releases(WHISPER_REPO)
+    whisper = whisper_releases()
     if not whisper or not whisper[0]["prerelease"] or hold_reason(release) is not None:
         print("every llama.cpp release is offered already; nothing to do")
         return 0
@@ -166,10 +172,11 @@ def finish_partner(release: dict, dry_run: bool) -> int:
     if partner and partner["prerelease"]:
         name = partner["tag_name"]
         # The downloads took time, as in run().
-        now, whisper = newest_llama(), releases(WHISPER_REPO)
+        now, whisper = newest_llama(), whisper_releases()
         if (
             (now["tag_name"], now["prerelease"]) != (tag, False)
             or hold_reason(now) is not None
+            or not whisper
             or (whisper[0]["tag_name"], whisper[0]["prerelease"]) != (name, True)
         ):
             print("::notice::the release pages changed during the check; the next run looks again")
