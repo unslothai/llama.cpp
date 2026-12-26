@@ -302,9 +302,22 @@ public:
     std::condition_variable cv;
     std::atomic<bool>       stop { false };
 
-    // the caller holds the mutex
-    void start(std::function<void()> f) {
-        threads.emplace_back(std::move(f));
+    // The caller holds the mutex. Both building ahead and saving the file are optional.
+    // If a thread cannot start, leave the file dirty for the next add or begin.
+    bool start(std::function<void()> f) {
+        try {
+            threads.emplace_back(std::move(f));
+            return true;
+        } catch (const std::system_error &) {
+            static const bool fallback = [] {
+                const char * env = getenv("GGML_VK_WORKER_FALLBACK");
+                return env == nullptr || std::strcmp(env, "0") != 0;
+            }();
+            if (!fallback) {
+                throw;
+            }
+            return false;
+        }
     }
 
     size_t size() const { return threads.size(); }
@@ -472,10 +485,17 @@ public:
         if (users == 0) {
             return;
         }
-        jobs.emplace(rank, std::make_pair(group, std::move(job)));
+        const auto queued = jobs.emplace(rank, std::make_pair(group, std::move(job)));
         n_jobs = jobs.size();
         if (w.size() < std::min(n_threads, jobs.size() + n_busy)) {
-            w.start([this] { run(); });
+            if (!w.start([this] { run(); }) && w.size() == 0) {
+                // No worker can take this job. Drop its captures after unlocking.
+                // A step that needs the pipeline will build it on demand.
+                job = std::move(queued->second.second);
+                jobs.erase(queued);
+                n_jobs = jobs.size();
+                return;
+            }
         }
         w.cv.notify_one();
     }
