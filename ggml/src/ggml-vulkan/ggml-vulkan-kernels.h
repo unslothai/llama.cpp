@@ -24,7 +24,9 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -182,13 +184,15 @@ inline shader_map read(const settings & s, uint64_t key) {
     if (s.dir.empty()) {
         return {};
     }
-    FILE * f = open_file(file_path(s.dir, key), false);
+    // A refused allocation while merging the previous file must also close it.
+    const auto close_file = [](FILE * f) { fclose(f); };
+    std::unique_ptr<FILE, decltype(close_file)> f(open_file(file_path(s.dir, key), false), close_file);
     if (f == nullptr) {
         return {};
     }
     std::vector<uint8_t> data;
     file_header h = {};
-    bool ok = fread(&h, sizeof(h), 1, f) == 1 && memcmp(h.magic, MAGIC, sizeof(MAGIC)) == 0 && h.key == key && h.size <= s.max_bytes;
+    bool ok = fread(&h, sizeof(h), 1, f.get()) == 1 && memcmp(h.magic, MAGIC, sizeof(MAGIC)) == 0 && h.key == key && h.size <= s.max_bytes;
     if (ok) {
         // the length before the memory: the size field of a damaged file can be anything up to the limit
         std::error_code ec;
@@ -197,9 +201,9 @@ inline shader_map read(const settings & s, uint64_t key) {
     }
     if (ok) {
         data.resize((size_t) h.size);
-        ok = fread(data.data(), 1, data.size(), f) == data.size() && hash(data.data(), data.size()) == h.checksum;
+        ok = fread(data.data(), 1, data.size(), f.get()) == data.size() && hash(data.data(), data.size()) == h.checksum;
     }
-    fclose(f);
+    f.reset();
     return ok ? unpack(data) : shader_map();
 }
 
@@ -320,7 +324,11 @@ inline bool write(const settings & s, uint64_t key, const shader_map & shaders) 
         fs::remove(tmp, ec);
         return false;
     }
-    trim(s, path);
+    try {
+        trim(s, path);
+    } catch (const std::bad_alloc &) {
+        // the file is there, the next save counts the others
+    }
     return true;
 }
 
@@ -407,9 +415,10 @@ public:
             return;
         }
         const shader_id id = id_of(text);
+        std::vector<uint32_t> copy = words; // before the entry: one without words would spoil the file
         std::lock_guard<std::mutex> guard(w.mutex);
         used.insert(id);
-        shaders[id] = words;
+        shaders[id] = std::move(copy);
         dirty = true;
         last  = std::chrono::steady_clock::now();
         if (users > 0 && w.size() == 0) {
@@ -423,6 +432,7 @@ public:
         std::lock_guard<std::mutex> guard(users_mutex);
         std::lock_guard<std::mutex> g(w.mutex);
         users++;
+        dirty = dirty || unsaved;
         if (dirty && w.size() == 0) {
             w.start([this] { run(); });
         }
@@ -447,15 +457,36 @@ private:
             while (!w.stop && std::chrono::steady_clock::now() < last + quiet) {
                 w.cv.wait_for(lock, quiet);
             }
-            if (!dirty) {
+            if (!dirty && !unsaved) {
                 return;
             }
-            dirty = false;
-            shader_map out = shaders;
-            const auto keep = used;
-            lock.unlock();
-            save(out, keep);
-            lock.lock();
+            const bool last_try = w.stop;
+            dirty   = false;
+            unsaved = false;
+            try {
+                shader_map out = shaders;
+                const auto keep = used;
+                lock.unlock();
+                save(out, keep);
+                lock.lock();
+            } catch (const std::bad_alloc &) {
+                // Saving is optional: the shaders stay in memory. The next one that is added, or the last end, tries again with all of them.
+                // One that was added during this save has set dirty already.
+                static const bool fallback = [] {
+                    const char * env = getenv("GGML_VK_SAVE_FALLBACK");
+                    return env == nullptr || std::strcmp(env, "0") != 0;
+                }();
+                if (!fallback) {
+                    throw;
+                }
+                if (!lock.owns_lock()) {
+                    lock.lock();
+                }
+                unsaved = true;
+                if (last_try) {
+                    return; // the next begin starts a thread for them
+                }
+            }
         }
     }
 
@@ -483,7 +514,8 @@ private:
     // under w.mutex
     shader_map shaders;
     std::unordered_set<shader_id, shader_id_hash> used;
-    bool dirty = false;
+    bool dirty   = false; // shaders to write
+    bool unsaved = false; // a save failed, the shaders of it are not in the file
     std::chrono::steady_clock::time_point last;
     const size_t n_read;
 

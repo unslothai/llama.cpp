@@ -3,6 +3,7 @@
 #include "../ggml/src/ggml-vulkan/ggml-vulkan-kernels.h"
 
 #include <fstream>
+#include <new>
 
 #ifdef __linux__
 #include <sys/resource.h>
@@ -10,6 +11,31 @@
 #endif
 
 using namespace ggml_vk_kernels;
+
+// memory runs out for the threads of the backend, not for this test
+static thread_local bool  is_test_thread = false;
+static std::atomic<bool>  refuse_memory { false };
+static std::atomic<int>   n_refused { 0 };
+
+#ifdef __GNUC__
+#define NOINLINE __attribute__((noinline)) // gcc takes an inlined free() for a mismatch
+#else
+#define NOINLINE
+#endif
+NOINLINE void * operator new(size_t size) {
+    if (refuse_memory && !is_test_thread && size >= 1000) {
+        n_refused++;
+        throw std::bad_alloc();
+    }
+    if (void * p = malloc(size ? size : 1)) {
+        return p;
+    }
+    throw std::bad_alloc();
+}
+NOINLINE void * operator new(size_t size, const std::nothrow_t &) noexcept { return malloc(size ? size : 1); }
+NOINLINE void operator delete(void * p) noexcept { free(p); }
+NOINLINE void operator delete(void * p, const std::nothrow_t &) noexcept { free(p); }
+NOINLINE void operator delete(void * p, size_t) noexcept { free(p); }
 
 static int n_fail = 0;
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: FAILED: %s\n", __FILE__, __LINE__, #x); n_fail++; } } while (0)
@@ -412,6 +438,59 @@ static void test_no_threads(const settings & s) {
     CHECK(read(s, 99).size() == 2);
 }
 
+static void wait_refused(int n) {
+    for (int i = 0; i < 500 && n_refused < n; ++i) {
+        sleep_ms(10);
+    }
+    CHECK(n_refused >= n);
+    sleep_ms(20);
+}
+
+// memory runs out while the file is written: the process goes on, and the next save has every shader
+static void test_no_memory(const settings & s) {
+    std::vector<uint32_t> w;
+    const auto x = make(500, 1), y = make(600, 2), z = make(700, 3);
+    CHECK(write(s, 55, { { id_of("older"), make(800, 4) } }));
+    {
+        shader_file f(s, 55, std::chrono::milliseconds(20));
+        f.begin();
+        refuse_memory = true;
+        f.add("x", x);
+        wait_refused(1);
+        f.add("y", y);
+        wait_refused(2);
+        CHECK(f.find("x", w) && w == x && f.find("y", w) && w == y);
+        CHECK(read(s, 55).size() == 1); // the old file is whole
+        refuse_memory = false;
+        f.add("z", z);
+        for (int i = 0; i < 500 && read(s, 55).size() < 4; ++i) {
+            sleep_ms(10);
+        }
+        CHECK(read(s, 55).size() == 4);
+
+        // no shader comes after the save that failed: the last end writes it
+        const int n = n_refused;
+        refuse_memory = true;
+        f.add("last", x);
+        wait_refused(n + 1);
+        refuse_memory = false;
+        f.end();
+        CHECK(read(s, 55).size() == 5);
+
+        // also the last end has no memory: the next context writes it
+        f.begin();
+        refuse_memory = true;
+        f.add("later", y);
+        f.end();
+        refuse_memory = false;
+        CHECK(read(s, 55).size() == 5);
+        f.begin();
+        f.end();
+        CHECK(read(s, 55).size() == 6);
+    }
+    CHECK(count(s.dir, ".tmp") == 0);
+}
+
 static void test_no_threads_as_before(const settings &) {
     setenv("GGML_VK_WORKER_FALLBACK", "0", 1);
     builder b(3);
@@ -432,6 +511,7 @@ static void test_no_threads_as_before(const settings &) {
 #endif
 
 int main() {
+    is_test_thread = true;
     std::error_code ec;
     settings s;
     const auto now = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -454,6 +534,7 @@ int main() {
     fs::create_directories(s.dir, ec);
     fs::permissions(s.dir, fs::perms::all, ec); // the child may be another user
     in_child("no threads", s, test_no_threads);
+    in_child("no memory", s, test_no_memory);
     in_child("no threads, GGML_VK_WORKER_FALLBACK=0", s, test_no_threads_as_before);
     fs::remove_all(s.dir, ec);
 #endif
