@@ -5,7 +5,8 @@
 
 Until they pair, both stay pre-releases, which Studio skips. To hold a release back, add
 `hold: <reason>` to its notes, or set RELEASE_HOLD before it is published. To take one back,
-add `withdrawn: <reason>` to its notes first, then mark both as pre-releases.
+add `withdrawn: <reason>` to its notes first, then mark both as pre-releases: Studio offers PCs
+that have it the way back. Both lines also work in the notes of a whisper.cpp release.
 """
 
 from __future__ import annotations
@@ -76,6 +77,7 @@ def hold_reason(release: dict) -> str | None:
 
 
 def whisper_releases() -> list[dict]:
+    """Without held ones: users get the release before, so that one has to pair."""
     return [r for r in releases(WHISPER_REPO) if hold_reason(r) is None]
 
 
