@@ -4067,9 +4067,22 @@ struct test_indexer_top_k : public test_case {
         return i1 == i2;
     }
 
+    // the scores of the CPU, from the comparison of the node before the picks
+    std::vector<float> score;
+
     double err(const float * a, const float * b, size_t n) override {
-        // the indices per row as sets
         double diff = 0.0;
+        if (n == (size_t) (kv*nb)) {
+            score.assign(b, b + n);
+            for (size_t i = 0; i < n; ++i) {
+                // small integers times 1/8 are exact, a hidden pool has -inf or the lowest value
+                diff += a[i] == b[i] || (a[i] < -1e30f && b[i] < -1e30f) ? 0.0 : 1.0;
+            }
+            return diff;
+        }
+        // k different pools per row with the best scores. Pools with the same score at the border can take each other's place
+        // (kv=2047,nb=1: four pools with 21.375 for the last two places)
+        const bool have_score = score.size() == (size_t) (kv*nb) && n == (size_t) (k*nb);
         for (size_t r = 0; r + k <= n; r += k) {
             std::vector<int32_t> ia(k), ib(k);
             for (int64_t c = 0; c < k; ++c) {
@@ -4078,7 +4091,20 @@ struct test_indexer_top_k : public test_case {
             }
             std::sort(ia.begin(), ia.end());
             std::sort(ib.begin(), ib.end());
-            diff += ia == ib ? 0.0 : 1.0;
+            bool ok = ia == ib;
+            if (!ok && have_score && ia.front() >= 0 && ia.back() < kv && ib.front() >= 0 && ib.back() < kv &&
+                    std::adjacent_find(ia.begin(), ia.end()) == ia.end()) {
+                const float * row = score.data() + r/k*kv;
+                std::vector<float> sa(k), sb(k);
+                for (int64_t c = 0; c < k; ++c) {
+                    sa[c] = row[ia[c]];
+                    sb[c] = row[ib[c]];
+                }
+                std::sort(sa.begin(), sa.end());
+                std::sort(sb.begin(), sb.end());
+                ok = sa == sb;
+            }
+            diff += ok ? 0.0 : 1.0;
         }
         return diff;
     }
