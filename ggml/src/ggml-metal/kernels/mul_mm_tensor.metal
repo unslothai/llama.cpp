@@ -482,7 +482,7 @@ static inline void mul_mm_tensor_unpack(device const block_q6_K * x, int sb, thr
     }
 }
 
-template<typename block_q, int NRB>
+template<typename block_q, int NRB, typename T1 = float>
 kernel void kernel_mul_mm_tensor_sub(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * srcA,
@@ -507,8 +507,8 @@ kernel void kernel_mul_mm_tensor_sub(
     const int ra = tgpig.y * NRA;
     const int rb = tgpig.x * NRB;
 
-    device float * ptrB = (device float *)(srcB + args.nb12*i12 + args.nb13*i13);
-    const int strideB = args.nb11 / sizeof(float);
+    device T1 * ptrB = (device T1 *)(srcB + args.nb12*i12 + args.nb13*i13);
+    const int strideB = args.nb11 / sizeof(T1);
 
     auto tA = tensor(sa,   dextents<int32_t, 2>(NK, NRA));
     auto tB = tensor(ptrB, dextents<int32_t, 2>(K, N), array<int, 2>({1, strideB}));
@@ -570,6 +570,17 @@ template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr128")]] kernel mul_mm_tens
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr32")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 32>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr64")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 64>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr128")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 128>;
+
+// src1 converted to 16 bit beforehand (GGML_METAL_MM_F16_ACT)
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q4_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q4_K, 128, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q5_K, 128, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr32_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 32, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr64_f16")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 64, half>;
+template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr128_f16")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 128, half>;
 
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>

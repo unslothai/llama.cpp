@@ -1093,7 +1093,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_m
 
     const bool has_tensor = props_dev->has_tensor;
 
-    const int nrb_small = has_tensor ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
+    // converted activations: the narrow tile exists for the whole sub-block kernels only
+    const bool cvt = tsrc1 != op->src[1]->type;
+
+    const int nrb_small = has_tensor && (!cvt || ggml_metal_op_mul_mat_tensor_sub_nrb(op) > 0) ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
     const int NRB       = nrb_small > 0 ? nrb_small : SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
     const bool prec_bf16 = props_dev->has_bfloat &&
@@ -1126,7 +1129,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_m
     // src1 rows per tile of the kernels that unpack whole sub-blocks, 0 = the generic one
     const int nrb_sub = use_tensor ? ggml_metal_op_mul_mat_tensor_sub_nrb(op) : 0;
     if (nrb_sub > 0) {
-        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d", ggml_type_name(tsrc0), nrb_sub);
+        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d%s", ggml_type_name(tsrc0), nrb_sub, cvt ? "_f16" : "");
     }
 
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
