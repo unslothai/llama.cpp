@@ -222,7 +222,7 @@ kernel void kernel_rms_norm_mul_sigmul_f32_4(
     device float4 * y = (device float4 *) (dst + i03*args.nb3 + i02*args.nb2 + i01*args.nb1);
     for (int i00 = tpitg.x; i00 < args.ne00_t; i00 += ntg.x) {
         const float4 n = (x[i00]*scale)*f0[i00];
-        const float4 g = 1 / (1 + exp(-z[i00]));
+        const float4 g = args.silu != 0 ? z[i00] / (1 + exp(-z[i00])) : 1 / (1 + exp(-z[i00]));
         y[i00] = n * g;
     }
 }

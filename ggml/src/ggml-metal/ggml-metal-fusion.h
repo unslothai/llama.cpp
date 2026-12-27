@@ -52,6 +52,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_GDN_CONV_STEP,     // CONCAT + CPY (conv cache) + SSM_CONV + UNARY (silu) + 2 x (RMS_NORM + SCALE): linear-attention conv step, one token
     GGML_METAL_FUSION_GDN_DELTA_STEP,    // ADD + UNARY (softplus) + MUL + UNARY (sigmoid) (gates) + GATED_DELTA_NET + CPY (state cache) + NORM_MUL_SIGMUL: linear-attention delta step, one token
     GGML_METAL_FUSION_QSA_TOPK,          // [[GET_ROWS +] FILL +] [LIGHTNING_INDEXER +] TOP_K + TOP_K_MASK: the QSA block selection
+    GGML_METAL_FUSION_GDN_CONV_REPLAY,   // GET_ROWS + CONCAT + CPY (conv hist) + CONT + SSM_CONV + SILU + 2 x (RMS_NORM + SCALE): rs_replay conv step (1..8 tokens)
+    GGML_METAL_FUSION_GDN_DELTA_REPLAY,  // gates + GATED_DELTA_NET (replay) + CPY (state) + 4 x CPY (pending k/v/g/b) + NORM_MUL_SIGMUL: rs_replay delta step (1..8 tokens)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

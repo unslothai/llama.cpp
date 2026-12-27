@@ -619,7 +619,7 @@ kernel void kernel_gdn_delta_step_f32_impl(
 
         for (int i00 = tiisg; i00 < args.ne00_t; i00 += args.nth) {
             const float4 xz = zr[i00];
-            yg[i00] = 1 / (1 + exp(-xz));
+            yg[i00] = args.silu != 0 ? xz / (1 + exp(-xz)) : 1 / (1 + exp(-xz));
         }
     }
 
@@ -644,3 +644,327 @@ template [[host_name("kernel_gdn_delta_step_f32_4")]]  kernel kernel_gdn_delta_s
 template [[host_name("kernel_gdn_delta_step_f32_8")]]  kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<8>;
 template [[host_name("kernel_gdn_delta_step_f32_16")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<16>;
 template [[host_name("kernel_gdn_delta_step_f32_32")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<32>;
+
+// rs_replay conv step (1..8 tokens, n_seqs == 1):
+// GET_ROWS(hist, win_cols) + CONCAT + CPY(tail, hist_dst) + CONT(TRANSPOSE) + SSM_CONV + SILU + 2 x (RMS_NORM + SCALE)
+kernel void kernel_gdn_conv_replay_step_f32(
+        constant ggml_metal_kargs_gdn_conv_replay & args,
+        device const char * src_hist,
+        device const char * src_cols,
+        device const char * src_x,
+        device const char * src_w,
+        device       char * dst_y,
+        device       char * dst_hist,
+        device       char * dst_q,
+        device       char * dst_k,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const int h = (int) tgpig;
+    const int c = h*128 + (int) tpitg;
+
+    device const int32_t * wc = (device const int32_t *) src_cols;
+    const uint32_t i0 = (uint32_t) wc[0];
+    const uint32_t i1 = (uint32_t) wc[1];
+    const uint32_t i2 = (uint32_t) wc[2];
+
+    float s0 = *(device const float *) (src_hist + (uint64_t) c*sizeof(float) + (uint64_t) i0*args.nb_h1);
+    float s1 = *(device const float *) (src_hist + (uint64_t) c*sizeof(float) + (uint64_t) i1*args.nb_h1);
+    float s2 = *(device const float *) (src_hist + (uint64_t) c*sizeof(float) + (uint64_t) i2*args.nb_h1);
+
+    const float4 w = *(device const float4 *) (src_w + (uint64_t) c*args.nb_w1);
+
+    // Every thread reads its own channel's 3 history columns above before writing dst_hist (safe in-place).
+    if (args.keep != 0) {
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 0*args.nb_hd1) = s0;
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 1*args.nb_hd1) = s1;
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 2*args.nb_hd1) = s2;
+    }
+
+    threadgroup float * sh_x = shmem;
+    threadgroup float * sh_r = shmem + 128;
+
+    const bool is_qk = h < 2*args.n_q;
+    const bool is_q  = h < args.n_q;
+
+    for (int t = 0; t < args.n_t; ++t) {
+        const float xt = *(device const float *) (src_x + (uint64_t) c*sizeof(float) + (uint64_t) t*args.nb_x1);
+
+        float sumf = 0.0f;
+        sumf += dot(float4(s0, s1, s2, xt), w);
+
+        const float y = sumf / (1.0f + exp(-sumf));
+
+        ((device float *) dst_y)[(uint64_t) t*(uint64_t) args.n_c + (uint64_t) c] = y;
+
+        if (args.keep != 0) {
+            *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + (uint64_t) (3 + t)*args.nb_hd1) = xt;
+        }
+
+        s0 = s1;
+        s1 = s2;
+        s2 = xt;
+
+        if (is_qk) {
+            if (t > 0) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (sgitg == 0) {
+                sh_r[tiisg] = 0.0f;
+            }
+            sh_x[tpitg] = y;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            threadgroup const float4 * xr = (threadgroup const float4 *) sh_x;
+
+            float sumq = 0.0f;
+            if (sgitg == 0) {
+                for (int i00 = tiisg; i00 < args.ne00_t; i00 += args.nth) {
+                    sumq += dot(xr[i00], xr[i00]);
+                }
+                sumq = simd_sum(sumq);
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sgitg == 0 && tiisg == 0) {
+                sh_r[0] = sumq;
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sgitg == 0) {
+                sumq = sh_r[tiisg];
+                sumq = simd_sum(sumq);
+
+                const float mean  = sumq / args.ne00;
+                const float scale = 1.0f / sqrt(mean + (is_q ? args.eps_q : args.eps_k));
+                const float sc    = is_q ? args.scale_q : args.scale_k;
+
+                device float4 * yr = is_q ?
+                    (device float4 *) (dst_q + (uint64_t) h*args.nb_q1 + (uint64_t) t*args.nb_q2) :
+                    (device float4 *) (dst_k + (uint64_t) (h - args.n_q)*args.nb_k1 + (uint64_t) t*args.nb_k2);
+
+                for (int i00 = tiisg; i00 < args.ne00_t; i00 += args.nth) {
+                    yr[i00] = (xr[i00]*scale) * sc;
+                }
+            }
+        }
+    }
+
+    if (args.keep == 0) {
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 0*args.nb_hd1) = s0;
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 1*args.nb_hd1) = s1;
+        *(device float *) (dst_hist + (uint64_t) c*sizeof(float) + 2*args.nb_hd1) = s2;
+    }
+}
+
+// rs_replay delta step (1..8 tokens, n_seqs == 1):
+// gates + GATED_DELTA_NET (with pending replay) + CPY(state) + CPY(pv, pg, pb) + RMS_NORM * w * (sigmoid|silu)(z)
+// CPY(pk) runs in kernel_gdn_spk_store_f32 after a buffer barrier because multiple v heads share h % h_k.
+template<short NR>
+kernel void kernel_gdn_delta_replay_step_f32_impl(
+        constant ggml_metal_kargs_gdn_delta_replay & args,
+        device const char * alpha,
+        device const char * dt,
+        device const char * a,
+        device const char * beta,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * s,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
+        device const char * w,
+        device const char * z,
+        device       char * dst_s,
+        device       char * dst_pv,
+        device       char * dst_pg,
+        device       char * dst_pb,
+        device       char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint    tgpig[[threadgroup_position_in_grid]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+#define S_v FC_gated_delta_net_ne20
+    constexpr short NE = 4;
+
+    const int h   = (int) tgpig;
+    const int h_k = h % args.h_k;
+
+    threadgroup float * sh_o    = shmem;             // [8 * 128]
+    threadgroup float * sh_gate = shmem + 8*128;     // [8]
+    threadgroup float * sh_beta = shmem + 8*128 + 8; // [8]
+
+    if (sgitg == 0 && (int) tiisg < args.ne22) {
+        const int t = (int) tiisg;
+        const float x_al = *(device const float *) (alpha + (uint64_t) h*args.nb_al0 + (uint64_t) t*args.nb_al1)
+                         + ((device const float *) dt)[h];
+        const float sp   = select(gdn_step_log1p(precise::exp(x_al)), x_al, x_al > 20.0f);
+        sh_gate[t]       = sp * ((device const float *) a)[h];
+
+        const float x_be = *(device const float *) (beta + (uint64_t) h*args.nb_be0 + (uint64_t) t*args.nb_be1);
+        sh_beta[t]       = 1.0f / (1.0f + exp(-x_be));
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int   n_r   = ((device const int32_t *) n_rep)[0];
+    const float scale = 1.0f / sqrt((float) S_v);
+
+    device const char * pk_h  = pk  + (uint64_t) h_k*args.nb_pk1;
+    device const char * pv_h  = pv  + (uint64_t) h*args.nb_pv1;
+    device const char * pgb_h = pgb + (uint64_t) h*args.nb_pgb1;
+
+    for (short jr = 0; jr < NR; ++jr) {
+        const uint i20 = (uint) sgitg*NR + (uint) jr;
+
+        device const float * s_ptr = (device const float *) (s) + ((uint) h*S_v + i20)*S_v;
+
+        float ls[NE];
+        FOR_UNROLL (short j = 0; j < NE; j++) {
+            const short is = tiisg*NE + j;
+            ls[j] = s_ptr[is];
+        }
+
+        for (int r = 0; r < n_r; ++r) {
+            device const float * k_r = (device const float *) (pk_h + (uint64_t) r*args.nb_pk2);
+            const float g_exp        = exp(*(device const float *) (pgb_h + (uint64_t) r*args.nb_pgb2));
+            const float v_r          = ((device const float *) (pv_h + (uint64_t) r*args.nb_pv2))[i20];
+            const float beta_r       = *(device const float *) (pgb_h + (uint64_t) (args.n_pend + r)*args.nb_pgb2);
+
+            float s_k = 0.0f;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                ls[j] *= g_exp;
+                s_k += ls[j]*k_r[is];
+            }
+            s_k = simd_sum(s_k);
+
+            const float d = (v_r - s_k)*beta_r;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                ls[j] += k_r[is]*d;
+            }
+        }
+
+        if (args.keep != 0) {
+            device float * dst_state = (device float *) (dst_s) + ((uint) h*S_v + i20)*S_v;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                dst_state[is] = ls[j];
+            }
+        }
+
+        for (int t = 0; t < args.ne22; ++t) {
+            device const float * q_t = (device const float *) (q + (uint64_t) h_k*args.nb_q1 + (uint64_t) t*args.nb_q2);
+            device const float * k_t = (device const float *) (k + (uint64_t) h_k*args.nb_k1 + (uint64_t) t*args.nb_k2);
+            device const float * v_t = (device const float *) (v + (uint64_t) h*args.nb_v1   + (uint64_t) t*args.nb_v2);
+
+            const float g_exp = exp(sh_gate[t]);
+
+            float s_k = 0.0f;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                ls[j] *= g_exp;
+                s_k += ls[j]*k_t[is];
+            }
+            s_k = simd_sum(s_k);
+
+            const float d = (v_t[i20] - s_k)*sh_beta[t];
+
+            float y = 0.0f;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                ls[j] += k_t[is]*d;
+                y += ls[j]*q_t[is];
+            }
+            y = simd_sum(y);
+
+            if (tiisg == 0) {
+                sh_o[(uint) t*S_v + i20] = y*scale;
+            }
+        }
+
+        if (args.keep == 0) {
+            device float * dst_state = (device float *) (dst_s) + ((uint) h*S_v + i20)*S_v;
+            FOR_UNROLL (short j = 0; j < NE; j++) {
+                const short is = tiisg*NE + j;
+                dst_state[is] = ls[j];
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // All simdgroups of head h have finished reading pv_h and pgb_h; safe to write dst_pv, dst_pg, dst_pb in-place.
+    if (sgitg == 0 && (int) tiisg < args.n_st) {
+        const int t = (int) tiisg;
+        *(device float *) (dst_pg + (uint64_t) h*args.nb_dpg1 + (uint64_t) t*args.nb_dpg2) = sh_gate[t];
+        *(device float *) (dst_pb + (uint64_t) h*args.nb_dpb1 + (uint64_t) t*args.nb_dpb2) = sh_beta[t];
+    }
+
+    for (int t = (int) sgitg; t < args.n_st; t += args.nsg) {
+        device const float * vs = (device const float *) (v      + (uint64_t) h*args.nb_v1   + (uint64_t) t*args.nb_v2);
+        device       float * vd = (device       float *) (dst_pv + (uint64_t) h*args.nb_dpv1 + (uint64_t) t*args.nb_dpv2);
+        for (int i = (int) tiisg; i < S_v; i += 32) {
+            vd[i] = vs[i];
+        }
+    }
+
+    device const float4 * f0 = (device const float4 *) w;
+    for (int t = (int) sgitg; t < args.ne22; t += args.nsg) {
+        threadgroup const float4 * xt = (threadgroup const float4 *) (sh_o + t*S_v);
+
+        float sumf = 0.0f;
+        for (int i00 = (int) tiisg; i00 < args.ne00_t; i00 += 32) {
+            sumf += dot(xt[i00], xt[i00]);
+        }
+        sumf = simd_sum(sumf);
+
+        const float mean   = sumf / args.ne00;
+        const float scale_ = 1.0f / sqrt(mean + args.eps);
+
+        device const float4 * zr = (device const float4 *) (z   + (uint64_t) h*args.nb_z1 + (uint64_t) t*args.nb_z2);
+        device       float4 * yr = (device       float4 *) (dst + (uint64_t) h*args.nb_o1 + (uint64_t) t*args.nb_o2);
+
+        for (int i00 = (int) tiisg; i00 < args.ne00_t; i00 += 32) {
+            const float4 n  = (xt[i00]*scale_)*f0[i00];
+            const float4 xz = zr[i00];
+            const float4 g  = args.silu != 0 ? xz / (1.0f + exp(-xz)) : 1.0f / (1.0f + exp(-xz));
+            yr[i00] = n * g;
+        }
+    }
+#undef S_v
+}
+
+typedef decltype(kernel_gdn_delta_replay_step_f32_impl<4>) kernel_gdn_delta_replay_step_t;
+
+template [[host_name("kernel_gdn_delta_replay_step_f32_4")]]  kernel kernel_gdn_delta_replay_step_t kernel_gdn_delta_replay_step_f32_impl<4>;
+template [[host_name("kernel_gdn_delta_replay_step_f32_8")]]  kernel kernel_gdn_delta_replay_step_t kernel_gdn_delta_replay_step_f32_impl<8>;
+template [[host_name("kernel_gdn_delta_replay_step_f32_16")]] kernel kernel_gdn_delta_replay_step_t kernel_gdn_delta_replay_step_f32_impl<16>;
+template [[host_name("kernel_gdn_delta_replay_step_f32_32")]] kernel kernel_gdn_delta_replay_step_t kernel_gdn_delta_replay_step_f32_impl<32>;
+
+kernel void kernel_gdn_spk_store_f32(
+        constant ggml_metal_kargs_gdn_spk_store & args,
+        device const char * src_k,
+        device       char * dst_pk,
+        uint2   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
+    const uint h_k = tgpig.x;
+    const uint t   = tgpig.y;
+    if ((int) h_k >= args.h_k || (int) t >= args.n_st) {
+        return;
+    }
+
+    device const float * ks = (device const float *) (src_k  + (uint64_t) h_k*args.nb_k1   + (uint64_t) t*args.nb_k2);
+    device       float * kd = (device       float *) (dst_pk + (uint64_t) h_k*args.nb_dpk1 + (uint64_t) t*args.nb_dpk2);
+    for (int i = (int) tiisg; i < 128; i += 32) {
+        kd[i] = ks[i];
+    }
+}

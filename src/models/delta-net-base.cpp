@@ -5,6 +5,36 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
+
+static constexpr int64_t DELTA_NET_METAL_REPLAY_MAX_T = 8;
+
+static bool delta_net_metal_replay_enabled() {
+    static const bool on = [] {
+        const char * e = std::getenv("GGML_METAL_GDN_REPLAY");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+static bool delta_net_is_single_metal_device(const ggml_tensor * state_buf, ggml_backend_sched_t sched) {
+    if (!state_buf || !state_buf->buffer || !sched) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(state_buf->buffer));
+    if (!dev || std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") != 0) {
+        return false;
+    }
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_dev_t other = ggml_backend_get_device(ggml_backend_sched_get_backend(sched, i));
+        if (other != dev && other &&
+            ggml_backend_dev_type(other) != GGML_BACKEND_DEVICE_TYPE_CPU &&
+            ggml_backend_dev_type(other) != GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            return false;
+        }
+    }
+    return true;
+}
 
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
@@ -166,6 +196,17 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     GGML_ASSERT(x->ne[0] == channels && x->ne[1] == n_seq_tokens && x->ne[2] == n_seqs);
     GGML_ASSERT(n_conv <= inp->n_conv);
 
+    const bool metal_replay = delta_net_metal_replay_enabled() &&
+        hist_rows == nullptr && blk == 0 && n_blk == 1 && n_conv == 3 &&
+        channels > 0 && channels % 128 == 0 &&
+        n_seqs == 1 && n_seq_tokens >= 1 && n_seq_tokens <= DELTA_NET_METAL_REPLAY_MAX_T &&
+        delta_net_is_single_metal_device(conv_states_all, sched);
+
+    if (metal_replay) {
+        // Expand x before GET_ROWS(hist, win_cols) so the input matmul does not split GET_ROWS and CONCAT.
+        ggml_build_forward_expand(gf, x);
+    }
+
     if (hist_rows == nullptr) {
         hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], n_seqs);
     }
@@ -275,6 +316,18 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     GGML_ASSERT(n_tokens == n_seq_tokens*n_steps);
 
+    const bool metal_replay = delta_net_metal_replay_enabled() && n_steps == 1 &&
+        S_k == 128 && S_v == 128 && H_k >= 1 && H_v % H_k == 0 && g0 == 1 &&
+        n_seqs == 1 && n_seq_tokens >= 1 && n_seq_tokens <= DELTA_NET_METAL_REPLAY_MAX_T &&
+        delta_net_is_single_metal_device(ssm_states_all, sched);
+
+    if (metal_replay) {
+        // Close the conv+norm subgraph cleanly before any pending-state build_rs nodes are expanded.
+        ggml_build_forward_expand(gf, q);
+        ggml_build_forward_expand(gf, k);
+        ggml_build_forward_expand(gf, v);
+    }
+
     // the pending inputs of the cells: k [S_k, H_k, n_pend], v [S_v, H_v, n_pend], gb [g0, H_v, 2*n_pend] (the gates,
     // then the betas). The views of the ubatch cells keep the strides of these 4D views, so that -sm tensor can split
     // them by heads
@@ -288,14 +341,34 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
-        const auto it = rs_pending_rows.find(rows);
-        ggml_tensor * copy = it != rs_pending_rows.end() ? it->second : build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true);
+        // metal_replay: the fused kernel reads the rows in place and stores the new ones after the replay
+        const auto it = metal_replay ? rs_pending_rows.end() : rs_pending_rows.find(rows);
+        ggml_tensor * copy = it != rs_pending_rows.end() ? it->second : build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, !metal_replay);
         return ggml_reshape_4d(ctx0, copy, c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
 
     ggml_tensor * pk  = gather(spk,  ck);
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
+
+    if (metal_replay) {
+        ggml_build_forward_expand(gf, ck);
+        ggml_build_forward_expand(gf, cv);
+        ggml_build_forward_expand(gf, cgb);
+        ggml_build_forward_expand(gf, s);
+        ggml_build_forward_expand(gf, pk);
+        ggml_build_forward_expand(gf, pv);
+        ggml_build_forward_expand(gf, pgb);
+
+        ggml_tensor * mu = g->op == GGML_OP_RESHAPE ? g->src[0] : g;
+        if (mu && mu->op == GGML_OP_MUL && mu->src[0] && mu->src[0]->op == GGML_OP_UNARY &&
+            mu->src[0]->src[0] && mu->src[0]->src[0]->op == GGML_OP_ADD && mu->src[0]->src[0]->src[0]) {
+            ggml_build_forward_expand(gf, mu->src[0]->src[0]->src[0]);
+        }
+        if (b->op == GGML_OP_UNARY && b->src[0]) {
+            ggml_build_forward_expand(gf, b->src[0]);
+        }
+    }
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
