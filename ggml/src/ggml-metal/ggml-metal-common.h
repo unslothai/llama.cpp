@@ -65,6 +65,14 @@ int64_t ggml_metal_gdn_blocks_min(void);
 // returns the number of tokens, 0 = off
 int64_t ggml_metal_conv_rows_min(void);
 
+// f16 activations for the tensor mul_mm kernels (GGML_METAL_MM_F16_ACT, read once per process):
+//   unset/0 = off (stock), 1 = convert from 128 src1 rows and 4 GFLOP per product, 2 = convert every eligible product
+// port of LXD-8/llama.cpp metal-m5 c48088c32 + d4019837b (MIT)
+int  ggml_metal_mm_f16_act_mode(void);
+// whether a MUL_MAT converts its f32 activations to f16 before the tensor mul_mm (shape only: the buffer reserve uses it,
+// the dispatch additionally needs 16-byte aligned src1 data)
+bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode);
+
 // n_expert_used values with an instantiated kernel_mul_mm_id_map0 (kernels/mul_mm.metal)
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);
 

@@ -63,6 +63,55 @@ int64_t ggml_metal_conv_rows_min(void) {
     return n_min;
 }
 
+int ggml_metal_mm_f16_act_mode(void) {
+    static const int mode = [] {
+        const char * env = getenv("GGML_METAL_MM_F16_ACT");
+        const int val = env != nullptr ? atoi(env) : 0;
+        return val == 1 || val == 2 ? val : 0;
+    }();
+
+    return mode;
+}
+
+bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode) {
+    if (mode == 0 || op->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    const ggml_tensor * src1 = op->src[1];
+
+    // an explicit F32 or BF16 src1 precision forbids rounding the activations to f16
+    const enum ggml_prec prec_src1 = ggml_prec_get_src(op, 1);
+    if (prec_src1 == GGML_PREC_F32 || prec_src1 == GGML_PREC_BF16) {
+        return false;
+    }
+
+    // every other src0 type has a kernel_mul_mm_tensor_<type>_f16 instantiation
+    if (src1->type != GGML_TYPE_F32 || src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16) {
+        return false;
+    }
+
+    // the conversion reads float4 and writes half4 rows
+    if (src1->ne[0] % 4 != 0 || src1->nb[0] != sizeof(float) ||
+        src1->nb[1] % 16 != 0 || src1->nb[2] % 16 != 0 || src1->nb[3] % 16 != 0) {
+        return false;
+    }
+
+    if (!ggml_metal_op_mul_mat_use_mm(op, true)) {
+        return false;
+    }
+
+    if (mode == 2) {
+        return true;
+    }
+
+    // the conversion is one more dispatch with a barrier on each side: below 128 rows or 4 GFLOP it costs more than it saves
+    const double flop = 2.0*(double) src0->ne[0]*(double) src0->ne[1]*(double) ggml_nrows(src1);
+
+    return src1->ne[1] >= 128 && flop >= 4e9;
+}
+
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20) {
     // keep in sync with the kernel_mul_mm_id_map0_ne20_* instantiations in kernels/mul_mm.metal
     return (ne20 >= 1 && ne20 <= 24) || ne20 == 32;

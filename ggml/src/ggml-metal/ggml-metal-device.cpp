@@ -1051,11 +1051,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+    return ggml_metal_library_get_pipeline_mul_mm_t1(lib, op, op->src[1]->type);
+}
+
+// converts the f32 activations of a tensor mul_mm to contiguous f16 rows (GGML_METAL_MM_F16_ACT)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_cvt(ggml_metal_library_t lib) {
+    const char * name = "kernel_mul_mm_cvt_f32_f16";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+// tsrc1 is the type the kernel reads src1 as: F16 when the activations were converted beforehand
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const ggml_tensor * op, ggml_type tsrc1) {
     char base[256];
     char name[256];
 
     const ggml_type tsrc0 = op->src[0]->type;
-    const ggml_type tsrc1 = op->src[1]->type;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
         !ggml_metal_mul_mm_is_aligned(op->src[0]) ||

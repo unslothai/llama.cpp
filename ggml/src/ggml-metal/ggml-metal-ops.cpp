@@ -11,6 +11,7 @@
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
 
+#include <atomic>
 #include <cassert>
 #include <algorithm>
 #include <limits>
@@ -3474,6 +3475,25 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
 }
 
+// GGML_METAL_MM_F16_ACT: the tensor mul_mm kernels are faster with half activations than with f32 ones, so the f32
+// activations are converted once into an extra buffer reserved after the MUL_MAT output
+// (port of LXD-8/llama.cpp metal-m5 c48088c32 + d4019837b, MIT)
+size_t ggml_metal_op_mul_mat_extra_f16_act(const ggml_tensor * op, bool has_tensor) {
+    assert(op->op == GGML_OP_MUL_MAT);
+
+    if (!has_tensor || !ggml_metal_op_mul_mat_f16_act_shape(op, ggml_metal_mm_f16_act_mode())) {
+        return 0;
+    }
+
+    return GGML_PAD(ggml_nelements(op->src[1])*sizeof(ggml_fp16_t), 32);
+}
+
+// the reserve above is a superset of this check, so a conversion that runs always finds its buffer
+static bool ggml_metal_op_mul_mat_use_f16_act(const ggml_tensor * op, bool has_tensor) {
+    return has_tensor && ggml_metal_op_mul_mat_f16_act_shape(op, ggml_metal_mm_f16_act_mode()) &&
+           ((uintptr_t) op->src[1]->data) % 16 == 0;
+}
+
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -3610,7 +3630,63 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
         //GGML_LOG_INFO("matrix: ne00 = %6d, ne01 = %6d, ne02 = %6d, ne11 = %6d, ne12 = %6d\n", ne00, ne01, ne02, ne11, ne12);
 
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
+
+        uint64_t nb10_mm = nb10;
+        uint64_t nb11_mm = nb11;
+        uint64_t nb12_mm = nb12;
+        uint64_t nb13_mm = nb13;
+
+        // GGML_METAL_MM_F16_ACT: false unless the env is set, so the default path below is unchanged
+        const bool use_f16_act = ggml_metal_op_mul_mat_use_f16_act(op, props_dev->has_tensor);
+
+        if (use_f16_act) {
+            ggml_metal_buffer_id bid_act = ggml_metal_get_buffer_id(op);
+            bid_act.offs += ggml_nbytes(op);
+
+            ggml_metal_kargs_mul_mm_cvt args_cvt = {
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.nb13 =*/ nb13,
+            };
+
+            auto pipeline_cvt = ggml_metal_library_get_pipeline_mul_mm_cvt(lib);
+
+            // the extra buffer is not covered by the concurrency tracking
+            ggml_metal_op_concurrency_reset(ctx);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_cvt);
+            ggml_metal_encoder_set_bytes   (enc, &args_cvt, sizeof(args_cvt), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_act,  2);
+
+            const int nth = std::max(1, std::min(256, ne10/4));
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne11, ne12, ne13, nth, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            // engagement proof for the A/B: logged once per process
+            static std::atomic<bool> logged_f16_act { false };
+            if (!logged_f16_act.exchange(true)) {
+                GGML_LOG_INFO("%s: GGML_METAL_MM_F16_ACT=%d engaged: %s x f32 [%d, %d] -> f16 activations\n",
+                        __func__, ggml_metal_mm_f16_act_mode(), ggml_type_name(op->src[0]->type), ne10, ne11);
+            }
+
+            bid_src1 = bid_act;
+
+            nb10_mm = sizeof(ggml_fp16_t);
+            nb11_mm = nb10_mm*ne10;
+            nb12_mm = nb11_mm*ne11;
+            nb13_mm = nb12_mm*ne12;
+        }
+
+        auto pipeline = use_f16_act
+            ? ggml_metal_library_get_pipeline_mul_mm_t1(lib, op, GGML_TYPE_F16)
+            : ggml_metal_library_get_pipeline_mul_mm(lib, op);
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,
@@ -3619,10 +3695,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             /*.nb02 =*/ nb02,
             /*.nb03 =*/ nb03,
             /*.ne12 =*/ ne12,
-            /*.nb10 =*/ nb10,
-            /*.nb11 =*/ nb11,
-            /*.nb12 =*/ nb12,
-            /*.nb13 =*/ nb13,
+            /*.nb10 =*/ nb10_mm,
+            /*.nb11 =*/ nb11_mm,
+            /*.nb12 =*/ nb12_mm,
+            /*.nb13 =*/ nb13_mm,
             /*.ne0  =*/ ne0,
             /*.ne1  =*/ ne1,
             /*.r2   =*/ r2,
@@ -3632,7 +3708,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
-        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+        ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
 
         const size_t smem = pipeline.smem;
