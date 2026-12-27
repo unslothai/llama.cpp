@@ -596,6 +596,9 @@ llama_build_and_test(test-moe-prompt-chain.cpp)
 llama_build_and_test(test-moe-experts-at.cpp)
 llama_build_and_test(test-moe-prompt-layer.cpp)
 llama_build_and_test(test-moe-prompt-moved.cpp)
+if (NOT WIN32)
+    llama_build_and_test(test-moe-prompt-mapped.cpp)
+endif()
 llama_build_and_test(test-prompt-pace.cpp)
 llama_build_and_test(test-cuda-experts-at.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_build_and_test(test-cuda-hc-upmix.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device

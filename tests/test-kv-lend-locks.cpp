@@ -13,6 +13,10 @@ int test_moe_cache_loop_logits_main();
 #define main test_moe_cache_loop_logits_main
 #include "test-moe-cache-loop-logits.cpp"
 #undef main
+#ifdef TEST_KV_LEND_LOCKS_MAIN // included by another test
+int TEST_KV_LEND_LOCKS_MAIN();
+#define main TEST_KV_LEND_LOCKS_MAIN
+#endif
 
 #include <climits>
 #include <map>
@@ -204,6 +208,8 @@ static void * dev_get_proc(ggml_backend_reg_t reg, const char * name) {
 
 // one chat past every growth step
 
+static bool g_last_logits = false; // only of the last token of a batch, as for a prompt: ubatches with an output in every row form no groups
+
 struct outcome {
     std::vector<float> logits;
     size_t n_grow = 0, n_failed = 0;
@@ -266,9 +272,13 @@ static outcome run(llama_model * model, size_t cache, bool lend, const char * ke
             batch.n_tokens = 0;
             for (int i = 0; i < n; ++i) {
                 batch_add(batch, (llama_token) (((pos/300)*23 + gen() % 14) % std::min(n_vocab, 128)), pos + i);
+                batch.logits[i] = !g_last_logits || i == n - 1;
             }
             res.ok = llama_decode(ctx.get(), batch) == 0;
             for (int i = 0; i < n && res.ok; ++i) {
+                if (!batch.logits[i]) {
+                    continue;
+                }
                 const float * l = llama_get_logits_ith(ctx.get(), i);
                 res.logits.insert(res.logits.end(), l, l + n_vocab);
             }

@@ -107,6 +107,9 @@ public:
     // w is an expert tensor of a layer that is cached in the compute buffer (see borrow): a prompt that needs the buffer finds none of its experts cached
     bool in_compute_buffer(const ggml_tensor * w) const;
 
+    // the host memory of w is page-locked for the device lookups of its layer: the device can read it in stream order, also from a mapped model file
+    bool host_locked(const ggml_tensor * w) const;
+
     // the experts of w in the caches of all devices
     std::vector<ggml_tensor *> get_experts_all(const ggml_tensor * w) const;
 
