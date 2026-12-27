@@ -1091,6 +1091,24 @@
       "replaces": "unslothai#1047",
       "lines": 3,
       "why": "the wait is left out where 1 GiB stays free beside the new buffer, and the free stays noted for the next buffer; on a fuller card it waits as before"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#1012",
+      "lines": 1,
+      "why": "the same array with a start value; every value is written before it is read, nothing changes at run time"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#1046",
+      "lines": 1,
+      "why": "the CUDA compiler on Windows gets __forceinline__; Linux and AMD builds see the same text as before"
+    },
+    {
+      "pin": "unslothai#1059",
+      "replaces": "unslothai#828",
+      "lines": 1,
+      "why": "a test program: the same pointer by const_cast"
     }
   ]
 }
