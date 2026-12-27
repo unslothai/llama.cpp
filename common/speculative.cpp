@@ -2765,6 +2765,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     common_draft_length length; // --spec-draft-adaptive
 
+    // LLAMA_MTP_P_CUM: LLAMA_DFLASH2_P_CUM for MTP, see draft-chain-cut.h. MTP decodes once per drafted token, so a draft also ends
+    // before the decode whose token the rule would refuse in any case.
+    // While several sequences draft each has the length of the first group: their drafts share the rows of one verify batch.
+    common_draft_chain_cut chain_cut;
+    int32_t                cut_many = 3;
+    std::vector<uint64_t>  n_cut_len; // drafts by length
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2923,12 +2930,21 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
-        // MTP decodes once for each drafted token, so a request starts short
-        length.init(this->params.adaptive,
+        const char * env_cut = getenv("LLAMA_MTP_P_CUM");
+        if (chain_cut.parse(env_cut)) {
+            n_cut_len.assign((size_t) this->params.n_max + 1, 0);
+            cut_many = std::min({ this->params.n_max, chain_cut.every ? 3 : chain_cut.groups.front().end, 3 });
+            LOG_WRN("%s: LLAMA_MTP_P_CUM=%s: the drafter's chance ends a draft of at most %d tokens (%d each while several sequences draft)\n",
+                    __func__, env_cut, this->params.n_max, cut_many);
+        }
+
+        // MTP decodes once for each drafted token, so a request starts short. The drafter's own chance goes first: one rule sets the length
+        length.init(this->params.adaptive && !chain_cut.on(),
                 { "LLAMA_MTP_ADAPT", "LLAMA_MTP_ADAPT_COST", "LLAMA_MTP_ADAPT_DWELL", "LLAMA_MTP_ADAPT_START", "LLAMA_MTP_ADAPT_LENGTHS" },
                 n_seq, this->params.n_min, this->params.n_max, /*n_first*/ 2);
         if (this->params.adaptive) {
-            LOG_INF("%s: adaptive draft length %s (%s)\n", __func__, length.on ? "on" : "off (LLAMA_MTP_ADAPT=0 or n_max <= 2)", length.describe().c_str());
+            LOG_INF("%s: adaptive draft length %s (%s)\n", __func__,
+                    length.on ? "on" : chain_cut.on() ? "off (LLAMA_MTP_P_CUM sets the length)" : "off (LLAMA_MTP_ADAPT=0 or n_max <= 2)", length.describe().c_str());
         }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
@@ -2966,6 +2982,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     ~common_speculative_impl_draft_mtp() override {
+        if (chain_cut.on()) {
+            std::string by_len;
+            for (size_t i = 0; i < n_cut_len.size(); ++i) {
+                by_len += " " + std::to_string(i) + ":" + std::to_string(n_cut_len[i]);
+            }
+            LOG_WRN("LLAMA_MTP_P_CUM: drafts of one sequence by length:%s\n", by_len.c_str());
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -3300,6 +3323,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
 
+        const bool one = std::count_if(dparams.begin(), dparams.end(), [](const auto & dp) { return dp.drafting; }) == 1;
+        common_draft_chain_cut cut;
+        if (one && params.n_min <= 1) {
+            cut = chain_cut; // a drawn draft below the minimum length is dropped whole, which would depend on its tokens
+        }
+        const bool cut_rests = chain_cut.on() && !cut.on();
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
@@ -3339,7 +3369,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result_q) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
-            } else if (spec_restore_confidence(smpls_cfg, seq_id, params.p_min)) {
+            } else if (spec_restore_confidence(smpls_cfg, seq_id, cut.on() ? 1.0f : params.p_min)) {
                 spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, 1.0f, /*seed*/ 0);
             }
 
@@ -3410,7 +3440,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (cur_p->data[0].p < params.p_min || !cut.next((int32_t) dparams.at(seq_id).result->size(), cur_p->data[0].p)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -3428,8 +3458,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                const int n_max_seq = length.on ? length.get(seq_id) : params.n_max;
-                if (n_max_seq <= (int) result.size() || (dp.n_max_model > 0 && dp.n_max_model <= (int) result.size())) {
+                if (cut.on()) {
+                    const auto * end = cur_p->data + cur_p->size;
+                    const auto * it  = std::find_if((const llama_token_data *) cur_p->data, end, [id](const llama_token_data & d) { return d.id == id; });
+                    cut.took(it != end ? it->p : 0.0f);
+                }
+
+                const int n_max_seq = length.on ? length.get(seq_id) : cut_rests ? cut_many : params.n_max;
+                if (n_max_seq <= (int) result.size() || (dp.n_max_model > 0 && dp.n_max_model <= (int) result.size()) ||
+                        !cut.next((int32_t) result.size(), 1.0f)) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3474,6 +3511,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (cut.on() && dp.result->size() < n_cut_len.size()) {
+                n_cut_len[dp.result->size()]++;
             }
 
             if (dp.result->size() < (size_t) params.n_min) {
