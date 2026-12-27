@@ -72,6 +72,15 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prompt::ckpt_oldest() {
+    const auto it = std::find_if(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return !is_fork(c->n_tokens); });
+    return it == checkpoints.end() ? checkpoints.begin() : it;
+}
+
+bool server_prompt::has_fork() const {
+    return std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return c->n_tokens == n_fork[0]; });
+}
+
 server_ckpt_restart server_prompt::ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const {
     const int64_t n_last = checkpoints.empty() ? 0 : checkpoints.back()->n_tokens;
 

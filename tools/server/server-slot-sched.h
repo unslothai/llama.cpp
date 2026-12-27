@@ -3,6 +3,7 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <list>
@@ -57,11 +58,26 @@ struct server_prompt {
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
 
+    // tokens of the checkpoints made where two prompts parted (LLAMA_SERVER_CKPT_FORK_MIN), -1 if none: at the end of the fixed start of a chat, which
+    // every compaction goes back to, and the last one made far behind it (another chat with a longer start)
+    std::array<int32_t, 2> n_fork = { -1, -1 };
+
+    bool is_fork(int64_t n_tokens) const {
+        return n_tokens == n_fork[0] || n_tokens == n_fork[1];
+    }
+
+    // the checkpoint at the end of the fixed start is still there
+    bool has_fork() const;
+
+    // the checkpoint to drop first: the oldest one that was not made at a fork, else the oldest one. there must be one
+    std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator ckpt_oldest();
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        n_fork = { -1, -1 };
     }
 
     int n_tokens() const {
@@ -75,6 +91,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            n_fork,
         };
     }
 
