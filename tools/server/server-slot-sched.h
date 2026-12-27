@@ -376,13 +376,28 @@ struct server_slot_sched {
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
 
+    // env: LLAMA_SERVER_PASS_PAUSED (0 = off, the default; 1 = on; N > 1 = on, and N tokens are counted for a reply without a limit), see can_pass_paused()
+    int32_t pass_paused = 0;
+
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
 
     // lora: the lora config of the task
     // prompt_cache: nullptr if disabled
-    // no slot while a request is paused
-    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const;
+    // no slot while a request is paused, unless can_pass_paused()
+    server_slot_plan select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, uint64_t n_release = 0, int32_t n_ctx = 0) const;
+
+    // the tokens that a request may write while an older one is paused. 0 = it has a limit of its own that it ends at
+    // clients send the whole context as the limit when the user has not set one: it says nothing about the length of the reply
+    int32_t n_pass_max(const server_task & task, int32_t n_ctx) const;
+
+    // requests that share cells or hold media wait as before
+    static bool is_pass_task(const server_task & task);
+
+    // may this new request start although others are paused? one at a time, only while no paused request can resume, and only if its
+    // prompt and its reply fit next to the running requests and also next to each paused one, so that it is not in the way of a resume
+    // when it writes more than that, it is the request that is paused, as the newest one
+    bool can_pass_paused(const std::vector<server_slot_info> & slots, const server_task & task, uint64_t n_release, int32_t n_ctx) const;
 
     // id_slot: the slot of the task
     // n_have: tokens of the task that its slot already has

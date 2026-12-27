@@ -2822,6 +2822,15 @@ private:
         }
 
         {
+            const char * LLAMA_SERVER_PASS_PAUSED = getenv("LLAMA_SERVER_PASS_PAUSED");
+            slot_sched.pass_paused = LLAMA_SERVER_PASS_PAUSED ? std::max(0, atoi(LLAMA_SERVER_PASS_PAUSED)) : 0;
+
+            if (slot_sched.pass_paused > 0) {
+                SRV_WRN("LLAMA_SERVER_PASS_PAUSED = %d: a new request may start while others are paused\n", slot_sched.pass_paused);
+            }
+        }
+
+        {
             const char * LLAMA_SERVER_PREEMPT_EVERY = getenv("LLAMA_SERVER_PREEMPT_EVERY");
             preempt_test_every = LLAMA_SERVER_PREEMPT_EVERY ? atoi(LLAMA_SERVER_PREEMPT_EVERY) : 0;
 
@@ -5258,7 +5267,7 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), n_slot_release, std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt)));
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -8199,6 +8208,8 @@ private:
                 }
 
                 slot.truncated = true;
+
+                retry_deferred_to_pass();
             }
         });
     }
@@ -8348,6 +8359,8 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+
+        pause_passed_slots();
 
         const server_step_kind step_kind = write_share.pct > 0 || depth_load.on ? plan_step() : SERVER_STEP_MIXED;
         const int32_t n_max_model = depth_load.on && step_kind != SERVER_STEP_PROMPT ? depth_load.pick(plan_n_writers) : -1;
@@ -9792,8 +9805,13 @@ private:
             return false;
         }
 
-        server_slot * victim = get_slot_by_id(id_victim);
+        pause_slot(get_slot_by_id(id_victim), off);
 
+        return true;
+    }
+
+    // frees the cells of a request, it recomputes its tokens later
+    void pause_slot(server_slot * victim, int32_t off) {
         // the entries of the victim that are not decoded yet and sit before batch index i
         const auto n_removed_before = [&](int32_t i) {
             return (int32_t) std::count_if(batch.tokens.begin() + off, batch.tokens.begin() + std::max(i, off),
@@ -9852,7 +9870,41 @@ private:
         victim->state         = SLOT_STATE_PREEMPTED;
         victim->preempt_epoch = n_slot_release;
 
-        return true;
+        retry_deferred_to_pass();
+    }
+
+    // cells were freed without a slot release: a waiting request may fit next to the paused one now
+    void retry_deferred_to_pass() {
+        if (slot_sched.pass_paused > 0) {
+            queue_tasks.pop_deferred_tasks(-1, /* in_order = */ true);
+        }
+    }
+
+    // a request that has passed a paused one slows down the older ones: when it has written what was counted for it, it waits behind them
+    void pause_passed_slots() {
+        if (slot_sched.pass_paused == 0) {
+            return;
+        }
+
+        int id_oldest = INT_MAX; // paused task
+        for (const auto & slot : slots) {
+            if (slot.state == SLOT_STATE_PREEMPTED) {
+                id_oldest = std::min(id_oldest, slot.task->id);
+            }
+        }
+
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.task->id < id_oldest || !server_slot_sched::is_pass_task(*slot.task)) {
+                continue;
+            }
+
+            const int32_t n_max = slot_sched.n_pass_max(*slot.task, std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt)));
+
+            if (n_max > 0 && (int32_t) slot.stats.n_gen >= n_max) {
+                SLT_WRN(slot, "%d tokens written while an older request is paused, pausing this one until that one goes on\n", (int32_t) slot.stats.n_gen);
+                pause_slot(&slot, 0);
+            }
+        }
     }
 
     // [TAG_PREEMPT] For clients deciding whether to rely on parking; notices is the in-stream notice protocol version.

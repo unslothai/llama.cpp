@@ -7,6 +7,7 @@ import math
 import struct
 import threading
 import time
+import pytest
 from websockets.sync.client import connect
 from utils import *
 
@@ -86,13 +87,17 @@ def test_context_shift_does_not_pause(tmp_path):
     assert SHIFT_OFF in log()
 
 
-def test_context_shift_with_the_flag_pauses(tmp_path):
+@pytest.mark.parametrize("pass_paused", ["0", "1"])
+def test_context_shift_with_the_flag_pauses(tmp_path, monkeypatch, pass_paused):
     # asked for by the user: kept with a warning. This is the wait that the default avoids
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", pass_paused)
     start(ServerPreset.tinyllama2, tmp_path, enable_ctx_shift=True, kv_unified_preempt=True)
     text = log()
     assert CAN_WAIT in text and SHIFT_OFF not in text
     out = run_behind_endless(full="pausing the request", timeout=10)
-    assert not any(answered(r) or isinstance(r, ServerResponse) for r in out.values()), out
+    # only a short request may pass the paused one, and only with the switch
+    assert answered(out["short"]) == (pass_paused == "1"), out
+    assert not any(isinstance(r, ServerResponse) for k, r in out.items() if k != "short" or pass_paused == "0"), out
     assert "pausing the request" in log()
 
 
