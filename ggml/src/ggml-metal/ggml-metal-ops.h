@@ -31,8 +31,9 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 // available ops:
 //
 
-// extra buffer of a MUL_MAT for the f16 activations of the tensor mul_mm path (GGML_METAL_MM_F16_ACT; 0 when off)
-size_t ggml_metal_op_mul_mat_extra_f16_act(const struct ggml_tensor * op, bool has_tensor);
+// extra buffer of a MUL_MAT for the tensor paths (0 when GGML_METAL_MM_F16_ACT and GGML_METAL_MM_NAX are off):
+// the f16 activations, then the f16 weights of the NAX mat-mat
+size_t ggml_metal_op_mul_mat_extra_f16_act(const struct ggml_tensor * op, bool has_tensor, bool has_nax);
 
 // tokens per expert
 // GGML_METAL_GDN_BLOCKS: room for the coefficients of the blocks behind the result, 0 when the op runs token by token

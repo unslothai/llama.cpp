@@ -292,10 +292,11 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
     switch (tensor->op) {
         case GGML_OP_MUL_MAT:
             {
-                if (ggml_metal_mm_f16_act_mode() != 0) {
+                if (ggml_metal_mm_f16_act_mode() != 0 || ggml_metal_mm_nax_min_rows() > 0) {
                     const ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+                    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
 
-                    res += ggml_metal_op_mul_mat_extra_f16_act(tensor, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+                    res += ggml_metal_op_mul_mat_extra_f16_act(tensor, props->has_tensor, props->has_nax);
                 }
             } break;
         case GGML_OP_MUL_MAT_ID:

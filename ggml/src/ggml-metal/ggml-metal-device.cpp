@@ -1066,6 +1066,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_cvt(ggml_
     return res;
 }
 
+// pipelines without function constants, by kernel name (GGML_METAL_MM_NAX)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 // tsrc1 is the type the kernel reads src1 as: F16 when the activations were converted beforehand
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const ggml_tensor * op, ggml_type tsrc1) {
     char base[256];

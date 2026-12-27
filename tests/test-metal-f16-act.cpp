@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// GGML_METAL_MM_F16_ACT: which MUL_MATs convert their f32 activations to f16 before the tensor mul_mm.
+// GGML_METAL_MM_F16_ACT / GGML_METAL_MM_NAX: which MUL_MATs convert their f32 activations to f16 before the tensor
+// mul_mm, and which take the register-resident NAX mat-mat.
 // Host-side predicate only (no device needed): mode 0 must never engage (the default stays bit-identical),
 // mode 1 is gated at 128 src1 rows and 4 GFLOP, mode 2 takes every eligible product. The Metal kernels themselves
 // are covered by test-backend-ops -o MUL_MAT with the env set, on a Mac with tensor units (M5).
@@ -70,6 +71,35 @@ int main(void) {
     CHECK(!ggml_metal_op_mul_mat_f16_act_shape(vec,  2));
     CHECK(!ggml_metal_op_mul_mat_f16_act_shape(bf16, 2));
     CHECK(!ggml_metal_op_mul_mat_f16_act_shape(odd,  2));
+
+    // GGML_METAL_MM_NAX (patch 92b): the register-resident NAX mat-mat from min_rows src1 rows
+    {
+        ggml_tensor * ub2048 = mm(ctx, GGML_TYPE_Q4_K, 5120, 17408, 2048);
+        ggml_tensor * ub2048_iq = mm(ctx, GGML_TYPE_IQ3_XXS, 2048, 4096, 2048);
+        ggml_tensor * ub2048_bf16 = mm(ctx, GGML_TYPE_BF16, 5120, 17408, 2048);
+        // a 248K-row output head: its f16 copy (2.4 GiB) is over the 512 MiB bound
+        ggml_tensor * head = mm(ctx, GGML_TYPE_Q6_K, 5120, 248320, 2048);
+        // TQ1_0 has no kernel_mul_mm_dq_tq1_0_f16
+        ggml_tensor * tq1 = mm(ctx, GGML_TYPE_TQ1_0, 5120, 4096, 2048);
+
+        for (ggml_tensor * t : { big, ub2048, ub2048_iq, ub2048_bf16, head, tq1 }) {
+            CHECK(!ggml_metal_op_mul_mat_nax_shape(t, 0));
+        }
+        CHECK(!ggml_metal_op_mul_mat_nax_shape(big,         1024)); // 512 rows: below the threshold
+        CHECK( ggml_metal_op_mul_mat_nax_shape(big,          512));
+        CHECK( ggml_metal_op_mul_mat_nax_shape(ub2048,      1024));
+        CHECK( ggml_metal_op_mul_mat_nax_shape(ub2048_iq,   1024));
+        CHECK(!ggml_metal_op_mul_mat_nax_shape(ub2048_bf16, 1024));
+        CHECK(!ggml_metal_op_mul_mat_nax_shape(head,        1024));
+        CHECK(!ggml_metal_op_mul_mat_nax_shape(tq1,         1024));
+        CHECK(!ggml_metal_op_mul_mat_nax_shape(vec,           16));
+        if (prec_ok) {
+            CHECK(!ggml_metal_op_mul_mat_nax_shape(prec, 16));
+        }
+        if (getenv("GGML_METAL_MM_NAX") == nullptr) {
+            CHECK(ggml_metal_mm_nax_min_rows() == 0);
+        }
+    }
 
     // a non-MUL_MAT op never engages
     CHECK(!ggml_metal_op_mul_mat_f16_act_shape(big->src[1], 1));

@@ -73,6 +73,12 @@ int  ggml_metal_mm_f16_act_mode(void);
 // the dispatch additionally needs 16-byte aligned src1 data)
 bool ggml_metal_op_mul_mat_f16_act_shape(const struct ggml_tensor * op, int mode);
 
+// register-resident NAX mat-mat for large batches (GGML_METAL_MM_NAX, read once per process; needs tensor units and the
+// OS 26.2 cooperative tensor layout): unset/0 = off (stock), 1 = from 1024 src1 rows, N >= 16 = from N src1 rows
+// port of LXD-8/llama.cpp metal-m5 54c5f594e (MIT); the weights are dequantized to f16 into the MUL_MAT extra buffer
+int64_t ggml_metal_mm_nax_min_rows(void);
+bool    ggml_metal_op_mul_mat_nax_shape(const struct ggml_tensor * op, int64_t min_rows);
+
 // n_expert_used values with an instantiated kernel_mul_mm_id_map0 (kernels/mul_mm.metal)
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20);
 
