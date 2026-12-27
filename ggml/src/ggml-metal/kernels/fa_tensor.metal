@@ -1,4 +1,5 @@
 #include "common.h"
+#include "dequantize.h"
 
 #ifdef GGML_METAL_HAS_TENSOR
 
@@ -480,5 +481,289 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk256_dv256")]] kernel f
 template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk512_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 512, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
 template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel flash_attn_ext_tensor_t kernel_flash_attn_ext_tensor<bfloat, 576, 512, OP_FLASH_ATTN_EXT_TENSOR_NQPSG_LARGE>;
 #endif
+
+// the layout of the cooperative tensors below is that of OS 26.2 and later: the host uses the kernels only if they exist
+#if defined(GGML_METAL_HAS_OS_26_2) || __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 260200
+
+// GGML_METAL_FA_SPARSE_TENSOR: one row of a K or V cache, element by element or four at a time
+template<typename block_t>
+struct fa_sel_row;
+
+template<>
+struct fa_sel_row<half> {
+    static inline half  at (device const char * x, int i) { return ((device const half  *) x)[i]; }
+    static inline half4 at4(device const char * x, int i) { return ((device const half4 *) x)[i/4]; }
+};
+
+template<>
+struct fa_sel_row<block_q8_0> {
+    static inline half at(device const char * x, int i) {
+        device const block_q8_0 * b = (device const block_q8_0 *) x + i/32;
+        return (half) ((float) b->qs[i%32]*(float) b->d);
+    }
+    static inline half4 at4(device const char * x, int i) {
+        device const block_q8_0 * b = (device const block_q8_0 *) x + i/32;
+        return half4(float4(((device const packed_char4 *) b->qs)[(i%32)/4])*(float) b->d);
+    }
+};
+
+// sparse path with matrix units: one threadgroup does all heads of one query row that share a K/V head. The cells come from the
+// list of kernel_flash_attn_ext_vec_idx, C at a time. Simdgroup s owns the dimensions s*KD to s*KD + KD - 1 of K and of V,
+// the rows of the cache go straight into the operand registers
+template<typename block_t, short DK, short H, short C = 64, short NSG = 4>
+kernel void kernel_flash_attn_ext_sel_tensor(
+        constant ggml_metal_kargs_flash_attn_ext_vec & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const int  * idx,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NT = NW*NSG;
+    constexpr short KD = DK/NSG;
+    constexpr short NQ = H/NSG;
+
+    static_assert(KD % 32 == 0 && C % 32 == 0, "the products run over 32 dimensions or cells");
+    static_assert(H % NSG == 0, "H must be divisible by NSG");
+
+    const short tiitg = sgitg*NW + tiisg;
+
+    threadgroup half  * sq = (threadgroup half  *) shmem;         // [H, DK]     queries
+    threadgroup float * ss = (threadgroup float *) (sq + H*DK);   // [NSG, H, C] scores, one part per simdgroup
+    threadgroup half  * sp = (threadgroup half  *) (ss + NSG*H*C); // [H, C]     probabilities
+    threadgroup float * sm = (threadgroup float *) (sp + H*C);    // [C]         mask
+    threadgroup int   * si = (threadgroup int   *) (sm + C);      // [C]         cells
+    threadgroup float * sr = (threadgroup float *) (si + C);      // [H]         scale of O per head
+    threadgroup int   * sf = (threadgroup int   *) (sr + H);      // [1]         last step that changed the scale
+
+    const int iq1 = tgpig[0];
+    const int ikv = tgpig[1];
+    const int iq3 = tgpig[2];
+
+    const int nh  = args.ne02/args.ne_12_2; // heads per K/V head
+    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+
+    q += iq1*args.nb01 + (ikv*nh)*args.nb02 + iq3*args.nb03;
+    k += ikv*args.nb12 + ikv3*args.nb13;
+    v += ikv*args.nb22 + ikv3*args.nb23;
+
+    device const half * pm   = (device const half *) (mask + iq1*args.nb31 + (iq3%args.ne33)*args.nb33);
+    device const int  * pidx = idx + ((int64_t) (iq3%args.ne33)*args.ne32*args.ne31 + iq1)*args.n_kv_max_padded;
+
+    // the queries, with the scale folded in. heads that do not exist are zero and not stored
+    for (int i = tiitg; i < H*DK/4; i += NT) {
+        const int ih = i/(DK/4);
+
+        float4 q4 = 0.0f;
+        if (ih < nh) {
+            q4 = ((device const float4 *) (q + ih*args.nb02))[i%(DK/4)];
+        }
+
+        ((threadgroup half4 *) sq)[i] = half4(q4*args.scale);
+    }
+
+    if (tiitg == 0) {
+        sf[0] = -1;
+    }
+
+    constexpr auto dqk = matmul2d_descriptor(H, C,  32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto dpv = matmul2d_descriptor(H, KD, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+
+    matmul2d<dqk, execution_simdgroup> mm_qk;
+    matmul2d<dpv, execution_simdgroup> mm_pv;
+
+    auto tq = tensor(sq, dextents<int32_t, 2>(DK, H));
+    auto tp = tensor(sp, dextents<int32_t, 2>(C,  H));
+
+    auto rk = mm_qk.template get_right_input_cooperative_tensor<half, half, float>(); // [C,  32] cells, dimensions
+    auto rv = mm_pv.template get_right_input_cooperative_tensor<half, half, float>(); // [KD, 32] dimensions, cells
+
+    auto cs = mm_qk.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tq)>, remove_addrspace_t<decltype(rk)>, float>();
+    auto co = mm_pv.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tp)>, remove_addrspace_t<decltype(rv)>, float>();
+
+    FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+        if (co.is_valid_element(i)) {
+            co[i] = 0.0f;
+        }
+    }
+
+    float M[NQ];
+    float S[NQ];
+
+    FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+        M[jj] = -FLT_MAX/2;
+        S[jj] = 0.0f;
+    }
+
+    const int d0 = sgitg*KD;
+
+    for (int ic = 0; ic < args.n_kv_max_padded; ic += C) {
+        // the list is in order and ends with -1
+        if (pidx[ic] < 0) {
+            break;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg < C) {
+            const int i11 = ic + tiitg < args.n_kv_max_padded ? pidx[ic + tiitg] : -1;
+
+            si[tiitg] = i11;
+            sm[tiitg] = i11 >= 0 ? (float) pm[i11] : -FLT_MAX/2;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Q*K^T, the part of this simdgroup's dimensions
+        FOR_UNROLL (uint16_t i = 0; i < cs.get_capacity(); ++i) {
+            if (cs.is_valid_element(i)) {
+                cs[i] = 0.0f;
+            }
+        }
+
+        FOR_UNROLL (short d = 0; d < KD; d += 32) {
+            // M5: a thread holds runs of 4 consecutive dimensions of one cell
+            FOR_UNROLL (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
+                const auto ix = rk.get_multidimensional_index(i);
+                const int i11 = si[ix[1]];
+
+                half4 x = half4(0.0h);
+                if (i11 >= 0) {
+                    x = fa_sel_row<block_t>::at4(k + i11*args.nb11, d0 + d + ix[0]);
+                }
+
+                rk[i] = x.x; rk[i + 1] = x.y; rk[i + 2] = x.z; rk[i + 3] = x.w;
+            }
+
+            auto tqd = tensor(sq + d0 + d, dextents<int32_t, 2>(32, H), array<int, 2>({1, DK}));
+
+            mm_qk.run(tqd, rk, cs);
+        }
+
+        {
+            auto ts = tensor(ss + sgitg*H*C, dextents<int32_t, 2>(C, H));
+
+            cs.store(ts);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // online softmax, as in kernel_flash_attn_ext_tensor
+        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+            const short j = jj*NSG + sgitg;
+
+            float s[C/NW];
+
+            float m = M[jj];
+
+            FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                const short c = ii*NW + tiisg;
+
+                s[ii] = sm[c];
+
+                FOR_UNROLL (short g = 0; g < NSG; ++g) {
+                    s[ii] += ss[g*H*C + j*C + c];
+                }
+
+                m = max(m, s[ii]);
+            }
+
+            m = simd_max(m);
+
+            float ms = 1.0f;
+
+            if (m > M[jj] + 8.0f) {
+                ms    = exp(M[jj] - m);
+                M[jj] = m;
+
+                if (tiisg == 0) {
+                    sf[0] = ic;
+                }
+            }
+
+            float sum = 0.0f;
+
+            FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                const half p = (half) exp(s[ii] - M[jj]);
+
+                sp[j*C + ii*NW + tiisg] = p;
+
+                sum += (float) p;
+            }
+
+            S[jj] = S[jj]*ms + simd_sum(sum);
+
+            if (tiisg == 0) {
+                sr[j] = ms;
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O = diag(ms)*O + P*V
+        if (sf[0] == ic) {
+            FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+                if (co.is_valid_element(i)) {
+                    co[i] *= sr[co.get_multidimensional_index(i)[1]];
+                }
+            }
+        }
+
+        FOR_UNROLL (short c = 0; c < C; c += 32) {
+            FOR_UNROLL (uint16_t i = 0; i < rv.get_capacity(); ++i) {
+                const auto ix = rv.get_multidimensional_index(i);
+                const int i11 = si[c + ix[0]];
+
+                rv[i] = i11 >= 0 ? fa_sel_row<block_t>::at(v + i11*args.nb21, d0 + ix[1]) : 0.0h;
+            }
+
+            auto tpc = tensor(sp + c, dextents<int32_t, 2>(32, H), array<int, 2>({1, C}));
+
+            mm_pv.run(tpc, rv, co);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {
+            sr[jj*NSG + sgitg] = S[jj] == 0.0f ? 0.0f : 1.0f/S[jj];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+        if (co.is_valid_element(i)) {
+            co[i] *= sr[co.get_multidimensional_index(i)[1]];
+        }
+    }
+
+    device float * pd = (device float *) dst + ((uint64_t) iq3*args.ne2*args.ne1 + (uint64_t) iq1*args.ne1 + ikv*nh)*DK + d0;
+
+    auto td = tensor(pd, dextents<int32_t, 2>(KD, nh), array<int, 2>({1, DK}));
+
+    co.store(td);
+}
+
+typedef decltype(kernel_flash_attn_ext_sel_tensor<half, 256, 8>) flash_attn_ext_sel_tensor_t;
+
+template [[host_name("kernel_flash_attn_ext_sel_tensor_f16_dk128_h8"  )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<half,       128, 8>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_f16_dk128_h16" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<half,       128, 16>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_f16_dk256_h8"  )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<half,       256, 8>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_f16_dk256_h16" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<half,       256, 16>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk128_h8" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 128, 8>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk128_h16")]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 128, 16>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 8>;
+template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 16>;
+
+#endif // OS 26.2
 
 #endif // GGML_METAL_HAS_TENSOR

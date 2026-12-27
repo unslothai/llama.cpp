@@ -470,6 +470,10 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     if (ggml_metal_device_get_props(dev)->has_tensor) {
         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
     }
+    // the running system, whatever system the binary was built for
+    if (@available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *)) {
+        [prep setObject:@"1" forKey:@"GGML_METAL_HAS_OS_26_2"];
+    }
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
@@ -707,6 +711,20 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
     return lib->dev;
+}
+
+bool ggml_metal_library_has_function(ggml_metal_library_t lib, const char * name) {
+    @autoreleasepool {
+        NSString * fn = [NSString stringWithUTF8String:name];
+
+        if (lib->override_fns && [lib->override_fns containsObject:fn]) {
+            return true;
+        }
+        if (!lib->single_library) {
+            return lib->fn_to_lib[fn] != nil;
+        }
+        return [[lib->objs[0] functionNames] containsObject:fn];
+    }
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {
