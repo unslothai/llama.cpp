@@ -2568,7 +2568,7 @@ static int test_swa_batch(const std::string & arch_filter, const size_t seed, co
         if (common_log_get_verbosity(level) <= *(const int *) user_data) {
             fputs(text, stderr);
         }
-    }, (void *) &verbosity);
+    }, const_cast<int *>(&verbosity));
 
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
