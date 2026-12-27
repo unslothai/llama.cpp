@@ -1109,6 +1109,12 @@
       "replaces": "unslothai#828",
       "lines": 1,
       "why": "a test program: the same pointer by const_cast"
+    },
+    {
+      "pin": "unslothai#1061",
+      "replaces": "unslothai#1012",
+      "lines": 1,
+      "why": "the same word behind a name of its own, which is empty for cards before compute_70 only; all other builds see the same text"
     }
   ]
 }

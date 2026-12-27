@@ -1134,6 +1134,7 @@
     "unslothai#1055": "on for ROCm, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before: only the queues that upload experts, 89 MiB less each",
     "unslothai#1056": "on for ROCm, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before: three more queues that only copy",
     "unslothai#1057": "on for ROCm, GGML_HIP_FREE_WAIT_MS=0 = no wait at all: the wait is left out where 1 GiB stays free beside the new buffer",
-    "unslothai#1059": "no change at run time: a start value for GCC 11, and on Windows the CUDA word for always inline"
+    "unslothai#1059": "no change at run time: a start value for GCC 11, and on Windows the CUDA word for always inline",
+    "unslothai#1061": "no change at run time: these cards never run the kernels, only the CUDA 12 build for older cards reads another text"
   }
 }
