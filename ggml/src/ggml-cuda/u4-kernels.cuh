@@ -13,6 +13,13 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+// The compiler refuses __grid_constant__ below compute_70. The build for older cards never runs these kernels (see ggml_cuda_u4_supported).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#define U4_GRID_CONSTANT
+#else
+#define U4_GRID_CONSTANT __grid_constant__
+#endif
+
 static constexpr int U4_MAX_MATS = 10;
 
 // 256 values of 8 columns as P nibble planes
@@ -207,7 +214,7 @@ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const
 // clamp:  no effect on the result. It stops the compiler from keeping a pointer per load, which decides how many blocks fit into an SM.
 template <int P, int ncg, int nt, int nw, int nv, bool clamp, bool swiglu, bool lora, bool part = false>
 static __global__ void __launch_bounds__(nw*nv*32) u4_mul_mat(
-        const __grid_constant__ u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
+        const U4_GRID_CONSTANT u4_mats mats, const u4_act<P> * act, const float * lora_b, const float lora_scale, const int nu, const int ncol) {
     extern __shared__ float shmem[];
     constexpr int nr = swiglu ? nt/2 : nt;
     constexpr int ns = nt*ncg*4;
