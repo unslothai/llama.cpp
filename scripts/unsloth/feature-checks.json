@@ -780,7 +780,7 @@
     "unslothai#606": "CUDA flash-attention sparse gather for 2-4 query speculative verify batches over f16 KV (GGML_CUDA_FA_SPARSE_BATCH=0 restores); same results as the dense path, covered by test-backend-ops FLASH_ATTN_EXT on CUDA, no feature surface of its own",
     "unslothai#607": "server skips the per-step speculative prompt copy when no drafter reads the prompt (LLAMA_SERVER_SPEC_PROMPT_COPY=1 restores); a host-side copy elision with identical tokens, runtime-unobservable to the feature matrix",
     "unslothai#608": "--lora-scaled and --control-vector-scaled split at the last colon so Windows drive-letter paths parse; argument parsing only, covered by test-arg-parser in the CPU gate",
-    "unslothai#610": "CUDA keep-alive that holds multi-GPU splits out of the idle clock state, off by default on every OS (GGML_CUDA_KEEPALIVE=1 opt-in); hardware and OS specific, no output change to probe",
+    "unslothai#610": "CUDA keep-alive that holds multi-GPU splits out of the idle clock state, off by default on every OS (GGML_CUDA_KEEPALIVE=1, or GGML_CUDA_KEEPALIVE_FILL=1 which only fills the waits); hardware and OS specific, no output change to probe",
     "unslothai#612": "CUDA fusion of the Gemma 4 FFN tail norms into one kernel (GGML_CUDA_FUSE_NORM_JOIN=0 restores); a GPU-only fusion with no feature surface the CPU feature matrix can probe",
     "unslothai#613": "CUDA fused GDN conv state kernel for prompt batches (GGML_CUDA_SSM_CONV_FUSE_PREFILL=0 restores); covered by test-backend-ops SSM_CONV on CUDA, no feature surface of its own",
     "unslothai#614": "MTP device h-rows: the row upload and the reader wait are queued on the device (LLAMA_MTP_ASYNC_HROWS=0 restores); a synchronisation change with identical tokens, runtime-unobservable",
