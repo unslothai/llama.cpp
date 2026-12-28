@@ -1449,6 +1449,14 @@ size_t common_state_trim(size_t keep = 0, const std::vector<size_t> & sizes = {}
 // exact: a kept buffer serves only states that would get a new one of its size, so that common_state_buffer_size() is what a state holds.
 // Without it a buffer up to twice as large as the state is taken
 void common_state_set_limit(size_t limit, bool exact = false);
+// for states that are only there because there is memory for them:
+// used: their bytes. They take the place of kept buffers, the limit is lower by as much. returns the size of the kept buffers
+// more: so many bytes are in states now that would not be without them. Kept buffers are given back then until all together take no more than they did
+// at most without them, less 1/32
+size_t common_state_set_extra(size_t used, size_t more);
+
+// this buffer is given back when it is freed, not kept for reuse: without the checkpoints where prompts part it would not have been there
+void common_state_no_keep(const void * ptr);
 // the memory that a state of this size takes with an exact limit
 size_t common_state_buffer_size(size_t size);
 // Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.

@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -43,6 +44,120 @@ struct server_ckpt_restart {
     bool    at_start; // that checkpoint does not exist yet: it has to be created at the start of the current batch
 };
 
+// a checkpoint that was given up to make room for one at a fork: without the forks it would still be there
+struct server_ckpt_given_up {
+    int64_t n_tokens;
+    int     id_task;
+    size_t  size;
+};
+
+// What a prompt has because of LLAMA_SERVER_CKPT_FORK_MIN, next to its checkpoints. The checkpoints that it would have without forks are the ones in the
+// list that are not extra and the given up ones: every choice is made for those (`before`), so that they are the same as without forks.
+struct server_ckpt_forks {
+    using ckpt_list = std::list<std::shared_ptr<const common_prompt_checkpoint>>;
+
+    // most tokens that a prompt evaluates again in place of going back to a given up checkpoint
+    static constexpr int64_t n_loss_max = 512;
+
+    // tokens of the checkpoints made where two prompts parted, -1 if none: at the end of the fixed start of a chat, which every compaction goes back to,
+    // and the last one made far behind it (another chat with a longer start)
+    std::array<int64_t, 2> n_fork = { -1, -1 };
+
+    // tokens of the checkpoints that would be gone without forks, but a prompt goes back to them in place of a given up one right behind them
+    std::vector<int64_t> stand_in;
+
+    // in the order of their tokens. shared by the copies of a prompt like the checkpoints
+    std::vector<std::shared_ptr<const server_ckpt_given_up>> given_up;
+
+    bool is_fork(int64_t n_tokens) const {
+        return n_tokens == n_fork[0] || n_tokens == n_fork[1];
+    }
+
+    // it would not be there without forks
+    bool is_extra(int64_t n_tokens) const;
+
+    // the checkpoints that there would be without forks
+    struct before {
+        int64_t n_tokens;
+        int     id_task;
+        size_t  size;
+    };
+    std::vector<before> get_before(const ckpt_list & checkpoints) const;
+
+    // the tokens of the last one of them, -1 if none
+    int64_t last_before(const ckpt_list & checkpoints) const;
+
+    // there will be one at n_tokens without forks as well: if there is an extra one, it is not extra any more
+    void set_before(int64_t n_tokens);
+
+    // drops one that would be dropped without forks
+    void drop_before(ckpt_list & checkpoints, int64_t n_tokens);
+
+    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else only the newest one of every
+    // min_step span. Then the oldest ones go until there is room for one more in n_max
+    void make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
+            const std::function<void(const before & cur, bool full)> & on_drop);
+
+    // tokens evaluated again by a prompt that parts right behind this checkpoint or a given up one that relies on it, once it is given up. -1: it has to stay
+    int64_t get_loss(const ckpt_list & checkpoints, int64_t n_tokens) const;
+
+    void give_up(ckpt_list & checkpoints, std::shared_ptr<const server_ckpt_given_up> gone);
+
+    // adds a checkpoint at a fork: the first one stays, a second one takes the place of the last second one
+    void add_fork(ckpt_list & checkpoints, std::shared_ptr<const common_prompt_checkpoint> ckpt);
+
+    // drops the checkpoints at forks
+    void drop_forks(ckpt_list & checkpoints);
+
+    // the prompt is cut: what lies behind n_tokens is gone in any case
+    void keep_first(ckpt_list & checkpoints, int64_t n_tokens);
+
+  private:
+    void insert(std::shared_ptr<const server_ckpt_given_up> gone);
+    // drops the stand-ins that nothing relies on
+    void tidy(ckpt_list & checkpoints);
+};
+
+// Checkpoints at forks take no memory of their own: the saved states take at no time more than their peak would have been without them. Where they
+// would, an ordinary checkpoint in the middle of a chat is given up for each, if a little before it there is another one to go back to. Without one the
+// checkpoint at the fork is not made, or dropped.
+struct server_ckpt_budget {
+    using ckpt_list = server_ckpt_forks::ckpt_list;
+
+    // the checkpoints of one prompt, in a slot or in the prompt cache
+    struct view {
+        ckpt_list         * checkpoints;
+        server_ckpt_forks * forks;
+        int64_t             last_user_pos;
+        int64_t             n_restart = -1; // the next task goes back to this one
+    };
+
+    struct usage {
+        size_t now    = 0;
+        size_t before = 0; // without forks
+        size_t extra  = 0; // checkpoints that would not be there without forks
+    };
+
+    size_t peak  = 0; // most bytes of saved states at once, without forks
+    size_t extra = 0; // bytes that forks may add to it (LLAMA_SERVER_CKPT_FORK_RAM_MIB)
+
+    // a checkpoint in two views is counted once. n_bytes: other saved states, the same with and without forks
+    static usage measure(const std::vector<view> & views, size_t n_bytes);
+
+    usage note(const std::vector<view> & views, size_t n_bytes) {
+        const auto res = measure(views, n_bytes);
+        peak = std::max(peak, res.before);
+        return res;
+    }
+
+    // make room for n_now more bytes, of which n_before would come without forks as well. views: the ones to take from first come first, the running chat last.
+    // may_drop: drop forks when no ordinary checkpoint is left to give up, else nothing is changed then. false: no room
+    bool settle(const std::vector<view> & views, size_t n_bytes, size_t n_now, size_t n_before, bool may_drop);
+
+  private:
+    bool give_up(const std::vector<view> & views, size_t n_bytes, size_t n_now, size_t n_before, bool may_drop);
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -58,26 +173,22 @@ struct server_prompt {
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
 
-    // tokens of the checkpoints made where two prompts parted (LLAMA_SERVER_CKPT_FORK_MIN), -1 if none: at the end of the fixed start of a chat, which
-    // every compaction goes back to, and the last one made far behind it (another chat with a longer start)
-    std::array<int32_t, 2> n_fork = { -1, -1 };
-
-    bool is_fork(int64_t n_tokens) const {
-        return n_tokens == n_fork[0] || n_tokens == n_fork[1];
-    }
+    server_ckpt_forks forks;
 
     // the checkpoint at the end of the fixed start is still there
     bool has_fork() const;
 
-    // the checkpoint to drop first: the oldest one that was not made at a fork, else the oldest one. there must be one
-    std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator ckpt_oldest();
+    // tokens of the last checkpoint that would be there without forks, -1 if none
+    int64_t last_ckpt() const {
+        return forks.last_before(checkpoints);
+    }
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
-        n_fork = { -1, -1 };
+        forks = {};
     }
 
     int n_tokens() const {
@@ -91,7 +202,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
-            n_fork,
+            forks,
         };
     }
 
@@ -152,6 +263,9 @@ struct server_prompt_cache_state {
 
         return res;
     }
+
+    // without forks: what the limits of the cache are for, so that it keeps the same prompts
+    size_t size_before() const;
 };
 
 // value of a LLAMA_SERVER_CACHE_* switch: on when `name` or LLAMA_SERVER_CACHE_HYBRID_KEEP is a non-zero integer
@@ -285,6 +399,10 @@ struct server_prompt_cache {
     const server_prompt_cache_state * keep = nullptr;
 
     size_t size() const;
+    size_t size_before() const; // see server_prompt_cache_state
+
+    // drops checkpoints at forks until n_more bytes fit, from the oldest prompt on
+    void drop_forks(size_t n_more);
 
     size_t n_tokens() const;
 
