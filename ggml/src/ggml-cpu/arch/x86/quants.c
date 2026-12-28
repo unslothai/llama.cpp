@@ -566,11 +566,8 @@ static void quantize_q8_k_block_avx2(const float * x, block_q8_K * y) {
 }
 #endif
 
-void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
 #if defined(__AVX2__)
-    if (k == 0) {
-        return;
-    }
+static GGML_CPU_TLS_READER int quantize_q8_k_avx2_enabled(void) {
 #if defined(_MSC_VER)
     static __declspec(thread) int enabled = -1;
 #else
@@ -581,7 +578,16 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
         const char * env = getenv("GGML_CPU_AVX2_Q8_K");
         enabled = !(env && strcmp(env, "0") == 0);
     }
-    if (enabled && _MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST) {
+    return enabled;
+}
+#endif
+
+void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+#if defined(__AVX2__)
+    if (k == 0) {
+        return;
+    }
+    if (quantize_q8_k_avx2_enabled() && _MM_GET_ROUNDING_MODE() == _MM_ROUND_NEAREST) {
         assert(k % QK_K == 0);
         for (int64_t i = 0; i < k/QK_K; ++i) {
             quantize_q8_k_block_avx2(x + i*QK_K, (block_q8_K *) y + i);
@@ -3484,6 +3490,18 @@ void ggml_cpu_init_iq2_s_gather(void) {
     ggml_cpu_iq2_s_gather_state = ggml_cpu_iq2_s_gather_enabled();
 }
 
+static GGML_CPU_TLS_READER int ggml_cpu_iq2_s_gather_first_use(void) {
+#if defined(_MSC_VER)
+    static __declspec(thread) int local_mode = -1;
+#else
+    static _Thread_local int local_mode = -1;
+#endif
+    if (local_mode < 0) {
+        local_mode = ggml_cpu_iq2_s_gather_enabled();
+    }
+    return local_mode;
+}
+
 #if defined(_MSC_VER)
 #define GGML_IQ2_S_AVX2_INLINE __forceinline
 #else
@@ -3596,15 +3614,7 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #if defined(__AVX2__)
     int gather = ggml_cpu_iq2_s_gather_state;
     if (gather < 0) {
-#if defined(_MSC_VER)
-        static __declspec(thread) int local_mode = -1;
-#else
-        static _Thread_local int local_mode = -1;
-#endif
-        if (local_mode < 0) {
-            local_mode = ggml_cpu_iq2_s_gather_enabled();
-        }
-        gather = local_mode;
+        gather = ggml_cpu_iq2_s_gather_first_use();
     }
     if (gather) {
         ggml_vec_dot_iq2_s_q8_K_avx2(nb, s, x, y, true);

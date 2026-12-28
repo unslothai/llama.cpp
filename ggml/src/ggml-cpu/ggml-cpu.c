@@ -1257,6 +1257,18 @@ static int ggml_cpu_fp4_rows4_config(void) {
     return st < 0 || st > 4 ? 1 : st;
 }
 
+static GGML_CPU_TLS_READER int ggml_cpu_fp4_rows4_first_use(void) {
+#if defined(_MSC_VER)
+    static __declspec(thread) int local_mode = -1;
+#else
+    static _Thread_local int local_mode = -1;
+#endif
+    if (local_mode < 0) {
+        local_mode = ggml_cpu_fp4_rows4_config();
+    }
+    return local_mode;
+}
+
 // 0 = keep the 1-row dot, 1 = 4-row native body, 2 = 4-row 256-bit body
 static int ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) {
 #if defined(__ARM_NEON)
@@ -1269,15 +1281,7 @@ static int ggml_cpu_fp4_rows4_mode(enum ggml_type type, bool single_col) {
     }
     int st = ggml_cpu_fp4_rows4_state;
     if (st < 0) {
-#if defined(_MSC_VER)
-        static __declspec(thread) int local_mode = -1;
-#else
-        static _Thread_local int local_mode = -1;
-#endif
-        if (local_mode < 0) {
-            local_mode = ggml_cpu_fp4_rows4_config();
-        }
-        st = local_mode;
+        st = ggml_cpu_fp4_rows4_first_use();
     }
     switch (st) {
         case 0: return 0;
