@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-# Prune superseded ccache generations, and the caches of finished branches, from this
-# repository's Actions cache.
 #
 # Entries are immutable, so every run writes a NEW cache per (backend, os, profile) and
 # restore-keys returns only the newest match: older generations are landfill. At the repo limit
@@ -11,18 +9,9 @@
 #
 # Runs after `resolve` and again after publish. One generation per prefix is safe at run start
 # because the prefix restore only returns the newest entry; peak usage during a run is
-# old + new. Keys that are not ccache-* are reported, never touched, unless their branch is finished.
-#
-# Finished branches: a run reads the caches of its own branch and of the default branch (a pull
-# request also those of its base), nothing else. Once every pull request of a branch is closed and
-# no run is left on it, its caches are dead weight that pushes the default branch's towards GitHub's
-# LRU (2026-12-27: 235 of 285 entries, 80 of 102 GB, from five finished release branches). Kept in
-# any doubt: the default branch, this run's own ref, an unfinished run, an open pull request from or
-# into the branch, a branch that exists and never had a pull request, an API error.
+# old + new. A finished branch (no run left, no open PR from or into it, deleted if no PR ever came from it) has no reader, so all its caches go.
 #
 # Usage: prune_ccache.sh [--keep N] [--limit-gb N] [--dry-run]
-#   GH_TOKEN with actions:write and pull-requests:read on GITHUB_REPOSITORY; writes
-#   GITHUB_STEP_SUMMARY if set.
 set -euo pipefail
 
 KEEP=1; LIMIT_GB=100; DRY=0
@@ -54,8 +43,7 @@ sc_count=$(awk -F'\t' '$6 !~ /^ccache-/' "$all" | grep -c . || true)
 echo "$(grep -c . "$all" || true) caches, $(gib "$total") GiB total: ccache $(gib "$cc_total") GiB, other (sccache etc.) $(gib "$sc_total") GiB in $sc_count entries"
 
 freed=0
-# drop ID SIZE LABEL: delete one entry, or say so in a dry run. </dev/null or gh eats the caller's
-# loop input and the sweep stops after one.
+# </dev/null: without it gh eats the caller's loop input.
 drop() {
   if [ "$DRY" = 1 ]; then
     echo "would delete $1 ($(gib "$2") GiB) $3"
@@ -65,7 +53,6 @@ drop() {
   freed=$(( freed + $2 ))
 }
 
-# finished REF: 0 = nobody can read this ref's caches again, 1 = keep, 2 = GitHub did not answer.
 finished() {
   local states name
   case "$1" in
@@ -81,7 +68,6 @@ finished() {
       [ -z "$states" ] || return 1
       states="$(gh_retry api -X GET "repos/$repo/pulls" -f state=all -f head="${repo%%/*}:$name" -q '.[].state' < /dev/null)" || return 2
       if [ -n "$states" ]; then ! grep -qx open <<< "$states"; return; fi
-      # Never had a pull request: finished only when the branch itself is gone.
       states="$(gh_retry api -X GET "repos/$repo/git/matching-refs/heads/$name" -q '.[].ref' < /dev/null)" || return 2
       ! grep -qxF -- "$1" <<< "$states" ;;
     *) return 1 ;;
@@ -99,7 +85,6 @@ if [ -n "$default" ] && [ "$ok" = 1 ]; then
   while IFS= read -r ref; do
     case "$ref" in ""|"refs/heads/$default"|"${GITHUB_REF:-}") continue ;; esac
     finished "$ref" && rc=0 || rc=$?
-    # Without an answer the remaining refs would each wait through the retries as well.
     if [ "$rc" = 2 ]; then echo "::warning::could not read the pull requests of $ref; finished branches are left for the next run"; break; fi
     [ "$rc" = 0 ] && printf '%s\n' "$ref" >> "$tmp/dead"
   done < "$tmp/refs"

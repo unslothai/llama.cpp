@@ -1377,7 +1377,7 @@ jobs:
       checks: read    # run_jobs.sh check-runs fallback
       contents: read   # read the release asset list
       issues: write    # the health report
-      pull-requests: read   # prune_ccache.sh: is a branch with caches finished
+      pull-requests: read   # prune_ccache.sh: finished-branch check
     env:
       # An unpublished run keeps its artifacts for `gh run rerun --failed` on attempts below this one.
       RERUN_MAX_ATTEMPT: '3'
