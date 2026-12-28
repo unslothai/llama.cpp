@@ -1377,6 +1377,7 @@ jobs:
       checks: read    # run_jobs.sh check-runs fallback
       contents: read   # read the release asset list
       issues: write    # the health report
+      pull-requests: read   # prune_ccache.sh: finished-branch check
     env:
       # An unpublished run keeps its artifacts for `gh run rerun --failed` on attempts below this one.
       RERUN_MAX_ATTEMPT: '3'
@@ -1387,8 +1388,8 @@ jobs:
           persist-credentials: false
 
       # First of two prunes (the second follows a publish), so this run's saves fit the repo limit.
-      - name: Prune superseded ccache generations
-        if: ${{ needs.resolve.outputs.exists != 'true' || github.event_name == 'workflow_dispatch' }}
+      # Also on a nightly that builds nothing: a release branch is merged after its own run is over.
+      - name: Prune superseded ccache generations and finished branches
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
