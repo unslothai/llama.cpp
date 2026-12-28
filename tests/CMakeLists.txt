@@ -323,6 +323,8 @@ if (NOT WIN32) # internal symbols of the library
 endif()
 if (NOT WIN32) # fork
     llama_build_and_test(test-ngram-seeded.cpp)
+    llama_build_and_test(test-dflash2-tree-rows.cpp)
+    llama_test(test-dflash2-tree-rows NAME test-dflash2-tree-rows-12 ARGS 12) # a tree smaller than the block
 endif()
 llama_build_and_test(test-q4u.cpp)
 llama_build(test-tree.cpp)
