@@ -428,6 +428,81 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
+// the top_k (at most 16) largest of a long row in three steps that use the whole GPU, where kernel_top_k_f32_i32 reads the row on
+// one core: the largest key of every 64 columns, the top_k blocks by that key (kernel_top_k_f32_i32), then the top_k columns of
+// those blocks. Ties go to the lower column in both choices, so no column outside the chosen blocks can belong to the result
+constant int TOP_K_BLOCK = 64;
+
+static inline float ggml_top_k_ui2f(uint y) {
+    return as_type<float>((y & 0x80000000u) != 0u ? y & 0x7FFFFFFFu : ~y);
+}
+
+kernel void kernel_top_k_block_max_f32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device        float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]]) {
+    const int nb  = (args.ne00 + TOP_K_BLOCK - 1)/TOP_K_BLOCK;
+    const int ib  = tgpig[0]%nb;
+    const int row = tgpig[0]/nb;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*row + args.nb02*tgpig[1] + args.nb03*tgpig[2]);
+
+    uint m = 0;
+    for (int i = ib*TOP_K_BLOCK + tpitg.x; i < min((ib + 1)*TOP_K_BLOCK, args.ne00); i += 32) {
+        m = max(m, ggml_top_k_f2ui(src0_row[i]));
+    }
+    m = simd_max(m);
+
+    if (tpitg.x == 0) {
+        dst[ib + nb*(row + args.ne01*(tgpig[1] + args.ne02*tgpig[2]))] = ggml_top_k_ui2f(m);
+    }
+}
+
+kernel void kernel_top_k_blocks_f32_i32(
+        constant   ggml_metal_kargs_top_k & args,
+        device   const char * src0,
+        device const int32_t * blocks,
+        device      int32_t * dst,
+        threadgroup    uint * keys [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int top_k = args.top_k;
+    const int off   = top_k*(tgpig[0] + args.ne01*(tgpig[1] + args.ne02*tgpig[2]));
+    const int n     = top_k*TOP_K_BLOCK;
+
+    device const float   * src0_row = (device const float *) (src0 + args.nb01*tgpig[0] + args.nb02*tgpig[1] + args.nb03*tgpig[2]);
+    device const int32_t * bl       = blocks + off;
+
+    // a key of 0 is no number of the row: the columns after its end
+    for (int i = tpitg.x; i < n; i += ntg.x) {
+        const int col = bl[i/TOP_K_BLOCK]*TOP_K_BLOCK + i%TOP_K_BLOCK;
+        keys[i] = col < args.ne00 ? ggml_top_k_f2ui(src0_row[col]) : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = tpitg.x; i < n; i += ntg.x) {
+        const int  col = bl[i/TOP_K_BLOCK]*TOP_K_BLOCK + i%TOP_K_BLOCK;
+        const uint key = keys[i];
+        if (col >= args.ne00) {
+            continue;
+        }
+        int rank = 0;
+        for (int b = 0; b < top_k; ++b) {
+            const int col_b = bl[b]*TOP_K_BLOCK;
+            for (int j = 0; j < TOP_K_BLOCK; ++j) {
+                const uint key_j = keys[b*TOP_K_BLOCK + j];
+                rank += (key_j > key || (key_j == key && col_b + j < col)) ? 1 : 0;
+            }
+        }
+        if (rank < top_k) {
+            dst[off + rank] = col;
+        }
+    }
+}
+
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
 kernel void kernel_topk_moe_f32(
