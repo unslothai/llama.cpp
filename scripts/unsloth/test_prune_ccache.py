@@ -44,10 +44,11 @@ elif rel == "/actions/runs": out = {"workflow_runs": [{"head_branch": b} for b, 
 elif rel == "/pulls":
     out = [{"state": p["state"]} for p in st.get("pulls", [])
            if f["state"] in ("all", p["state"]) and f.get("head", "o:" + p["head"]) == "o:" + p["head"] and f.get("base", p["base"]) == p["base"]]
+    if "--paginate" not in args: out = out[:30]
 elif rel.startswith("/pulls/"):
     m = [p for p in st.get("pulls", []) if str(p["number"]) == rel[7:]]
     if not m: die(404)
-    out = {"state": m[0]["state"]}
+    out = {"state": m[0]["state"], "head": {"ref": m[0]["head"]}}
 elif rel.startswith("/git/matching-refs/heads/"):
     out = [{"ref": "refs/heads/" + b} for b in st.get("branches", []) if b.startswith(rel[25:])]
 else: die(404)
@@ -117,6 +118,9 @@ for s in ("in_progress", "queued", "waiting", "pending", "requested"):
 rc, gone, out = prune(state(pulls=BASE["pulls"] + [{"number": 3, "state": "open", "head": "finished", "base": "master"}]))
 check("a branch with a second, open pull request keeps its caches", (rc, gone) == (0, []), f"{gone} {out}")
 
+rc, gone, out = prune(state(pulls=[BASE["pulls"][0]] * 30 + [{"number": 3, "state": "open", "head": "finished", "base": "master"}]))
+check("also when the open one is on the second page", (rc, gone) == (0, []), f"{gone} {out}")
+
 rc, gone, out = prune(state(pulls=BASE["pulls"] + [{"number": 3, "state": "open", "head": "fix", "base": "finished"}]))
 check("a branch that an open pull request is based on keeps its caches", (rc, gone) == (0, []), f"{gone} {out}")
 
@@ -132,6 +136,8 @@ check("the run's own branch is never finished", (rc, gone) == (0, []), f"{gone} 
 pr = [cache(6, "refs/pull/1/merge", KEY.format(99, 9)), cache(7, "refs/pull/2/merge", KEY.format(99, 9))]
 rc, gone, out = prune(state(caches=pr))
 check("only a closed pull request's own caches go", (rc, gone) == (0, [6]), f"{gone} {out}")
+rc, gone, out = prune(state(caches=pr, runs=[["finished", "in_progress"]]))
+check("a closed pull request with an unfinished run keeps its caches", (rc, gone) == (0, []), f"{gone} {out}")
 
 for what, pat in (("the unfinished runs", "actions/runs"), ("the default branch", r"^repos/o/r \{"), ("the pull requests", "/pulls")):
     rc, gone, out = prune(state(fail=[pat]))

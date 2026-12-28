@@ -61,15 +61,16 @@ finished() {
   case "$1" in
     refs/pull/*)
       name="${1#refs/pull/}"
-      states="$(gh_retry api "repos/$repo/pulls/${name%%/*}" -q .state < /dev/null)" || return 2
-      [ "$states" = closed ] ;;
+      states="$(gh_retry api "repos/$repo/pulls/${name%%/*}" -q '.state + " " + .head.ref' < /dev/null)" || return 2
+      grep -qxF -- "${states#* }" "$tmp/active" && return 1
+      [ "${states%% *}" = closed ] ;;
     refs/heads/*)
       name="${1#refs/heads/}"
       grep -qxF -- "$name" "$tmp/active" && return 1
       # -f, not a query string: a branch name may hold any of / # & +.
       states="$(gh_retry api -X GET "repos/$repo/pulls" -f state=open -f base="$name" -q '.[].state' < /dev/null)" || return 2
       [ -z "$states" ] || return 1
-      states="$(gh_retry api -X GET "repos/$repo/pulls" -f state=all -f head="${repo%%/*}:$name" -q '.[].state' < /dev/null)" || return 2
+      states="$(gh_retry api --paginate -X GET "repos/$repo/pulls" -f state=all -f head="${repo%%/*}:$name" -q '.[].state' < /dev/null)" || return 2
       if [ -n "$states" ]; then ! grep -qx open <<< "$states"; return; fi
       states="$(gh_retry api -X GET "repos/$repo/git/matching-refs/heads/$name" -q '.[].ref' < /dev/null)" || return 2
       ! grep -qxF -- "$1" <<< "$states" ;;
