@@ -172,6 +172,26 @@ int main(int argc, char ** argv) {
         common_state_trim();
         assert(held <= 52*mib);
     }
+    // states that are only there because there is room for them: kept buffers give way, and all together stay below the peak that they had without them
+    if (n_steps > 0) {
+        common_state_trim();
+        common_state_set_limit(1024*mib);
+        const size_t size = 400*mib; // more than any peak above
+        void * live[2] = { common_state_alloc(size), common_state_alloc(size) };
+        common_state_free(common_state_alloc(size), size);
+        assert(common_state_set_extra(0, 0) == size); // none of them: the free buffer stays
+        void * extra = common_state_alloc(48*mib);
+        common_state_no_keep(extra);
+        assert(common_state_set_extra(48*mib, 48*mib) == 0);
+        common_state_free(extra, 48*mib);
+        assert(common_state_set_extra(0, 0) == 0); // the extra one is not kept
+        common_state_free(common_state_alloc(size), size);
+        assert(common_state_trim() == 0); // back at the peak: not kept either
+        common_state_free(live[0], size);
+        assert(common_state_trim() == size); // below it: kept
+        common_state_free(live[1], size);
+        common_state_trim();
+    }
 #endif
     return 0;
 }

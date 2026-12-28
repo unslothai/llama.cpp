@@ -578,6 +578,137 @@ static void test_server_tokens(testing & t) {
 // server_slot_sched
 //
 
+// Random chats with checkpoints where their prompts part, next to the same chats without: the list without the extra ones and with the given up ones is
+// always the one that there would be, a prompt goes back at most 512 tokens further, and the checkpoints never take more than their peak without forks.
+static void test_server_ckpt_forks(testing & t) {
+    std::mt19937 rng(42);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+
+    int64_t n_forks = 0, n_given_up = 0, loss_max = 0;
+    bool same = true, near = true, room = true, peaks = true;
+
+    for (int run = 0; run < 300; ++run) {
+        struct chat {
+            server_ckpt_forks::ckpt_list ckpts;
+            server_ckpt_forks            forks;
+            int64_t                      last_user_pos = -1;
+        };
+        // the slots, then the copies in the prompt cache
+        const size_t n_slots = rnd(1, 3);
+        std::vector<chat> with(n_slots), without(n_slots);
+        server_ckpt_budget budget, budget_ref;
+        const int64_t min_step = rnd(0, 1) ? 8192 : rnd(200, 2000);
+        const int32_t n_max    = rnd(0, 1) ? 32 : rnd(1, 12);
+        const int     n_vary   = rnd(0, 1) ? 100 : 0; // a sliding window that is not full yet: a checkpoint can be larger than the one it stands in for
+
+        const auto views = [&](std::vector<chat> & chats, size_t last) {
+            std::vector<server_ckpt_budget::view> res;
+            for (size_t i = chats.size(); i-- > 0; ) {
+                if (i != last) {
+                    res.push_back({ &chats[i].ckpts, &chats[i].forks, chats[i].last_user_pos });
+                }
+            }
+            res.push_back({ &chats[last].ckpts, &chats[last].forks, chats[last].last_user_pos });
+            return res;
+        };
+        const auto check = [&](size_t s) {
+            const auto use = budget.note(views(with, s), 0);
+            const auto ref = budget_ref.note(views(without, s), 0);
+            room  = room && use.now <= budget.peak + 2*n_vary && use.before == ref.now;
+            peaks = peaks && budget.peak == budget_ref.peak;
+            for (size_t i = 0; i < with.size(); ++i) {
+                const auto a = with[i].forks.get_before(with[i].ckpts);
+                same = same && a.size() == without[i].ckpts.size();
+                auto it = without[i].ckpts.begin();
+                for (size_t k = 0; same && k < a.size(); ++k, ++it) {
+                    same = a[k].n_tokens == (*it)->n_tokens && a[k].size == (size_t) (*it)->size();
+                }
+                for (const auto & c : without[i].ckpts) {
+                    int64_t n_back = -1;
+                    for (const auto & o : with[i].ckpts) {
+                        n_back = o->n_tokens <= c->n_tokens ? std::max(n_back, o->n_tokens) : n_back;
+                    }
+                    near     = near && n_back >= 0 && c->n_tokens - n_back <= server_ckpt_forks::n_loss_max;
+                    loss_max = std::max(loss_max, c->n_tokens - n_back);
+                }
+            }
+        };
+
+        std::vector<int64_t> n_chat(n_slots, 0);
+        for (int task = 0; task < 60; ++task) {
+            const size_t s = rnd(0, (int) n_slots - 1);
+            chat & a = with[s];
+            chat & b = without[s];
+
+            const auto make = [&](int64_t n) {
+                auto c = std::make_shared<common_prompt_checkpoint>();
+                c->n_tokens = n;
+                c->id_task  = task;
+                c->data_tgt.resize(1000 + rnd(-n_vary, n_vary));
+                for (chat * x : { &a, &b }) {
+                    x->forks.set_before(n);
+                    x->forks.make_room(x->ckpts, n, task, -1, min_step, n_max, [](const auto &, bool) {});
+                }
+                budget.settle(views(with, s), 0, c->size(), c->size(), true);
+                a.ckpts.push_back(c);
+                b.ckpts.push_back(c);
+                check(s);
+            };
+
+            if (rnd(0, 9) < 3 && n_chat[s] > 200) {
+                // the prompt parts from the last one: the old one is kept in the prompt cache or not
+                if (rnd(0, 1)) {
+                    with.push_back(with[s]);
+                    without.push_back(without[s]);
+                    if (with.size() > n_slots + 3) {
+                        with.erase(with.begin() + n_slots);
+                        without.erase(without.begin() + n_slots);
+                    }
+                }
+                const int64_t n_cut = rnd(100, (int) n_chat[s] - 1);
+                for (chat * x : { &with[s], &without[s] }) {
+                    x->ckpts.remove_if([&](const auto & c) { return c->n_tokens > n_cut; });
+                    x->forks.keep_first(x->ckpts, n_cut);
+                    x->last_user_pos = -1;
+                }
+                check(s);
+                n_chat[s] = n_cut;
+                if (!with[s].forks.is_fork(n_cut) && std::none_of(with[s].ckpts.begin(), with[s].ckpts.end(), [&](const auto & c) { return c->n_tokens == n_cut; })) {
+                    with[s].ckpts.remove_if([&](const auto & c) { return with[s].forks.is_fork(c->n_tokens); });
+                    auto c = std::make_shared<common_prompt_checkpoint>();
+                    c->n_tokens = n_cut;
+                    c->id_task  = task;
+                    c->data_tgt.resize(1000);
+                    if (budget.settle(views(with, s), 0, c->size(), 0, false)) {
+                        with[s].forks.n_fork[0] = n_cut;
+                        with[s].ckpts.push_back(c);
+                        n_forks++;
+                    }
+                    check(s);
+                }
+                continue;
+            }
+
+            const int64_t n_user = n_chat[s] + rnd(30, 600);
+            const int64_t n_end  = n_user + rnd(30, 1500);
+            a.last_user_pos = b.last_user_pos = n_user;
+            make(n_user);
+            make(n_end);
+            n_chat[s] = n_end + 4;
+        }
+        for (const auto & x : with) {
+            n_given_up += x.forks.given_up.size();
+        }
+    }
+
+    t.assert_true("the same list as without forks", same);
+    t.assert_true("a prompt goes back at most 512 tokens further", near);
+    t.assert_true("no more bytes than their peak without forks", room);
+    t.assert_true("the same peak", peaks);
+    t.assert_true("there were forks", n_forks > 500 && n_given_up > 100);
+    t.assert_true("some tokens further back", loss_max > 0);
+}
+
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
 
@@ -2073,6 +2204,7 @@ int main(int argc, char ** argv) {
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
+    t.test("server_ckpt_forks",               test_server_ckpt_forks);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);
