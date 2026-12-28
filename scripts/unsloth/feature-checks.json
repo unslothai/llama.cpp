@@ -1135,6 +1135,26 @@
     "unslothai#1056": "on for ROCm, GGML_CUDA_BLAS_PREINIT_COPY=1 = as before: three more queues that only copy",
     "unslothai#1057": "on for ROCm, GGML_HIP_FREE_WAIT_MS=0 = no wait at all: the wait is left out where 1 GiB stays free beside the new buffer",
     "unslothai#1059": "no change at run time: a start value for GCC 11, and on Windows the CUDA word for always inline",
-    "unslothai#1061": "no change at run time: these cards never run the kernels, only the CUDA 12 build for older cards reads another text"
+    "unslothai#1061": "no change at run time: these cards never run the kernels, only the CUDA 12 build for older cards reads another text",
+    "unslothai#1063": "on, LLAMA_MUSE_XML_UNION=0 = every union with string is the string; covered by test-chat",
+    "unslothai#1064": "off by default: LLAMA_MOE_PROMPT_JOIN=2, only together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1",
+    "unslothai#1065": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1066": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1067": "off by default: part of LLAMA_MOE_PROMPT_JOIN=2",
+    "unslothai#1068": "only with LLAMA_PROMPT_ONE_PASS_MIN, which is off by default",
+    "unslothai#1069": "off by default: LLAMA_MOE_PROMPT_PACE=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-prompt-pace",
+    "unslothai#1070": "off by default: LLAMA_MOE_PROMPT_CHAIN_MOVED=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-moe-prompt-moved",
+    "unslothai#1071": "off by default: LLAMA_MOE_PROMPT_CHAIN_MAPPED=1, together with LLAMA_MOE_PROMPT_CHAIN_LAYER=1; covered by test-moe-prompt-mapped",
+    "unslothai#1072": "a new setting, its default is the value of before (1000 ms)",
+    "unslothai#1073": "off by default: GGML_ALLOC_PLANS_COPIES=1; covered by test-alloc",
+    "unslothai#1074": "on with --kv-unified-preempt (default), comment lines in the stream only; covered by tools/server/tests/unit/test_kv_preempt.py",
+    "unslothai#1075": "on, LLAMA_SERVER_PREEMPT_DECODE_TIME=0 = as before: only when chats take turns because the context is full",
+    "unslothai#1076": "off by default: GGML_CUDA_KEEPALIVE_FILL=1; needs several CUDA cards",
+    "unslothai#1077": "only with GGML_HIP_LENDABLE=1, which is off by default",
+    "unslothai#1078": "on for AMD cards, GGML_VK_IQ4_NL_MMV=0 = upstream's shader; needs a Vulkan device, no pipeline runner has one",
+    "unslothai#1079": "only with LLAMA_MOE_PROMPT_LEND=1; covered by test-kv-lend-keep",
+    "unslothai#1080": "off by default: LLAMA_SERVER_PASS_PAUSED=1; covered by tools/server/tests/unit/test_kv_preempt.py",
+    "unslothai#1081": "off by default: GGML_METAL_FA_SPARSE_TENSOR=1; needs an M5 or A19 and macOS 26.2",
+    "unslothai#1083": "a repair without a switch; every Linux x64 package is checked with 54 small products before it is published"
   }
 }
