@@ -2744,6 +2744,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_top_k_rows(type, 256, 0, 0, 16, 0, false, 32, 1, 0, false, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 32, 5, false, 6, 2, 11, false, 3));
         test_cases.emplace_back(new test_top_k_rows(type, 4096, 4, 1024, 16, 3, true, 64, 1, 7, false, 32));
+        // pairs of rows: QSA prompts, picks that are no multiple of four, too many picks to merge in shared memory
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 512, 3, true, 8, 1, 253, true, 2));
+        test_cases.emplace_back(new test_top_k_rows(type, 1024, 4, 200, 30, 5, false, 7, 2, 11, false, 2));
+        test_cases.emplace_back(new test_top_k_rows(type, 8192, 4, 2048, 1030, 3, true, 3, 1, 9, false, 2));
         // a partial last group
         test_cases.emplace_back(new test_top_k_rows(type, 256, 4, 64, 16, 3, true, 10, 1, 5, false, 4));
         test_cases.emplace_back(new test_top_k_rows(type, 1001, 4, 70, 16, 3, true, 13, 2, 0, false, 8));

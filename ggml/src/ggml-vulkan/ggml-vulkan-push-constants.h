@@ -654,6 +654,13 @@ struct vk_op_topk_moe_push_constants {
     float output_bias;
 };
 
+struct vk_op_moe_sum_push_constants {
+    uint32_t n_vec;
+    uint32_t n_used;
+    uint32_t a_slot;
+    uint32_t a_tok;
+};
+
 struct vk_op_add_id_push_constants {
     uint32_t ne0;
     uint32_t ne1;

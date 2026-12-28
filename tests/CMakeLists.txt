@@ -628,6 +628,7 @@ llama_build_and_test(test-fattn-skip.cpp LABEL "main behavior" LINK ggml) # host
 target_include_directories(test-fattn-skip PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 llama_build_and_test(test-qsa-bit-mask.cpp LINK ggml)
 llama_build_and_test(test-qsa-step.cpp LINK ggml)
+llama_build_and_test(test-qsa-groups.cpp LINK ggml)
 if (NOT WIN32) # internal symbols of the library, setenv
     llama_build_and_test(test-rows-ahead.cpp)
 endif()
