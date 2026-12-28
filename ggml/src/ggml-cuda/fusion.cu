@@ -3776,7 +3776,19 @@ static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggm
 // Off unless the backend was asked to ("ggml_backend_mm_id_join"): MUL_MAT_ID nodes with the same experts that follow each other, the ubatches of a
 // layer-major prompt, in one launch
 static int ggml_cuda_try_join_mul_mat_id(ggml_backend_cuda_context & cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    // the packed activations of the last product are for the node that directly follows it: anything else may write their source
+    ggml_cuda_mm_id_packed & packed = cuda_ctx.mm_id_packed;
+    if (packed.ptr != nullptr) {
+        bool next = packed.graph != nullptr ? packed.graph == cgraph && packed.i_next == i && packed.n_graph == cuda_ctx.n_graphs : packed.n_graph == cuda_ctx.n_graphs;
+        for (int j = 0; j < i && next && packed.graph == nullptr; ++j) { // the first node that computes something
+            next = ggml_cuda_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0;
+        }
+        if (!next || cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+            packed.release();
+        }
+    }
     if (cuda_ctx.mm_id_join < 2 || cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID || !cuda_ctx.stream_context().concurrent_events.empty()) {
+        packed.release();
         return 0;
     }
     const int cc = ggml_cuda_info().devices[cuda_ctx.device].cc;
@@ -3797,6 +3809,7 @@ static int ggml_cuda_try_join_mul_mat_id(ggml_backend_cuda_context & cuda_ctx, g
         last[n++] = j;
     }
     if (n < 2 || !ggml_cuda_mul_mat_q_join_supported(parts, n, cc)) {
+        packed.release();
         return 0;
     }
     // no node may read what an earlier one writes
@@ -3804,12 +3817,42 @@ static int ggml_cuda_try_join_mul_mat_id(ggml_backend_cuda_context & cuda_ctx, g
         for (int k = 1; k < GGML_MAX_SRC; ++k) {
             for (const ggml_tensor * s = parts[m]->src[k]; s != nullptr; s = s->view_src) {
                 if (std::find(parts, parts + m, s) != parts + m) {
+                    packed.release();
                     return 0;
                 }
             }
         }
     }
-    ggml_cuda_mul_mat_q_join(cuda_ctx, parts, n);
+    // a graph with "ggml_backend_experts_at" is never captured. In a captured one the address of the packed rows would be fixed, and their writer may run outside of it
+    const bool once  = cuda_ctx.experts_at.w == parts[0]->src[0];
+    const bool reuse = once && ggml_cuda_mul_mat_q_join_packed(cuda_ctx, parts, n);
+    if (!reuse) {
+        packed.release();
+    }
+    ggml_cuda_mul_mat_q_join(cuda_ctx, parts, n, reuse);
+    if (reuse || !once) {
+        packed.release();
+    }
+    if (packed.ptr != nullptr) {
+        // a dst in the memory of a source (it was free after its product): the rows are packed, but the next product would not read what they were made from
+        int j = last[n - 1] + 1;
+        while (j < cgraph->n_nodes && (ggml_cuda_is_view_or_noop(cgraph->nodes[j]) || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0)) {
+            j++;
+        }
+        packed.graph   = j < cgraph->n_nodes ? cgraph : nullptr;
+        packed.i_next  = j;
+        packed.n_graph = cuda_ctx.n_graphs + (packed.graph == nullptr ? 1 : 0);
+        for (int m = 0; m < n && packed.ptr != nullptr; ++m) {
+            for (int k = 0; k < n; ++k) {
+                const char * lo = (const char *) parts[k]->src[1]->data;
+                const char * dl = (const char *) parts[m]->data;
+                if (dl < lo + ggml_nbytes(parts[k]->src[1]) && lo < dl + ggml_nbytes(parts[m])) {
+                    packed.release();
+                    break;
+                }
+            }
+        }
+    }
     if (cuda_ctx.mm_id_joined++ == 0) {
         int64_t n_tokens = 0;
         for (int m = 0; m < n; ++m) {

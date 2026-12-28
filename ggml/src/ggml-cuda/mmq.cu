@@ -796,7 +796,22 @@ bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, const i
 
 // As ggml_cuda_mul_mat_q_ext for one MUL_MAT_ID, with the rows of all nodes sorted together. The activations and the ids of every node are read
 // before anything is written: the memory of a source may already belong to the dst of a later node.
-void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
+// whether ctx.mm_id_packed was made from the same rows in the same order
+bool ggml_cuda_mul_mat_q_join_packed(const ggml_backend_cuda_context & ctx, const ggml_tensor * const * dst, const int n) {
+    const ggml_cuda_mm_id_packed & p = ctx.mm_id_packed;
+    const ggml_tensor * src0 = dst[0]->src[0];
+    if (p.ptr == nullptr || p.n != n || p.ne10 != src0->ne[0] || p.n_experts != src0->ne[2] || p.layout != ggml_cuda_mmq_q8_1_ds_layout_id(src0->type)) {
+        return false;
+    }
+    for (int m = 0; m < n; ++m) {
+        if (p.src1[m] != dst[m]->src[1]->data || p.ids[m] != dst[m]->src[2]->data || p.tokens[m] != dst[m]->src[2]->ne[1] || dst[m]->src[1]->ne[1] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n, const bool packed) {
     constexpr int unit = GGML_CUDA_MM_IDS_JOIN_UNIT;
     const ggml_tensor * src0 = dst[0]->src[0];
     const ggml_tensor * x0   = dst[0]->src[1];
@@ -852,6 +867,35 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
     const size_t chunk   = nthreads*sizeof(int);
     const size_t padding = (J*sizeof(block_q8_1_mmq) + chunk - 1)/chunk*chunk;
 
+    // gate / up: one row of activations for all experts of a token, quantized once
+    const bool dedup = x0->ne[1] == 1 && neu > 1;
+
+    // first of all, as it can outlive the other allocations. The widest tile bounds the padding: the next product may take another one
+    static_assert(ggml_cuda_mm_id_packed::MAX == GGML_CUDA_MM_IDS_JOIN_MAX, "one entry per part");
+    const size_t src1_size = n_rows*ne10_padded*sizeof(block_q8_1_mmq)/QK8_1_MMQ + std::max(padding, 128*sizeof(block_q8_1_mmq) + 512*sizeof(int));
+    ggml_cuda_mm_id_packed & keep = ctx.mm_id_packed;
+    ggml_cuda_pool_alloc<char> src1_own(ctx.pool());
+    char * src1_q8_1 = nullptr;
+    if (packed) {
+        src1_q8_1 = keep.ptr;
+    } else if (dedup) {
+        GGML_ASSERT(keep.ptr == nullptr);
+        keep.pool = &ctx.pool();
+        keep.ptr  = (char *) keep.pool->alloc(src1_size, &keep.size);
+        src1_q8_1 = keep.ptr;
+        keep.n         = n;
+        keep.ne10      = ne00;
+        keep.n_experts = ne02;
+        keep.layout    = ggml_cuda_mmq_q8_1_ds_layout_id(src0->type);
+        for (int m = 0; m < n; ++m) {
+            keep.src1  [m] = dst[m]->src[1]->data;
+            keep.ids   [m] = dst[m]->src[2]->data;
+            keep.tokens[m] = dst[m]->src[2]->ne[1];
+        }
+    } else {
+        src1_q8_1 = src1_own.alloc(src1_size);
+    }
+
     ggml_cuda_pool_alloc<int32_t> ids     (ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst (ctx.pool(), n_rows + J - 1); // padded for unconditional memory access
@@ -862,8 +906,6 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
         CUDA_CHECK(cudaMemcpyAsync(ids.get() + parts.first[m]*neu, dst[m]->src[2]->data, ggml_nbytes(dst[m]->src[2]), cudaMemcpyDeviceToDevice, stream));
     }
 
-    // gate / up: one row of activations for all experts of a token, quantized once
-    const bool dedup = x0->ne[1] == 1 && neu > 1;
     // nrows = 0: the rows of the skipped slots are zeroed below, their places are not known here
     ggml_cuda_launch_mm_ids_helper(ctx.pool(), ids.get(), ids_src1.get(), ids_dst.get(), tile_spec.get(),
         ne02, n_tokens, neu, x0->ne[1], J, /*si1 =*/ neu, /*sis1 =*/ x0->nb[2]/x0->nb[1], /*write_inverse =*/ dedup,
@@ -885,15 +927,16 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
         }
     }
 
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), n_rows*ne10_padded*sizeof(block_q8_1_mmq)/QK8_1_MMQ + padding);
-    if (dedup) {
+    if (packed) {
+        ctx.mm_id_reused++;
+    } else if (dedup) {
         for (int m = 0; m < n; ++m) {
             const ggml_tensor * x = dst[m]->src[1];
-            quantize_scatter_mmq_q8_1_cuda(x->data, x->type, ids_src1.get() + parts.first[m]*neu, src1_q8_1.get(), src0->type, ne00,
+            quantize_scatter_mmq_q8_1_cuda(x->data, x->type, ids_src1.get() + parts.first[m]*neu, src1_q8_1, src0->type, ne00,
                 /*stride_token=*/x->nb[2]/sizeof(float), ne10_padded, x->ne[2], n_rows, neu, stream);
         }
     } else {
-        quantize_mmq_q8_1_cuda(src1_min, x0->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne00, /*s01 =*/ unit, 0, 0,
+        quantize_mmq_q8_1_cuda(src1_min, x0->type, ids_src1.get(), src1_q8_1, src0->type, ne00, /*s01 =*/ unit, 0, 0,
             ne10_padded, n_rows, 1, 1, stream);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -902,7 +945,7 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
 
     const int64_t s12 = ne10_padded*sizeof(block_q8_1)/(QK8_1*sizeof(int));
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_min, GGML_TYPE_F32,
+        src0_d, src0->type, (const int *) src1_q8_1, ids_dst.get(), tile_spec.get(), dst_min, GGML_TYPE_F32,
         nullptr,
         ne00, ne01, n_rows, s01, n_rows, /*nrows_dst =*/ unit,
         ne02, 1, s02, s12, unit,
