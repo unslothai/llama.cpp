@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+# Prune superseded ccache generations and every cache of finished branches.
 #
 # Entries are immutable, so every run writes a NEW cache per (backend, os, profile) and
 # restore-keys returns only the newest match: older generations are landfill. At the repo limit
@@ -9,9 +10,10 @@
 #
 # Runs after `resolve` and again after publish. One generation per prefix is safe at run start
 # because the prefix restore only returns the newest entry; peak usage during a run is
-# old + new. A finished branch (no run left, no open PR from or into it, deleted if no PR ever came from it) has no reader, so all its caches go.
+# old + new. A finished branch (no run left, no open PR from or into it, deleted if no PR ever came
+# from it) has no reader, so all its caches go; in any doubt (API error) they stay.
 #
-# Usage: prune_ccache.sh [--keep N] [--limit-gb N] [--dry-run]
+# Usage: prune_ccache.sh [--keep N] [--limit-gb N] [--dry-run]   GH_TOKEN: actions:write, pull-requests:read
 set -euo pipefail
 
 KEEP=1; LIMIT_GB=100; DRY=0
@@ -53,6 +55,7 @@ drop() {
   freed=$(( freed + $2 ))
 }
 
+# 0 = finished, 1 = keep, 2 = GitHub did not answer
 finished() {
   local states name
   case "$1" in
