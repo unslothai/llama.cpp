@@ -111,7 +111,7 @@
     {
       "pin": "unslothai#896",
       "replaces": "unslothai#517",
-      "lines": 2,
+      "lines": 1,
       "why": "pieces of a layer group are planned by group (LLAMA_MOE_PROMPT_BY_MEMBER)"
     },
     {
@@ -710,12 +710,6 @@
     },
     {
       "pin": "unslothai#1007",
-      "replaces": "unslothai#896",
-      "lines": 1,
-      "why": "the chain of prompt uploads can take a whole layer; without LLAMA_MOE_PROMPT_CHAIN_LAYER=1 it uploads the same tensors in the same order"
-    },
-    {
-      "pin": "unslothai#1007",
       "replaces": "unslothai#980",
       "lines": 1,
       "why": "the chain of prompt uploads can take a whole layer; without LLAMA_MOE_PROMPT_CHAIN_LAYER=1 it uploads the same tensors in the same order"
@@ -1115,6 +1109,126 @@
       "replaces": "unslothai#1012",
       "lines": 1,
       "why": "the same word behind a name of its own, which is empty for cards before compute_70 only; all other builds see the same text"
+    },
+    {
+      "pin": "unslothai#1063",
+      "replaces": "unslothai#954",
+      "lines": 2,
+      "why": "upstream's version of the same parser is taken over, our form stays in front of it"
+    },
+    {
+      "pin": "unslothai#1065",
+      "replaces": "unslothai#1064",
+      "lines": 7,
+      "why": "the joined up product reads the packed copy of the gate product; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1066",
+      "replaces": "unslothai#1064",
+      "lines": 1,
+      "why": "the width of the tiles can be set; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1067",
+      "replaces": "unslothai#757",
+      "lines": 2,
+      "why": "Q4_K and Q5_K take another tile kernel on RTX 40; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1067",
+      "replaces": "unslothai#1066",
+      "lines": 1,
+      "why": "Q4_K and Q5_K take another tile kernel on RTX 40; only with LLAMA_MOE_PROMPT_JOIN"
+    },
+    {
+      "pin": "unslothai#1068",
+      "replaces": "unslothai#896",
+      "lines": 1,
+      "why": "the return of a lent expert cache keeps a set amount of memory free; only with LLAMA_PROMPT_ONE_PASS_MIN"
+    },
+    {
+      "pin": "unslothai#1069",
+      "replaces": "unslothai#1007",
+      "lines": 7,
+      "why": "the size of the uploads ahead follows the link; without LLAMA_MOE_PROMPT_PACE=1 it is as before"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#1007",
+      "lines": 3,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#251",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#990",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#992",
+      "lines": 1,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1070",
+      "replaces": "unslothai#1069",
+      "lines": 11,
+      "why": "the uploads ahead also take layers in the compute buffer; without LLAMA_MOE_PROMPT_CHAIN_MOVED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1071",
+      "replaces": "unslothai#1070",
+      "lines": 1,
+      "why": "the uploads ahead also take a mapped file; without LLAMA_MOE_PROMPT_CHAIN_MAPPED=1 they do not"
+    },
+    {
+      "pin": "unslothai#1072",
+      "replaces": "unslothai#839",
+      "lines": 10,
+      "why": "the wait of one second is a setting now, with the same default"
+    },
+    {
+      "pin": "unslothai#1073",
+      "replaces": "unslothai#941",
+      "lines": 2,
+      "why": "the kept plans can serve several input copies; without GGML_ALLOC_PLANS_COPIES=1 they do not"
+    },
+    {
+      "pin": "unslothai#1075",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "both checks start when the chat writes"
+    },
+    {
+      "pin": "unslothai#1078",
+      "replaces": "unslothai#599",
+      "lines": 1,
+      "why": "the switch of our IQ4_NL shader is asked in one more place"
+    },
+    {
+      "pin": "unslothai#1079",
+      "replaces": "unslothai#720",
+      "lines": 1,
+      "why": "layers in the compute buffer lend nothing to a long prompt"
+    },
+    {
+      "pin": "unslothai#1080",
+      "replaces": "unslothai#735",
+      "lines": 2,
+      "why": "a short request may start beside a paused one; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1080",
+      "replaces": "unslothai#766",
+      "lines": 1,
+      "why": "a short request may start beside a paused one; only with LLAMA_SERVER_PASS_PAUSED"
     }
   ]
 }
