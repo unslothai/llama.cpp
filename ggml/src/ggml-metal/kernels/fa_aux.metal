@@ -447,6 +447,127 @@ kernel void kernel_flash_attn_ext_vec_idx(
     }
 }
 
+// true if one of the nr mask rows sees cell i
+static inline bool fa_sel_seen(device const char * pm, uint64_t nb31, short nr, int i) {
+    bool res = false;
+    for (short g = 0; g < nr; ++g) {
+        res = res || isfinite((float) ((device const half *) (pm + g*nb31))[i]);
+    }
+    return res;
+}
+
+// the same list for GT neighbouring mask rows together: the cells that any of them sees, padded up to GT*n_kv_max_padded
+template<short GT>
+kernel void kernel_flash_attn_ext_sel_idx(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const half * mask,
+        device       int  * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NLOCAL = 32; // max finite positions kept in registers per thread
+
+    const int i1 = tgpig[0];
+    const int i2 = tgpig[1];
+    const int i3 = tgpig[2];
+
+    device const char * pm = (device const char *) mask + i1*GT*args.nb31 + i2*args.nb32 + i3*args.nb33;
+    device int * pidx = idx + (((int64_t)i3*args.ne32 + i2)*((args.ne31 + GT - 1)/GT) + i1)*GT*args.n_kv_max_padded;
+
+    const int n_max = GT*args.n_kv_max;
+    const short nr  = min((int) GT, args.ne31 - i1*GT);
+
+    const int n  = args.ne30;
+    const int q  = n/ntg.x;
+    const int r  = n%ntg.x;
+
+    // each thread handles a contiguous slice of the mask row
+    const int r0 = q*tiitg + min((int) tiitg, r);
+    const int r1 = r0 + q + (tiitg < r ? 1 : 0);
+
+    // count the finite entries in the slice and keep their positions in registers (single mask read)
+    int cnt = 0;  // total finite entries in the slice
+    int nloc = 0; // finite entries kept in registers
+    int local[NLOCAL];
+    for (int i = r0; i < r1; ++i) {
+        if (fa_sel_seen(pm, args.nb31, nr, i)) {
+            if (nloc < NLOCAL) {
+                local[nloc] = i;
+                nloc++;
+            }
+            cnt++;
+        }
+    }
+
+    const short sgitg = tiitg/NW;
+    const short tiisg = tiitg%NW;
+
+    threadgroup int tcount[8];
+
+    // simd_sum is a collective: all lanes must evaluate it
+    const int sg_sum = simd_sum(cnt);
+    if (tiisg == 0) {
+        tcount[sgitg] = sg_sum;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int total = 0;
+    for (short s = 0; s < ntg.x/NW; ++s) {
+        total += tcount[s];
+    }
+
+    // base offset of this thread's slice in the output list (exclusive scan within the simdgroup)
+    int sg_base = 0;
+    for (short s = 0; s < sgitg; ++s) {
+        sg_base += tcount[s];
+    }
+
+    // exclusive prefix scan of the per-thread counts within the simdgroup
+    int incl = cnt;
+    for (int d = 1; d < NW; d <<= 1) {
+        const int v = simd_shuffle_up(incl, d);
+        if (tiisg >= d) {
+            incl += v;
+        }
+    }
+    const int base = sg_base + (incl - cnt);
+
+    // write the finite positions in order; if the hint is violated, keep only the first n_kv_max entries
+    int j = 0;
+    for (; j < nloc && base + j < n_max; ++j) {
+        pidx[base + j] = local[j];
+    }
+
+    // a dense mask may have more than NLOCAL finite entries in a slice; re-read the mask to write the rest
+    if (cnt > nloc && base + nloc < n_max) {
+        int j2 = 0;
+        for (int i = r0; i < r1; ++i) {
+            if (fa_sel_seen(pm, args.nb31, nr, i)) {
+                if (j2 >= nloc) {
+                    pidx[base + j2] = i;
+                }
+                j2++;
+                if (base + j2 >= n_max) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // pad the tail of the list with -1
+    const int count = min(total, n_max);
+    for (int i = count + tiitg; i < GT*args.n_kv_max_padded; i += ntg.x) {
+        pidx[i] = -1;
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_sel_idx<4>) flash_attn_ext_sel_idx_t;
+
+template [[host_name("kernel_flash_attn_ext_sel_idx_2")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<2>;
+template [[host_name("kernel_flash_attn_ext_sel_idx_4")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<4>;
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 

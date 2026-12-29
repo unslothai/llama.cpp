@@ -2514,10 +2514,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_tensor(
         ggml_metal_library_t lib,
         const ggml_tensor * op,
-        int32_t nh) {
+        int32_t nh,
+        int32_t gt) {
     char name[256];
 
-    snprintf(name, 256, "kernel_flash_attn_ext_sel_tensor_%s_dk%d_h%d", ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0], nh);
+    snprintf(name, 256, "kernel_flash_attn_ext_sel%s_tensor_%s_dk%d_h%d", gt > 1 ? "4" : "", ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0], nh);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2525,6 +2526,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_s
         if (!ggml_metal_library_has_function(lib, name)) {
             return res;
         }
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_idx(ggml_metal_library_t lib, int32_t gt) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_sel_idx_%d", gt);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
