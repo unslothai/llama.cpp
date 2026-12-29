@@ -4052,12 +4052,21 @@ struct test_indexer_top_k : public test_case {
         return 0.0;
     }
 
+    // CUDA and ROCm keep the picks in the same order in each run: the attention over the picked cells rounds in this order
+    bool same_order = false;
+
+    bool deterministic(ggml_backend_t backend) override {
+        const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
+        same_order = strcmp(name, "ROCm") == 0 || strcmp(name, "CUDA") == 0;
+        return same_order;
+    }
+
     bool same_output(ggml_tensor * t1, ggml_tensor * t2) override {
         std::vector<int32_t> i1(ggml_nelements(t1));
         std::vector<int32_t> i2(ggml_nelements(t2));
         ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
         ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
-        if (t1->type != GGML_TYPE_I32) {
+        if (t1->type != GGML_TYPE_I32 || same_order) {
             return i1 == i2;
         }
         for (size_t r = 0; r + k <= i1.size(); r += k) {
@@ -4164,6 +4173,8 @@ struct test_top_k_row_view : public test_top_k {
     std::string vars() override {
         return test_top_k::vars() + ",row=" + std::to_string(row);
     }
+
+    int64_t n_rows() const override { return 1; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
