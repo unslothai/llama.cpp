@@ -5097,6 +5097,52 @@ struct test_norm_mul_sigmul : public test_case {
     }
 };
 
+// the short convolution of the qwen4exp recurrent layers when the state keeps pending tokens: the rows [channels, 3 + tokens] are
+// transposed for the SSM_CONV
+struct test_conv_rows : public test_case {
+    const int64_t channels;
+    const int64_t n_tokens;
+    const bool    cont_use; // the transposed rows are read again: the CONT has to be written
+
+    const int     sig;     // test_qwen4exp_sig
+
+    test_conv_rows(int64_t channels = 1024, int64_t n_tokens = 40, bool cont_use = false, int sig = SIG_QWEN4EXP)
+        : channels(channels), n_tokens(n_tokens), cont_use(cont_use), sig(sig) {}
+
+    std::string vars() override {
+        return VARS_TO_STR3(channels, n_tokens, cont_use) + sig_vars(sig);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_ROWS";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return 1e-7;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        add_qwen4exp_signature(ctx, sig);
+
+        ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, 3);
+        ggml_tensor * x    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, n_tokens);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, channels);
+
+        ggml_tensor * rows = ggml_cont(ctx, ggml_transpose(ctx, ggml_concat(ctx, hist, x, 1)));
+
+        ggml_tensor * out = ggml_silu(ctx, ggml_ssm_conv(ctx, rows, w));
+        if (cont_use) {
+            out = ggml_add(ctx, out, ggml_view_2d(ctx, rows, channels, n_tokens, rows->nb[1], 0));
+        }
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // the qwen4exp linear-attention decode chain with the model's shapes, views and graph order: part 0 the conv step,
 // part 1 the delta step, part 2 both with the layer's mat-vecs; fused only for one token of one sequence
 struct test_gdn_step : public test_case {
@@ -8567,11 +8613,23 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_gdn_step(part,  2,  4, 1, 2)); // two sequences: not fused
         if (part == 0) {
             test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, SIG_QWEN4EXP, true)); // tail read again: not fused
+            // a prompt: Metal reads the token rows as they are with GGML_METAL_CONV_ROWS=1 (from 128 tokens on) or -1 (from 32 on)
+            for (int64_t n_tokens : { 31, 32, 33, 127, 128, 200 }) {
+                test_cases.emplace_back(new test_gdn_step(part, 2, 4, n_tokens, 1));
+            }
+            test_cases.emplace_back(new test_gdn_step(part, 2, 4, 40, 1, SIG_QWEN4EXP, true));
         }
         for (int sig : {SIG_NONE, SIG_GDN_ONLY, SIG_PLAIN_HC_GDN}) {
             test_cases.emplace_back(new test_gdn_step(part, 16, 32, 1, 1, sig));
         }
     }
+
+    for (int64_t n_tokens : { 31, 32, 33, 127, 128, 200 }) {
+        test_cases.emplace_back(new test_conv_rows(1024, n_tokens));
+    }
+    test_cases.emplace_back(new test_conv_rows(544, 47));
+    test_cases.emplace_back(new test_conv_rows(256, 256, true));
+    test_cases.emplace_back(new test_conv_rows(1024, 40, false, SIG_NONE));
 
     // the QSA block selection: all pools picked, a radix-selected subset, several rows
     test_cases.emplace_back(new test_qsa_select(64,    64,  1, 2));

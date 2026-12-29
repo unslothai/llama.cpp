@@ -897,6 +897,128 @@ static bool ggml_metal_fusion_check_gdn_conv_step(
     return true;
 }
 
+// SSM_CONV (4 taps, one sequence, from ggml_metal_conv_rows_min() tokens on) of src + UNARY (silu)
+static bool ggml_metal_fusion_check_conv_rows_conv(
+        const ggml_tensor * src, const ggml_tensor * cv, const ggml_tensor * si, const ggml_cgraph * gf, int cv_raw) {
+    const ggml_tensor * w = cv->src[1];
+
+    const int64_t C  = src->ne[1];
+    const int64_t nt = src->ne[0] - 3;
+
+    return cv->op == GGML_OP_SSM_CONV && cv->src[0] == src && src->type == GGML_TYPE_F32 && nt >= ggml_metal_conv_rows_min() &&
+        C % 32 == 0 && src->ne[2] == 1 && src->ne[3] == 1 &&
+        w->type == GGML_TYPE_F32 && w->ne[0] == 4 && w->ne[1] == C && w->nb[0] == sizeof(float) && w->nb[1] % 16 == 0 &&
+        cv->type == GGML_TYPE_F32 && cv->ne[0] == C && cv->ne[1] == nt && cv->ne[2] == 1 &&
+        ggml_metal_fusion_is_private(cv, gf, cv_raw) &&
+        si->op == GGML_OP_UNARY && ggml_get_unary_op(si) == GGML_UNARY_OP_SILU && si->src[0] == cv &&
+        si->type == GGML_TYPE_F32 && ggml_are_same_shape(si, cv) && ggml_is_contiguous(si);
+}
+
+// nodes = concat, cpy, ssm_conv, silu
+static bool ggml_metal_fusion_check_conv_rows(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (ggml_metal_conv_rows_min() == 0) {
+        return false;
+    }
+
+    const ggml_tensor * cc  = nodes[0];
+    const ggml_tensor * cpy = nodes[1];
+    const ggml_tensor * cv  = nodes[2];
+    const ggml_tensor * si  = nodes[3];
+
+    if (cc->op != GGML_OP_CONCAT || cpy->op != GGML_OP_CPY || ggml_get_op_params_i32(cc, 0) != 0 ||
+        !ggml_metal_fusion_check_conv_rows_conv(cc, cv, si, gf, node_idxs[idx + 2]) ||
+        !ggml_metal_fusion_is_private_n(cc, gf, node_idxs[idx + 0], 2)) {
+        return false;
+    }
+
+    const ggml_tensor * st = cc->src[0];
+    const ggml_tensor * xt = cc->src[1];
+
+    const int64_t C  = cc->ne[1];
+    const int64_t nt = cc->ne[0] - 3;
+
+    // the rows are read as they are, the concat sees them transposed
+    if (st->type != GGML_TYPE_F32 || st->ne[0] != 3 || st->ne[1] != C || xt->type != GGML_TYPE_F32 || xt->ne[0] != nt ||
+        xt->ne[1] != C || xt->nb[1] != sizeof(float) || xt->nb[0] % 16 != 0) {
+        return false;
+    }
+
+    // the concat is not written: its tail may only be read by the copy
+    const ggml_tensor * tail = cpy->src[0];
+    const ggml_tensor * cell = cpy->src[1];
+
+    if (tail->op != GGML_OP_VIEW || tail->view_src != cc || tail->view_offs != nt*sizeof(float) || tail->type != GGML_TYPE_F32 ||
+        tail->ne[0] != 3 || tail->ne[1] != C || tail->ne[2] != 1 || tail->ne[3] != 1 ||
+        tail->nb[0] != sizeof(float) || tail->nb[1] != cc->nb[1] || (tail->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        !ggml_metal_fusion_views_private(gf, cc, node_idxs[idx + 0], node_idxs[idx + 1])) {
+        return false;
+    }
+    if (cell->type != GGML_TYPE_F32 || cpy->type != GGML_TYPE_F32 || ggml_nelements(cell) != 3*C || !ggml_is_contiguous(cell)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_tensor * w = cv->src[1];
+        if (!st->data || !xt->data || !w->data || !cell->data || !si->data) {
+            return false;
+        }
+        // the cell is written after the convolution has read the history
+        if (ggml_metal_fusion_overlap(si, st) || ggml_metal_fusion_overlap(si, xt) || ggml_metal_fusion_overlap(si, w) ||
+            ggml_metal_fusion_overlap(si, cell) || ggml_metal_fusion_overlap(cell, xt) || ggml_metal_fusion_overlap(cell, w)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// nodes = cont (of the transposed rows [channels, 3 + tokens]), ssm_conv, silu
+static bool ggml_metal_fusion_check_conv_rows_cont(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    if (ggml_metal_conv_rows_min() == 0) {
+        return false;
+    }
+
+    const ggml_tensor * ct = nodes[0];
+    const ggml_tensor * cv = nodes[1];
+    const ggml_tensor * si = nodes[2];
+
+    if (ct->op != GGML_OP_CONT || !ggml_metal_fusion_check_conv_rows_conv(ct, cv, si, gf, node_idxs[idx + 1]) ||
+        !ggml_metal_fusion_is_private(ct, gf, node_idxs[idx + 0])) {
+        return false;
+    }
+
+    const ggml_tensor * xt = ct->src[0];
+
+    if (xt->type != GGML_TYPE_F32 || !ggml_are_same_shape(xt, ct) || xt->nb[1] != sizeof(float) || xt->nb[0] % 16 != 0) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        const ggml_tensor * w = cv->src[1];
+        if (!xt->data || !w->data || !si->data || ggml_metal_fusion_overlap(si, xt) || ggml_metal_fusion_overlap(si, w)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // nodes = add, softplus, mul, sigmoid (beta), gated_delta_net, cpy, rms_norm, mul, sigmoid (z), mul; one token, S_v = 128
 static bool ggml_metal_fusion_check_gdn_delta_step(
         const ggml_metal_fusion       * fusion,
@@ -1599,6 +1721,8 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 static const std::vector<ggml_op> ops_mul_mv_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_hc_post_norm_mul  = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_hc_tail_attn      = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_conv_rows         = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_conv_rows_cont    = { GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY };
 static const std::vector<ggml_op> ops_norm_mul_sigmul   = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_gdn_conv_step     = { GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY,
                                                             GGML_OP_SSM_CONV, GGML_OP_UNARY,
@@ -1671,6 +1795,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MV_SCALE_SILU, ops_mul_mv_scale_silu, {1}, true, ggml_metal_fusion_check_mul_mv_scale_silu, qwen4exp_only },
     { GGML_METAL_FUSION_HC_POST_NORM_MUL,  ops_hc_post_norm_mul,  {0}, true, ggml_metal_fusion_check_hc_post_norm_mul, qwen4exp_only },
     { GGML_METAL_FUSION_HC_TAIL_ATTN,      ops_hc_tail_attn,      {2}, true, ggml_metal_fusion_check_hc_tail_attn, qwen4exp_only },
+    { GGML_METAL_FUSION_CONV_ROWS,         ops_conv_rows,         {1},    true, ggml_metal_fusion_check_conv_rows, qwen4exp_only },
+    { GGML_METAL_FUSION_CONV_ROWS_CONT,    ops_conv_rows_cont,    {},     true, ggml_metal_fusion_check_conv_rows_cont, qwen4exp_only },
     { GGML_METAL_FUSION_NORM_MUL_SIGMUL,   ops_norm_mul_sigmul,   {},  true, ggml_metal_fusion_check_norm_mul_sigmul, qwen4exp_only },
     { GGML_METAL_FUSION_GDN_CONV_STEP,     ops_gdn_conv_step,     {1, 3, 5},    true, ggml_metal_fusion_check_gdn_conv_step, qwen4exp_only },
     { GGML_METAL_FUSION_GDN_DELTA_STEP,    ops_gdn_delta_step,    {2, 3, 4, 5}, true, ggml_metal_fusion_check_gdn_delta_step, qwen4exp_only },
@@ -1734,7 +1860,9 @@ void ggml_metal_fusion_add_alloc_deps(
             if (fusion.qwen4exp && !qwen4exp) {
                 continue;
             }
-            if ((int) fusion.ops_all.size() <= best_raw) {
+            if ((int) fusion.ops_all.size() <= best_raw ||
+                ((fusion.id == GGML_METAL_FUSION_CONV_ROWS || fusion.id == GGML_METAL_FUSION_CONV_ROWS_CONT) &&
+                 (ggml_metal_conv_rows_min() == 0 || gf->nodes[i]->ne[0] - 3 < ggml_metal_conv_rows_min()))) {
                 continue;
             }
             if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
