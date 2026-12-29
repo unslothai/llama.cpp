@@ -85,7 +85,7 @@ static int64_t server_host_ram_default_margin() {
     return total > 0 ? std::min(most, total/8) : most;
 }
 
-int64_t server_host_ram_missing(size_t need) {
+int64_t server_host_ram_missing(size_t need, int64_t margin_max) {
     static const bool enabled = [] {
         if (const char * env = getenv("LLAMA_SERVER_RAM_GUARD"); env != nullptr) {
             return atoi(env) != 0;
@@ -105,7 +105,10 @@ int64_t server_host_ram_missing(size_t need) {
         return 0;
     }
     static const int64_t margin_default = server_host_ram_default_margin();
-    const int64_t margin = server_host_ram_margin >= 0 ? server_host_ram_margin : margin_default;
+    int64_t margin = server_host_ram_margin >= 0 ? server_host_ram_margin : margin_default;
+    if (margin_max >= 0) {
+        margin = std::min(margin, margin_max);
+    }
     int64_t missing = std::max<int64_t>(0, (int64_t) need + margin - room);
     if (const int64_t commit = server_host_commit_left(); commit >= 0) {
         // only a small reserve: a page file that Windows manages grows long before this

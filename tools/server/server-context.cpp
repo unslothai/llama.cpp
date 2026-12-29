@@ -4901,37 +4901,91 @@ private:
         idle_save_time    = -1;
     }
 
-    // RAM for one more checkpoint. if the system runs short of it, the oldest cached prompts go first, then the oldest checkpoints of this slot
-    // but the newest one. false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
+    // LLAMA_SERVER_RAM_KEEP_CKPT: the checkpoints that each chat keeps on a PC that is short of RAM: the one at its last user message (a reply that used tools
+    // comes back without its reasoning) and the newest one.
+    // 0 = the earlier way: no new checkpoint then, and a hybrid model or one with a sliding window read the whole chat at every turn
+    const size_t ckpt_ram_keep = [] {
+        const char * e = getenv("LLAMA_SERVER_RAM_KEEP_CKPT");
+        return (size_t) std::max(0, e != nullptr && *e != '\0' ? atoi(e) : 2);
+    }();
+    bool ckpt_ram_told = false; // the log line below was written, and there was no room since
+
+    // gives up the oldest checkpoints of a prompt but the last n_keep, until `need` bytes are free. returns the bytes that came back
+    static size_t drop_old_checkpoints(server_prompt & prompt, size_t n_keep, size_t need) {
+        auto & ckpts = prompt.checkpoints;
+        size_t res = 0;
+        const auto drop = [&](auto it) {
+            res += it->use_count() == 1 ? (*it)->size() : 0;
+            return ckpts.erase(it);
+        };
+        for (auto it = ckpts.begin(); it != ckpts.end() && res < need && ckpts.size() > n_keep; ) {
+            it = prompt.forks.is_fork((*it)->n_tokens) ? drop(it) : std::next(it);
+        }
+        while (res < need && ckpts.size() > n_keep) {
+            prompt.forks = {}; // it has fewer than without forks from here on
+            auto it = ckpts.begin();
+            if (ckpts.size() > 1 && (*it)->n_tokens == prompt.last_user_pos) {
+                ++it;
+            }
+            drop(it);
+        }
+        return res;
+    }
+
+    // RAM for one more checkpoint. if the system runs short of it, all chats give up their older checkpoints first (ckpt_ram_keep), then the oldest cached prompts go.
+    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one.
+    // false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
     bool make_checkpoint_room(server_slot & slot) {
         const int64_t missing = server_host_ram_missing(ckpt_size_max);
         if (missing <= 0) {
+            ckpt_ram_told = false;
             return true;
         }
 
-        size_t freed = prompt_cache ? prompt_cache->release_ram(missing) : common_state_trim();
-
         auto & ckpts = slot.prompt.checkpoints;
         const size_t n_ckpts = ckpts.size();
-        const auto drop = [&](auto it) {
-            freed += it->use_count() == 1 ? (*it)->size() : 0;
-            return ckpts.erase(it);
-        };
-        for (auto it = ckpts.begin(); it != ckpts.end() && freed < (size_t) missing; ) {
-            it = slot.prompt.forks.is_fork((*it)->n_tokens) ? drop(it) : std::next(it);
-        }
-        while (freed < (size_t) missing && ckpts.size() > 1) {
-            slot.prompt.forks = {}; // it has fewer than without forks from here on
-            drop(ckpts.begin());
-        }
-        if (ckpts.size() < n_ckpts) {
+        const size_t need    = (size_t) missing;
+        const size_t n_keep  = ckpt_ram_keep > 0 ? ckpt_ram_keep - 1 : 1; // the new one comes on top
+
+        size_t freed = 0;
+        const auto left = [&]() { return need - std::min(need, freed); };
+        if (ckpt_ram_keep > 0) {
+            freed += common_state_trim();
+            if (prompt_cache) {
+                for (auto & state : prompt_cache->states) {
+                    freed += drop_old_checkpoints(state.prompt, ckpt_ram_keep, left());
+                }
+            }
+            for (auto & other : slots) {
+                freed += drop_old_checkpoints(other.prompt, &other == &slot ? n_keep : ckpt_ram_keep, left());
+            }
             common_state_trim(); // the freed checkpoints are kept for reuse otherwise
         }
+        if (freed < need) {
+            freed += prompt_cache ? prompt_cache->release_ram(left()) : common_state_trim();
+        }
+        if (ckpt_ram_keep == 0) {
+            freed += drop_old_checkpoints(slot.prompt, n_keep, left());
+            common_state_trim();
+        }
 
-        const bool fits = freed >= (size_t) missing;
-        if (!fits || ckpts.size() < n_ckpts) {
-            SLT_WRN(slot, "the system is short of RAM: dropped the %zu oldest of %zu context checkpoints%s (LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
-                    n_ckpts - ckpts.size(), n_ckpts, fits ? "" : " and made no new one");
+        bool fits = freed >= need;
+        if (!fits && ckpt_ram_keep > 0) {
+            fits = server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
+            if (!fits && !ckpts.empty()) {
+                // in the place of an older one
+                const size_t n = drop_old_checkpoints(slot.prompt, ckpts.size() - 1, SIZE_MAX);
+                common_state_trim();
+                fits = n >= ckpt_size_max || server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
+            }
+        }
+        if (!fits && !ckpt_ram_told) {
+            SLT_WRN(slot, "the system is short of RAM: no room for a context checkpoint (%.0f MiB), so the next prompts of this chat may be read from the start. "
+                    "Close other programs or lower --cache-ram (LLAMA_SERVER_RAM_GUARD=0 turns the check off)\n", ckpt_size_max / (1024.0 * 1024.0));
+        }
+        ckpt_ram_told = !fits;
+        if (ckpts.size() < n_ckpts) {
+            SLT_TRC(slot, "the system is short of RAM: gave up %zu of %zu context checkpoints\n", n_ckpts - ckpts.size(), n_ckpts);
         }
         return fits;
     }
