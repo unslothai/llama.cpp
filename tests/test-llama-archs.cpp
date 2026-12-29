@@ -1366,6 +1366,104 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// a state in memory leaves out the rows of pending tokens when there are none, a file always holds them:
+// both restore the same logits, and a state with kept drafts still travels with them. Returns "" or what is wrong
+static std::string check_state_pending(llama_model * model, const std::vector<llama_token> & tokens, const std::string & path, bool smaller) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_prompt = tokens.size()/2;
+
+    const auto make = [&]() {
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx           = 0;
+        cp.n_threads       = 4;
+        cp.n_threads_batch = 4;
+        cp.n_ubatch        = 64;
+        cp.n_rs_seq        = 2;
+        llama_context_ptr ctx(llama_init_from_model(model, cp));
+        if (!ctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return ctx;
+    };
+    const auto decode = [&](llama_context * ctx, uint32_t pos, uint32_t n) {
+        common_batch batch(ctx);
+        for (uint32_t i = 0; i < n; i++) {
+            batch.add(tokens[pos + i], pos + i, 0, i + 1 == n);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        const float * l = llama_get_logits_ith(ctx, n - 1);
+        return std::vector<float>(l, l + n_vocab);
+    };
+    const auto save = [&](llama_context * ctx) {
+        std::vector<uint8_t> data(llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        data.resize(llama_state_seq_get_data_ext(ctx, data.data(), data.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE));
+        return data;
+    };
+
+    llama_context_ptr a = make();
+    decode(a.get(), 0, n_prompt);
+    const std::vector<uint8_t> none = save(a.get());
+    const size_t n_file = llama_state_seq_save_file(a.get(), path.c_str(), 0, tokens.data(), 0);
+
+    // two drafts, one kept: two tokens are pending now
+    decode(a.get(), n_prompt, 3);
+    if (!llama_memory_seq_rm(llama_get_memory(a.get()), 0, n_prompt + 2, -1)) {
+        return "drafts not rejected";
+    }
+    const std::vector<uint8_t> some = save(a.get());
+    const std::vector<float> ref_some = decode(a.get(), n_prompt + 2, 1);
+
+    if (none.empty() || n_file == 0 || some.empty()) {
+        return "state not saved";
+    }
+    if (smaller && (none.size() + none.size()/20 >= n_file || none.size() + none.size()/20 >= some.size())) {
+        return "state holds pending rows, " + std::to_string(none.size()) + " of " + std::to_string(n_file) + " bytes";
+    }
+
+    // the cells of the KV cache can lie elsewhere in a context that was used before, which changes the last bits
+    const auto same = [](const std::vector<float> & x, const std::vector<float> & y) { return nmse(x, y) <= 1e-10; };
+
+    llama_context_ptr b = make();
+    llama_context_ptr c = make();
+    size_t n_tok = 0;
+    llama_token tok; // without a buffer only the tokens of the file are counted
+    if (llama_state_seq_set_data_ext(b.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != none.size()) {
+        return "state not restored";
+    }
+    if (llama_state_seq_load_file(c.get(), path.c_str(), 0, &tok, 1, &n_tok) == 0) {
+        return "file not restored";
+    }
+    if (save(b.get()) != none || save(c.get()) != none) {
+        return "the restored state has other bytes";
+    }
+    if (decode(b.get(), n_prompt, 1) != decode(c.get(), n_prompt, 1)) {
+        return "other logits than from the full state";
+    }
+
+    // into a context that has pending tokens itself
+    decode(b.get(), n_prompt + 1, 3);
+    llama_memory_seq_rm(llama_get_memory(b.get()), 0, n_prompt + 3, -1);
+    if (llama_state_seq_set_data_ext(b.get(), some.data(), some.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != some.size()) {
+        return "state with pending tokens not restored";
+    }
+    if (!same(decode(b.get(), n_prompt + 2, 1), ref_some)) {
+        return "other logits after the kept draft";
+    }
+    decode(b.get(), n_prompt + 3, 3);
+    llama_memory_seq_rm(llama_get_memory(b.get()), 0, n_prompt + 4, -1);
+    if (llama_state_seq_set_data_ext(b.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != none.size()) {
+        return "state not restored over pending tokens";
+    }
+    llama_context_ptr d = make();
+    llama_state_seq_set_data_ext(d.get(), none.data(), none.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+    if (!same(decode(b.get(), n_prompt, 1), decode(d.get(), n_prompt, 1))) {
+        return "other logits from the state restored over pending tokens";
+    }
+    return "";
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1865,6 +1963,22 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        // rows of pending tokens in saved states; the KDA models (GLM5 Next) keep them
+                        const bool rs_cut = arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_CLOVER_MOE;
+                        if ((rs_cut || arch == LLM_ARCH_GLM5_NEXT) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const std::string path = get_tmp_gguf_path();
+                            const char * skip = getenv("LLAMA_RS_STATE_SKIP_PENDING");
+                            const std::string err = check_state_pending(model_and_ctx_dev.first.get(), tokens, path, rs_cut && (skip == nullptr || atoi(skip) != 0));
+                            std::filesystem::remove(path);
+                            if (!err.empty()) {
+                                printf("state: %s: %s\n", llm_arch_name(arch), err.c_str());
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (state)";
                                 }
                                 test_ok = false;
                             }

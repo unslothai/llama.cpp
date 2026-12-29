@@ -906,9 +906,31 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     return size_p_bytes;
 }
 
-void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    GGML_UNUSED(flags);
+// LLAMA_RS_STATE_SKIP_PENDING=0: states in memory hold the rows of pending tokens also when there are none
+static bool rs_state_skip_pending() {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_RS_STATE_SKIP_PENDING");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
 
+// a row over several devices (-sm tensor)
+static bool rs_is_split(const ggml_tensor * t) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META;
+}
+
+size_t llama_memory_recurrent::rs_committed_row(const ggml_tensor * t, uint32_t n_embd) const {
+    // KDA rows hold three histories, each with its own pending columns; the rows of a split tensor are copied whole
+    if (!rs_replay || hparams.n_embd_head_kda != 0 || t->buffer == nullptr || rs_is_split(t)) {
+        return 0;
+    }
+    const size_t size = ggml_row_size(t->type, n_embd);
+    return size < t->nb[1] ? size : 0;
+}
+
+void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     if (io.layout_only()) {
         io.write(&rs_replay, sizeof(rs_replay));
         state_write_data(io, {});
@@ -989,8 +1011,20 @@ void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq
 
     io.write(&cell_count, sizeof(cell_count));
 
+    // a state taken after a prompt has no pending tokens: their rows are about a third of its size
+    bool no_pending = rs_replay && io.in_process() && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) && rs_state_skip_pending();
+    for (const auto & range : cell_ranges) {
+        for (uint32_t i = range.first; no_pending && i < range.second; ++i) {
+            no_pending = cells[i].rs_pend == 0;
+        }
+    }
+    for (uint32_t il = 0; no_pending && il < hparams.n_layer(); ++il) {
+        no_pending = (r_l[il] == nullptr || rs_committed_row(r_l[il], hparams.n_embd_r()) > 0) &&
+                     (p_l[il] == nullptr || rs_committed_row(p_l[il], hparams.ple_conv_state()) > 0);
+    }
+
     state_write_meta(io, cell_ranges, seq_id);
-    state_write_data(io, cell_ranges_data);
+    state_write_data(io, cell_ranges_data, no_pending);
 }
 
 void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -1047,7 +1081,7 @@ void llama_memory_recurrent::state_write_meta(llama_io_write_i & io, const std::
     }
 }
 
-void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const {
+void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, bool no_pending) const {
     const uint32_t s_trans = 0;
     const uint32_t n_layer = hparams.n_layer();
 
@@ -1065,12 +1099,20 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         io.write(&r_type_i, sizeof(r_type_i));
 
         // Write row size of R tensor
+        // the size of what follows per row tells the reader whether the pending columns are in it
         const uint64_t r_size_row = r_l[il]->nb[1];
-        io.write(&r_size_row, sizeof(r_size_row));
+        const uint64_t r_size_out = no_pending ? rs_committed_row(r_l[il], hparams.n_embd_r()) : r_size_row;
+        io.write(&r_size_out, sizeof(r_size_out));
 
         // Write each logical cell row range. With pending recurrent rollback,
         // the logical current state may live in a rollback snapshot plane.
         for (const auto & range : cell_ranges) {
+            if (no_pending) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    io.write_tensor(r_l[il], i * r_size_row, r_size_out);
+                }
+                continue;
+            }
             const size_t range_size = range.second - range.first;
             const size_t buf_size = range_size * r_size_row;
             io.write_tensor(r_l[il], range.first * r_size_row, buf_size);
@@ -1079,9 +1121,16 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
         // the PLE conv history is a second recurrent row, so it has to travel with the first
         if (p_l[il] != nullptr) {
             const uint64_t p_size_row = p_l[il]->nb[1];
-            io.write(&p_size_row, sizeof(p_size_row));
+            const uint64_t p_size_out = no_pending ? rs_committed_row(p_l[il], hparams.ple_conv_state()) : p_size_row;
+            io.write(&p_size_out, sizeof(p_size_out));
 
             for (const auto & range : cell_ranges) {
+                if (no_pending) {
+                    for (uint32_t i = range.first; i < range.second; ++i) {
+                        io.write_tensor(p_l[il], i * p_size_row, p_size_out);
+                    }
+                    continue;
+                }
                 const size_t range_size = range.second - range.first;
                 io.write_tensor(p_l[il], range.first * p_size_row, range_size * p_size_row);
             }
@@ -1142,7 +1191,7 @@ void llama_memory_recurrent::state_write_data(llama_io_write_i & io, const std::
     }
 
     // rs_replay pending inputs travel with their cells
-    if (rs_replay) {
+    if (rs_replay && !no_pending) {
         for (uint32_t il = 0; il < n_layer; ++il) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
@@ -1293,6 +1342,9 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         return false;
     }
 
+    // the pending rows were left out, see state_write
+    bool no_pending = false;
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (uint32_t il = 0; il < n_layer; ++il) {
         // skip null layers
@@ -1311,12 +1363,22 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         uint64_t r_size_row_ref;
         io.read(&r_size_row_ref, sizeof(r_size_row_ref));
         const size_t r_size_row = r_l[il]->nb[1];
-        if (r_size_row != r_size_row_ref) {
+        const size_t r_size_cut = rs_committed_row(r_l[il], hparams.n_embd_r());
+        if (r_size_cut > 0 && r_size_cut == r_size_row_ref) {
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (cells[head + i].rs_pend != 0) {
+                    LLAMA_LOG_ERROR("%s: a cell has pending tokens, but the state holds none (layer %d)\n", __func__, il);
+                    return false;
+                }
+                io.read_tensor(r_l[il], (head + i) * r_size_row, r_size_cut);
+            }
+            no_pending = true;
+        } else if (r_size_row != r_size_row_ref || no_pending) {
             LLAMA_LOG_ERROR("%s: mismatched r row size (%zu != %zu, layer %d)\n", __func__, r_size_row, (size_t) r_size_row_ref, il);
             return false;
         }
 
-        if (cell_count) {
+        if (cell_count && !no_pending) {
             // Read and set the keys for the whole cell range
             io.read_tensor(r_l[il], head * r_size_row, cell_count * r_size_row);
         }
@@ -1325,12 +1387,17 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
             uint64_t p_size_row_ref;
             io.read(&p_size_row_ref, sizeof(p_size_row_ref));
             const size_t p_size_row = p_l[il]->nb[1];
-            if (p_size_row != p_size_row_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_row, (size_t) p_size_row_ref, il);
+            const size_t p_size_out = no_pending ? rs_committed_row(p_l[il], hparams.ple_conv_state()) : p_size_row;
+            if (p_size_out != p_size_row_ref) {
+                LLAMA_LOG_ERROR("%s: mismatched ple row size (%zu != %zu, layer %d)\n", __func__, p_size_out, (size_t) p_size_row_ref, il);
                 return false;
             }
 
-            if (cell_count) {
+            if (no_pending) {
+                for (uint32_t i = 0; i < cell_count; ++i) {
+                    io.read_tensor(p_l[il], (head + i) * p_size_row, p_size_out);
+                }
+            } else if (cell_count) {
                 io.read_tensor(p_l[il], head * p_size_row, cell_count * p_size_row);
             }
         }
@@ -1409,7 +1476,7 @@ bool llama_memory_recurrent::state_read_data(llama_io_read_i & io, uint32_t cell
         }
     }
 
-    if (rs_replay) {
+    if (rs_replay && !no_pending) {
         for (uint32_t il = 0; il < n_layer; ++il) {
             for (ggml_tensor * t : { spk_l[il], spv_l[il], spgb_l[il] }) {
                 if (t == nullptr) continue;
