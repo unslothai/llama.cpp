@@ -2852,6 +2852,16 @@ private:
         }
 
         {
+            const char * LLAMA_SERVER_PREEMPT_RESUME_ROOM = getenv("LLAMA_SERVER_PREEMPT_RESUME_ROOM");
+            preempt_resume_room = LLAMA_SERVER_PREEMPT_RESUME_ROOM ? std::max(0, atoi(LLAMA_SERVER_PREEMPT_RESUME_ROOM)) : 0;
+            preempt_resume_room = preempt_resume_room == 1 ? 2048 : preempt_resume_room;
+
+            if (preempt_resume_room > 0) {
+                SRV_WRN("LLAMA_SERVER_PREEMPT_RESUME_ROOM = %d: a parked request resumes when each request without a limit has this many tokens left\n", preempt_resume_room);
+            }
+        }
+
+        {
             const char * LLAMA_SERVER_PREEMPT_EVERY = getenv("LLAMA_SERVER_PREEMPT_EVERY");
             preempt_test_every = LLAMA_SERVER_PREEMPT_EVERY ? atoi(LLAMA_SERVER_PREEMPT_EVERY) : 0;
 
@@ -6491,6 +6501,10 @@ private:
         return res;
     }
 
+    // env: LLAMA_SERVER_PREEMPT_RESUME_ROOM (0 = off, the default; 1 = on, 2048 tokens; N > 1 = on, N tokens): a parked request comes back as soon as
+    // its tokens fit and each request without a real limit has this room left. Off: only when all of them could fill the whole context
+    int32_t preempt_resume_room = 0;
+
     // [TAG_PREEMPT] Cells a slot holds once its output limit is reached; -1 if it has no limit.
     int32_t preempt_n_final(const server_slot & slot) const {
         if (!slot.task || slot.n_remaining() < 0) {
@@ -6502,7 +6516,14 @@ private:
         const int32_t n_cur      = std::max(slot.prompt.n_tokens(), !generating || slot.preempt_recompute || slot.preempt_reprefill ? slot.preempt_n_input() : 0);
 
         // n_predict may be INT32_MAX: sum in 64 bits before clamping
-        return ((int32_t) std::min<int64_t>(slot.n_ctx, int64_t(n_cur) + slot.n_remaining() + 1));
+        const int64_t n_final = std::min<int64_t>(slot.n_ctx, int64_t(n_cur) + slot.n_remaining() + 1);
+
+        // a client that knows no limit sends the whole context: the reply may end at any time, so keep only some room for it
+        if (preempt_resume_room > 0 && slot_sched.n_pass_max(*slot.task, slot.n_ctx) > 0) {
+            return (int32_t) std::min<int64_t>(n_final, int64_t(n_cur) + preempt_resume_room);
+        }
+
+        return (int32_t) n_final;
     }
 
     // Cells the residents hold once each reaches its output limit; -1 if one has no limit, or shares cells with a sibling. 64 bits: many slots of a large context overflow 32.

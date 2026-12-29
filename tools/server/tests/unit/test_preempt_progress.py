@@ -18,7 +18,8 @@ from utils import *
 server: ServerProcess
 
 _ENV = ("LLAMA_ARG_PREEMPT_RAM", "LLAMA_SERVER_PREEMPT_TRIM_CKPT", "LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT",
-        "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LD_PRELOAD", "NOMEM_FILE", "LLAMA_ARG_KV_RESIDENT_SEQS", "LLAMA_SERVER_PASS_PAUSED")
+        "LLAMA_KV_LEND", "LLAMA_KV_LEND_ANY_DEVICE", "LD_PRELOAD", "NOMEM_FILE", "LLAMA_ARG_KV_RESIDENT_SEQS", "LLAMA_SERVER_PASS_PAUSED",
+        "LLAMA_SERVER_PREEMPT_RESUME_ROOM")
 
 
 @pytest.fixture(autouse=True)
@@ -162,6 +163,37 @@ def test_a_request_passes_a_parked_one_on_two_state_rows(switch):
         server.stop()
         while _scratch:
             os.remove(_scratch.pop())
+
+
+# Three requests fill the cache and the newest one is parked. The oldest one ends, and now the two others fit, but both have the whole context as their
+# limit, so they could outgrow the cache once more. With LLAMA_SERVER_PREEMPT_RESUME_ROOM the parked one comes back at once, without it only at the end.
+def test_a_parked_request_without_a_real_limit_comes_back_when_it_fits():
+    texts = []
+    for switch in ("0", "256"):
+        os.environ["LLAMA_SERVER_PREEMPT_RESUME_ROOM"] = switch
+        os.environ["LLAMA_ARG_PREEMPT_RAM"] = "64"
+        server.start()
+        a = _Bg(_toks(1, 20), 1200, 0)
+        _wait(lambda: a.res is not None or _slots()[0]["is_processing"], "the first request never started")
+        rest = []
+        for i in (1, 2):
+            rest.append(_Bg(_toks(i + 1, 20), 3072, i))
+            _wait(lambda: rest[-1].res is not None or _slots()[i]["is_processing"], "a request never started")
+        a.ok(1200)
+        for r in rest:
+            r.join(90)
+            assert r.res is not None and r.res.status_code == 200
+        texts.append([r.res.body["tokens"] for r in rest])
+        log = _log()
+        server.stop()
+        assert all(len(t) > 1900 for t in texts[-1])
+        assert "Context size has been exceeded" not in log
+        back = re.search(r"id +2 \| [^\n]*resumed after", log)
+        end = re.search(r"id +1 \| [^\n]*stop processing", log)
+        assert back and end
+        assert (back.start() < end.start()) == (switch == "256")
+        open(server.log_path, "w").close()
+    assert texts[0] == texts[1]
 
 
 def _slots():
