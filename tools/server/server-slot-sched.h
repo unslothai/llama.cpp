@@ -512,6 +512,7 @@ struct server_slot_sched {
     bool donor_exact = false;
 
     // env: LLAMA_SERVER_PASS_PAUSED (0 = off, the default; 1 = on; N > 1 = on, and N tokens are counted for a reply without a limit), see can_pass_paused()
+    // 1 counts 1024 tokens, or 256 where --preempt-ram parks the requests
     int32_t pass_paused = 0;
 
     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones

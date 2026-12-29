@@ -780,6 +780,7 @@ struct server_slot {
     int64_t              t_preempt_us   = 0;
     bool                 preempt_rotation_refused = false;
     bool                 preempt_hold_logged      = false;
+    bool                 preempt_passes           = false;  // runs although an older request is parked, see preempt_can_pass()
     int64_t              t_wait_us                = 0;     // since when the prompt gets no rows because others fill the batch, 0 = it gets some
     bool                 wait_notified            = false; // and its stream was told
     int64_t              preempt_rank             = -1;     // fcfs resume order once rotated out, -1 = by arrival
@@ -1213,6 +1214,7 @@ struct server_slot {
         t_preempt_resume_us  = 0;
         n_gen_resume         = 0;
         preempt_hold_logged  = false;
+        preempt_passes       = false;
         t_wait_us            = 0;
         wait_notified        = false;
         preempt_ckpt_restored = false;
@@ -2916,6 +2918,12 @@ private:
             if (params_base.preempt_ram_mib > 0 && !params_base.preempt_recompute && preempt_full_state > 0) {
                 SRV_INF("preemption: swap parks only (--preempt-recompute is off); one full-size state is %.1f MiB, so up to %d requests run at once\n",
                         preempt_full_state / (1024.0 * 1024.0), preempt_max_active());
+            }
+
+            // a parked request goes on later than a paused one would: count less for a new request that may pass it
+            if (slot_sched.pass_paused == 1 && preempt_last_resort_possible()) {
+                slot_sched.pass_paused = 256;
+                SRV_INF("LLAMA_SERVER_PASS_PAUSED: requests are parked, %d tokens are counted for a reply without a limit\n", slot_sched.pass_paused);
             }
 
             // [TAG_PREEMPT] With --preempt-ram the planner parks ahead of the decode and its last resort handles a full cache, so the
@@ -5993,7 +6001,7 @@ private:
     // a prompt that has no row yet waits while the rows are taken, or promised to older requests. So does one whose slot still has a row: with
     // its cached prompt it would start at once, and a stream of those kept an older request without a row out for ever
     bool preempt_rs_held(const server_slot & slot) const {
-        return preempt_rs_rows > 0 && (preempt_rs_wants(slot) || preempt_rs_cached(slot)) &&
+        return preempt_rs_rows > 0 && !slot.preempt_passes && (preempt_rs_wants(slot) || preempt_rs_cached(slot)) &&
             preempt_rs_ahead(slot) + preempt_rs_need(slot) > preempt_rs_rows;
     }
 
@@ -6506,6 +6514,11 @@ private:
                 continue;
             }
 
+            // when the cache is full, a request that has passed the head is parked first
+            if (slot.preempt_passes) {
+                continue;
+            }
+
             // [TAG_PREEMPT] A held prompt does not grow before the head has had its turn: charge only the cells it sits on, as preempt_kv_reserve() does.
             if (preempt_held(slot)) {
                 res += slot.prompt.n_tokens();
@@ -6836,7 +6849,7 @@ private:
     // [TAG_PREEMPT] A never-started request waits while the requests in flight already use every swap the budget can hold; released in arrival order.
     // A newer request can be in flight already: a request gets its id before its sampling parameters are read, and joins the queue after that.
     bool preempt_concurrency_held(const server_slot & slot) const {
-        if (params_base.preempt_recompute || !slot.task || slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 ||
+        if (params_base.preempt_recompute || !slot.task || slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 || slot.preempt_passes ||
             !preempt_boundable(slot) || !preempt_last_resort_possible()) {
             return false;
         }
@@ -7034,6 +7047,147 @@ private:
         preempt_reserved_for = head;
     }
 
+    // the parking side of LLAMA_SERVER_PASS_PAUSED: one new request at a time may run while older ones are parked and cannot come back yet. As in
+    // server_slot_sched::can_pass_paused() its prompt and its reply fit next to the running requests and next to each parked one. It also needs a
+    // recurrent state row, and room in --preempt-ram that does not stop the rotation of a running request
+    bool preempt_can_pass(const server_slot & slot) {
+        if (slot.state != SLOT_STATE_STARTED || slot.n_preempt > 0 || !preempt_held(slot) || !server_slot_sched::is_pass_task(*slot.task)) {
+            return false;
+        }
+
+        const int32_t n_ctx   = std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt));
+        const int32_t n_max   = slot_sched.n_pass_max(*slot.task, n_ctx);
+        const int64_t n_gen   = (int64_t) (n_max > 0 ? n_max : slot.task->params.n_predict) + 1 + preempt_n_spec_max();
+        const int64_t n_new   = slot.task->n_tokens() + n_gen;
+        const int64_t n_cells = n_ctx - preempt_n_margin();
+
+        int64_t n_running = 0;
+        int32_t n_rows    = 1;
+        int32_t n_largest = 0; // running request
+
+        const server_slot * running = nullptr;
+
+        for (const auto & other : slots) {
+            if (&other == &slot || !other.is_processing()) {
+                continue;
+            }
+
+            if (other.preempt_passes) {
+                return false;
+            }
+
+            if (other.state == SLOT_STATE_PARKED) {
+                if (preempt_n_need(other) + n_gen + n_new > n_cells) {
+                    return false;
+                }
+                continue;
+            }
+
+            const bool    held = preempt_held(other);
+            const int32_t n    = held ? other.prompt.n_tokens() : std::max(other.prompt.n_tokens(), other.state == SLOT_STATE_GENERATING ? 0 : other.preempt_n_input());
+
+            n_running += n + (held ? 0 : n_gen);
+            n_rows    += preempt_rs_holds(other);
+
+            if (!held && n > n_largest) {
+                n_largest = n;
+                running   = &other;
+            }
+        }
+
+        // nobody runs: the head comes back by itself
+        if (!running || n_running + n_new > n_cells || (preempt_rs_rows > 0 && n_rows > preempt_rs_rows)) {
+            return false;
+        }
+
+        const size_t budget = preempt_ram_budget();
+
+        if (budget == SIZE_MAX || params_base.preempt_recompute) {
+            return true;
+        }
+
+        // an upper bound: the part that does not grow with the tokens, as the running request has it, plus a share of the whole cache
+        const size_t n_fixed = llama_state_seq_get_size_ext(ctx_tgt, running->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) +
+            (ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, running->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) : 0);
+
+        const auto size_of = [&](int64_t n) {
+            return n_fixed + (size_t) ((double) preempt_full_state * n / n_ctx);
+        };
+
+        const size_t used = preempt_ram_used() + size_of(n_new);
+
+        return used <= budget && (used + size_of(n_largest) <= budget || used - size_of(n_new) + size_of(n_largest) > budget);
+    }
+
+    void preempt_update_pass() {
+        if (slot_sched.pass_paused == 0) {
+            return;
+        }
+
+        server_slot * next = nullptr;
+
+        for (auto & slot : slots) {
+            if (!preempt_reserved_for || slot.preempt_is_out()) {
+                slot.preempt_passes = false;
+            }
+
+            if (preempt_reserved_for && (!next || (slot.task && slot.task->id < next->task->id)) && slot.task && preempt_can_pass(slot)) {
+                next = &slot;
+            }
+        }
+
+        if (next) {
+            next->preempt_passes = true;
+            SLT_INF(*next, "starts although slot %d is parked: prompt and reply fit next to the older requests\n", preempt_reserved_for->id);
+        }
+
+        // it has written what was counted for it: it waits behind the older ones
+        for (auto & slot : slots) {
+            if (!slot.preempt_passes || slot.state != SLOT_STATE_GENERATING) {
+                continue;
+            }
+
+            const int32_t n_max = slot_sched.n_pass_max(*slot.task, std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt)));
+
+            if (n_max > 0 && (int32_t) slot.stats.n_gen >= n_max && preempt_fits_budget(slot) && preempt_park(slot)) {
+                slot.preempt_passes = false;
+                SLT_WRN(slot, "%d tokens written while an older request is parked, parking this one until that one goes on\n", (int32_t) slot.stats.n_gen);
+            }
+        }
+    }
+
+    // only requests that have passed the head run
+    bool preempt_only_passed() const {
+        bool res = false;
+
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && !slot.preempt_is_out() && !slot.preempt_passes && !preempt_held(slot)) {
+                return false;
+            }
+            res = res || slot.preempt_passes;
+        }
+
+        return res;
+    }
+
+    // the head could come back without the request that has passed it: that one is held or rotated out like any other now
+    void preempt_end_pass(const server_slot & head) {
+        for (auto & slot : slots) {
+            if (!slot.preempt_passes) {
+                continue;
+            }
+
+            const int32_t n_cells   = kv_cells_now();
+            const int32_t n_left    = preempt_kv_used() + preempt_kv_reserve() - preempt_n_freed(slot) + preempt_n_margin();
+            const int64_t projected = preempt_only_passed() ? -1 : preempt_kv_projected();
+            const int32_t n_final   = preempt_n_final(head);
+
+            if (n_left + preempt_n_need(head) <= n_cells && (projected < 0 || n_final < 0 || projected + n_final + preempt_n_margin() <= n_cells)) {
+                slot.preempt_passes = false;
+            }
+        }
+    }
+
     // [TAG_PREEMPT] Whether any request takes a step: neither parked, nor held, nor waiting for another one's prompt. If none does, no cell ever comes
     // free by itself.
     bool preempt_any_step() const {
@@ -7136,7 +7290,7 @@ private:
             return true;
         }
 
-        if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task) {
+        if (!preempt_reserved_for || &slot == preempt_reserved_for || !slot.task || slot.preempt_passes) {
             return false;
         }
 
@@ -7429,7 +7583,7 @@ private:
                 const int32_t margin   = occupied == 0 ? 0 : preempt_n_margin();
 
                 // [TAG_PREEMPT] With every resident bounded, also wait until all of them can reach their output limit beside it, or the growth parks someone again.
-                const int64_t projected = occupied == 0 ? 0 : preempt_kv_projected();
+                const int64_t projected = occupied == 0 ? 0 : preempt_only_passed() ? -1 : preempt_kv_projected();
 
                 for (auto * slot : parked) {
                     // [TAG_KVU_RESIDENT] the SWA cache is a second pool when it holds fewer windows than slots
@@ -7484,6 +7638,8 @@ private:
             if (!best) {
                 server_slot * head = parked.front();
 
+                preempt_end_pass(*head);
+
                 const bool waited    = ggml_time_us() - head->t_preempt_us >= PREEMPT_ROTATE_US;
                 const bool held_room = preempt_held_make_room(*head);
 
@@ -7516,6 +7672,11 @@ private:
                         for (auto & slot : slots) {
                             // [TAG_PREEMPT] Residents that have had their service since resuming, and held prompts sitting on cells.
                             const bool held = preempt_held(slot) && slot.prompt.n_tokens() > 0;
+
+                            // without it the head could not come back either
+                            if (slot.preempt_passes) {
+                                continue;
+                            }
 
                             if (!held && (!waited || slot.state != SLOT_STATE_GENERATING || !preempt_served(slot))) {
                                 continue;
@@ -7684,6 +7845,7 @@ private:
         }
 
         preempt_update_reservation();
+        preempt_update_pass();
 
         // [TAG_KVU_RSROWS] the prompts that may take a row now find it free: purge idle slots that still hold one
         while (preempt_rs_rows > 0) {
