@@ -2306,6 +2306,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5,  true, 136,  512, 3));
         test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200,   96));
     }
+    // Metal: whole sub-blocks per thread and 64 entries per tile, the id map is built in chunks of n_mats tokens
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a,  7, 3, false, 200, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5,  true, 136,  512));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 33, 4, false,  72,  256));
+        test_cases.emplace_back(new test_mul_mat_id_tiles(type_a, 13, 5, false, 136,  512, 32));
+        test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 28, 10, false, 1024, 130, 256));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 200, 1030, 256, 0, false, true));
+        // 31 and 32 entries per expert: the two sides of the q6_K limit
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, true,  130, 62, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 8, false, 130, 64, 512));
+    }
 
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
@@ -2776,8 +2788,9 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
-    // prompt-sized MoE at the ubatch sizes of 8-16 GB cards: 32-48 tokens per expert, the expert types of UD-Q4_K_XL / UD-IQ3_XXS
-    for (int bs : {1024, 1536}) {
+    // prompt-sized MoE at the ubatch sizes of 8-16 GB cards: 32-48 tokens per expert, the expert types of UD-Q4_K_XL / UD-IQ3_XXS,
+    // and the short prompts below them: 2-8 tokens per expert
+    for (int bs : {64, 128, 256, 1024, 1536}) {
         for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, true,   512, bs, 2048)); // qwen3.6-35b-a3b gate/up
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, bs,  512)); // down

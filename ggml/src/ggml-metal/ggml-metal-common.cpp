@@ -196,6 +196,36 @@ int ggml_metal_op_mul_mat_tensor_sub_nrb(const struct ggml_tensor * op) {
     return ggml_metal_op_mul_mat_tensor_nrb(op) == 0 ? 128 : op->src[1]->ne[1] <= 32 ? 32 : 64;
 }
 
+// same products in the same order as the generic grouped kernel. GGML_METAL_MM_ID_SUB=1 turns it on
+bool ggml_metal_op_mul_mat_id_tensor_sub(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_MM_ID_SUB"); return env && atoi(env) != 0; }();
+
+    const enum ggml_type type = op->src[0]->type;
+    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
+
+    if (!enabled || op->src[1]->type != GGML_TYPE_F32 || prec == GGML_PREC_F32 || prec == GGML_PREC_BF16) {
+        return false;
+    }
+
+    // q6_K needs experts with more entries than a tile of the generic kernel holds. measured on M5 Max with 256 experts, 8 used:
+    // 512 tokens (16 entries per expert) take 1.09x to 1.15x the time, 1024 tokens 0.95x, 2048 tokens 0.91x
+    const int64_t n_entries = op->src[2]->ne[0]*op->src[2]->ne[1];
+
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || (type == GGML_TYPE_Q6_K && n_entries >= 32*op->src[0]->ne[2]);
+}
+
+// GGML_METAL_MM_ID_MAP_CHUNKS=1: a threadgroup of ne02 threads takes the ids of ne02 tokens at a time (default: one threadgroup for all)
+int ggml_metal_op_mul_mat_id_map_chunks(const struct ggml_tensor * op) {
+    static const bool enabled = [] { const char * env = getenv("GGML_METAL_MM_ID_MAP_CHUNKS"); return env && atoi(env) != 0; }();
+
+    const int64_t ne02 = op->src[0]->ne[2];
+    const int64_t ne21 = op->src[2]->ne[1];
+
+    const int64_t nc = (ne21 + ne02 - 1)/ne02;
+
+    return enabled && nc >= 3 && nc <= INT32_MAX ? (int) nc : 1;
+}
+
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];

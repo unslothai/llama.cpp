@@ -764,6 +764,8 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    int32_t  nr1;  // entries per tile
+    int32_t  nc;   // chunks of tokens
 } ggml_metal_kargs_mul_mm_id_map0;
 
 typedef struct {

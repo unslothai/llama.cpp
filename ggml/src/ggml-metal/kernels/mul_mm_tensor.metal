@@ -626,6 +626,158 @@ kernel void kernel_mul_mm_id_tensor(
     }
 }
 
+// up to 64 entries of an expert per tile: the weights are unpacked once for all of them, whole sub-blocks per thread
+// the products are those of kernel_mul_mm_id_tensor in the same order, 16 entries and 32 weights of K at a time
+template<typename block_q>
+kernel void kernel_mul_mm_id_tensor_sub(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src0,
+        device const char * src1,
+        device const uint32_t * htpe,
+        device const  int32_t * hids,
+        device       char * dst,
+        threadgroup  half * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int NR0 = 64;
+    constexpr int NR1 = 64;
+    constexpr int NRF = 16; // entries per product
+    constexpr int NK  = 64; // the 128 threads unpack 32 weights each, K is a multiple of 256
+    constexpr int NKF = 32; // K per product
+
+    // the grid is sized by a static upper bound, so the tail early exits
+    const int tile = tgpig.x;
+    if (tile >= (int) htpe[0]) {
+        return;
+    }
+
+    const int im  = htpe[1 + 3*tile];     // expert
+    const int idb = htpe[1 + 3*tile + 1]; // first entry of this tile in hids
+
+    const short nr1 = (short) min(htpe[1 + 3*tile + 2], (uint32_t) NR1);
+    const short nf  = (nr1 + NRF - 1)/NRF;
+
+    const int   r0  = tgpig.y*NR0;
+    const short nr0 = min(args.ne0 - r0, NR0);
+
+    threadgroup half * sa = shmem;
+    threadgroup half * sb = shmem + NR0*NK;
+
+    const short row = tiitg/2;
+    const short sbk = tiitg%2;
+
+    // rows outside of the matrix repeat its last row and are not stored
+    device const block_q * x = (device const block_q *) (src0 + args.nb01*(r0 + min(row, (short) (nr0 - 1))) + im*args.nb02);
+
+    const bool has_y = row < nf*NRF;
+
+    const int id = hids[idb + min(row, (short) (nr1 - 1))];
+
+    device const float4 * y = (device const float4 *) (src1
+        + args.nb12*(id / args.ne20)
+        + args.nb11*((id % args.ne20) % args.ne11)) + 8*sbk;
+
+    threadgroup half4 * outa = (threadgroup half4 *) (sa + tiitg*32);
+    threadgroup half4 * outb = (threadgroup half4 *) (sb + tiitg*32);
+
+    auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sa, dextents<int32_t, 2>(NK, NR0));
+
+    auto tB0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb + 0*NRF*NK, dextents<int32_t, 2>(NK, NRF));
+    auto tB1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb + 1*NRF*NK, dextents<int32_t, 2>(NK, NRF));
+    auto tB2 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb + 2*NRF*NK, dextents<int32_t, 2>(NK, NRF));
+    auto tB3 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sb + 3*NRF*NK, dextents<int32_t, 2>(NK, NRF));
+
+    mpp::tensor_ops::matmul2d<
+        mpp::tensor_ops::matmul2d_descriptor(NRF, NR0, NKF, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
+        execution_simdgroups<4>> mm;
+
+    auto cT0 = mm.get_destination_cooperative_tensor<decltype(tB0), decltype(tA), float>();
+    auto cT1 = mm.get_destination_cooperative_tensor<decltype(tB1), decltype(tA), float>();
+    auto cT2 = mm.get_destination_cooperative_tensor<decltype(tB2), decltype(tA), float>();
+    auto cT3 = mm.get_destination_cooperative_tensor<decltype(tB3), decltype(tA), float>();
+
+    for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+        mul_mm_tensor_unpack(x, loop_k/32 + sbk, outa);
+
+        if (has_y) {
+            FOR_UNROLL (short i = 0; i < 8; i++) {
+                outb[i] = half4(y[loop_k/4 + i]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        FOR_UNROLL (short kf = 0; kf < NK; kf += NKF) {
+            auto sA = tA.slice(kf, 0);
+
+            auto sB0 = tB0.slice(kf, 0);
+            mm.run(sB0, sA, cT0);
+
+            if (nf > 1) {
+                auto sB1 = tB1.slice(kf, 0);
+                mm.run(sB1, sA, cT1);
+            }
+
+            if (nf > 2) {
+                auto sB2 = tB2.slice(kf, 0);
+                mm.run(sB2, sA, cT2);
+            }
+
+            if (nf > 3) {
+                auto sB3 = tB3.slice(kf, 0);
+                mm.run(sB3, sA, cT3);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // stage the 64x64 floats, a tile can be smaller than that
+    threadgroup float * sc = (threadgroup float *) shmem;
+
+    auto tC0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 0*NRF*NR0, dextents<int32_t, 2>(NR0, NRF));
+    cT0.store(tC0);
+
+    if (nf > 1) {
+        auto tC1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 1*NRF*NR0, dextents<int32_t, 2>(NR0, NRF));
+        cT1.store(tC1);
+    }
+
+    if (nf > 2) {
+        auto tC2 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 2*NRF*NR0, dextents<int32_t, 2>(NR0, NRF));
+        cT2.store(tC2);
+    }
+
+    if (nf > 3) {
+        auto tC3 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(sc + 3*NRF*NR0, dextents<int32_t, 2>(NR0, NRF));
+        cT3.store(tC3);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short j = sgitg; j < nr1; j += 4) {
+        const int ident = hids[idb + j];
+
+        device float * D = (device float *) dst + r0
+            + (uint64_t) (ident % args.ne20)*args.ne0
+            + (uint64_t) (ident / args.ne20)*args.ne1*args.ne0;
+
+        threadgroup const float * C = sc + j*NR0;
+
+        for (int i = tiisg; i < nr0; i += 32) {
+            D[i] = C[i];
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mm_id_tensor_sub<block_q4_K>) mul_mm_id_tensor_sub_t;
+
+template [[host_name("kernel_mul_mm_id_tensor_sub_q4_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q4_K>;
+template [[host_name("kernel_mul_mm_id_tensor_sub_q5_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q5_K>;
+template [[host_name("kernel_mul_mm_id_tensor_sub_q6_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q6_K>;
+
 // matrix-matrix multiplication
 //
 
