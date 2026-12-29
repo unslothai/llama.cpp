@@ -430,6 +430,47 @@ struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
     }
 };
 
+// accumulation precision GGML_PREC_BF16, as the picture encoders and some text models ask for it, with src1 values outside the F16 range:
+// the implementation may compute in a scaled F16, but the values must not become inf or 0
+struct test_mul_mat_prec_acc_bf16 : public test_mul_mat {
+    const float limit; // of the src1 values
+
+    test_mul_mat_prec_acc_bf16(ggml_type type_a = GGML_TYPE_F16, float limit = 4e5f, int64_t m = 64, int64_t n = 32, int64_t k = 256,
+            std::array<int64_t, 2> bs = {1, 1},
+            std::array<int64_t, 2> nr = {1, 1},
+            std::array<int64_t, 4> per = {0, 1, 2, 3})
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, bs, nr, per), limit(limit) {}
+    std::string vars() override {
+        return test_mul_mat::vars() + "," + VAR_TO_STR(limit);
+    }
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_prec_set_acc(t, GGML_PREC_BF16);
+                if (ggml_is_quantized(type_a)) {
+                    // F16 is allowed for src1, 8 bits are not: their blocks keep the scale in F16 (Vulkan with integer dot products)
+                    ggml_prec_set_src(t, GGML_PREC_F16, 1);
+                }
+            }
+        }
+        return out;
+    }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") == 0) {
+                init_tensor_uniform(t, -limit, limit);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_PREC_ACC_BF16";
+    }
+};
+
 // src1 GGML_PREC_F32: the implementation can not convert src1 or the F32 src0 tiles down to F16 or TF32
 struct test_mul_mat_prec_src1_f32 : public test_mul_mat {
     test_mul_mat_prec_src1_f32(ggml_type type_a = GGML_TYPE_F32, int64_t m = 64, int64_t n = 32, int64_t k = 256,
@@ -1229,6 +1270,25 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a, 128, 512, 512));
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a,  67,  33, k_partial));
         test_cases.emplace_back(new test_mul_mat_prec_src1_bf16(type_a,  64,  32, 256, {2, 3}, {2, 1}));
+    }
+
+    // accumulation precision with src1 outside the F16 range: the same paths, a src1 that is not contiguous, F16 and quantized weights
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_0}) {
+        const bool quant = ggml_is_quantized(type_a);
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   64,   1, 256));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   64,   8, 256));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   64,  32, 256));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,  128, 512, 512));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f, 2048, 257, 6144)); // the last product of an encoder block
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   67,  33, quant ? 512 : 100));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   64,  32, 256, {2, 3}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, 4e5f,   64,  32, 256, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+    }
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
+        for (float limit : {1e-7f, 1.0f, 1e9f}) {
+            test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, limit,  64,  32, 256));
+            test_cases.emplace_back(new test_mul_mat_prec_acc_bf16(type_a, limit, 128, 512, 512));
+        }
     }
 
     // src1 precision: same shapes with GGML_PREC_F32, which the backends must not round down to F16 or TF32

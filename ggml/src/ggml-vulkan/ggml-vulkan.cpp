@@ -3758,15 +3758,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             for (const auto type : non_lut_quant_types) {
                 sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
                 sg_create_quant({type, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_quant_f32",        SPV_DOT2(matmul_quant_f32),        sizeof(vk_mat_mat_push_constants), 3);
+                // for ggml_vk_scale_rows, which writes fp16
+                sg_create_quant({type, GGML_TYPE_F16, false, false}, tc_mmq, "matmul_quant_f16",        SPV_DOT2(matmul_quant_f16),        sizeof(vk_mat_mat_push_constants), 3);
             }
     #define X_SG(TYPE, tstr) \
             sg_create({TYPE, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_" #tstr "_f32_f16acc", SPV_DOT2_F16ACC(matmul_##tstr##_f32), sizeof(vk_mat_mat_push_constants), 3); \
-            sg_create({TYPE, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_" #tstr "_f32",        SPV_DOT2(matmul_##tstr##_f32),        sizeof(vk_mat_mat_push_constants), 3);
+            sg_create({TYPE, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_" #tstr "_f32",        SPV_DOT2(matmul_##tstr##_f32),        sizeof(vk_mat_mat_push_constants), 3); \
+            sg_create({TYPE, GGML_TYPE_F16, false, false}, tc_mmq, "matmul_" #tstr "_f16",        SPV_DOT2(matmul_##tstr##_f16),        sizeof(vk_mat_mat_push_constants), 3);
             FOR_EACH_IQ3_LOAD_VEC4(X_SG)
             FOR_EACH_LUT_TYPE(X_SG)
 #undef X_SG
             sg_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_f8_e4m3_f32_f16acc", SPV_DOT2_F16ACC(matmul_f8_e4m3_f32), sizeof(vk_mat_mat_push_constants), 3);
             sg_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_f8_e4m3_f32", SPV_DOT2(matmul_f8_e4m3_f32), sizeof(vk_mat_mat_push_constants), 3);
+            sg_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, false}, tc_mmq, "matmul_f8_e4m3_f16", SPV_DOT2(matmul_f8_e4m3_f16), sizeof(vk_mat_mat_push_constants), 3);
 
             if (device->integer_dot_product) {
                 create_mmq_int();
@@ -4573,6 +4577,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_32, "cpy_32", cpy_32_len, cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_f16, "cpy_f32_f16", cpy_f32_f16_len, cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_scale_rows_f16, "scale_rows_f16", scale_rows_f16_len, scale_rows_f16_data, "main", 2, sizeof(vk_scale_rows_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_16, "cpy_16", cpy_16_len, cpy_16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f16_f32, "cpy_f16_f32", cpy_f16_f32_len, cpy_f16_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_bf16,"cpy_f32_bf16",cpy_f32_bf16_len,cpy_f32_bf16_data,"main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -7941,7 +7946,7 @@ void ggml_vk_matmul(
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8, uint32_t b_scale_offset) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     const vk_subbuffer scale_sb = scale.ne0 != 0 ? scale.sb : d;
     auto dispatch = [&](const vk_subbuffer & b_buf, const vk_subbuffer & d_buf, const vk_subbuffer & scratch,
@@ -7952,7 +7957,10 @@ void ggml_vk_matmul(
             pc.stride_scale = fp8.apply_weight_scale ? fp8.stride_scale : UINT32_MAX;
             pc.a_index_size = fp8.a_index_size;
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, fp8.weight_scale, scratch }, pc, elements);
-        } else if (dst_type == GGML_TYPE_BF16 && (split_k == 1 || stream_k_groups != 0)) {
+            return;
+        }
+        pc.b_scale_offset = b_scale_offset;
+        if (dst_type == GGML_TYPE_BF16 && (split_k == 1 || stream_k_groups != 0)) {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch, scale_sb }, pc, elements);
         } else {
             ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_buf, d_buf, scratch }, pc, elements);
@@ -7980,7 +7988,7 @@ void ggml_vk_matmul(
         vk_mat_mat_push_constants pc1 = {
             m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
             k_units_per_tile, work_units_per_group, groups_with_extra_unit,
-            0, 0, 0, 0, 0, 0, 0, 0
+            0, 0, 0, 0, 0, 0, 0, 0, {0}
         };
         init_pushconst_fastdiv(pc1, blocks_m, blocks_n);
 
@@ -8025,7 +8033,7 @@ void ggml_vk_matmul(
 
                 vk_mat_mat_push_constants pc = {
                     m, n_chunk, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, uint32_t(padded_n - n_base),
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}
                 };
                 init_pushconst_fastdiv(pc);
                 dispatch(b_chunk, d_chunk, d_chunk, pc, { m, n_chunk, groups_z });
@@ -8053,7 +8061,7 @@ void ggml_vk_matmul(
 
         vk_mat_mat_push_constants pc1 = {
             m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, base_work_group_z, batch, k_split, ne02, ne12, broadcast2, broadcast3, {scale.per_expert}, {scale.ne0}, padded_n,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0}
         };
         init_pushconst_fastdiv(pc1);
         // Make sure enough workgroups get assigned for split k to work
@@ -8637,6 +8645,41 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
+// rows kept free behind an fp16 copy of src1, before the factors of its rows: more than any tile is wide (see padded_n)
+static constexpr uint64_t GGML_VK_SCALED_ROWS_PAD = 512;
+
+// The matmul shaders read or compute with an fp16 src1. A node that asks for BF16 or F32 precision has values outside the fp16 range, not only in
+// its sums, so an F32 src1 is copied to fp16 with a factor per row (per coopmat1 tile of rows) that the f32 sums are divided by again.
+static bool ggml_vk_mul_mat_scale_rows(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    if (src1->type != GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst))) {
+        return false;
+    }
+    const auto & limits = device->properties.limits;
+    const uint64_t n_rows = ggml_nrows(src1);
+    // one dispatch over the rows, and no split of the product by rows (see ggml_vk_matmul)
+    return (uint64_t) src1->ne[1] <= limits.maxComputeWorkGroupCount[1] && n_rows <= (uint64_t) limits.maxComputeWorkGroupCount[0] * limits.maxComputeWorkGroupCount[1] &&
+        (n_rows + GGML_VK_SCALED_ROWS_PAD) * src1->ne[0] * sizeof(ggml_fp16_t) + (n_rows + 2*GGML_VK_SCALED_ROWS_PAD) * sizeof(float) <= limits.maxStorageBufferRange;
+}
+
+static uint64_t ggml_vk_scale_rows_offset(const ggml_tensor * src1) {
+    return CEIL_DIV((ggml_nrows(src1) + GGML_VK_SCALED_ROWS_PAD) * src1->ne[0] * sizeof(ggml_fp16_t), sizeof(float));
+}
+
+static void ggml_vk_scale_rows(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src1, const vk_subbuffer & in, const vk_subbuffer & out, uint32_t rows_per_scale) {
+    const uint32_t groups_per_batch = CEIL_DIV(src1->ne[1], rows_per_scale);
+    const uint32_t n_groups = groups_per_batch * src1->ne[2] * src1->ne[3];
+    const vk_scale_rows_push_constants pc = {
+        (uint32_t) src1->ne[0], (uint32_t) src1->ne[1], (uint32_t) src1->ne[2],
+        (uint32_t) (src1->nb[0]/sizeof(float)), (uint32_t) (src1->nb[1]/sizeof(float)), (uint32_t) (src1->nb[2]/sizeof(float)), (uint32_t) (src1->nb[3]/sizeof(float)),
+        rows_per_scale, groups_per_batch, n_groups, (uint32_t) ggml_vk_scale_rows_offset(src1),
+    };
+    const uint32_t groups_x = std::min(n_groups, ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_scale_rows_f16, { in, out }, pc, { groups_x, CEIL_DIV(n_groups, groups_x), 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+}
+
 static void ggml_vk_mul_mat_scale(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst,
                                  const vk_subbuffer & activations = {}, uint32_t activation_stride = 0);
 
@@ -8701,8 +8744,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint32_t fp8_a_index_size = fp8_quant.a_index_size;
     const vk_pipeline & to_fp8 = fp8_quant.pipeline;
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
+    const bool want_scale_rows = ggml_vk_mul_mat_scale_rows(ctx->device, dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+    // without shaderFloat16 the shaders with an F32 src1 also compute with F32, the others compute with an F16 src1
+    const bool prefer_f16_b = (is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32) || (want_scale_rows && ctx->device->fp16);
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, dst->type,
                                         ggml_prec_get_acc(dst), false, quantize_type, prefer_f16_b);
@@ -8711,6 +8756,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1 || quantize_y_fp8;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
+
+    const bool scale_rows       = want_scale_rows && y_needs_reformat && y_kernel_type == GGML_TYPE_F16;
+    // a coopmat1 shader applies one factor to a whole cooperative matrix
+    const uint32_t rows_per_scale = ctx->device->coopmat_support && !ctx->device->coopmat2 ? ctx->device->coopmat_n : 1;
 
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
@@ -8817,7 +8866,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
     const uint64_t x_sz = !qx_needs_dequant ? qx_sz : sizeof(ggml_fp16_t) * x_ne;
-    const uint64_t y_sz = quantize_y_fp8 ? fp8_stride * (fp8_rows + padded_n - ne11) : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
+    const uint64_t y_sz = scale_rows ? (ggml_vk_scale_rows_offset(src1) + ggml_nrows(src1) + GGML_VK_SCALED_ROWS_PAD) * sizeof(float) : quantize_y_fp8 ? fp8_stride * (fp8_rows + padded_n - ne11) : quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
     const uint64_t d_sz = ggml_nbytes(dst);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
@@ -8829,7 +8878,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     } else {
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }
-    if (y_needs_reformat) {
+    if (scale_rows) {
+        GGML_ASSERT(padded_n - ne11 <= GGML_VK_SCALED_ROWS_PAD);
+        to_fp16_vk_1 = ctx->device->pipeline_scale_rows_f16;
+    } else if (y_needs_reformat) {
         to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
     } else {
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
@@ -8930,7 +8982,11 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
-            ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
+            if (scale_rows) {
+                ggml_vk_scale_rows(ctx, subctx, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), rows_per_scale);
+            } else {
+                ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
+            }
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
             ctx->prealloc_y_last_tensor_used = src1;
             ctx->prealloc_y_last_k_padded = false;
@@ -9005,7 +9061,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ne01, ne11, ne10,
         quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-        b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8
+        b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8, scale_rows ? (uint32_t) ggml_vk_scale_rows_offset(src1) : 0
     );  // NOLINT
 
     // Apply the scales after combining the partial sums.
