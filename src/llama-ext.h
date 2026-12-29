@@ -375,6 +375,11 @@ LLAMA_API uint64_t llama_moe_cache_available_memory(void);
 // uploads): the system cannot drop these pages, but Linux and llama_moe_cache_available_memory() still count them as available
 LLAMA_API uint64_t llama_moe_cache_locked_file_bytes(void);
 
+// Removes a whole sequence and zeroes the data of the cells that only it used; seq_id < 0 = everything. Freed cells still go
+// through the attention math under the mask, so NaN rows left by llama_memory_seq_rm() can reach every later request.
+// Call llama_synchronize() first.
+LLAMA_API void llama_memory_seq_wipe(llama_memory_t mem, llama_seq_id seq_id);
+
 //
 // MTP verify K/V placement (opt-in, LLAMA_MTP_VERIFY_KV=1)
 //

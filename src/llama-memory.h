@@ -156,6 +156,9 @@ struct llama_memory_i {
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
 
+    // see llama_memory_seq_wipe(); not pure virtual, so a module whose freed data is never read again inherits the plain removal
+    virtual void seq_wipe(llama_seq_id seq_id) { seq_rm(seq_id, -1, -1); }
+
     // see llama_memory_seq_keep_batch()
     virtual bool can_keep_batch() const { return false; }
     virtual bool seq_keep_batch(llama_seq_id /*seq_id*/, const int32_t * /*idxs*/, int32_t /*n_idxs*/) { return false; }

@@ -1208,6 +1208,9 @@ struct common_memory {
     // like seq_rm, but returns false if a context refuses; the sequence is then only good for a full removal
     bool try_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
 
+    // see llama_memory_seq_wipe()
+    void seq_wipe(llama_seq_id seq_id) const;
+
     // see llama_memory_seq_keep_batch()
     void seq_keep_batch(llama_seq_id seq_id, const std::vector<int32_t> & idxs) const;
 };

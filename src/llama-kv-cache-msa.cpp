@@ -68,6 +68,11 @@ void llama_kv_cache_msa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst
     kv_idx ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+void llama_kv_cache_msa::seq_wipe(llama_seq_id seq_id) {
+    kv_base->seq_wipe(seq_id);
+    kv_idx ->seq_wipe(seq_id);
+}
+
 void llama_kv_cache_msa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_idx ->seq_keep(seq_id);

@@ -2081,6 +2081,36 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     }
 }
 
+void llama_kv_cache_dsv4::seq_wipe(llama_seq_id seq_id) {
+    kv_raw->seq_wipe(seq_id);
+
+    if (csa_pool) {
+        // clear_compressed() only unmaps the pages of a shared stream, here their rows may not be finite
+        const auto wipe_pages = [seq_id](const llama_kv_cache & kv, const llama_dsv4_row_pool & pool) {
+            for (int32_t page : pool.get_table(seq_id)) {
+                if (page < 0 || !pool.is_exclusive(page)) {
+                    continue;
+                }
+                for (uint32_t il : kv.get_layer_ids()) {
+                    ggml_tensor * k = kv.get_k_storage(il);
+                    const size_t page_bytes = pool.get_page_size()*k->nb[1];
+                    ggml_backend_tensor_memset(k, 0, page*page_bytes, page_bytes);
+                }
+            }
+            // an ubatch that completes no block writes to the last row, which no page maps but the attention math reads
+            for (uint32_t il : kv.get_layer_ids()) {
+                ggml_tensor * k = kv.get_k_storage(il);
+                ggml_backend_tensor_memset(k, 0, (kv.get_size() - 1)*k->nb[1], k->nb[1]);
+            }
+        };
+        wipe_pages(*kv_csa, *csa_pool);
+        wipe_pages(*kv_hca, *hca_pool);
+        wipe_pages(*kv_lid, *lid_pool);
+    }
+
+    clear_compressed(seq_id, true);
+}
+
 void llama_kv_cache_dsv4::seq_keep(llama_seq_id seq_id) {
     GGML_ASSERT(seq_id >= 0 && (uint32_t) seq_id < n_seq_max);
 

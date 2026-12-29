@@ -185,6 +185,12 @@ void llama_memory_hybrid_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+void llama_memory_hybrid_iswa::seq_wipe(llama_seq_id seq_id) {
+    // the recurrent state of a new sequence starts from zeros, it never reads the old one
+    mem_recr->seq_rm(seq_id, -1, -1);
+    mem_attn->seq_wipe(seq_id);
+}
+
 void llama_memory_hybrid_iswa::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);

@@ -12249,6 +12249,12 @@ bool llama_memory_seq_rm(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+void llama_memory_seq_wipe(llama_memory_t mem, llama_seq_id seq_id) {
+    if (mem) {
+        mem->seq_wipe(seq_id);
+    }
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

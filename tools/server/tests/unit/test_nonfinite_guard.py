@@ -143,6 +143,64 @@ def test_nonfinite_slot_state_is_dropped(temperature):
     assert res.body["content"] == ref.body["content"]
 
 
+@pytest.mark.parametrize("n_slots,slot_poison,slot_clean", [
+    (1, 0, 0),  # freed cells of the same slot
+    (2, 0, 1),  # freed cells of another slot in a unified cache, whose own cells stay
+])
+@pytest.mark.parametrize("fa", ["off", "on"])  # V is stored transposed without flash attention
+def test_nonfinite_cells_do_not_reach_later_requests(fa, n_slots, slot_poison, slot_clean):
+    # A freed cell stays in the KV window of later requests and its rows still go through the attention math: the mask is added
+    # to KQ, NaN + -INF = NaN. The cells of the failed request must be zeroed, not only freed.
+    server.fa = fa
+    server.n_slots = n_slots
+    server.kv_unified = True
+    server.start()
+
+    def clean() -> str:
+        res = server.make_request("POST", "/completion", data={
+            "prompt": tokens(PREFIX),
+            "id_slot": slot_clean,
+            "n_predict": N_PREDICT,
+            "temperature": 0.0,
+            "cache_prompt": False,
+        })
+        assert res.status_code == 200, res.body
+        return res.body["content"]
+
+    expected = clean()
+    assert len(expected) > 0
+
+    res = server.make_request("POST", "/completion", data={
+        "prompt": [POISON_TOKEN] + tokens(PREFIX) * 8,
+        "id_slot": slot_poison,
+        "n_predict": N_PREDICT,
+        "temperature": 0.0,
+        "cache_prompt": False,
+    })
+    assert res.status_code == 500
+    assert ERROR_TEXT in res.body["error"]["message"]
+
+    assert clean() == expected
+
+
+def test_nonfinite_cells_shared_by_two_slots_are_zeroed():
+    # two replies to one prompt share its cells: the first slot that is reset must leave them, the last one zeroes them
+    server.fa = "off"
+    server.n_slots = 2
+    server.kv_unified = True
+    server.start()
+    expected = [server.make_request("POST", "/completion", data={"prompt": tokens(PREFIX), "id_slot": i, "temperature": 0.0, "cache_prompt": False}).body["content"] for i in range(2)]
+    assert len(expected[0]) > 0
+
+    res = server.make_request("POST", "/completion", data={"prompt": [POISON_TOKEN] + tokens(PREFIX) * 8, "n_cmpl": 2, "temperature": 0.0, "cache_prompt": False})
+    assert res.status_code == 500
+
+    for i in range(2):
+        res = server.make_request("POST", "/completion", data={"prompt": tokens(PREFIX), "id_slot": i, "temperature": 0.0, "cache_prompt": False})
+        assert res.status_code == 200, res.body
+        assert res.body["content"] == expected[i]
+
+
 def test_nonfinite_guard_off(monkeypatch):
     monkeypatch.setenv("LLAMA_SERVER_NONFINITE_GUARD", "0")
     server.start()
