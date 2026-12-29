@@ -41,6 +41,15 @@ on:
       - scripts/unsloth/check_license_headers.py
       - scripts/unsloth/license-headers.json
       - scripts/unsloth/ship_licenses.py
+      - scripts/unsloth/add_license_files.py
+      - scripts/unsloth/check_fork_delta.py
+      - scripts/unsloth/readme-footer.md
+      - scripts/unsloth/upstream-sync.json
+      - COPYING
+      - NOTICE
+      - AGENTS.md
+      - CLAUDE.md
+      - README.md
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
@@ -84,6 +93,15 @@ on:
       - scripts/unsloth/check_license_headers.py
       - scripts/unsloth/license-headers.json
       - scripts/unsloth/ship_licenses.py
+      - scripts/unsloth/add_license_files.py
+      - scripts/unsloth/check_fork_delta.py
+      - scripts/unsloth/readme-footer.md
+      - scripts/unsloth/upstream-sync.json
+      - COPYING
+      - NOTICE
+      - AGENTS.md
+      - CLAUDE.md
+      - README.md
       - scripts/unsloth/test_*.py
       - scripts/unsloth/check_workflow_scalars.py
       - scripts/unsloth/check_workflow_triggers.py
@@ -172,6 +190,8 @@ jobs:
                    scripts/unsloth/test_check_build_number.py \
                    scripts/unsloth/test_check_license_headers.py \
                    scripts/unsloth/test_ship_licenses.py \
+                   scripts/unsloth/test_license_files.py \
+                   scripts/unsloth/test_verify_upstream_sync.py \
                    scripts/unsloth/test_slicing.py; do
             echo "::group::$t"
             python3 "$t" || fail=1

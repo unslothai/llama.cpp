@@ -74,28 +74,7 @@ jobs:
           FILE=scripts/unsloth/upstream-sync.json
           SHA="$(jq -r .commit "$FILE")"
 
-          # The compare API caps its file list. Say so rather than pass on a truncated answer.
-          RESP="$(gh_retry api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...master")"
-          TOTAL="$(jq -r '.files | length' <<<"$RESP")"
-          if [ "$TOTAL" -ge 300 ]; then
-            echo "::error file=$FILE::compare returned ${TOTAL} files, at or over the API cap, so this check cannot be trusted. The fork delta should be well under 100 paths; if it is genuinely this large the invariant has already broken."
-            exit 1
-          fi
-
-          # A path listed in `removed_ok` may be absent from master (upstream repo metadata the fork
-          # deleted on purpose). Only a deletion is waived: if one of them reappears with fork edits,
-          # its status is no longer "removed" and it fails like any other source divergence.
-          STRAY="$(jq -r --slurpfile cfg "$FILE" '($cfg[0].removed_ok // []) as $gone | ($cfg[0].added_ok // []) as $new
-                   | .files[] | select((.status == "removed" and (.filename | IN($gone[])))
-                                    or (.status == "added" and (.filename | IN($new[]))) | not) | .filename' <<<"$RESP" \
-                   | grep -vE '^(\.github/|scripts/unsloth/)' || true)"
-          if [ -n "$STRAY" ]; then
-            echo "::error file=$FILE::the fork now diverges from upstream outside .github/ and scripts/unsloth/:"
-            echo "$STRAY" | sed 's/^/  /'
-            echo "::error::Syncs are provably additive only while this fork owns no llama.cpp source. Land source changes upstream, or pin them through scripts/unsloth/pr-set.json, rather than carrying them on master."
-            exit 1
-          fi
-          echo "fork delta is ${TOTAL} path(s), all under .github/ or scripts/unsloth/"
+          gh_retry api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...master" | python3 scripts/unsloth/check_fork_delta.py
 
       # The trigger check has a second home here, and this is the one that matters for
       # the case it was written for. It runs on BOTH events, so it can block a sync pull

@@ -48,6 +48,7 @@ def make_tree(root: Path):
     cuda, binp = root / "cuda" / "lib", root / "bin"
     cuda.mkdir(parents=True)
     binp.mkdir()
+    (root / "LICENSE").write_text("MIT\n")
     cc(cuda / "libcublasLt.so.13", "libcublasLt.so.13", [], cuda)
     cc(cuda / "libcudart.so.13", "libcudart.so.13", [], cuda)
     cc(cuda / "libcublas.so.13", "libcublas.so.13", ["libcublasLt.so.13"], cuda)

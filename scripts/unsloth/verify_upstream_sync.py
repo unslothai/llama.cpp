@@ -13,7 +13,8 @@ The invariant, stated precisely. Let
 
 For every path P that the fork touched in B..F, the merge must satisfy M:P == F:P, byte for
 byte. That is the whole rule, and it is checked exactly rather than approximated by reading a
-diff. Three things can break it and each is reported separately:
+diff. One exception: a file that `footer_ok` of upstream-sync.json names (README.md) must be
+upstream's file with our footer appended, M:P == U:P + footer. Three things can break it and each is reported separately:
 
     MODIFIED  M:P exists but differs from F:P. Upstream edited a file we own, or a conflict
               was resolved in upstream's favour.
@@ -173,9 +174,17 @@ def main() -> int:
     # --diff-filter with -M off: a rename upstream must not silently "move" our file.
     touched = sorted(set(lines(git(R, "diff", "--name-only", "--no-renames", f"{B}..{a.fork}"))))
     modified, deleted, ok = [], [], 0
+    footers = json.loads(blob(R, a.fork, "scripts/unsloth/upstream-sync.json") or b"{}").get("footer_ok", {})
     for p in touched:
         fb = blob(R, a.fork, p)
         mb = blob(R, M, p)
+        if p in footers and mb is not None:
+            footer = blob(R, a.fork, footers[p])
+            if footer and mb == (blob(R, a.upstream, p) or b"") + footer:
+                ok += 1
+            else:
+                modified.append((p, "is not upstream's file with the footer appended"))
+            continue
         if fb is None:
             # the fork itself deleted it; it must still be absent
             if mb is not None:
@@ -201,7 +210,7 @@ def main() -> int:
             print(f"        DELETED   {p}")
     else:
         print(f"PASS  content: all {len(touched)} paths the fork touched are byte-identical "
-              f"in the merge")
+              f"in the merge, or upstream's with our footer")
 
     # --- 3. nothing the fork had may vanish, even if it never touched it -----
     fork_tree = set(lines(git(R, "ls-tree", "-r", "--name-only", a.fork)))

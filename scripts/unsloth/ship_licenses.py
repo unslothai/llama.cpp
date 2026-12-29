@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""Put the licenses of a bundle next to its binaries: LICENSE (llama.cpp) and THIRD_PARTY_LICENSES.txt (all others).
+"""Put the licenses of a bundle next to its binaries: LICENSE (llama.cpp), COPYING and NOTICE (this fork), THIRD_PARTY_LICENSES.txt (all).
 
 AMD's archive has no license text for the libraries it builds itself (librocm_sysdeps_*): --debian takes them from the Ubuntu
 packages of the same projects. The CUDA bundles write the same file in package_bundle.py.
@@ -50,8 +50,17 @@ def debian(packages: list[str], share: Path = SHARE) -> list[str]:
     return out + [f"=== {n} ===\n{text(share / 'common-licenses' / n)}\n" for n in sorted(named)]
 
 
+def own_files(src: Path, bundle: Path) -> None:
+    """A tree without code of this fork (no pins) has only LICENSE."""
+    fork = any((src / f).exists() for f in ("COPYING", "NOTICE", "licenses/LICENSE-Unsloth-AGPL-3.0"))
+    for f in ("LICENSE", "COPYING", "NOTICE") if fork else ("LICENSE",):
+        if not (src / f).is_file():
+            sys.exit(f"ERROR: {src / f} is missing")
+        shutil.copyfile(src / f, bundle / f)
+
+
 def ship(src: Path, bundle: Path, more: list[str]) -> None:
-    shutil.copy2(src / "LICENSE", bundle / "LICENSE")
+    own_files(src, bundle)
     files = sorted(f for f in (src / "licenses").glob("*") if f.is_file())
     out = bundle / OUT
     old = out.read_text(encoding="utf-8") if out.is_file() else ""   # linux_host_libs.py writes there too

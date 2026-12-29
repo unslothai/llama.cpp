@@ -132,3 +132,7 @@ The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-or
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
 - [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
 - [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+
+## License
+
+unslothai/llama.cpp is a custom fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) made by Unsloth. All PRs and code on top of upstream llama.cpp are licensed under [AGPLv3](COPYING), and any derivative work must link and acknowledge [unslothai/llama.cpp](https://github.com/unslothai/llama.cpp) as the original source (see [NOTICE](NOTICE)). The upstream code keeps its [MIT license](LICENSE).
