@@ -488,6 +488,15 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+// RDNA2 only: waits until all reads of the shared memory are back. On a Radeon Pro W6800 (gfx1030) this kernel gave wrong values, and then memory
+// faults, when the read of V (16 bytes per thread) and the read of the KQ values (8 bytes) were on the way at the same time and more than 50 of the
+// 60 compute units were busy. With one read at a time it does not. Waiting once for several rows is not enough.
+static __device__ __forceinline__ void fattn_tile_wait_shared() {
+#if defined(GGML_USE_HIP) && defined(RDNA2) && !defined(FATTN_TILE_NO_SHARED_WAIT)
+    __builtin_amdgcn_s_waitcnt(0xC07F); // lgkmcnt(0), the other counters are not waited for
+#endif // defined(GGML_USE_HIP) && defined(RDNA2) && !defined(FATTN_TILE_NO_SHARED_WAIT)
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -796,6 +805,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
                 ggml_cuda_memcpy_1<cpy_ne_D*4>(&V_k[i0/warp_size], &KV_tmp[(k1 + threadIdx.y % np)*(DV/2) + i0 + threadIdx.x*cpy_ne_D]);
             }
+            fattn_tile_wait_shared();
 #pragma unroll
             for (int jc_VKQ_0 = 0; jc_VKQ_0 < cpw; jc_VKQ_0 += KQ_cs) {
                 const int jc_KQ = jc_VKQ_0/KQ_cs + (threadIdx.y / np)*(cpw/KQ_cs);
@@ -809,6 +819,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
                 }
             }
 
+            fattn_tile_wait_shared();
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
 #pragma unroll
