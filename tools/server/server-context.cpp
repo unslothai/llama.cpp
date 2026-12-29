@@ -3431,7 +3431,8 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
+    void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true) {
         if (!params_base.cache_idle_slots) {
             return;
         }
@@ -3440,12 +3441,13 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
+                prompt_cache->refused = false;
                 if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
 
-                if (params_base.kv_unified) {
+                if (params_base.kv_unified && (need_cells || ckpt_ram_keep == 0 || !prompt_cache->refused)) {
                     // [TAG_IDLE_SLOT_CLEAR]
                     slot.prompt_clear();
                 }
@@ -5554,7 +5556,7 @@ private:
                         slot->state = SLOT_STATE_WAIT_OTHER;
                     }
 
-                    cache_idle_slots();
+                    cache_idle_slots(-1, /*need_cells =*/ false);
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {

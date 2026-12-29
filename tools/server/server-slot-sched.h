@@ -423,6 +423,9 @@ struct server_prompt_cache {
     // the cached prompts that this one contains are removed then
     bool make_idle_room(const server_prompt & prompt, size_t state_size);
 
+    // the last alloc() did not take the state: no RAM for it, or larger than limit_size (and not: in the cache already)
+    bool refused = false;
+
     // removes the cached states of this chat, also those of its earlier turns
     void forget(const server_prompt & prompt);
 
