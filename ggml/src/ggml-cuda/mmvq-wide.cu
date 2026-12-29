@@ -21,7 +21,8 @@ static int mmvq_wide_env() {
 
 bool ggml_cuda_mmvq_wide_supported(const ggml_type type, const int cc, const int64_t ncols_x, const int64_t nrows, const int64_t ncols_dst) {
     const int env = mmvq_wide_env();
-    if (env <= 0 || env > 8 || !GGML_CUDA_CC_IS_RDNA4(cc) || !mmvq_wide_type(type) || ncols_x % QK_K != 0 || ncols_x < 4*QK_K) {
+    // RDNA3 and RDNA3.5 have the same wave32, int8 dot products and unaligned 16 byte loads
+    if (env <= 0 || env > 8 || !(GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) || !mmvq_wide_type(type) || ncols_x % QK_K != 0 || ncols_x < 4*QK_K) {
         return false;
     }
     if (ncols_dst == 1) {
@@ -86,12 +87,13 @@ static bool mmvq_wide_launch_switch_ncols(mmvq_wide_args args, const int n, cons
 
 template <ggml_type type>
 static bool mmvq_wide_launch_type(const mmvq_wide_args & args, const int n, const void * y, const int ncols_x, const int ncols_dst,
-        const int64_t stride_row_x, const int stride_col_y, cudaStream_t stream) {
+        const int64_t stride_row_x, const int stride_col_y, const int cc, cudaStream_t stream) {
     int nrows = 0;
     for (int m = 0; m < n; ++m) {
         nrows += args.nrows[m];
     }
-    if (nrows <= 256) { // too few rows to fill the GPU
+    // too few rows to fill the GPU, or RDNA3 / RDNA3.5: measured on the Radeon 8060S (gfx1151) with 3 and 4 columns
+    if (nrows <= 256 || !GGML_CUDA_CC_IS_RDNA4(cc)) {
         return mmvq_wide_launch_switch_ncols<type, 1>(args, n, y, ncols_x, ncols_dst, stride_row_x, stride_col_y, stream);
     }
     // tuned on the Radeon AI PRO R9700 (gfx1201) with 3 columns
@@ -124,7 +126,7 @@ bool ggml_cuda_mmvq_wide_launch(const ggml_type type, const int n, const void * 
         args.stride_col_dst[m] = stride_col_dst[m];
     }
 #define MMVQ_WIDE_CASE(T) \
-    case T: return mmvq_wide_launch_type<T>(args, n, y, ncols_x, ncols_dst, stride_row_x, stride_col_y, stream)
+    case T: return mmvq_wide_launch_type<T>(args, n, y, ncols_x, ncols_dst, stride_row_x, stride_col_y, cc, stream)
     switch (type) {
         MMVQ_WIDE_CASE(GGML_TYPE_Q4_K);
         MMVQ_WIDE_CASE(GGML_TYPE_Q5_K);

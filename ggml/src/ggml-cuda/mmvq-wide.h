@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-// GGML_HIP_MMVQ_WIDE (default off): mat-vec with 32 values per lane on RDNA4, see mmvq-wide.cuh
+// GGML_HIP_MMVQ_WIDE (default off): mat-vec with 32 values per lane on RDNA3 and RDNA4, see mmvq-wide.cuh
 
 // whether the wide kernel takes a dense mat-vec of this shape
 bool ggml_cuda_mmvq_wide_supported(ggml_type type, int cc, int64_t ncols_x, int64_t nrows, int64_t ncols_dst);
