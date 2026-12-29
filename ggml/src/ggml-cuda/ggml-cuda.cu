@@ -5356,12 +5356,18 @@ static bool ggml_cuda_mixer_stream_pad() {
 }
 
 // the projection that produces the attention query: q -> [view, norm, rope, ...] -> mul_mat
+// With a quantized K/V cache the query is also multiplied by the cache's Hadamard matrix (llama_mul_mat_hadamard): that product is
+// not the projection, the walk goes on through its input.
 static ggml_tensor * ggml_cuda_mixer_q_proj(ggml_tensor * t, bool * via_pad) {
     *via_pad = false;
     for (int depth = 0; t != nullptr && depth < 16; ++depth) {
         switch (t->op) {
             case GGML_OP_MUL_MAT:
-                return t;
+                if (ggml_get_op_params_i32(t, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+                    return t;
+                }
+                t = t->src[1];
+                break;
             case GGML_OP_PAD:
                 if (!ggml_cuda_mixer_stream_pad()) {
                     return nullptr;
