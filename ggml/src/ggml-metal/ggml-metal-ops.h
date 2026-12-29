@@ -32,6 +32,9 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 //
 
 // tokens per expert
+// GGML_METAL_GDN_BLOCKS: room for the coefficients of the blocks behind the result, 0 when the op runs token by token
+size_t ggml_metal_op_gated_delta_net_extra_coef(const struct ggml_tensor * op, bool has_tensor);
+
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 
 // id map [n_tokens, n_expert]

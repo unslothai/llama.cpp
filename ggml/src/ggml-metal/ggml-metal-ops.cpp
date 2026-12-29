@@ -2563,6 +2563,32 @@ int ggml_metal_op_rwkv(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// GGML_METAL_GDN_BLOCKS
+static bool ggml_metal_op_gated_delta_net_use_blocks(const ggml_tensor * op, bool has_tensor) {
+    const int64_t n_min = ggml_metal_gdn_blocks_min();
+
+    const ggml_tensor * q = op->src[0];
+    const ggml_tensor * k = op->src[1];
+    const ggml_tensor * v = op->src[2];
+    const ggml_tensor * g = op->src[3];
+
+    return has_tensor && n_min > 0 && v->ne[2] >= n_min && v->ne[0] == 128 && g->ne[0] == 1 &&
+        ggml_get_op_params_i32(op, 0) == 1 && // one state, the one after the last token
+        (op->src[6] == nullptr || ggml_get_op_params_i32(op, 2) == 0) &&
+        q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32 &&
+        q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float);
+}
+
+size_t ggml_metal_op_gated_delta_net_extra_coef(const ggml_tensor * op, bool has_tensor) {
+    if (!ggml_metal_op_gated_delta_net_use_blocks(op, has_tensor)) {
+        return 0;
+    }
+
+    const ggml_tensor * v = op->src[2];
+
+    return (size_t) OP_GDN_BLOCK_COEF_SIZE*((v->ne[2] + OP_GDN_BLOCK_NT - 1)/OP_GDN_BLOCK_NT)*v->ne[1]*v->ne[3];
+}
+
 int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2665,6 +2691,48 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
         /*.nb82   =*/ pgb ? pgb->nb[2] : 0,
         /*.nb83   =*/ pgb ? pgb->nb[3] : 0,
     };
+
+    // an older OS does not have the kernels
+    if (ggml_metal_op_gated_delta_net_use_blocks(op, ggml_metal_device_get_props(ctx->dev)->has_tensor) && ggml_metal_library_has_function(lib, "kernel_gdn_blocks_f32")) {
+        ggml_metal_buffer_id bid_coef = ggml_metal_get_buffer_id(op);
+        bid_coef.offs += GGML_PAD(ggml_nbytes(op), 32);
+
+        static const bool logged = [] {
+            GGML_LOG_INFO("ggml_metal: the gated delta net of a prompt runs in blocks on the matrix units (GGML_METAL_GDN_BLOCKS)\n");
+            return true;
+        }();
+        (void) logged;
+
+        ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(lib, "kernel_gdn_blocks_prep"));
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1); // q
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2); // k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 3); // gate
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4]), 4); // beta
+        ggml_metal_encoder_set_buffer  (enc, bid_coef,                             5);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (ne22 + OP_GDN_BLOCK_NT - 1)/OP_GDN_BLOCK_NT, ne21, ne23, 32, 1, 1);
+
+        ggml_metal_op_concurrency_reset(ctx);
+
+        ggml_metal_encoder_set_pipeline(enc, ggml_metal_library_get_pipeline_by_name(lib, "kernel_gdn_blocks_f32"));
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1); // q
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2); // k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3); // v
+        ggml_metal_encoder_set_buffer  (enc, bid_coef,                             4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), 5); // state
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         6); // dst (attn)
+        ggml_metal_encoder_set_buffer  (enc, bid_out,                              7); // state_out
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pk  ? pk  : op->src[0]), 8);  // pend_k
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pv  ? pv  : op->src[0]), 9);  // pend_v
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pgb ? pgb : op->src[0]), 10); // pend_gb
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(rep ? rep : op->src[0]), 11); // n_rep
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne21, ne23, 32, ne20/OP_GDN_BLOCK_NR, 1);
+
+        return n_fuse;
+    }
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args),                  ida++); // args

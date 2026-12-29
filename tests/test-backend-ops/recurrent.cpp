@@ -731,6 +731,11 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
         }
     }
+    // blocks of 16 tokens: whole blocks, one more, one less, the limit of GGML_METAL_GDN_BLOCKS=1
+    for (int64_t n : { 16, 17, 127, 128, 129 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128, n, 2, 2));
+        test_cases.emplace_back(new test_gated_delta_net_replay(8, 128, n, 2, 1, false, 4, false));
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

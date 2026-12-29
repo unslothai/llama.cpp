@@ -43,6 +43,16 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+int64_t ggml_metal_gdn_blocks_min(void) {
+    static const int64_t n_min = [] {
+        const char * env = getenv("GGML_METAL_GDN_BLOCKS");
+        const int n = env ? atoi(env) : 0;
+        return (int64_t) (n == 0 ? 0 : n == 1 ? 128 : std::max(n, 16));
+    }();
+
+    return n_min;
+}
+
 int64_t ggml_metal_conv_rows_min(void) {
     static const int64_t n_min = [] {
         const char * env = getenv("GGML_METAL_CONV_ROWS");

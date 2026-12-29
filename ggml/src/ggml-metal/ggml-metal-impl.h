@@ -1232,6 +1232,13 @@ typedef struct {
     uint64_t nb83;
 } ggml_metal_kargs_gated_delta_net;
 
+// GGML_METAL_GDN_BLOCKS: tokens per block, state rows per simdgroup
+#define OP_GDN_BLOCK_NT 16
+#define OP_GDN_BLOCK_NR 16
+
+// the coefficients of a block of tokens for one value head (kernel_gdn_blocks_prep)
+#define OP_GDN_BLOCK_COEF_SIZE (2*2*OP_GDN_BLOCK_NT*OP_GDN_BLOCK_NT*2 + 2*OP_GDN_BLOCK_NT*4 + OP_GDN_BLOCK_NT*4 + 16)
+
 // GGML_METAL_CONV_ROWS: the short convolution of a prompt over token rows
 typedef struct {
     int32_t  n_ch;

@@ -322,6 +322,15 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
             {
                 res += ggml_metal_op_argmax_extra(tensor);
             } break;
+        case GGML_OP_GATED_DELTA_NET:
+            {
+                ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+
+                const size_t extra = ggml_metal_op_gated_delta_net_extra_coef(tensor, ggml_metal_device_get_props(ctx_dev)->has_tensor);
+                if (extra > 0) {
+                    res = GGML_PAD(res, 32) + extra;
+                }
+            } break;
         default:
             break;
     }
