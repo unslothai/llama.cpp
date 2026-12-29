@@ -1155,6 +1155,26 @@
     "unslothai#1079": "only with LLAMA_MOE_PROMPT_LEND=1; covered by test-kv-lend-keep",
     "unslothai#1080": "off by default: LLAMA_SERVER_PASS_PAUSED=1; covered by tools/server/tests/unit/test_kv_preempt.py",
     "unslothai#1081": "off by default: GGML_METAL_FA_SPARSE_TENSOR=1; needs an M5 or A19 and macOS 26.2",
-    "unslothai#1083": "a repair without a switch; every Linux x64 package is checked with 54 small products before it is published"
+    "unslothai#1083": "a repair without a switch; every Linux x64 package is checked with 54 small products before it is published",
+    "unslothai#1087": "always on for RDNA2, no switch; the other cards keep their code",
+    "unslothai#1088": "clang builds for Linux x64 only; covered by test-cpu-new-threads",
+    "unslothai#1089": "off by default: LLAMA_SERVER_PASS_PAUSED=1 together with --preempt-ram; covered by the server tests",
+    "unslothai#1090": "off by default: LLAMA_SERVER_PREEMPT_RESUME_ROOM=1 together with --preempt-ram; covered by the server tests",
+    "unslothai#1091": "always on for CUDA and ROCm; covered by test-top-k-order and test-backend-ops",
+    "unslothai#1092": "off by default: GGML_HIP_MMVQ_WIDE=1",
+    "unslothai#1093": "always on where the second stream is; GGML_CUDA_DISABLE_MIXER_STREAM=1 turns the stream off; covered by test-cuda-mixer-rot",
+    "unslothai#1094": "on, LLAMA_RS_STATE_SKIP_PENDING=0 = as before; covered by test-llama-archs",
+    "unslothai#1095": "off by default: two switches, M5 only",
+    "unslothai#1096": "off by default: GGML_METAL_FA_SPARSE_TENSOR=1",
+    "unslothai#1097": "off by default: GGML_METAL_CONV_ROWS=1",
+    "unslothai#1098": "off by default: GGML_METAL_GDN_BLOCKS=1",
+    "unslothai#1099": "always on: a fault; covered by test-backend-ops GATED_DELTA_NET",
+    "unslothai#1100": "off by default: GGML_HIP_FA_256_Q8=1 with GGML_HIP_FA_256_GROUP=1",
+    "unslothai#1101": "always on: runs only after a failed request; covered by the server test test_nonfinite_guard",
+    "unslothai#1102": "always on for products that ask for BF16 or F32 precision; covered by test-backend-ops MUL_MAT",
+    "unslothai#1103": "when the RAM is short each chat keeps its last two checkpoints; on by default, LLAMA_SERVER_RAM_KEEP_CKPT=0 gives the earlier way back; covered by test_ram_short.py and test-server-host-ram",
+    "unslothai#1104": "a chat that the prompt cache does not take stays in its slot; on by default, LLAMA_SERVER_RAM_KEEP_CKPT=0 gives the earlier way back; covered by test_cache_refused.py and test-server-host-ram",
+    "unslothai#1062": "on, LLAMA_SERVER_CKPT_FORK_MIN=0 = as before; covered by the server test test_checkpoint_fork",
+    "unslothai#1085": "off by default: LLAMA_QSA_PROMPT_GROUP and GGML_VK_MOE_SUM; covered by test-qsa-groups"
   }
 }

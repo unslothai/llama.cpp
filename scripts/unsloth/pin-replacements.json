@@ -465,7 +465,7 @@
     {
       "pin": "unslothai#976",
       "replaces": "unslothai#887",
-      "lines": 7,
+      "lines": 6,
       "why": "the state buffers are filled by several threads and can be made ready before; the copy itself is the same"
     },
     {
@@ -1241,6 +1241,150 @@
       "replaces": "unslothai#629",
       "lines": 1,
       "why": "the same options are read in functions of their own; no result and no default changes"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#1020",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#1026",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#536",
+      "lines": 6,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#766",
+      "lines": 6,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#781",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#849",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#886",
+      "lines": 2,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#887",
+      "lines": 3,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#919",
+      "lines": 1,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#956",
+      "lines": 2,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1062",
+      "replaces": "unslothai#976",
+      "lines": 16,
+      "why": "a compacted chat takes a copy of the checkpoint at its fixed start, so the code that saves and picks checkpoints is written again; LLAMA_SERVER_CKPT_FORK_MIN=0 = as before"
+    },
+    {
+      "pin": "unslothai#1089",
+      "replaces": "unslothai#735",
+      "lines": 3,
+      "why": "a new request also starts beside requests that are parked in RAM; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1089",
+      "replaces": "unslothai#919",
+      "lines": 2,
+      "why": "a new request also starts beside requests that are parked in RAM; only with LLAMA_SERVER_PASS_PAUSED"
+    },
+    {
+      "pin": "unslothai#1090",
+      "replaces": "unslothai#735",
+      "lines": 1,
+      "why": "a parked request without a real limit counts with the tokens it has; only with LLAMA_SERVER_PREEMPT_RESUME_ROOM"
+    },
+    {
+      "pin": "unslothai#1090",
+      "replaces": "unslothai#1089",
+      "lines": 1,
+      "why": "a parked request without a real limit counts with the tokens it has; only with LLAMA_SERVER_PREEMPT_RESUME_ROOM"
+    },
+    {
+      "pin": "unslothai#1091",
+      "replaces": "unslothai#568",
+      "lines": 45,
+      "why": "the same picks, now in a fixed order"
+    },
+    {
+      "pin": "unslothai#1092",
+      "replaces": "unslothai#916",
+      "lines": 3,
+      "why": "the same kernel also for RDNA3; only with GGML_HIP_MMVQ_WIDE"
+    },
+    {
+      "pin": "unslothai#1095",
+      "replaces": "unslothai#659",
+      "lines": 1,
+      "why": "two more ways to read expert prompts; off by default"
+    },
+    {
+      "pin": "unslothai#1096",
+      "replaces": "unslothai#1081",
+      "lines": 9,
+      "why": "four tokens share one list of cells; only with GGML_METAL_FA_SPARSE_TENSOR=1"
+    },
+    {
+      "pin": "unslothai#1100",
+      "replaces": "unslothai#858",
+      "lines": 30,
+      "why": "the grouped kernel also reads 8-bit K/V; only with GGML_HIP_FA_256_Q8=1"
+    },
+    {
+      "pin": "unslothai#1102",
+      "replaces": "unslothai#693",
+      "lines": 1,
+      "why": "products that ask for more precision scale their second input; the others keep their shaders"
+    },
+    {
+      "pin": "unslothai#1103",
+      "replaces": "unslothai#1062",
+      "lines": 5,
+      "why": "with little free RAM a chat keeps its last checkpoints instead of making none; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1103",
+      "replaces": "unslothai#887",
+      "lines": 9,
+      "why": "with little free RAM a chat keeps its last checkpoints instead of making none; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
     }
   ]
 }
