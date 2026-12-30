@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1298,6 +1300,10 @@ static void llama_grammar_accept_chr(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // On trees that support opaque tokens, a character rule cannot admit those IDs.
 template<class G>
 static auto llama_grammar_has_opaque(const G * g) -> decltype(g->opaque_tokens.empty()) {
@@ -1399,6 +1405,7 @@ struct llama_grammar_piece_filter {
         return !piece.empty();
     }
 };
+// SPDX-SnippetEnd
 
 void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
     llama_grammar_stacks stacks_new;
