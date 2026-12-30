@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // recurrent state cases
 
 #include "test-case.h"
@@ -575,6 +577,10 @@ struct case_clear : ctx_test {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // [TAG_RECURRENT_ROLLBACK_MOVES] a verified draft next to the prompts of two other sequences in the same batch. A later ubatch holds only the
 // other two, whose cells must be adjacent: the cell between them must not lose the snapshots of the draft
 struct case_rollback_beside_prompts : ctx_test {
@@ -716,6 +722,7 @@ struct case_rollback_beside_prompts : ctx_test {
         return case_result::pass();
     }
 };
+// SPDX-SnippetEnd
 
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
