@@ -2,6 +2,7 @@
 #import "ggml-metal-fusion.h"
 
 #import "ggml-impl.h"
+#import "ggml-fa-hot.h"
 #import "ggml-backend-impl.h"
 #import "ggml-metal-impl.h"
 #import "ggml-metal-common.h"
@@ -117,6 +118,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
+    X(FA_HOT,          fa_hot)         \
     X(FA_Q4_0,         fa_q4_0)        \
     X(FA_Q4_1,         fa_q4_1)        \
     X(FA_Q5_0,         fa_q5_0)        \
@@ -124,6 +126,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(FA_Q8_0,         fa_q8_0)        \
     X(FA_TENSOR,       fa_tensor)      \
     X(FA_VEC_F8_E4M3,  fa_vec_f8_e4m3) \
+    X(FA_VEC_HOT,      fa_vec_hot)     \
     X(FA_VEC_F16,      fa_vec_f16)     \
     X(FA_VEC_F32,      fa_vec_f32)     \
     X(FA_VEC_Q4_0,     fa_vec_q4_0)    \
@@ -145,6 +148,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(SSM,             ssm)            \
     X(WKV,             wkv)            \
     X(GATED_DELTA_NET, gated_delta_net)\
+    X(GDN_TENSOR,      gdn_tensor)     \
     X(SOLVE_TRI,       solve_tri)      \
     X(ROPE,            rope)           \
     X(CONV,            conv)           \
@@ -467,6 +471,10 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     if (ggml_metal_device_get_props(dev)->has_tensor) {
         [prep setObject:@"1" forKey:@"GGML_METAL_HAS_TENSOR"];
     }
+    // the running system, whatever system the binary was built for
+    if (@available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *)) {
+        [prep setObject:@"1" forKey:@"GGML_METAL_HAS_OS_26_2"];
+    }
 #if GGML_METAL_EMBED_LIBRARY
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
@@ -704,6 +712,20 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
     return lib->dev;
+}
+
+bool ggml_metal_library_has_function(ggml_metal_library_t lib, const char * name) {
+    @autoreleasepool {
+        NSString * fn = [NSString stringWithUTF8String:name];
+
+        if (lib->override_fns && [lib->override_fns containsObject:fn]) {
+            return true;
+        }
+        if (!lib->single_library) {
+            return lib->fn_to_lib[fn] != nil;
+        }
+        return [[lib->objs[0] functionNames] containsObject:fn];
+    }
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {
@@ -1574,6 +1596,82 @@ static bool ggml_metal_supports_mul_mat_op(
     return mm_path;
 }
 
+// mixed K/V cache types (e.g. -ctk q8_0 -ctv q4_0): the half8x8 and vec kernels are instantiated for
+// these pairs at head sizes 64 and 128 and dequantize K and V inline, without an F16 copy of the cache
+static bool ggml_metal_fa_kv_mixed_ok(const struct ggml_tensor * op) {
+    const enum ggml_type tk = op->src[1]->type;
+    const enum ggml_type tv = op->src[2]->type;
+
+    const bool tk_ok = tk == GGML_TYPE_F16 || tk == GGML_TYPE_Q8_0 || tk == GGML_TYPE_Q4_0;
+    const bool tv_ok = tv == GGML_TYPE_F16 || tv == GGML_TYPE_Q8_0 || tv == GGML_TYPE_Q4_0;
+
+    return tk != tv && tk_ok && tv_ok && op->src[5] == NULL &&
+        op->src[1]->ne[0] == op->src[2]->ne[0] && (op->src[1]->ne[0] == 64 || op->src[1]->ne[0] == 128);
+}
+
+// a K/V cache with a window: cache and pool in q4_0 or q8_0, both read in place for small batches (kernels/fa_vec_hot.metal)
+// and through an F16 copy for larger ones
+static bool ggml_metal_fa_hot_ok(const struct ggml_tensor * op) {
+    const struct ggml_fa_hot hot = ggml_flash_attn_ext_get_hot(op);
+
+    const struct ggml_tensor * k   = op->src[1];
+    const struct ggml_tensor * v   = op->src[2];
+    const struct ggml_tensor * map = op->src[9];
+
+    // lists of cells: one per stream, all read one cache; the bins of an indexed bias belong to cells, not to list entries
+    const struct ggml_tensor * rows = op->src[5];
+    if (rows && (op->src[7] || !op->src[3] || rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(rows) ||
+            k->ne[3] != 1 || rows->ne[1] != op->src[0]->ne[3])) {
+        return false;
+    }
+
+    // heads of 256 and 512 only (M5 Max, whole models, against a plain q8_0 cache): 256 takes 3 to 8% less time per token and its prompts are
+    // within 1%. 128 is faster per token too, but prompts of 100K tokens take 1.4% longer. The other sizes are not measured
+    // GGML_METAL_FA_HOT_SMALL=1: allow all sizes, for tests. 0: heads of 512 only
+    if (k->ne[0] < 512) {
+        const char * e = getenv("GGML_METAL_FA_HOT_SMALL");
+        if (e ? atoi(e) == 0 : k->ne[0] != 256) {
+            return false;
+        }
+    }
+
+    return op->op == GGML_OP_FLASH_ATTN_EXT && (hot.type == GGML_TYPE_Q8_0 || hot.type == GGML_TYPE_Q4_0) &&
+        (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && v->type == k->type &&
+        map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) &&
+        k->ne[0] % 32 == 0 && v->ne[0] % 32 == 0;
+}
+
+// the layouts the banded and mixed K/V FA launches can address (the plain same-type path keeps upstream's rules):
+// K/V share rows and heads (the launcher asserts ne11 == ne21, ne12 == ne22), fewer than 65536 queries, Q rows
+// loaded as float4, F32/F16/BF16 K/V rows on 4-element boundaries (the vec kernels address them as 4-vectors and
+// divide the row stride by 4), and a mask exactly n_kv wide (the mask blocks are classified over its width but read
+// over the K length)
+static bool ggml_metal_fa_layout_ok(const struct ggml_tensor * op) {
+    const struct ggml_tensor * q    = op->src[0];
+    const struct ggml_tensor * k    = op->src[1];
+    const struct ggml_tensor * v    = op->src[2];
+    const struct ggml_tensor * mask = op->src[3];
+
+    if (q->type != GGML_TYPE_F32 || q->ne[1] >= 65536 || k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2]) {
+        return false;
+    }
+    if (q->nb[0] != sizeof(float) || q->nb[1] % 16 != 0 || q->nb[2] % 16 != 0 || q->nb[3] % 16 != 0) {
+        return false;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        const struct ggml_tensor * t = op->src[i];
+        const size_t ts = ggml_type_size(t->type);
+        if (t->nb[0] != ts || t->nb[1] % ts != 0 || t->nb[1] < ggml_row_size(t->type, t->ne[0])) {
+            return false;
+        }
+        if (!ggml_is_quantized(t->type) &&
+                ((t->view_offs | t->nb[1] | t->nb[2] | t->nb[3]) % (4*ts) != 0)) {
+            return false;
+        }
+    }
+    return !mask || (mask->type == GGML_TYPE_F16 && mask->ne[0] == (op->src[5] ? op->src[5]->ne[0] : k->ne[1]) && mask->ne[1] >= q->ne[1]);
+}
+
 static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
     if (tsrc == GGML_TYPE_F8_E4M3) {
         return tdst == GGML_TYPE_F8_E4M3 ||
@@ -1647,7 +1745,26 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
     }
 }
 
+// GGML_METAL_FA_INDEXED_BIAS=0: FLASH_ATTN_EXT with an indexed bias is refused (it runs on the CPU, as before)
+static bool ggml_metal_fa_indexed_bias_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_METAL_FA_INDEXED_BIAS");
+        enabled = env == NULL || atoi(env) != 0;
+    }
+    return enabled != 0;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    // MXFP8 has no Metal kernels: report it unsupported so the scheduler keeps these ops on the
+    // CPU instead of aborting in the pipeline lookup
+    for (int i = -1; i < GGML_MAX_SRC; ++i) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (t != NULL && t->type == GGML_TYPE_MXFP8) {
+            return false;
+        }
+    }
+
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
     const bool has_bfloat              = dev->props.has_bfloat;
@@ -1661,6 +1778,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_BF16) {
                 return false;
             }
+        }
+    }
+
+    // IQ1_XS/IQ1_XXS/IQ1_XXXS have no Metal kernels: report them unsupported so the scheduler
+    // keeps these ops on the CPU instead of aborting in the pipeline lookup
+    for (int i = -1; i < GGML_MAX_SRC; ++i) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (t != NULL && (t->type == GGML_TYPE_IQ1_XS || t->type == GGML_TYPE_IQ1_XXS || t->type == GGML_TYPE_IQ1_XXXS)) {
+            return false;
         }
     }
 
@@ -1878,8 +2004,23 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
+            // indexed relative bias (Inkling 2): the bins are gathered in the score loop, the table stays F32.
+            // GGML_METAL_FA_INDEXED_BIAS=0 refuses it again (the op then runs on the CPU)
             if (ggml_flash_attn_ext_has_bias(op)) {
-                return false;
+                const bool ib_enabled = ggml_metal_fa_indexed_bias_enabled();
+                const struct ggml_tensor * bias      = op->src[6];
+                const struct ggml_tensor * bias_idxs = op->src[7];
+                float ib_max_bias = 0.0f;
+                float ib_softcap  = 0.0f;
+                memcpy(&ib_max_bias, ((const int32_t *) op->op_params) + 1, sizeof(float));
+                memcpy(&ib_softcap,  ((const int32_t *) op->op_params) + 2, sizeof(float));
+                if (!ib_enabled || !bias_idxs || op->src[5] != NULL || !op->src[3] ||
+                    ib_max_bias != 0.0f || ib_softcap != 0.0f ||
+                    bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
+                    bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) ||
+                    bias->ne[0] > INT32_MAX || bias_idxs->ne[0] != op->src[1]->ne[1]) {
+                    return false;
+                }
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
@@ -1946,8 +2087,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
+            // K/V blocks of a second type (ggml-fa-hot.h)
+            if (ggml_flash_attn_ext_get_hot(op).type != GGML_TYPE_COUNT) {
+                return ggml_metal_fa_hot_ok(op) && ggml_metal_fa_layout_ok(op) && has_simdgroup_mm;
+            }
             if (op->src[1]->type != op->src[2]->type) {
-                return false;
+                return ggml_metal_fa_kv_mixed_ok(op) && ggml_metal_fa_layout_ok(op) && has_simdgroup_mm;
             }
             switch (op->src[1]->type) {
                 case GGML_TYPE_F32:
@@ -1972,6 +2117,81 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
             }
             return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
+            {
+                const struct ggml_tensor * sinks = op->src[4];
+                const struct ggml_tensor * rel   = op->src[6];
+
+                if (op->src[0]->ne[0] != 64 && op->src[0]->ne[0] != 128) {
+                    return false;
+                }
+                // causal without a mask (ggml_flash_attn_ext_banded_set_causal): the kernels do not mask the cells
+                // after each query, so this falls back to the CPU until they do
+                if (ggml_flash_attn_ext_banded_is_causal(op)) {
+                    return false;
+                }
+                // K/V cell and query positions (src[7], src[8]): the kernels take the distance from the cell index
+                if (op->src[7] || op->src[8]) {
+                    return false;
+                }
+                if (op->src[2]->ne[0] != op->src[1]->ne[0]) {
+                    return false;
+                }
+                if (op->src[2]->ne[2] != op->src[1]->ne[2]) {
+                    return false;
+                }
+                // the launcher asserts ne01 < 65536 and ne11 == ne21
+                if (op->src[0]->ne[1] >= 65536 || op->src[2]->ne[1] != op->src[1]->ne[1]) {
+                    return false;
+                }
+                if (op->src[1]->type != op->src[2]->type && !ggml_metal_fa_kv_mixed_ok(op)) {
+                    return false;
+                }
+                switch (op->src[1]->type) {
+                    case GGML_TYPE_F32:
+                    case GGML_TYPE_F16:
+                    // quantized K/V: dequantized inline by the half8x8 and vec kernels, no F16 copy of the cache
+                    case GGML_TYPE_Q4_0:
+                    case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q8_0:
+                        break;
+                    case GGML_TYPE_BF16:
+#if GGML_METAL_EMBED_LIBRARY
+                        if (!has_bfloat) {
+                            return false;
+                        }
+                        break;
+#else
+                        // a precompiled default.metallib is built without GGML_METAL_HAS_BF16: no BF16 K/V kernels
+                        return false;
+#endif
+                    default:
+                        return false;
+                }
+                if (rel->type != GGML_TYPE_F32 && rel->type != GGML_TYPE_F16 &&
+                        !(rel->type == GGML_TYPE_BF16 && has_bfloat)) {
+                    return false;
+                }
+                if (rel->nb[0] != ggml_type_size(rel->type)) {
+                    return false;
+                }
+                // the kernels load Q rows as float4 and K/V rows with an element stride of nb1/nb0
+                if (op->src[0]->nb[0] != sizeof(float) || op->src[0]->nb[1] % 16 != 0 ||
+                        op->src[0]->nb[2] % 16 != 0 || op->src[0]->nb[3] % 16 != 0) {
+                    return false;
+                }
+                if (!ggml_metal_fa_layout_ok(op)) {
+                    return false;
+                }
+                if (sinks && (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) ||
+                        (sinks->ne[1] != 1 && sinks->ne[1] != op->src[0]->ne[1]) ||
+                        (sinks->ne[2] != 1 && sinks->ne[2] != op->src[0]->ne[3]))) {
+                    return false;
+                }
+                return has_simdgroup_mm;
+            }
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
@@ -2095,6 +2315,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
+            if (op->src[2]) { // rows of a K/V cache and its pool (ggml_get_rows_set_hot)
+                const enum ggml_type t0 = op->src[0]->type;
+                const enum ggml_type t2 = op->src[2]->type;
+                return op->src[3] && op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
+                    (t0 == GGML_TYPE_Q4_0 || t0 == GGML_TYPE_Q8_0) && (t2 == GGML_TYPE_Q4_0 || t2 == GGML_TYPE_Q8_0) &&
+                    op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1;
+            }
             return op->src[0]->type != GGML_TYPE_TQ1_0 &&
                    op->src[0]->type != GGML_TYPE_PTQ1_0;
         case GGML_OP_SET_ROWS:

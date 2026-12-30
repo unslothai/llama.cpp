@@ -11,6 +11,14 @@
 #include <string.h> // memcpy
 #include <math.h>   // fabsf
 
+// Read a thread local variable only in functions with this: clang keeps values in XMM16-31 over the call that fetches its
+// address (__tls_get_addr), which may overwrite them the first time a thread comes by.
+#if defined(__GNUC__) || defined(__clang__)
+#define GGML_CPU_TLS_READER __attribute__((noinline))
+#else
+#define GGML_CPU_TLS_READER
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

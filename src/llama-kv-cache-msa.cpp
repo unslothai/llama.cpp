@@ -68,6 +68,11 @@ void llama_kv_cache_msa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst
     kv_idx ->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+void llama_kv_cache_msa::seq_wipe(llama_seq_id seq_id) {
+    kv_base->seq_wipe(seq_id);
+    kv_idx ->seq_wipe(seq_id);
+}
+
 void llama_kv_cache_msa::seq_keep(llama_seq_id seq_id) {
     kv_base->seq_keep(seq_id);
     kv_idx ->seq_keep(seq_id);
@@ -129,7 +134,8 @@ llama_memory_context_ptr llama_kv_cache_msa::init_batch(
             break;
         }
 
-        auto sinfos_idx = kv_idx->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_idx = kv_base->has_window() ? sinfos_base : kv_idx->prepare(ubatches);
         if (sinfos_idx.empty()) {
             break;
         }
@@ -163,8 +169,11 @@ void llama_kv_cache_msa::state_write(llama_io_write_i & io, llama_seq_id seq_id,
 }
 
 void llama_kv_cache_msa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-    kv_idx ->state_read(io, seq_id, flags);
+    // both caches have to use the same cells: with a KV window the main one prefers those of the saved blocks
+    std::vector<llama_kv_cache::slot_info> sinfos;
+    const bool window = kv_base->has_window();
+    kv_base->state_read_sinfo(io, seq_id, flags, window ? &sinfos : nullptr, nullptr);
+    kv_idx ->state_read_sinfo(io, seq_id, flags, nullptr, window ? &sinfos : nullptr);
 }
 
 llama_kv_cache * llama_kv_cache_msa::get_base() const {

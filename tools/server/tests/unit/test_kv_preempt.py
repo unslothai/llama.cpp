@@ -204,3 +204,146 @@ def test_kv_preempt_timings():
             assert float(line.split(" ", 1)[1]) == n_prompt
 
 
+# two chats overlap and do not fit together: the paused one resumes when the other one ends and needs its cells.
+# the ended chat goes to the prompt cache first, so its next turn reads only the new tokens
+@pytest.mark.parametrize("cache_idle_slots", [True, False])
+def test_kv_preempt_keeps_the_chat_that_ended(cache_idle_slots):
+    server.cache_ram = 100
+    server.no_cache_idle_slots = not cache_idle_slots
+    server.start()
+    prompts = [list(range(300 + 100 * i, 360 + 100 * i)) for i in range(2)]
+    started = threading.Event()
+    results = [None, None]
+    t_end = [0.0, 0.0]
+
+    def chat(i):
+        if i == 1:
+            assert started.wait(30)
+        tokens = []
+        for chunk in server.make_stream_request("POST", "/completion", data={
+            "prompt": prompts[i], "n_predict": 100, "ignore_eos": True, "return_tokens": True, "stream": True,
+        }):
+            assert "error" not in chunk
+            tokens += chunk.get("tokens", [])
+            started.set()
+        results[i] = tokens
+        t_end[i] = time.time()
+
+    threads = [threading.Thread(target=chat, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert [len(tokens) for tokens in results] == [100, 100]
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+
+    first = t_end.index(min(t_end))
+    prompt = prompts[first] + results[first] + list(range(500, 510))
+    res = server.make_request("POST", "/completion", {"prompt": prompt, "n_predict": 4})
+    assert res.status_code == 200
+    if cache_idle_slots:
+        assert res.body["timings"]["prompt_n"] <= 16
+    else:
+        assert res.body["timings"]["prompt_n"] == len(prompt)
+
+
+# a paused stream is silent for as long as the others need, its client has to be told: the notices are those of a parked slot
+def test_kv_preempt_tells_a_streaming_client():
+    server.start()
+
+    def read_stream(_):
+        url = f"http://{server.server_host}:{server.server_port}/completion"
+        body = {"prompt": "A", "n_predict": 100, "stream": True, "ignore_eos": True}
+        with requests.post(url, json=body, stream=True, timeout=120) as res:
+            assert res.status_code == 200
+            return [line.decode() for line in res.iter_lines() if line]
+
+    streams = parallel_function_calls([(read_stream, (i,)) for i in range(N_SLOTS)])
+
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    told = [[line for line in lines if line.startswith(": ") and "keepalive" not in line] for lines in streams]
+    assert any(told)
+    for lines, notices in zip(streams, told):
+        assert notices == [": preempted", ": resumed", ": recomputed"] * (len(notices) // 3)
+        assert not any("error" in line for line in lines)
+        # nothing is written between the two notices
+        for i, line in enumerate(lines):
+            if line == ": preempted":
+                after = next(x for x in lines[i + 1:] if x != ": preempt-keepalive")
+                assert after == ": resumed"
+
+
+@pytest.mark.parametrize("passes", [False, True])
+def test_a_short_request_may_pass_a_paused_one(monkeypatch, passes):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "1" if passes else "0")
+    server.n_ctx = 512
+    server.n_slots = 4
+    server.server_slots = True
+    server.start()
+    done = {}
+
+    def ask(name, n_predict, prompt="Once upon a time there was a little"):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": prompt, "n_predict": n_predict, "ignore_eos": True, "temperature": 0.0, "cache_prompt": False,
+        })
+        done[name] = (time.time(), res.status_code, res.body.get("tokens_predicted"))
+
+    writers = [threading.Thread(target=ask, args=(f"writer {i}", 440)) for i in range(2)]
+    for t in writers:
+        t.start()
+    while not any(s["is_processing"] and s.get("n_prompt_tokens") == 0 and s["next_token"][0]["n_decoded"] > 0
+                  for s in server.make_request("GET", "/slots").body):
+        assert any(t.is_alive() for t in writers)
+    ask("short", 4)
+    # too long to fit next to the paused request, it waits as before
+    ask("long", 300)
+    for t in writers:
+        t.join()
+    assert all(code == 200 for _, code, _ in done.values())
+    assert [done[k][2] for k in ("writer 0", "writer 1", "short", "long")] == [440, 440, 4, 300]
+    first_writer = min(done["writer 0"][0], done["writer 1"][0])
+    assert (done["short"][0] < first_writer) == passes
+    assert done["long"][0] > first_writer
+
+
+# a client that sends the whole context as the limit may pass too. When its reply gets long, the older requests still come first
+def test_a_request_without_a_real_limit_passes_but_ends_last(monkeypatch):
+    global server
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "32")
+    server.n_ctx = 512
+    server.n_slots = 4
+    server.server_slots = True
+    server.start()
+    done = {}
+
+    def ask(name, n_predict):
+        res = server.make_request("POST", "/completion", data={
+            "prompt": "Once upon a time there was a little", "n_predict": n_predict, "ignore_eos": True, "temperature": 0.0, "cache_prompt": False,
+        })
+        done[name] = (time.time(), res.status_code, res.body.get("tokens_predicted"))
+
+    def busy():
+        return [s for s in server.make_request("GET", "/slots").body if s["is_processing"] and s["next_token"][0]["n_decoded"] > 0]
+
+    writers = [threading.Thread(target=ask, args=(f"writer {i}", 440)) for i in range(2)]
+    for t in writers:
+        t.start()
+    while not any(s.get("n_prompt_tokens") == 0 for s in busy()):
+        assert any(t.is_alive() for t in writers)
+    newest = threading.Thread(target=ask, args=("newest", 512))
+    newest.start()
+    # it runs before any of the older ones has ended
+    while len(busy()) < 3:
+        assert not done
+    # and waits behind them after the 32 tokens that were counted for it
+    most = 0
+    while not done:
+        most = max([most, *(s["next_token"][0]["n_decoded"] for s in busy() if s["params"]["n_predict"] == 512)])
+    assert most in (32, 33)
+    for t in [*writers, newest]:
+        t.join()
+    assert all(code == 200 for _, code, _ in done.values())
+    assert [done[f"writer {i}"][2] for i in range(2)] == [440, 440]
+    assert done["newest"][2] > 440
+    assert done["newest"][0] > max(done["writer 0"][0], done["writer 1"][0])

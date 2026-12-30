@@ -73,8 +73,18 @@ common_chat_params harmony_xml_dialect::init(
         };
 
         auto analysis_open  = p.literal("<|channel|>analysis<|message|>");
-        auto analysis_body  = p.until_one_of(with_eog({ "<|end|>", "<|constrain|><|start|>assistant", "<|start|>assistant" }));
+        // The model sometimes closes an empty analysis with <|constrain|> in place of <|end|> and/or <|start|>
+        // (seen after several earlier turns sent back without reasoning), e.g.
+        // "<|channel|>analysis<|message|><|constrain|><|constrain|>assistant<|channel|>final<|message|>...".
+        // Treat those as the end of the analysis message so the reply is not swallowed as reasoning.
+        auto analysis_body  = p.until_one_of(with_eog({ "<|end|>", "<|constrain|><|start|>assistant", "<|start|>assistant",
+                                                       "<|constrain|><|constrain|>assistant<|channel|>",
+                                                       "<|constrain|>assistant<|channel|>" }));
         auto analysis_close = p.optional(p.literal("<|end|>") | p.literal("<|constrain|>") | eog);
+        // header of the message after an analysis: normally <|start|>assistant; after a <|constrain|> close
+        // tolerate <|constrain|>assistant or a bare assistant before the next channel header
+        auto next_start     = p.rule("next-start", start | p.literal("<|constrain|>assistant") |
+                                                   (p.literal("assistant") + p.peek(p.literal("<|channel|>"))));
         if (extract_reasoning) {
             p.rule("analysis", analysis_open + p.reasoning(analysis_body) + analysis_close);
         } else {
@@ -95,7 +105,7 @@ common_chat_params harmony_xml_dialect::init(
                 p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema)) +
                 p.optional(p.literal("<|end|>") | eog));
 
-            return start + p.zero_or_more(analysis + start) + response_format;
+            return start + p.zero_or_more(analysis + next_start) + response_format;
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -146,23 +156,7 @@ common_chat_params harmony_xml_dialect::init(
                         arg_value = arg_string;
                     } else {
                         // grammar keeps only the string rule; the parser tries JSON first to type the value
-                        auto json_value = p.choice();
-                        if (types.has(common_chat_schema::TYPE_OBJECT)) {
-                            json_value |= p.json_object();
-                        }
-                        if (types.has(common_chat_schema::TYPE_ARRAY)) {
-                            json_value |= p.json_array();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NUMBER) || types.has(common_chat_schema::TYPE_INTEGER)) {
-                            json_value |= p.json_number();
-                        }
-                        if (types.has(common_chat_schema::TYPE_BOOLEAN)) {
-                            json_value |= p.json_bool();
-                        }
-                        if (types.has(common_chat_schema::TYPE_NULL)) {
-                            json_value |= p.json_null();
-                        }
-                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(json_value) + arg_close) | arg_string, "rfl-arg-string");
+                        arg_value = p.gbnf(p.atomic(p.tool_arg_json_value(p.json_value_of(types)) + arg_close) | arg_string, "rfl-arg-string");
                     }
 
                     arg_rules.push_back(p.rule(rule_name, p.tool_arg(arg_open + arg_value)));
@@ -191,16 +185,16 @@ common_chat_params harmony_xml_dialect::init(
             auto tool_call = p.trigger_rule("tool-call", tool_calls);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return start + p.zero_or_more(analysis + start) + tool_call;
+                return start + p.zero_or_more(analysis + next_start) + tool_call;
             }
 
-            return start + p.zero_or_more(analysis + start) + (tool_call | final_msg | p.content(p.rest()));
+            return start + p.zero_or_more(analysis + next_start) + (tool_call | final_msg | p.content(p.rest()));
         }
 
         auto unsolicited = p.rule("unsolicited", p.atomic(p.literal(" to=") + p.rest()));
 
         // output without a channel header is returned as content instead of failing the request
-        return start + p.zero_or_more(analysis + start) + (final_msg | unsolicited | p.content(p.rest()));
+        return start + p.zero_or_more(analysis + next_start) + (final_msg | unsolicited | p.content(p.rest()));
     });
 
     if (include_grammar) {

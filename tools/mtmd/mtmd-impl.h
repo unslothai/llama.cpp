@@ -470,6 +470,13 @@
 #define TN_A_FFN_POST_NORM   "%s.blk.%d.ffn_post_norm.%s"
 #define TN_A_FFN_POST_NORM_1 "%s.blk.%d.ffn_post_norm_1.%s"
 
+// Inkling hMLP vision and dMel audio towers.
+#define TN_INKLING_HMLP_LINEAR     "v.hmlp.%d.linear.weight"
+#define TN_INKLING_HMLP_NORM       "v.hmlp.%d.norm.weight"
+#define TN_INKLING_HMLP_FINAL_NORM "v.hmlp.final_norm.weight"
+#define TN_INKLING_DMEL_EMBD       "a.dmel.embedding.weight"
+#define TN_INKLING_DMEL_FINAL_NORM "a.dmel.final_norm.weight"
+
 // mobilenetv5 (gemma3n) definitions
 #define TN_MNV5_STEM_CONV        "v.conv_stem.conv.weight"
 #define TN_MNV5_STEM_BIAS        "v.conv_stem.conv.bias"
@@ -541,6 +548,7 @@
 #define MTMD_ALIGN(x, n) ((((x) + (n) - 1) / (n)) * (n))
 
 enum projector_type {
+    PROJECTOR_TYPE_INKLING,
     PROJECTOR_TYPE_MLP,
     PROJECTOR_TYPE_MLP_NORM,
     PROJECTOR_TYPE_LDP,
@@ -599,6 +607,7 @@ enum projector_type {
     PROJECTOR_TYPE_YOUTUVL,
     PROJECTOR_TYPE_YASA2,
     PROJECTOR_TYPE_KIMIK25,
+    PROJECTOR_TYPE_KIMIK3,
     PROJECTOR_TYPE_KIMIK31,
     PROJECTOR_TYPE_NEMOTRON_V2_VL,
     PROJECTOR_TYPE_NEMOTRON_OMNI,
@@ -650,6 +659,7 @@ enum projector_type {
 };
 
 static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
+    { PROJECTOR_TYPE_INKLING,           "inkling" },
     { PROJECTOR_TYPE_MLP,               "mlp" },
     { PROJECTOR_TYPE_LDP,               "ldp" },
     { PROJECTOR_TYPE_LDPV2,             "ldpv2"},
@@ -707,6 +717,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_YOUTUVL,           "youtuvl"},
     { PROJECTOR_TYPE_YASA2,             "yasa2"},
     { PROJECTOR_TYPE_KIMIK25,           "kimik25"},
+    { PROJECTOR_TYPE_KIMIK3,            "kimik3"},
     { PROJECTOR_TYPE_KIMIK31,           "kimik31"},
     { PROJECTOR_TYPE_NEMOTRON_V2_VL,    "nemotron_v2_vl"},
     { PROJECTOR_TYPE_NEMOTRON_OMNI,     "nemotron_omni"},
@@ -761,6 +772,9 @@ static projector_type projector_type_from_string(const std::string & str) {
         if (pair.second == str) {
             return pair.first;
         }
+    }
+    if (str == "glm5next") { // pre-upstream converter
+        return PROJECTOR_TYPE_GLM5V;
     }
     return PROJECTOR_TYPE_UNKNOWN;
 }
@@ -1311,6 +1325,19 @@ static void print_tensor_data(ggml_tensor * t, uint8_t * data, int64_t n) {
 
 // total size of the compute buffers shared by the subcontexts, used by tests to check that no encode grows them after the warmup
 size_t mtmd_get_compute_buffer_size(const mtmd_context * ctx);
+
+// whether the encoder computes in the compute buffers of the text context (LLAMA_SHARE_ENCODER_BUFFERS=1), used by tests
+bool mtmd_shares_text_compute(const mtmd_context * ctx);
+
+// LLAMA_MMPROJ_VISIT, used by tests
+struct mtmd_visit_stats {
+    bool   pinned = false; // the projector lies in pinned host memory
+    int    n_gpu  = 0; // encodes on the device
+    int    n_cpu  = 0; // encodes that the device had no room for, or that failed there
+    size_t n_need = 0; // compute buffer of the last encode on the device,
+    size_t n_more = 0; // and the part that the text model did not have
+};
+mtmd_visit_stats mtmd_get_visit_stats(const mtmd_context * ctx);
 
 // number of reallocations of a graph with the same size as the previous one, the GGML_SCHED_NO_REALLOC builds abort on them
 int32_t mtmd_get_n_reallocs_unexpected(const mtmd_context * ctx);

@@ -215,6 +215,7 @@ enum vk_moe_fusion {
     VK_MOE_NONE,
     VK_MOE_GATE_UP,
     VK_MOE_DOWN_SUM,
+    VK_MOE_SUM,         // the sum alone (moe_sum.comp), after a down projection of many tokens
 };
 
 // The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
@@ -323,10 +324,13 @@ struct vk_pipeline_struct {
     bool compile_pending {};
     // set to true when the shader has been compiled
     std::atomic<bool> compiled {};
+    // mat-vec kernels: the same kernel for the other numbers of columns was asked for (ggml_vk_prepare_mat_vec)
+    std::atomic<bool> widths_prepared {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
 
-    // The creation settings, so that codegen can create variants of the pipeline the same way.
+    // The creation settings, so that codegen can create variants of the pipeline the same way, also before it is compiled.
+    // Set together with `initialized` and not changed after that.
     const char * shader_data {};
     size_t shader_size {};
     std::string entrypoint;
@@ -820,6 +824,18 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+// the big frees that the driver may still count as used
+struct vk_freed_memory {
+    std::mutex  mutex;      // not held during a wait
+    int64_t     t_us  = 0;  // the last big free, 0 = nothing to wait for
+    size_t      want  = 0;  // free memory once the driver has everything back
+    size_t      size  = 0;  // of all frees waited for
+    int         vain  = 0;  // waits in vain in a row
+    int         skip  = 0;  // waits still to leave out
+    std::once_flag once;
+    std::string path;       // of the driver's counters, empty = no wait on this device
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -861,6 +877,8 @@ struct vk_device_struct {
     bool uma;
     bool rebar;
     bool prefer_host_memory;
+    bool uma_device_local = false;
+    bool uma_async_inputs = false;
     bool float_controls_rte_fp16;
     bool float_controls_denorm_preserve_fp16;
     bool subgroup_basic;
@@ -1036,6 +1054,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
+    vk_pipeline pipeline_moe_sum;
 
     vk_pipeline pipeline_concat_i8, pipeline_concat_i16, pipeline_concat_i32, pipeline_concat_i64;
     vk_pipeline pipeline_concat_transpose_i8, pipeline_concat_transpose_i16, pipeline_concat_transpose_i32;
@@ -1056,6 +1075,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_roll_f32;
     vk_pipeline pipeline_repeat_i32, pipeline_repeat_back_f32;
     vk_pipeline pipeline_repeat_i16;
+    vk_pipeline pipeline_scale_rows_f16;
     vk_pipeline pipeline_cpy_32, pipeline_cpy_f32_f16, pipeline_cpy_16, pipeline_cpy_f16_f32, pipeline_cpy_f32_bf16, pipeline_cpy_bf16_f32, pipeline_cpy_bf16_f16, pipeline_cpy_8, pipeline_cpy_f8_e4m3_f16, pipeline_cpy_f32_i32, pipeline_cpy_i32_f32;
     vk_pipeline pipeline_contig_cpy_32, pipeline_contig_cpy_f32_f16, pipeline_contig_cpy_16, pipeline_contig_cpy_f16_f32, pipeline_contig_cpy_f32_bf16, pipeline_contig_cpy_bf16_f32, pipeline_contig_cpy_bf16_f16, pipeline_contig_cpy_8, pipeline_contig_cpy_f8_e4m3_f16, pipeline_contig_cpy_f32_i32, pipeline_contig_cpy_i32_f32;
     vk_pipeline pipeline_cpy_f32_quant[GGML_TYPE_COUNT];
@@ -1145,6 +1165,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_argmax_f32;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
+    vk_pipeline pipeline_hc_up_pre_q8_0_f32[4];
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
@@ -1186,11 +1207,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_cm2_f32_d96;
     vk_pipeline pipeline_ssm_scan_cm2_f32_d128;
     vk_pipeline pipeline_ssm_conv_f32;
+    vk_pipeline pipeline_qk_rms;
     vk_pipeline pipeline_ssm_conv_silu_f32;
+    vk_pipeline pipeline_pending_kvg;
+    vk_pipeline pipeline_situ;
+    vk_pipeline pipeline_hc_post_norm;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
     std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
+    vk_pipeline pipeline_conv_replay;
     vk_pipeline pipeline_opt_step_sgd_f32;
+    vk_pipeline pipeline_shexp_gate_add_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f16_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv_halo_key, vk_pipeline> pipeline_conv2d_halo_f16_f32;
@@ -1211,6 +1238,10 @@ struct vk_device_struct {
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
+    // K/V with blocks of cells in two types (ggml-fa-hot.h), key = specialization constants of flash_attn_hot.comp
+    std::map<std::array<uint32_t, 10>, vk_pipeline> pipeline_fa_hot;
+    vk_pipeline pipeline_dequant_transpose_hot;
+    vk_pipeline pipeline_get_rows_hot;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
@@ -1221,9 +1252,15 @@ struct vk_device_struct {
 
     std::vector<vk_pipeline_ref> all_pipelines;
 
-    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature.
+    // Codegen variants of each anchor pipeline, by generated code and by epilogue signature. The first thread that asks for
+    // a variant adds its entry and builds it, the others wait until it is done.
+    struct generated_pipeline {
+        vk_pipeline pipeline; // null: failed, no fusion
+        bool        done = false;
+    };
     std::mutex generated_pipelines_mutex;
-    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
+    std::condition_variable generated_pipelines_cv;
+    std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, generated_pipeline>> generated_pipelines;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
     size_t generated_pipeline_count {};
 
@@ -1242,6 +1279,7 @@ struct vk_device_struct {
     bool avoid_8bit_vectors;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
+    vk_freed_memory freed;
     bool disable_stream_k;
     bool force_stream_k;
     bool disable_host_visible_vidmem;
@@ -1272,6 +1310,9 @@ inline void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+// frees the memory of a buffer and notes how much the driver has to give back, see ggml_vk_wait_freed
+void ggml_vk_free_memory(vk_device_struct * device, vk::DeviceMemory memory, vk::MemoryPropertyFlags flags, size_t size);
+
 struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
@@ -1290,7 +1331,7 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
+        ggml_vk_free_memory(device.get(), device_memory, memory_property_flags, size);
         device->device.destroyBuffer(buffer);
     }
 };
@@ -1563,6 +1604,11 @@ struct ggml_backend_vk_context {
     ggml_vk_garbage_collector gc;
     size_t prealloc_size_x, prealloc_size_y, prealloc_size_split_k, prealloc_size_add_rms_partials, prealloc_size_add_rms_partials_offset;
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
+    // ring for async pageable host uploads; bytes before upload_ring_used may be read by recorded copies until the next synchronize
+    vk_buffer upload_ring;
+    size_t upload_ring_used = 0;
+    uint32_t upload_ring_idle = 0; // synchronizes since the ring was last used
+    bool upload_ring_failed = false; // allocation failed once: keep the synchronous staging
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
@@ -1633,9 +1679,12 @@ struct ggml_backend_vk_context {
     // If there's no fusion, bit 0 is still set.
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
+    bool fused_shexp_gate_add {};
     bool fused_topk_moe_scale {};
+    bool fused_hc_up_pre {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    bool fused_situ {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
@@ -1721,6 +1770,7 @@ struct vk_fa_tuning_params {
     bool flip_direct;
     bool flip_no_prefetch;
     bool kv_rows;
+    bool direct_kv_512 = false;
     uint32_t limit_occupancy_shmem;
 
     void print() const {

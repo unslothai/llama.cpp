@@ -75,6 +75,7 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+    kv_swa->set_swa_full(swa_full);
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
@@ -94,6 +95,11 @@ bool llama_kv_cache_dsa_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 void llama_kv_cache_dsa_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     kv_dsa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+}
+
+void llama_kv_cache_dsa_iswa::seq_wipe(llama_seq_id seq_id) {
+    kv_dsa->seq_wipe(seq_id);
+    kv_swa->seq_wipe(seq_id);
 }
 
 void llama_kv_cache_dsa_iswa::seq_keep(llama_seq_id seq_id) {
@@ -135,6 +141,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa_iswa::memory_bre
 llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     GGML_UNUSED(embd_all);
 
+    uint32_t n_rows_last = 0; // see llama_kv_cache::split_again
+
     // first try simple split
     do {
         if (!unified) {
@@ -165,7 +173,8 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
-        auto sinfos_lid = kv_dsa->get_lid()->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_dsa->get_mla()->has_window() ? sinfos_mla : kv_dsa->get_lid()->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }
@@ -177,13 +186,18 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        n_rows_last = kv_swa->split_again();
+        if (n_rows_last > 0) {
+            break;
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
     } while (false);
 
     // if it fails, try equal split
-    do {
-        balloc.split_reset();
+    while (true) {
+        balloc.split_reset(0, n_rows_last);
 
         std::vector<llama_ubatch> ubatches;
         while (true) {
@@ -206,7 +220,8 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
             break;
         }
 
-        auto sinfos_lid = kv_dsa->get_lid()->prepare(ubatches);
+        // a KV window places the cells of the main cache, the indexer has to use the same ones
+        auto sinfos_lid = kv_dsa->get_mla()->has_window() ? sinfos_mla : kv_dsa->get_lid()->prepare(ubatches);
         if (sinfos_lid.empty()) {
             break;
         }
@@ -218,9 +233,16 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
         assert(sinfos_mla.size() == sinfos_swa.size());
 
+        if (n_rows_last == 0) {
+            n_rows_last = kv_swa->split_again();
+            if (n_rows_last > 0) {
+                continue;
+            }
+        }
+
         return std::make_unique<llama_kv_cache_dsa_iswa_context>(
                 this, std::move(sinfos_mla), std::move(sinfos_lid), std::move(sinfos_swa), std::move(ubatches));
-    } while (false);
+    }
 
     return std::make_unique<llama_kv_cache_dsa_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }

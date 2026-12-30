@@ -59,6 +59,17 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // fault in the pages of these ranges now, like MAP_POPULATE does for the whole file (Linux 5.14+, else a no-op)
+    // returns the number of bytes populated
+    size_t populate(const ranges & rs);
+
+    // the ranges widened to whole pages, clamped to [0, limit), sorted and merged
+    static ranges page_runs(ranges rs, size_t limit, size_t page_size);
+
+    // budget lowered to what the memory limits of this process's cgroup and its ancestors leave (Linux, else unchanged)
+    static size_t cgroup_budget(size_t budget, const char * self = "/proc/self/cgroup", const char * root = "/sys/fs/cgroup",
+            const char * mountinfo = "/proc/self/mountinfo");
+
     static const bool SUPPORTED;
 
 private:
@@ -72,6 +83,12 @@ struct llama_mlock {
 
     void init(void * ptr);
     void grow_to(size_t target_size);
+
+    // memory a lock can still take in bytes, 0 if unknown (see llama-mlock-budget.h)
+    static uint64_t available_memory();
+
+    // what RLIMIT_MEMLOCK still lets this process lock in bytes, UINT64_MAX if nothing limits it (see llama-mlock-budget.h)
+    static uint64_t lock_limit_left();
 
     static const bool SUPPORTED;
 

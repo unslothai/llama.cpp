@@ -135,7 +135,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+// (float) x * d without I2F (quarter rate): 0x4B400000 + x == 1.5*2^23 + x for |x| < 2^22 (k32 MMA <= 2^19), exact when 3*d is.
+static constexpr float GGML_CUDA_MMQ_CVT_BIAS = 12582912.0f; // 1.5 * 2^23
+
+static __device__ __forceinline__ float ggml_cuda_mmq_cvt_mul(const int x, const float d, const float nd) {
+    return __fmaf_rn(__int_as_float(x + 0x4B400000), d, nd);
+}
+
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bool exact_cvt = false>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -218,6 +225,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 
     tile_A A[ntx][MMQ_TILE_NE_K/QI8_0];
     float dA[ntx][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+    float nA[exact_cvt ? ntx : 1][tile_C::ne/2][MMQ_TILE_NE_K/QI8_0];
+    GGML_UNUSED(nA);
 
     const int i0 = (threadIdx.y/ntx)*rows_per_warp;
 
@@ -239,6 +248,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
                 const int k0 = k00 + k01;
 
                 dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                if constexpr (exact_cvt) {
+                    nA[n][l][k01/QI8_0] = -GGML_CUDA_MMQ_CVT_BIAS*dA[n][l][k01/QI8_0];
+                }
             }
         }
     }
@@ -270,7 +282,12 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    if constexpr (exact_cvt) {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] +=
+                            ggml_cuda_mmq_cvt_mul(C.x[l], dA[n][l/2][k01/QI8_0], nA[n][l/2][k01/QI8_0])*dB[l%2];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    }
                 }
             }
         }
@@ -527,7 +544,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 }
 
-// Used for Q3_K, IQ2_S, and IQ2_XS:
+// Used for Q3_K, IQ1_M, IQ2_S, and IQ2_XS:
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -758,7 +775,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 for (int l = 0; l < tile_C::ne; ++l) {
                     const int i = i0 + n*tile_C::I + tile_C::get_i(l);
                     const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += ggml_cuda_mul24(C.x[l], sc[k01/4]) * x_df[i*sram_stride] * dB;
                 }
             }
         }
@@ -920,7 +937,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                             }
                         }
                     }
-                    sumf_d += y_df[j*MMQ_TILE_Y_K + (k01 + k02)/QI8_1] * (sc_reg[k02/4 + 0]*sumi_d[0] + sc_reg[k02/4 + 1]*sumi_d[1]);
+                    sumf_d += y_df[j*MMQ_TILE_Y_K + (k01 + k02)/QI8_1] * (ggml_cuda_mul24(sumi_d[0], sc_reg[k02/4 + 0]) + ggml_cuda_mul24(sumi_d[1], sc_reg[k02/4 + 1]));
                 }
                 sum[j0/nwarps*I/warp_size + i0/warp_size] += x_df[i*sram_stride] * sumf_d;
             }

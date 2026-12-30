@@ -44,7 +44,7 @@ static ggml_ext_registry & ggml_ext_registry_get() {
     return registry;
 }
 
-GGML_NORETURN static void ggml_ext_unhandled(ggml_tensor *, int, int, void *) {
+static void ggml_ext_unhandled(ggml_tensor *, int, int, void *) {
     GGML_ABORT("registered operations require the backend graph execution API");
 }
 

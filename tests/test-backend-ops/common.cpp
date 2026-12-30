@@ -24,7 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
-const std::array<ggml_type, 30> all_types = {
+const std::array<ggml_type, 33> all_types = {
     GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16,
     GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
     GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
@@ -41,6 +41,7 @@ const std::array<ggml_type, 30> all_types = {
     GGML_TYPE_PTQ1_0,
     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+    GGML_TYPE_IQ1_XS, GGML_TYPE_IQ1_XXS, GGML_TYPE_IQ1_XXXS,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
 };
 
@@ -1053,6 +1054,7 @@ test_group test_op_group(ggml_op op) {
         case GGML_OP_POOL_2D_BACK:
             return TEST_GROUP_CONV;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SOFT_MAX:
         case GGML_OP_SOFT_MAX_BACK:
@@ -1187,7 +1189,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     mode = MODE_TEST;
 
     ggml_init_params params = {
-        /* .mem_size = */ ggml_tensor_overhead()*128 + ggml_graph_overhead(),
+        /* .mem_size = */ ggml_tensor_overhead()*max_tensors() + ggml_graph_overhead(),
         /* .mem_base = */ NULL,
         /* .no_alloc = */ true,
     };
@@ -1276,6 +1278,15 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     initialize_tensors(ctx.get());
     if (ctx_weights) {
         initialize_tensors(ctx_weights.get());
+    }
+
+    // some tests set only their own inputs. A sentinel would then keep what was in the memory before, and a NaN there fails the test
+    std::vector<float> sentinel_data(sentinel_size);
+    for (int i = 0; i < sentinel_size; i++) {
+        sentinel_data[i] = (float) (i + 1);
+    }
+    for (ggml_tensor * sentinel : sentinels) {
+        ggml_backend_tensor_set(sentinel, sentinel_data.data(), 0, ggml_nbytes(sentinel));
     }
 
     // compare
@@ -1407,6 +1418,9 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     ggml_context_ptr ctx_weights(use_weights ? ggml_init(params) : nullptr);
     GGML_ASSERT(!use_weights || ctx_weights);
 
+    // as in eval: build_graph may expand nodes into gf
+    gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
+
     ggml_tensor * out             = build_graph(ctx.get(), ctx_weights.get());
     current_op_name               = op_desc(out);
     if (!matches_filter(out, op_names_filter)) {
@@ -1449,7 +1463,6 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
     }
 
     // build graph
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
     ggml_build_forward_expand(gf, out);
 
     // warmup run
@@ -1929,14 +1942,19 @@ bool test_top_k::deterministic(ggml_backend_t backend) {
     // TODO: SYCL is not deterministic yet, it gathers the ties with an atomic counter
     const char * name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend)));
     // ROCm and Vulkan have no cub::DeviceTopK, every row goes through their own deterministic paths
-    if (strcmp(name, "ROCm") == 0 || strcmp(name, "Vulkan") == 0) {
+    same_order = strcmp(name, "ROCm") == 0;
+    if (same_order) {
+        return true;
+    }
+    if (strcmp(name, "Vulkan") == 0) {
         return ties;
     }
     if (strcmp(name, "CUDA") != 0 && strcmp(name, "MTL") != 0) {
         return false;
     }
     // CUDA uses cub::DeviceTopK for 1 or 2 rows, which does not guarantee deterministic ties (CCCL <= 3.5)
-    return ties && ne[1]*ne[2]*ne[3] > 2;
+    same_order = strcmp(name, "CUDA") == 0 && n_rows() > 2;
+    return same_order || (ties && n_rows() > 2);
 }
 
 bool test_top_k::same_output(ggml_tensor * t1, ggml_tensor * t2) {
@@ -1944,7 +1962,7 @@ bool test_top_k::same_output(ggml_tensor * t1, ggml_tensor * t2) {
     std::vector<int32_t> i2(ggml_nelements(t2));
     ggml_backend_tensor_get(t1, i1.data(), 0, ggml_nbytes(t1));
     ggml_backend_tensor_get(t2, i2.data(), 0, ggml_nbytes(t2));
-    for (size_t r = 0; r < i1.size(); r += k) {
+    for (size_t r = 0; r < i1.size() && !same_order; r += k) {
         std::sort(i1.begin() + r, i1.begin() + r + k);
         std::sort(i2.begin() + r, i2.begin() + r + k);
     }

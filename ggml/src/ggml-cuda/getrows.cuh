@@ -13,3 +13,11 @@ void get_rows_cuda(
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// F32 row gathers over the same rows in one kernel, its table of gathers is a kernel argument (at most 4 KB)
+#define GGML_CUDA_GET_ROWS_JOIN_MAX      120
+#define GGML_CUDA_GET_ROWS_JOIN_MAX_ROWS 64
+
+bool ggml_cuda_get_rows_join_supported(const ggml_tensor * node);
+
+void ggml_cuda_op_get_rows_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);

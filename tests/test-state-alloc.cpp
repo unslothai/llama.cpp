@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// buffers for checkpoints and cached prompts: sizes around the limits of the huge page and thread paths, several threads at once, reuse, and
+// a buffer that several threads fill with pages must hold what was written, in its first and its last byte
+#include "common.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#include <malloc.h>
+#endif
+
+#ifndef TEST_SET_EXACT_LIMIT // for a tree without it
+#define TEST_SET_EXACT_LIMIT(n) common_state_set_limit(n, true)
+#endif
+
+#undef NDEBUG
+#include <cassert>
+
+static void fill_and_check(size_t size, uint8_t v) {
+    uint8_t * p = static_cast<uint8_t *>(common_state_alloc(size));
+    assert(p != nullptr);
+    memset(p, v, size);
+    for (size_t i = 0; i < size; i += 4093) {
+        assert(p[i] == v);
+    }
+    assert(p[size - 1] == v);
+    common_state_free(p, size);
+}
+
+// /proc/buddyinfo cannot be read, as in many containers: a new buffer asks for huge pages whatever memory is free, and no thread makes small pages
+// for it in advance. An own process, the choice is made once
+static int test_hidden_buddyinfo() {
+#if defined(__linux__)
+    setenv("LLAMA_STATE_BUDDYINFO", "/nonexistent/buddyinfo", 1);
+    for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
+        unsetenv(name);
+    }
+    const size_t size = size_t(72) << 20;
+    void * ptr = common_state_alloc(size);
+
+    // the mapping that begins at the buffer or holds its first byte
+    std::ifstream f("/proc/self/smaps");
+    std::string line;
+    std::string flags;
+    size_t rss  = 0;
+    size_t huge = 0;
+    bool is_here = false;
+    while (std::getline(f, line)) {
+        unsigned long long beg = 0;
+        unsigned long long end = 0;
+        if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
+            is_here = beg <= (uintptr_t) ptr && (uintptr_t) ptr < end;
+        } else if (is_here && line.rfind("Rss:", 0) == 0) {
+            rss = strtoull(line.c_str() + 4, nullptr, 10) << 10;
+        } else if (is_here && line.rfind("AnonHugePages:", 0) == 0) {
+            huge = strtoull(line.c_str() + 14, nullptr, 10) << 10;
+        } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
+            flags = line + " ";
+        }
+    }
+    printf("buddyinfo hidden: %.0f MiB there, %.0f of it in huge pages, %s\n", rss / 1024.0 / 1024.0, huge / 1024.0 / 1024.0, flags.c_str());
+    if (!flags.empty()) {
+        std::ifstream g("/sys/kernel/mm/transparent_hugepage/enabled"); // not there: the kernel does not know the request
+        assert(!g || flags.find(" hg ") != std::string::npos);
+        assert(rss < huge + size / 2);
+    }
+    memset(ptr, 1, size);
+    common_state_free(ptr, size);
+    common_state_trim();
+#endif
+    return 0;
+}
+
+// a page that takes longer now and then must not send the buffers after it to small pages for 30 s, a kernel that is slow for every page must.
+// An own process for each, the switches are read once
+static int test_stall(const std::string & mode) {
+#if defined(__linux__)
+    const bool all = mode == "stall-all";
+    const bool old = mode == "stall-old";
+    setenv("LLAMA_STATE_BUDDYINFO",  "/nonexistent/buddyinfo", 1); // ask for huge pages whatever is free
+    setenv("LLAMA_STATE_TEST_STALL", all ? "1,2000" : "20,2000", 1);
+    setenv("LLAMA_STATE_HUGE_STALL", old ? "0" : "1", 1);
+    for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
+        unsetenv(name);
+    }
+    std::string thp;
+    std::string defrag;
+    std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), thp);
+    std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/defrag"), defrag);
+    if (thp.empty() || thp.find("[never]") != std::string::npos || defrag.find("[defer]") != std::string::npos || defrag.find("[never]") != std::string::npos) {
+        printf("%s: no huge pages to wait for here\n", mode.c_str());
+        return 0;
+    }
+    const size_t size = size_t(200) << 20;
+    uint8_t * a = static_cast<uint8_t *>(common_state_alloc(size)); // 5 slow pages of 100, or all of them
+    uint8_t * b = static_cast<uint8_t *>(common_state_alloc(size));
+    memset(a, 1, size);
+    memset(b, 2, size);
+    std::ifstream f("/proc/self/smaps");
+    std::string line;
+    bool is_here = false;
+    bool is_huge = false;
+    while (std::getline(f, line)) {
+        unsigned long long beg = 0;
+        unsigned long long end = 0;
+        if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
+            is_here = beg <= (uintptr_t) b + size / 2 && (uintptr_t) b + size / 2 < end;
+        } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
+            is_huge = (line + " ").find(" hg ") != std::string::npos;
+        }
+    }
+    printf("%s: the next buffer asks for %s pages\n", mode.c_str(), is_huge ? "huge" : "small");
+    assert(is_huge == (!all && !old));
+    for (size_t i = 0; i < size; i += 4093) {
+        assert(a[i] == 1 && b[i] == 2);
+    }
+    common_state_free(a, size);
+    common_state_free(b, size);
+    common_state_trim();
+#else
+    (void) mode;
+#endif
+    return 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]).rfind("stall", 0) == 0) {
+        return test_stall(argv[1]);
+    }
+    if (argc > 1 && std::string(argv[1]) == "hidden") {
+        return test_hidden_buddyinfo();
+    }
+    const size_t mib = size_t(1) << 20;
+    std::vector<size_t> sizes = { 1, 4096, 4*mib - 1, 4*mib, 4*mib + 1, 6*mib, 18*mib - 1, 18*mib, 18*mib + 1, 34*mib, 35*mib + 7, 66*mib, 67*mib, 73*mib + 12345, 130*mib + 1 };
+    for (int round = 0; round < 3; round++) {
+        for (size_t s : sizes) {
+            fill_and_check(s, (uint8_t) (s + round));
+        }
+        common_state_trim(); // the next round gets new memory again
+    }
+
+    // several requests at once, each with its own buffers
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; t++) {
+        threads.emplace_back([&sizes, t] {
+            for (size_t i = 0; i < sizes.size(); i++) {
+                fill_and_check(sizes[(i + t * 4) % sizes.size()], (uint8_t) (i * 16 + t));
+            }
+        });
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    common_state_trim();
+
+    // buffers made ready before they are needed: each size gets its own, a second look finds nothing to do, and a buffer taken before it is
+    // finished is as good as any other
+    common_state_set_limit(1024*mib);
+    const std::vector<size_t> next = { 118*mib + 5, 0, 70*mib, 1*mib, 70*mib };
+    int n_steps = 0;
+    while (common_state_prepare(next, SIZE_MAX)) {
+        n_steps++;
+    }
+    // LLAMA_STATE_POOL_MIB=0, LLAMA_STATE_HUGEPAGE=0 or another system: nothing is made ready, the calls below only must not break anything
+    if (n_steps > 0) {
+        assert(!common_state_prepare(next, SIZE_MAX));
+        assert(common_state_trim() == 260*mib);
+    }
+    for (const int n : { 1, 3, 15, 1000 }) {
+        for (int i = 0; i < n && common_state_prepare(next, SIZE_MAX); i++) {
+        }
+        void * other = common_state_alloc(20*mib); // fits none of them
+        fill_and_check(70*mib, 0x5a);
+        fill_and_check(118*mib + 5, 0xa5);
+        common_state_free(other, 20*mib);
+        common_state_trim();
+        assert(common_state_trim() == 0);
+    }
+    // more than the limit allows: the ones that fit are made
+    const std::vector<size_t> large = { 4096*mib, 40*mib };
+    while (common_state_prepare(large, 512*mib)) {
+    }
+    // trimming down to a number of bytes
+    assert(common_state_trim(40*mib) == 0);
+    if (n_steps > 0) {
+        assert(common_state_trim(39*mib) == 40*mib);
+
+        // room for a buffer of 100 MiB inside of 200: the oldest that does not serve one of the sizes goes
+        while (common_state_prepare({ 30*mib, 90*mib, 60*mib }, SIZE_MAX)) {
+        }
+        assert(common_state_trim(200*mib, { 58*mib, 100*mib }) == 90*mib);
+        assert(common_state_trim(0, { 58*mib }) == 0);
+        // a buffer for other sizes than before makes room for itself
+        while (common_state_prepare({ 180*mib }, 200*mib)) {
+        }
+        assert(common_state_trim(200*mib) == 0);
+        assert(common_state_trim() == 180*mib);
+        // the caller's limit counts, not how much freed memory is kept: else all of a large buffer is made in one call, while a request waits
+        common_state_set_limit(100*mib);
+        while (common_state_prepare({ 150*mib }, 200*mib)) {
+        }
+        assert(common_state_trim() == 150*mib);
+    }
+    assert(common_state_trim() == 0);
+    printf("state buffers: OK, %.0f MiB given back\n", common_state_trim() / 1024.0 / 1024.0);
+#if defined(__linux__)
+    // LLAMA_SERVER_IDLE_SAVE: --cache-ram is the limit for states and kept buffers together, so a small state must not take the whole buffer
+    // that a large one has left
+    if (n_steps > 0) {
+        common_state_trim();
+        TEST_SET_EXACT_LIMIT(1024*mib);
+        common_state_free(common_state_alloc(96*mib), 96*mib);
+        void * small = common_state_alloc(50*mib);
+        const size_t held = malloc_usable_size(small);
+        printf("a state of 50 MiB after one of 96 MiB holds %zu MiB\n", held/mib);
+        common_state_free(small, 50*mib);
+        void * again = common_state_alloc(50*mib - 7); // the same size of buffer: it is used again
+        assert(again == small);
+        common_state_free(again, 50*mib - 7);
+        common_state_trim();
+        assert(held <= 52*mib);
+    }
+    // states that are only there because there is room for them: kept buffers give way, and all together stay below the peak that they had without them
+    if (n_steps > 0) {
+        common_state_trim();
+        common_state_set_limit(1024*mib);
+        const size_t size = 400*mib; // more than any peak above
+        void * live[2] = { common_state_alloc(size), common_state_alloc(size) };
+        common_state_free(common_state_alloc(size), size);
+        assert(common_state_set_extra(0, 0) == size); // none of them: the free buffer stays
+        void * extra = common_state_alloc(48*mib);
+        common_state_no_keep(extra);
+        assert(common_state_set_extra(48*mib, 48*mib) == 0);
+        common_state_free(extra, 48*mib);
+        assert(common_state_set_extra(0, 0) == 0); // the extra one is not kept
+        common_state_free(common_state_alloc(size), size);
+        assert(common_state_trim() == 0); // back at the peak: not kept either
+        common_state_free(live[0], size);
+        assert(common_state_trim() == size); // below it: kept
+        common_state_free(live[1], size);
+        common_state_trim();
+    }
+#endif
+    return 0;
+}

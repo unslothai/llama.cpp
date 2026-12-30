@@ -22,13 +22,18 @@ set(LLAMA_CORE_SOURCES
     llama-impl.cpp
     llama-io.cpp
     llama-kv-cache.cpp
+    llama-kv-cache-hot.cpp
+    llama-memory-recurrent-rsrows.cpp
+    llama-memory-hybrid-idx-qsapool.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp
     llama-kv-cache-dsa-iswa.cpp
     llama-kv-cache-msa.cpp
     llama-kv-cache-dsv4.cpp
+    llama-lookahead.cpp
     llama-memory.cpp
     llama-moe-cache.cpp
+    llama-moe-prompt-cpu.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

@@ -45,6 +45,8 @@ ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan-codegen.cpp
                          ggml-vulkan-buffers.cpp
                          ggml-vulkan-comm.cpp
+                         ggml-vulkan-kernels.h
+                         ggml-vulkan-kernels.cpp
                          ggml-vulkan-debug.cpp
                         )
 

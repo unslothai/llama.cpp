@@ -8,6 +8,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -68,9 +69,40 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, llama_context * text_ctx) :
+        max_nodes(max_nodes) {
     threadpool = mtmd_threadpool_init(n_threads);
 
+    init_backends(device);
+    if (backend != backend_cpu) {
+        LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
+    } else {
+        LOG_INF("%s: using CPU backend\n", __func__);
+    }
+
+    ggml_backend_sched_t parent = text_ctx != nullptr && backend != backend_cpu ? llama_compute_encoder_attach(text_ctx, device) : nullptr;
+    if (parent != nullptr) {
+        this->text_ctx = text_ctx;
+        // it allocates the first graph
+        claim_compute();
+    }
+    init_sched(parent);
+    if (cb_eval != nullptr) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+    }
+}
+
+mtmd_backends::mtmd_backends(const mtmd_backends & base, ggml_backend_dev_t device, ggml_backend_sched_t parent) :
+        threadpool(base.threadpool), max_nodes(base.max_nodes) {
+    init_backends(device);
+    init_sched(parent);
+    // every weight goes to the device for the node that reads it: into the compute buffer, without staging memory next to it
+    ggml_backend_sched_set_prefetch_callback(sched.get(), [](const ggml_tensor *, const ggml_tensor *, ggml_cgraph *, void *) {
+        return GGML_BACKEND_SCHED_PREFETCH_NONE;
+    }, nullptr);
+}
+
+void mtmd_backends::init_backends(ggml_backend_dev_t device) {
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!backend_cpu) {
         throw std::runtime_error("failed to initialize CPU backend");
@@ -89,29 +121,50 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
             throw std::runtime_error(mtmd_format("%s: failed to initialize \"%s\" backend\n",
                                                    __func__, ggml_backend_dev_name(device)));
         }
-    }
-
-    if (backend) {
-        LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
         ptrs.push_back(backend);
         bufts.push_back(ggml_backend_get_default_buffer_type(backend));
     } else {
         backend = backend_cpu;
-        LOG_INF("%s: using CPU backend\n", __func__);
     }
 
     ptrs.push_back(backend_cpu);
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
+}
 
-    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+void mtmd_backends::init_sched(ggml_backend_sched_t parent) {
+    if (parent != nullptr) {
+        // the same devices in the same order, the host buffer is the one of the text context too (pinned memory if the GPU has it)
+        GGML_ASSERT(ggml_backend_sched_get_n_backends(parent) == (int) ptrs.size());
+        for (size_t i = 0; i < ptrs.size(); ++i) {
+            bufts[i] = ggml_backend_sched_get_buffer_type(parent, ggml_backend_sched_get_backend(parent, (int) i));
+        }
+        sched.reset(ggml_backend_sched_new_child(parent, ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    } else {
+        sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
         if (!backend_ids_changed && !graph_size_changed) {
             static_cast<mtmd_backends *>(user_data)->n_reallocs_unexpected++;
         }
     }, this);
-    if (cb_eval != nullptr) {
-        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
-    }
+}
+
+void mtmd_backends::swap_backends(mtmd_backends & other) {
+    std::swap(backend,        other.backend);
+    std::swap(backend_cpu,    other.backend_cpu);
+    std::swap(ptrs,           other.ptrs);
+    std::swap(bufts,          other.bufts);
+    std::swap(threadpool,     other.threadpool);
+    std::swap(sched,          other.sched);
+    std::swap(text_ctx,       other.text_ctx);
+    std::swap(claim_later,    other.claim_later);
+    std::swap(sizes_fit,      other.sizes_fit);
+    std::swap(output_size,    other.output_size);
+    std::swap(output_buf,     other.output_buf);
+    std::swap(output_alloc,   other.output_alloc);
+    std::swap(last_graph_sig, other.last_graph_sig);
+    std::swap(make_room,      other.make_room);
+    std::swap(no_room,        other.no_room);
 }
 
 // hash of the op, type and shape of every node and its sources
@@ -143,9 +196,110 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
     return sig;
 }
 
+// LLAMA_MMPROJ_VISIT_EXACT=1 (default 0): what a picture needs next to its compute buffer counts the weights that the backend converts for a matrix
+// product and the memory of its BLAS library too. Off, since with the reserve of 384 MiB it would send pictures to the CPU that fit
+static bool mtmd_visit_exact() {
+    const char * env = getenv("LLAMA_MMPROJ_VISIT_EXACT");
+    return env != nullptr && atoi(env) != 0;
+}
+
+// what ggml-cuda (and HIP) allocates in its pool for the matrix products of half precision weights: both the input and the result as F16
+static size_t mtmd_graph_temp_size(ggml_cgraph * gf, ggml_backend_dev_t dev, size_t (*pool_size)(ggml_backend_dev_t, const ggml_tensor *)) {
+    size_t mm = 0;
+    size_t fa = 0;
+    // what the backend itself says about a product (pool_size), e.g. for BF16 weights that a card before Ampere reads as F32.
+    // The pool keeps what it gives back, and the products of the weights of one type have other sizes than the ones of the next type
+    std::map<ggml_type, size_t> mm_type;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        if (t->op == GGML_OP_MUL_MAT) {
+            if (t->src[0]->type == GGML_TYPE_F16 || t->src[0]->type == GGML_TYPE_BF16) {
+                mm = std::max(mm, (size_t) (ggml_nelements(t->src[1]) + ggml_nelements(t))*sizeof(ggml_fp16_t));
+            }
+            if (pool_size != nullptr) {
+                size_t & cur = mm_type[t->src[0]->type];
+                cur = std::max(cur, pool_size(dev, t));
+            }
+        } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
+            fa = std::max(fa, (size_t) (ggml_nelements(t->src[0]) + ggml_nelements(t->src[1]) + ggml_nelements(t->src[2]))*sizeof(ggml_fp16_t));
+        }
+    }
+    if (pool_size != nullptr) {
+        size_t sum = 20u << 20; // the pool rounds up, and with the first pictures up to 18 MiB more stay with the text model (T4)
+        for (const auto & it : mm_type) {
+            sum += it.second;
+        }
+        mm = std::max(mm, sum);
+    }
+    return mm + fa;
+}
+
+void mtmd_backends::claim_compute() {
+    claim_later = false;
+    if (text_ctx != nullptr) {
+        llama_compute_encoder_claim(text_ctx);
+    }
+}
+
+void mtmd_backends::claim_pending() {
+    if (claim_later) {
+        claim_compute();
+    }
+}
+
+std::vector<size_t> mtmd_backends::buffer_sizes() const {
+    std::vector<size_t> res;
+    for (ggml_backend_t b : ptrs) {
+        res.push_back(ggml_backend_sched_get_compute_buffer_size(sched.get(), b));
+    }
+    return res;
+}
+
+ggml_backend_sched_t mtmd_backends::log_mel_sched() {
+    if (text_ctx == nullptr) {
+        return sched.get();
+    }
+    if (!sched_log_mel) {
+        sched_log_mel.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+    }
+    return sched_log_mel.get();
+}
+
 ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> & build) {
     ggml_cgraph * gf = build();
     const uint64_t sig = mtmd_graph_signature(gf);
+    if (text_ctx != nullptr) {
+        // buffers that grow are freed first, the text model must be done with them: only a graph that fits can wait with the claim
+        const auto fit = sizes_fit.find(sig);
+        const auto cur = buffer_sizes();
+        claim_later = fit != sizes_fit.end();
+        for (size_t i = 0; claim_later && i < cur.size(); ++i) {
+            claim_later = cur[i] > 0 && cur[i] >= fit->second[i];
+        }
+        if (!claim_later) {
+            claim_compute();
+        }
+    }
+    if (make_room) {
+        std::vector<size_t> sizes(ptrs.size());
+        ggml_backend_dev_t dev = ggml_backend_get_device(ptrs[0]);
+        size_t (*pool_size)(ggml_backend_dev_t, const ggml_tensor *) = nullptr;
+        if (mtmd_visit_exact()) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            pool_size = (decltype(pool_size)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_pool_size");
+            auto * blas_init = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_init");
+            if (blas_init) {
+                blas_init(ptrs[0]); // make_room() reads the free memory after it
+            }
+        }
+        const size_t n_temp = mtmd_graph_temp_size(gf, dev, pool_size);
+        ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
+        no_room = !make_room(sizes[0], n_temp);
+        if (no_room) {
+            return nullptr;
+        }
+        gf = build(); // the measurement split the graph in place
+    }
     if (sig != last_graph_sig) {
         if (!ggml_backend_sched_reserve(sched.get(), gf)) {
             return nullptr;
@@ -153,12 +307,22 @@ ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> &
         last_graph_sig = sig;
         gf = build();
     }
-    return ggml_backend_sched_alloc_graph(sched.get(), gf) ? gf : nullptr;
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return nullptr;
+    }
+    if (text_ctx != nullptr) {
+        if (sizes_fit.size() >= 256) {
+            sizes_fit.clear();
+        }
+        sizes_fit[sig] = buffer_sizes();
+    }
+    return gf;
 }
 
 mtmd_backends::~mtmd_backends() {
     // before the backends it uses
     output_buf.reset();
+    sched_log_mel.reset();
     sched.reset();
     ggml_backend_free(backend);
     if (backend != backend_cpu) {
@@ -257,6 +421,11 @@ mtmd_image_f32_batch mtmd_subcontext::get_dummy_batch() const {
         LOG_INF("%s: warmup with audio size = %d\n", __func__, hparams.warmup_audio_size);
     }
     batch.entries.push_back(img);
+    // One logical Inkling vision patch always contains two adjacent temporal slices (including warmup reserve).
+    if (model.modality == MTMD_MODALITY_VISION &&
+            model.proj_type == PROJECTOR_TYPE_INKLING) {
+        batch.entries.push_back(img);
+    }
     return batch;
 }
 
@@ -327,6 +496,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 }
 
 void mtmd_subcontext::reserve_step(const mtmd_image_f32_batch & imgs, const mtmd_subctx_encode_params & params) {
+    backends.claim_compute();
     ggml_backend_sched_reserve(backends.sched.get(), mtmd_get_graph_builder(this, imgs, &params)->build());
     backends.last_graph_sig = 0;
 }
@@ -641,6 +811,7 @@ mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const 
             backends.output_size = std::max(backends.output_size, ggml_backend_buft_get_alloc_size(backends.bufts.front(), out));
         }
     }
+    backends.claim_compute();
     ggml_backend_sched_reserve(backends.sched.get(), gf);
     backends.last_graph_sig = 0;
 
@@ -716,6 +887,9 @@ static mtmd_log_mel_graph mtmd_log_mel_build(const mtmd_audio_mel_config & confi
     cur = ggml_add(ctx0,
             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], 0),
             ggml_view_2d(ctx0, cur, n_fft_bins, n_frames, cur->nb[1], n_fft_bins * ggml_element_size(cur)));
+    if (config.power_floor > 0.0f) {
+        cur = ggml_clamp(ctx0, cur, config.power_floor, FLT_MAX);
+    }
     if (config.use_magnitude) {
         cur = ggml_sqrt(ctx0, cur);
     }
@@ -1274,7 +1448,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         return g;
     });
     if (!gf) {
-        LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        if (!backends.no_room) {
+            LOG_ERR("%s: failed to allocate compute graph\n", __func__);
+        }
         return false;
     }
 
@@ -1291,7 +1467,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     const int pos_h = image_size_height / patch_size;
 
 
-    auto get_inp_tensor = [&gf](const char * name) {
+    // every write to the graph goes through here or claims by itself
+    auto get_inp_tensor = [&gf, &backends = backends](const char * name) {
+        backends.claim_pending();
         ggml_tensor * inp = ggml_graph_get_tensor(gf, name);
         if (inp == nullptr) {
             GGML_ABORT("Failed to get tensor %s", name);
@@ -2061,6 +2239,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_KIMIVL:
         case PROJECTOR_TYPE_KIMIK25:
+        case PROJECTOR_TYPE_KIMIK3:
         case PROJECTOR_TYPE_KIMIK31:
         case PROJECTOR_TYPE_LIGHTONOCR:
             {
@@ -2494,6 +2673,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         case PROJECTOR_TYPE_GEMMA3:
         case PROJECTOR_TYPE_GEMMA3NV:
         case PROJECTOR_TYPE_IDEFICS3:
+        case PROJECTOR_TYPE_INKLING: // inp_raw is the only graph input
         case PROJECTOR_TYPE_COHERE2V:
         case PROJECTOR_TYPE_INTERNVL:
         case PROJECTOR_TYPE_NEMOTRON_V2_VL:
@@ -3251,6 +3431,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                     for (int i = 0; i < n_rep; ++i) {
                         buf.insert(buf.end(), idx.begin(), idx.end());
                     }
+                    backends.claim_pending();
                     ggml_backend_tensor_set(t, buf.data(), 0, ggml_nbytes(t));
                 };
 
@@ -3273,6 +3454,7 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
 
     mtmd_backend_cpu_set_n_threads(backends.backend_cpu, params->n_threads);
 
+    backends.claim_pending();
     auto status = ggml_backend_sched_graph_compute(backends.sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);

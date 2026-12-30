@@ -177,6 +177,10 @@ bool ggml_cuda_should_use_mm_small_m(const ggml_tensor * src0, const ggml_tensor
             dst->nb[1] % ggml_type_size(dst->type) != 0) {
         return false;
     }
+    // both are read in pairs: a view with an odd element offset goes to cuBLAS
+    if ((uintptr_t) src0->data % (2*ggml_type_size(src0->type)) != 0 || (uintptr_t) src1->data % (2*ggml_type_size(src1->type)) != 0) {
+        return false;
+    }
     // the other kernels use one block per row (MMVF) or per 32 rows (MMF, cuBLAS tiles): too few blocks for the SMs
     // this one is latency bound per step of a warp (64 elements of K), so only take matrices that need few steps per warp
     const int64_t nrb   = (M + 3)/4;
