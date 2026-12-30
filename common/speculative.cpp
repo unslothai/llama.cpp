@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -1140,6 +1142,10 @@ protected:
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // An M-RoPE image chunk pins all its rows to one position and advances the target position
     // by its grid span. process() skips those rows, so the 1-D draft KV cache is left with a hole
     // and the next draft decode would present a non-consecutive position (llama_batch aborts with
@@ -1184,6 +1190,7 @@ protected:
 
         return true;
     }
+    // SPDX-SnippetEnd
 
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
