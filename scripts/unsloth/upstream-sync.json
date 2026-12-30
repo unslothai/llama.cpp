@@ -35,9 +35,9 @@
   "added_ok": ["COPYING", "NOTICE", "licenses/LICENSE-DeepSeek-V4.1", "licenses/LICENSE-PolyStrata", "licenses/LICENSE-Strata",
                "licenses/LICENSE-Unsloth-AGPL-3.0", "licenses/LICENSE-chonk.cpp", "licenses/LICENSE-glimmer-turbo",
                "licenses/LICENSE-llama-cpp-rdna-boosts", "licenses/LICENSE-llama.cpp-LXD-8", "licenses/LICENSE-llama.cpp-potto007",
-               "licenses/LICENSE-mlx", "licenses/README.md"],
-  "master_only_ok": ["licenses/LICENSE-exllamav3", "licenses/LICENSE-llama.cpp", "licenses/LICENSE-pytorch", "licenses/LICENSE-sglang",
-                     "licenses/LICENSE-transformers", "licenses/LICENSE-vllm", "licenses/NOTICE-pytorch"],
+               "licenses/LICENSE-mlx", "licenses/LICENSE-transformers", "licenses/README.md"],
+  "master_only_ok": ["licenses/LICENSE-exllamav3", "licenses/LICENSE-llama.cpp", "licenses/LICENSE-llamacpp-rocm", "licenses/LICENSE-pytorch",
+                     "licenses/LICENSE-sglang", "licenses/LICENSE-vllm", "licenses/NOTICE-pytorch"],
   "replaced_ok": ["AGENTS.md", "CLAUDE.md"],
   "footer_ok": {"README.md": "scripts/unsloth/readme-footer.md"}
 }

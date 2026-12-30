@@ -307,12 +307,12 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
                 f"Source: https://github.com/{cfg['source_repo']} @ {cfg['commit']}", ""]
     src = Path(cfg["src_dir"])
     own_files(src, stage)
-    licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(), ""]
+    licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(encoding="utf-8"), ""]
     lic_dir = src / "licenses"
     if lic_dir.is_dir():
         for lic in sorted(lic_dir.glob("*")):
             if lic.is_file():
-                licenses += [f"=== {lic.name} ===", lic.read_text(), ""]
+                licenses += [f"=== {lic.name} ===", lic.read_text(encoding="utf-8"), ""]
     # Written by linux_host_libs.py for a library it added beside the build's own.
     added = Path(cfg["bin_dir"]) / "THIRD_PARTY_LICENSES.txt"
     if added.is_file():
@@ -351,7 +351,7 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
         info["cuda_runtime_bundled"] = runtime["bundled"]
         info["cuda_runtime_libraries"] = runtime["libraries"]
         info["cuda_runtime"] = runtime["text"]
-    (stage / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info, indent=2))
+    (stage / "UNSLOTH_PREBUILT_INFO.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
 
     build_info = [
         f"llama.cpp version: {cfg['tag']}",
@@ -386,10 +386,10 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
     # Written by the resolve step only when it built an older base than the newest aged tag (pick_base.py).
     fallback = Path(cfg["src_dir"]) / "UNSLOTH_BASE_FALLBACK.txt"
     if fallback.is_file():
-        build_info.append(f"base-tag fallback: {fallback.read_text().strip()}")
+        build_info.append(f"base-tag fallback: {fallback.read_text(encoding='utf-8').strip()}")
     if runtime:
         build_info.append(f"cuda runtime: {runtime['text']}")
-    (stage / "BUILD_INFO.txt").write_text("\n".join(build_info) + "\n")
+    (stage / "BUILD_INFO.txt").write_text("\n".join(build_info) + "\n", encoding="utf-8")
 
 
 def read_config() -> dict:
