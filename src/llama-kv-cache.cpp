@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -200,6 +202,10 @@ llama_kv_cache::llama_kv_cache(
     const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
     ggml_context_ptr ctx_file;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // resident KV window: the K/V of the requested layers share one buffer whose pages are in device or host memory
     const llama_kv_resident_params * kvres_req = g_kv_resident;
     if (kvres_req && file_dir) {
@@ -313,6 +319,7 @@ llama_kv_cache::llama_kv_cache(
             kvres = {};
         }
     }
+    // SPDX-SnippetEnd
 
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
@@ -1463,6 +1470,10 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void llama_kv_cache::kv_resident_update(const slot_info & sinfo) {
     if (!kvres.buf) {
         return;
@@ -1538,6 +1549,7 @@ void llama_kv_cache::kv_resident_update(const slot_info & sinfo) {
                 __func__, n_in, want.size(), kvres.n_dev);
     }
 }
+// SPDX-SnippetEnd
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
