@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -1876,6 +1878,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Wrapped-ring 1-or-2-run SWA mask fast path (strictly swa == true, causal, single seq/stream).
     // Scans columns once O(n_kv) to identify 1 or 2 contiguous monotonic (+1) position runs (covering
     // both unwrapped caches and wrapped SWA ring buffers), then writes each row once with std::fill.
@@ -1962,6 +1968,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             }
         }
     }
+    // SPDX-SnippetEnd
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
