@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -4797,6 +4799,10 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // GGML_CUDA_MOE_MISS_STREAM=1 (default off): with a MoE cache that is looked up within the graph, the experts of a step run in two passes, first the cached
 // ones, then the ones copied in this step, and their sum. The second pass needs the lookup and the copies, not the first pass, and in most layers nothing was
@@ -4894,6 +4900,7 @@ static void ggml_cuda_moe_passes_add_alloc_deps(ggml_tensor ** nodes, const int 
     }
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// SPDX-SnippetEnd
 
 // Move the MoE shared expert (it reads only the FFN input x) before the routed experts and keep it allocated until they
 // finish, so a CUDA graph can run it on a second stream beside them. Same kernels, same values.
@@ -5041,6 +5048,10 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the same for layers without a shared expert on a second stream: the region starts after the last node before the first pass
 static void ggml_cuda_moe_miss_stream_plan(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
                                            ggml_backend_graph_optimize_params * params, const bool use_cuda_graph) {
@@ -5091,6 +5102,7 @@ static void ggml_cuda_moe_miss_stream_plan(ggml_backend_cuda_context * cuda_ctx,
     }
 #endif
 }
+// SPDX-SnippetEnd
 
 // the QSA row-list attention pads the queries to whole token groups (by 0 rows at decode) past the point where every visible
 // block fits the top-k: walking through that pad keeps the projections on the second stream there too
