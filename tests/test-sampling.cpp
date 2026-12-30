@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "llama.h"
 
@@ -187,6 +189,10 @@ static void test_penalties(
     tester.check();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // penalties indexes cur_p by token id when it can, so a reordered cur_p must still give the same logits
 static void test_penalties_reordered(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
@@ -293,6 +299,7 @@ static void test_penalties_out_of_range_history(size_t n_vocab) {
 
     GGML_ASSERT(with_junk == clean);
 }
+// SPDX-SnippetEnd
 
 static void test_dry(
     const std::vector<float> & probs, const std::vector<llama_token> & last_tokens,
