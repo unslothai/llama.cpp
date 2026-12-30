@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -1052,6 +1054,10 @@ enum common_params_fit_status common_fit_params(
     return status;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void common_fit_one_gpu(
         common_params & params, llama_model_params & mparams, llama_context_params & cparams,
         const common_fit_extra_model * extra, ggml_log_level log_level) {
@@ -1233,6 +1239,7 @@ static std::vector<llama_device_memory_data> common_fit_extra_memory(
     }
     return ret;
 }
+// SPDX-SnippetEnd
 
 uint32_t common_fit_n_ubatch(
         const std::vector<std::string> & paths_model,
