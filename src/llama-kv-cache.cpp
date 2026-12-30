@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -59,6 +61,10 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Masked KV cells still go through the attention math: a cell freed by seq_rm stays inside the padded KV window of
 // later ubatches, and in a unified cache the cells of every other sequence do too. The mask removes them only while
 // they hold finite values (NaN + -INF = NaN, 0*NaN = NaN), so one non-finite K/V row written by a broken request would
@@ -102,6 +108,7 @@ static ggml_tensor * llama_kv_cache_finite(ggml_context * ctx, ggml_tensor * cur
     }
     return ggml_clamp(ctx, cur, -lim, lim);
 }
+// SPDX-SnippetEnd
 
 //
 // llama_kv_cache

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -1143,6 +1145,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_clamp_set_rows_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
     std::initializer_list<enum ggml_op> rope_clamp_set_rows_ops              = { GGML_OP_ROPE, GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
     std::initializer_list<enum ggml_op> clamp_set_rows_ops                   = { GGML_OP_CLAMP, GGML_OP_VIEW, GGML_OP_SET_ROWS };
@@ -1206,6 +1212,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         // source (e.g. attention over the current K/V) sees the values as computed
         return true;
     }
+    // SPDX-SnippetEnd
 
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_ops          = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE };
     std::initializer_list<enum ggml_op> rms_norm_mul_rope_cpy_ops      = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_CPY };

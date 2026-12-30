@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -11,6 +13,10 @@
 
 
 // GGML_OP_ROPE + GGML_OP_VIEW + GGML_OP_SET_ROWS
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_OP_CLAMP (in place) -> GGML_OP_VIEW -> GGML_OP_SET_ROWS, the clamped write of a float KV cache
 struct test_clamp_set_rows : public test_case {
     const ggml_type type;
@@ -61,6 +67,7 @@ struct test_clamp_set_rows : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 struct test_rope_set_rows : public test_case {
     const ggml_type type;
