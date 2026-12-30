@@ -1503,12 +1503,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         KQ_max[col] = -FLT_MAX/2.0f;
     }
 
+    // FP16 ends at 65,504 and the total of a long text can be larger. So an FP32 total goes back to FP16 as the quotient total/(sum of the weights),
+    //     which is not larger than the values. VKQ_C*vkq_norm is the total. Used with vkq_quot.
+    constexpr bool vkq_float = std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>; // CDNA, and some head sizes on RDNA3
+    float vkq_norm[cols_per_thread];
+    float vkq_norm_inv[cols_per_thread];
+
 #if defined(AMD_WMMA_AVAILABLE)
     // Head size 512 (fattn-wmma512.cuh): one FP16 sum of the values has an error of up to 6% at 32K cells. The sum stays in FP16 for ggml_fa_wmma512_sum_cells K/V cells,
     //     then it is added to an FP32 total. The total does not fit into registers (256 values per thread), so it lives in private memory, which is read
     //     and written once per block of cells and not once per K/V tile. The total keeps the scale of KQ_max at its last update.
     // Smaller head sizes keep one FP16 sum: blocks cost them up to 7% of the prompt speed at 32K cells.
     constexpr bool vkq_blocks = DKQ == 512 && DV == 512 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
+    constexpr bool vkq_quot   = vkq_blocks || vkq_float;
     constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
     float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
     float * VKQ_T = VKQ_T_mem;
@@ -1558,6 +1565,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     };
 #else
+    constexpr bool vkq_quot   = vkq_float;
+    constexpr bool VKQ_T_used = false;
     auto vkq_block_end = [&]() {};
 #endif // defined(AMD_WMMA_AVAILABLE)
 
@@ -1759,24 +1768,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     }
 
-#if defined(AMD_WMMA_AVAILABLE)
-    if constexpr (vkq_blocks) {
-        if (VKQ_T_used) {
-            const float diff = VKQ_T_KQ_max - KQ_max[0];
-            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
-#pragma unroll
-            for (int i = 0; i < vkq_tiles; ++i) {
-#pragma unroll
-                for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                    const float2  v = __half22float2(VKQ_C[i].x[l]);
-                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
-                    VKQ_C[i].x[l] = make_half2(t[0]*s + v.x, t[1]*s + v.y);
-                }
-            }
-        }
-    }
-#endif // defined(AMD_WMMA_AVAILABLE)
-
     // With multi-stage loading there is no __syncthreads at the end of the iter,
     //     there can be a race condition on shared memory access for combining/writing back results.
     if constexpr (nstages > 1 && nwarps*cols_per_warp > nbatch_fa) {
@@ -1809,6 +1800,42 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 KQ_rowsum[col] += ggml_cuda_shfl_xor(KQ_rowsum[col], offset, warp_size);
             }
         }
+    }
+
+#pragma unroll
+    for (int col = 0; col < cols_per_thread; ++col) {
+        vkq_norm[col] = 1.0f;
+    }
+    if (vkq_quot && (vkq_float || VKQ_T_used)) {
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            vkq_norm[col]     = KQ_rowsum[col];
+            vkq_norm_inv[col] = KQ_rowsum[col] == 0.0f ? 0.0f : 1.0f/KQ_rowsum[col];
+        }
+        if constexpr (vkq_float) {
+#pragma unroll
+            for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    VKQ_C[i].x[l] *= vkq_norm_inv[0];
+                }
+            }
+        }
+#if defined(AMD_WMMA_AVAILABLE)
+        if constexpr (vkq_blocks) {
+            const float diff = VKQ_T_KQ_max - KQ_max[0];
+            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < vkq_tiles; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const float2  v = __half22float2(VKQ_C[i].x[l]);
+                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                    VKQ_C[i].x[l] = make_half2((t[0]*s + v.x)*vkq_norm_inv[0], (t[1]*s + v.y)*vkq_norm_inv[0]);
+                }
+            }
+        }
+#endif // defined(AMD_WMMA_AVAILABLE)
     }
 
     // If attention sinks are used, potentially re-scale if KQ_max is small.
@@ -1925,7 +1952,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     } else {
         // jc_cwm = jc combine write meta
         // KQ_cmr = KQ combine max rowsum
-        // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale.
+        // Use the 16 bytes of padding in each Q column to store the meta data: KQ max, KQ rowsum, KQ max scale, with vkq_quot the factor of the values.
 #if defined(TURING_MMA_AVAILABLE)
         const int jc_cwm = threadIdx.y*cols_per_warp + T_C_VKQ::get_i(threadIdx.x % 4);
         const float2 KQ_cmr = make_float2(KQ_max[threadIdx.x % cols_per_thread], KQ_rowsum[threadIdx.x % cols_per_thread]);
@@ -1946,6 +1973,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
         if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
+        }
+        if (vkq_quot && thread_should_write) {
+            ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2 + 1] = make_float2(vkq_norm[threadIdx.x % cols_per_thread], 0.0f); // factor of the values
         }
 
         __syncthreads();
@@ -2143,7 +2173,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                         float2 dstk_val = make_float2(0.0f, 0.0f);
 #pragma unroll
                         for (int ip = 0; ip < np; ++ip) {
-                            const float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+                            float KQ_crs = np == 1 ? 1.0f : meta_j[ip*cols_per_warp * tile_stride + 0];
+                            if constexpr (vkq_quot) {
+                                KQ_crs *= meta_j[ip*cols_per_warp * tile_stride + 2];
+                            }
                             const float2 dstk_val_add = __half22float2(tile_Q[(jc_tile_K + ip*cols_per_warp) * tile_stride + k]);
                             dstk_val.x += dstk_val_add.x*KQ_crs;
                             dstk_val.y += dstk_val_add.y*KQ_crs;

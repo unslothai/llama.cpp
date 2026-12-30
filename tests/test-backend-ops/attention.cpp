@@ -557,6 +557,35 @@ struct test_flash_attn_ext_q8_signed_values : public test_flash_attn_ext {
     }
 };
 
+// A long text with large values: K = 0 and V = 32, -32, 1 in every cell. The output is V, but the weighted sum over all cells is larger than
+// the largest FP16 number (65,504). A kernel that sums in FP32 must not store that sum as FP16.
+struct test_flash_attn_ext_large_sum : public test_flash_attn_ext {
+    test_flash_attn_ext_large_sum(int64_t hs, int64_t gqa, int64_t nb, ggml_type type = GGML_TYPE_F16)
+        : test_flash_attn_ext(hs, hs, 4, {gqa, 1}, 98304, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}, false) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",large_sum=1"; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * m = ggml_get_tensor(ctx, "m");
+        std::vector<ggml_fp16_t> zero(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+        ggml_backend_tensor_set(m, zero.data(), 0, ggml_nbytes(m));
+        for (const char * name : { "k", "v" }) {
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            ggml_tensor * p = t->view_src ? t->view_src : t;
+            std::vector<float> row(p->ne[0], 0.0f);
+            for (size_t i = 0; name[0] == 'v' && i < row.size(); ++i) {
+                row[i] = i % 3 == 0 ? 32.0f : i % 3 == 1 ? -32.0f : 1.0f;
+            }
+            std::vector<uint8_t> data(ggml_row_size(p->type, p->ne[0]));
+            ggml_quantize_chunk(p->type, row.data(), data.data(), 0, 1, p->ne[0], nullptr);
+            for (size_t offset = 0; offset < ggml_nbytes(p); offset += p->nb[1]) {
+                ggml_backend_tensor_set(p, data.data(), offset, data.size());
+            }
+        }
+    }
+};
+
 static void add_fa_q8_verify6_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Interleaved Q8 KV heads, three-token GQA-6 verification and dispatch controls.
     for (int nb : { 2, 3, 4 }) {
@@ -3198,6 +3227,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL, {0, 2, 1, 3}, false));
     // FP8 cache, dense cache layout, long prefill over the dequant-KV path
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {8, 1}, 8192, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F8_E4M3, GGML_TYPE_F8_E4M3, {0, 2, 1, 3}, false));
+
+    // Only the kernels of AMD cards that sum in FP32. The matrix kernel with Q heads grouped per K/V head has one FP16 sum (most head sizes on RDNA3 and RDNA4).
+    if (ggml_backend_reg_by_name("ROCm")) {
+        for (int64_t hs : { 64, 72, 128, 256 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_large_sum(hs, 1, 512));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64));
+        test_cases.emplace_back(new test_flash_attn_ext_large_sum(512, 8, 64, GGML_TYPE_Q8_0));
+    }
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
         for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
