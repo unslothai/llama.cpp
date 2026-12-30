@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 #include <cfloat>
@@ -258,6 +260,10 @@ ggml_tensor * llama_model_dflash::graph_base::mix_target_features(ggml_tensor * 
     return build_norm(ggml_reshape_2d(ctx0, x, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, -1);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 ggml_tensor * llama_model_dflash::graph_base::build_inkling2_embd(ggml_tensor * inp_tokens) {
     const auto & target = *llama_get_model(cparams.ctx_other);
     if ((target.arch != LLM_ARCH_INKLING2 && target.arch != LLM_ARCH_INKLING2_LOOP) ||
@@ -327,6 +333,7 @@ llama_model_dflash::graph_inkling2_head::graph_inkling2_head(const llm_graph_par
     ggml_build_forward_expand(gf, res->t_h_nextn);
     res->add_input(std::move(inp));
 }
+// SPDX-SnippetEnd
 
 // true when every draft row of the ubatch draws at 1/temp 0, i.e. argmax (the anchor rows hold f_rnn)
 static bool dspark_draws_greedy(const llama_ubatch & ubatch, int64_t n_embd_state) {
@@ -602,6 +609,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_build_forward_expand(g.gf, out);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static ggml_tensor * inkling2_argmax(ggml_context * ctx, ggml_tensor * logits) {
     // The host sampler takes the lowest ID on ties. Backend argmax tie rules differ.
     const int64_t n = logits->ne[0];
@@ -714,6 +725,7 @@ void llama_model_dflash::graph_dspark::build_inkling2_block(ggml_tensor * tokens
     }
     res->add_input(std::move(inp));
 }
+// SPDX-SnippetEnd
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
     ASSERT_EMBD_OR_TOKEN(ubatch);
