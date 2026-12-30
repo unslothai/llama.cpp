@@ -1612,6 +1612,9 @@ static void common_params_fit_impl(
     if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft) && tbo_user.empty()) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
     }
+    if (user_cpu_moe) {
+        g_fit_keeps_user_overrides = true; // --moe-cache-mib auto with --cpu-moe aborted the fit above and loaded, so a shortfall stays a warning
+    }
 
     // step 3: iteratively fill the back to front with "dense" layers
     //   - for a dense model simply fill full layers, giving each device a contiguous slice of the model
