@@ -3,7 +3,7 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 """Put the license files of master into a source tree made of an upstream tag and the pins, and stage them.
 
-COPYING, NOTICE, AGENTS.md, CLAUDE.md and the files of licenses/ that are ours (added_ok of upstream-sync.json) are copied, README.md gets
+COPYING, NOTICE, AGENTS.md, CLAUDE.md and the files of licenses/ that belong to code of the pins (added_ok of upstream-sync.json, not master_only_ok) are copied, README.md gets
 the footer. The packages take COPYING, NOTICE and licenses/ from that tree.
 """
 from __future__ import annotations

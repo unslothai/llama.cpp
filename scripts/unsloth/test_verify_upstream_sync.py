@@ -101,7 +101,7 @@ def build_repo(tmp: str) -> str:
 
 def merge(fork: str, name: str) -> str:
     git(fork, "checkout", "-q", "-B", name, "forkmaster")
-    p = subprocess.run(["git", "merge", "--no-commit", "--no-ff", "upstream/master"],
+    p = subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "merge", "--no-commit", "--no-ff", "upstream/master"],
                        cwd=fork, capture_output=True, text=True)
     # the fork's deletion of upstream CI conflicts as modify/delete; keep it deleted
     conf = sh(fork, "git", "diff", "--name-only", "--diff-filter=U").split()
