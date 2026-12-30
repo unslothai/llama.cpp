@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -5196,6 +5198,10 @@ private:
         return res;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the most checkpoints that this slot may hold with the new one. LLAMA_SERVER_CKPT_TOTAL=N: all slots together hold at most N, so that a single chat can use
     // what idle slots do not. The one idle for the longest time gives up its checkpoints first, each slot keeps 2. 0 (default): --ctx-checkpoints for each slot
     int32_t ckpt_share(const server_slot & slot) {
@@ -5236,6 +5242,7 @@ private:
             }
         }
     }
+    // SPDX-SnippetEnd
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
