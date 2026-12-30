@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -466,6 +468,10 @@ struct test_norm_scale : public test_case {
 };
 
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MUL(MUL(RMS_NORM(x), w), UNARY(z)): the gated output norm of a delta net layer, z optionally a view of a wider tensor
 struct test_rms_norm_mul_gate : public test_case {
     const ggml_unary_op op;
@@ -507,6 +513,7 @@ struct test_rms_norm_mul_gate : public test_case {
         return out;
     }
 };
+// SPDX-SnippetEnd
 
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
