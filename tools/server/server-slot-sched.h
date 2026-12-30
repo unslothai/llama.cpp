@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "server-common.h"
@@ -44,6 +46,10 @@ struct server_ckpt_restart {
     bool    at_start; // that checkpoint does not exist yet: it has to be created at the start of the current batch
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a checkpoint that was given up to make room for one at a fork: without the forks it would still be there
 struct server_ckpt_given_up {
     int64_t n_tokens;
@@ -157,6 +163,7 @@ struct server_ckpt_budget {
   private:
     bool give_up(const std::vector<view> & views, size_t n_bytes, size_t n_now, size_t n_before, bool may_drop);
 };
+// SPDX-SnippetEnd
 
 struct server_prompt {
     server_tokens tokens;

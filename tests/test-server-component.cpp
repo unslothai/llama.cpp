@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -578,6 +580,10 @@ static void test_server_tokens(testing & t) {
 // server_slot_sched
 //
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Random chats with checkpoints where their prompts part, next to the same chats without: the list without the extra ones and with the given up ones is
 // always the one that there would be, a prompt goes back at most 512 tokens further, and the checkpoints never take more than their peak without forks.
 static void test_server_ckpt_forks(testing & t) {
@@ -708,6 +714,7 @@ static void test_server_ckpt_forks(testing & t) {
     t.assert_true("there were forks", n_forks > 500 && n_given_up > 100);
     t.assert_true("some tokens further back", loss_max > 0);
 }
+// SPDX-SnippetEnd
 
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;

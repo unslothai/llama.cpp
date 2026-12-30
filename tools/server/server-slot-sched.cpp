@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -74,6 +76,10 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool server_prompt::has_fork() const {
     return std::any_of(checkpoints.begin(), checkpoints.end(), [&](const auto & c) { return c->n_tokens == forks.n_fork[0]; });
 }
@@ -343,6 +349,7 @@ bool server_ckpt_budget::give_up(const std::vector<view> & views, size_t n_bytes
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 server_ckpt_restart server_prompt::ckpt_restart(int64_t n_start, bool can_start, int32_t n_min) const {
     const int64_t n_last = std::max<int64_t>(0, last_ckpt());

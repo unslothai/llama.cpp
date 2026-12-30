@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -4916,6 +4918,10 @@ private:
         return fits;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // everything that holds context checkpoints, the ones to take from first come first: cached prompts from the oldest on, idle slots, the others, `last`
     // next: the prompt of the next task, the checkpoint it can go back to stays
     std::vector<server_ckpt_budget::view> ckpt_views(server_slot * last, const server_tokens * next) {
@@ -5022,6 +5028,7 @@ private:
         ckpt_note();
         return res;
     }
+    // SPDX-SnippetEnd
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
