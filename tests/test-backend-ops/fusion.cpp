@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4206,6 +4208,10 @@ struct test_pending_kvg : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Exercise both the in-place history update and the activated result.
 // The first case commits a token, wider cases preserve pending columns.
 struct test_conv_replay : public test_case {
@@ -4253,6 +4259,7 @@ struct test_conv_replay : public test_case {
         ggml_backend_tensor_set(ids, cols, 0, sizeof(cols));
     }
 };
+// SPDX-SnippetEnd
 
 // Compare the retained residual and normalized output independently.
 struct test_vk_hc_post_norm : public test_case {
