@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3075,6 +3077,10 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     }
     ggml_tensor ** nodes = cgraph->nodes;
     for (int id = 3; id + 1 < cgraph->n_nodes; ++id) {
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         ggml_tensor * d = nodes[id];
         ggml_tensor * g = d->src[1];
         if (d->op != GGML_OP_MUL_MAT || g == nullptr || g->op != GGML_OP_GLU || nodes[id - 1] != g ||
@@ -3124,6 +3130,7 @@ static void ggml_cuda_shexp_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
         if (!routed || !ok) {
             continue;
         }
+        // SPDX-SnippetEnd
 
         const int n_shexp = id - s + 1;
         std::rotate(nodes + p + 1, nodes + s, nodes + id + 1);
