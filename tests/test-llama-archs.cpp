@@ -383,6 +383,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -397,6 +398,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_LOOP) {
+            n_layer = 5;
+        }
         if (arch == LLM_ARCH_MISTRAL_LARGE4) {
             n_layer = 4; // cover NoPE, shared indexer and KV sharing layers
         }
@@ -537,6 +541,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     } else if (arch == LLM_ARCH_DEEPSEEK2
             || arch == LLM_ARCH_DEEPSEEK32
             || arch == LLM_ARCH_GLM_DSA
+            || arch == LLM_ARCH_GLM_LOOP
             || arch == LLM_ARCH_DOTS3NOTE
             || arch == LLM_ARCH_KIMI_LINEAR
             || arch == LLM_ARCH_BAILINGMOE3
@@ -594,6 +599,12 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_Q_LORA_RANK,            (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) ? uint32_t(64) : uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_KV_LORA_RANK,           uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
+    if (arch == LLM_ARCH_GLM_LOOP) {
+        ms.add_kv(LLM_KV_LOOP_START, uint32_t(2));
+        ms.add_kv(LLM_KV_LOOP_END,   uint32_t(4));
+        ms.add_kv(LLM_KV_LOOP_COUNT, uint32_t(2));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES, std::vector<uint32_t>({1, 0, 1, 0, 0}));
+    }
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
     if (arch == LLM_ARCH_AION) {
@@ -1496,6 +1507,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_XING4_0:
         case LLM_ARCH_GLM4_MOE:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_EXAONE_MOE:
         case LLM_ARCH_BAILINGMOE:
         case LLM_ARCH_BAILINGMOE2:
@@ -1885,6 +1897,10 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 throw std::runtime_error("the looped inkling2 layout did not load as inkling2_loop: " + std::string(desc));
                             }
                         }
+                        if (arch == LLM_ARCH_GLM_LOOP) {
+                            GGML_ASSERT(llama_model_n_layer(model_and_ctx_cpu.first.get()) == 7);
+                            GGML_ASSERT(llama_model_n_layer_offload(model_and_ctx_cpu.first.get()) == 5);
+                        }
                         logits_cpu = get_logits(model_and_ctx_cpu.first.get(), model_and_ctx_cpu.second.get(), tokens, encode);
                     }
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
@@ -1957,7 +1973,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         // LLAMA_NEMOCHONK_RS_ROLLBACK=0 keeps the NemoChonk checkpoint path, which has no in-place rollback to check
                         const char * rs_rollback_env = getenv("LLAMA_NEMOCHONK_RS_ROLLBACK");
                         const bool   rs_rollback     = rs_rollback_env == nullptr || atoi(rs_rollback_env) != 0;
-                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT ||
+                        if ((arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_GLM_LOOP ||
                                  (arch == LLM_ARCH_NEMOCHONK && rs_rollback)) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const double nmse_rollback = check_draft_rollback(model_and_ctx_dev.first.get(), tokens, logits_dev);
                             if (!(nmse_rollback <= 1e-4)) {

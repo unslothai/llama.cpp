@@ -172,6 +172,7 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
+    int32_t last_user_end = -1;
 
     server_ckpt_forks forks;
 
@@ -189,6 +190,7 @@ struct server_prompt {
         n_system = -1;
         last_user_pos = -1;
         forks = {};
+        last_user_end = -1;
     }
 
     int n_tokens() const {
@@ -213,6 +215,7 @@ struct server_prompt {
             n_system,
             last_user_pos,
             forks,
+            last_user_end,
         };
     }
 
@@ -539,6 +542,9 @@ struct server_slot_sched {
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
+
+    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
+    int32_t n_save_min = 256;
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;
