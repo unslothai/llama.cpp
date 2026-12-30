@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 include(CheckCXXCompilerFlag)
 include("../cmake/common.cmake")
 
@@ -194,6 +196,7 @@ add_library(ggml-base
             ggml.cpp
             ggml-alloc.c
             ggml-backend.cpp
+            ggml-ext.cpp
             ggml-backend-meta.cpp
             ggml-opt.cpp
             ggml-threading.cpp

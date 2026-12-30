@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -5,9 +7,11 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "../ggml-ext-impl.h"
 #include <cstdint>
 
-template <int block_size, bool do_multiply = false, bool do_add = false>
+// clamp: nearly equal numbers can give a variance just below 0, and then a row of NaN. Only with extensions (ggml-ext.h)
+template <int block_size, bool do_multiply = false, bool do_add = false, bool clamp = false>
 static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x,
                                 float *       dst,
                                 const int     ncols,
@@ -45,7 +49,10 @@ static __global__ void __launch_bounds__(block_size, 1) norm_f32(const float * x
             mean_var = block_reduce<block_reduce_method::SUM, block_size>(mean_var, s_sum2);
 
             const float mean = mean_var.x / ncols;
-            const float var = mean_var.y / ncols - mean * mean;
+            float var = mean_var.y / ncols - mean * mean;
+            if constexpr (clamp) {
+                var = fmaxf(0.0f, var);
+            }
             const float inv_std = rsqrtf(var + eps);
 
             for (int col = tid; col < ncols; col += block_size) {
@@ -504,7 +511,7 @@ static __global__ void __launch_bounds__(block_size, 1) l2_clip_f32(
     }
 }
 
-template <bool do_multiply = false, bool do_add = false>
+template <bool do_multiply = false, bool do_add = false, bool clamp = false>
 static void norm_f32_cuda(const float * x,
                           float *       dst,
                           const int     ncols,
@@ -518,18 +525,24 @@ static void norm_f32_cuda(const float * x,
                           cudaStream_t  stream,
                           const float * mul = nullptr,
                           const float * add = nullptr) {
+    if constexpr (!clamp) {
+        if (ggml_ext_registered()) {
+            norm_f32_cuda<do_multiply, do_add, true>(x, dst, ncols, nrows, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, stream, mul, add);
+            return;
+        }
+    }
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (do_multiply && ncols <= 2048) {
         const dim3 block_dims(256, 1, 1);
-        norm_f32<256, do_multiply, do_add><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
+        norm_f32<256, do_multiply, do_add, clamp><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
     } else if (!do_multiply && ncols < 1024) {
         const dim3 block_dims(WARP_SIZE, 1, 1);
-        norm_f32<WARP_SIZE, do_multiply, do_add><<<blocks_num, block_dims, 0, stream>>>(
+        norm_f32<WARP_SIZE, do_multiply, do_add, clamp><<<blocks_num, block_dims, 0, stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
     } else {
         const dim3 block_dims(1024, 1, 1);
-        norm_f32<1024, do_multiply, do_add><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
+        norm_f32<1024, do_multiply, do_add, clamp><<<blocks_num, block_dims, 32 * sizeof(float2), stream>>>(
             x, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps, mul, add);
     }
 }

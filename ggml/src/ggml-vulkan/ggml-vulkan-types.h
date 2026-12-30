@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-vulkan.h"
@@ -941,6 +943,9 @@ struct vk_device_struct {
     bool ocp_fp4 {};
     bool float8_native {};
     bool bf16_native {};
+    // cooperative matrices of these types were enabled, for the kernels of an application (ggml-ext-vulkan.h)
+    bool ext_matrix_fp8 {};
+    bool ext_matrix_bf16 {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -1062,6 +1067,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
+    vk_pipeline pipeline_norm_clamp_f32; // with extensions (ggml-ext.h)
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];

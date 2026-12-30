@@ -1,6 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
+#include "ggml-ext-impl.h"
+#include "ggml-ext-vulkan.h"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -4545,6 +4549,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_nc_f16_f32, "mul_mat_vec_nc_f16_f32", mul_mat_vec_nc_f16_f32_len, mul_mat_vec_nc_f16_f32_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_nc_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_norm_clamp_f32, "norm_clamp_f32", norm_clamp_f32_len, norm_clamp_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
 
     const bool rms_subgroups = (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_NVIDIA || device->vendor_id == VK_VENDOR_ID_AMD) && device->subgroup_arithmetic && device->subgroup_require_full_support;
@@ -6136,6 +6141,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
 #if defined(VK_KHR_shader_bfloat16)
         device->bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
+        device->ext_matrix_bf16 = device->bf16 && bfloat16_features.shaderBFloat16CooperativeMatrix;
 #else
         device->bf16 = false;
 #endif
@@ -6145,6 +6151,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                           shader_float8_extension && shader_float8_features.shaderFloat8 &&
                           !getenv("GGML_VK_DISABLE_OCP_FP4");
 
+        device->ext_matrix_fp8 = shader_float8_extension && shader_float8_features.shaderFloat8 && shader_float8_features.shaderFloat8CooperativeMatrix;
         device->float8_native = shader_float8_extension && shader_float8_features.shaderFloat8 &&
                                 vk12_features.storageBuffer8BitAccess &&
                                 !getenv("GGML_VK_DISABLE_FP8_NATIVE");
@@ -12845,7 +12852,7 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
         return nullptr;
     case GGML_OP_NORM:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-            return ctx->device->pipeline_norm_f32;
+            return ggml_ext_registered() ? ctx->device->pipeline_norm_clamp_f32 : ctx->device->pipeline_norm_f32;
         }
         return nullptr;
     case GGML_OP_GROUP_NORM:
@@ -21193,6 +21200,314 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+// ---- services for kernels of the application (ggml-ext-vulkan.h) ----
+
+static ggml_type ggml_vk_ext_component_type(int type) {
+    switch (type) {
+        case VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT: return GGML_TYPE_F8_E4M3;
+        case VK_COMPONENT_TYPE_BFLOAT16_KHR: return GGML_TYPE_BF16;
+        case VK_COMPONENT_TYPE_FLOAT16_KHR: return GGML_TYPE_F16;
+        case VK_COMPONENT_TYPE_FLOAT32_KHR: return GGML_TYPE_F32;
+        case VK_COMPONENT_TYPE_FLOAT64_KHR: return GGML_TYPE_F64;
+        case VK_COMPONENT_TYPE_SINT8_KHR: return GGML_TYPE_I8;
+        case VK_COMPONENT_TYPE_SINT16_KHR: return GGML_TYPE_I16;
+        case VK_COMPONENT_TYPE_SINT32_KHR: return GGML_TYPE_I32;
+        case VK_COMPONENT_TYPE_SINT64_KHR: return GGML_TYPE_I64;
+        default: return GGML_TYPE_COUNT;
+    }
+}
+
+static bool ggml_vk_ext_compute_info(ggml_backend_dev_t dev, ggml_ext_vulkan_compute_info * info) {
+    if (!dev || !info || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return false;
+    }
+    const auto device = ggml_vk_get_device(static_cast<ggml_backend_vk_device_context *>(dev->context)->device);
+    *info = {device->properties.limits.maxComputeSharedMemorySize, device->subgroup_arithmetic,
+             device->disable_graph_optimize};
+    return true;
+}
+
+// Read when asked: the device keeps only the sizes its own shaders use.
+static std::vector<ggml_ext_vulkan_matrix_properties> ggml_vk_ext_matrix_list(const vk_device & device) {
+    std::vector<ggml_ext_vulkan_matrix_properties> list;
+    const auto add = [&](int a, int b, int c, int r, uint32_t m, uint32_t n, uint32_t k, uint32_t invocations,
+                         VkScopeKHR scope, bool flexible, bool saturating) {
+        const ggml_ext_vulkan_matrix_properties entry = {
+            ggml_vk_ext_component_type(a), ggml_vk_ext_component_type(b), ggml_vk_ext_component_type(c),
+            ggml_vk_ext_component_type(r), m, n, k, invocations, scope == VK_SCOPE_WORKGROUP_KHR, flexible, saturating,
+        };
+        if (scope != VK_SCOPE_WORKGROUP_KHR && scope != VK_SCOPE_SUBGROUP_KHR) {
+            return;
+        }
+        for (ggml_type type : { entry.a, entry.b, entry.accumulator, entry.result }) {
+            if (type == GGML_TYPE_COUNT || (type == GGML_TYPE_F8_E4M3 && !device->ext_matrix_fp8) ||
+                (type == GGML_TYPE_BF16 && !device->ext_matrix_bf16)) {
+                return;
+            }
+        }
+        list.push_back(entry);
+    };
+#if defined(VK_NV_cooperative_matrix2)
+    if (device->coopmat2) {
+        const auto query = (PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV)
+            vk_instance.instance.getProcAddr("vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV");
+        uint32_t count = 0;
+        query(device->physical_device, &count, nullptr);
+        VkCooperativeMatrixFlexibleDimensionsPropertiesNV empty {};
+        empty.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV;
+        std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> props(count, empty);
+        query(device->physical_device, &count, props.data());
+        for (const auto & p : props) {
+            add(p.AType, p.BType, p.CType, p.ResultType, p.MGranularity, p.NGranularity, p.KGranularity,
+                p.workgroupInvocations, p.scope, true, p.saturatingAccumulation != VK_FALSE);
+        }
+    }
+#endif
+    if (device->coopmat_support) {
+        const auto query = (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            vk_instance.instance.getProcAddr("vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        uint32_t count = 0;
+        query(device->physical_device, &count, nullptr);
+        VkCooperativeMatrixPropertiesKHR empty {};
+        empty.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        std::vector<VkCooperativeMatrixPropertiesKHR> props(count, empty);
+        query(device->physical_device, &count, props.data());
+        for (const auto & p : props) {
+            add(p.AType, p.BType, p.CType, p.ResultType, p.MSize, p.NSize, p.KSize, device->subgroup_size, p.scope,
+                false, p.saturatingAccumulation != VK_FALSE);
+        }
+    }
+    return list;
+}
+
+static bool ggml_vk_ext_matrix_properties(ggml_backend_dev_t dev, uint32_t index,
+                                         ggml_ext_vulkan_matrix_properties * properties) {
+    if (!dev || !properties || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return false;
+    }
+    const auto device = ggml_vk_get_device(static_cast<ggml_backend_vk_device_context *>(dev->context)->device);
+    const auto list = ggml_vk_ext_matrix_list(device);
+    if (index >= list.size()) {
+        return false;
+    }
+    *properties = list[index];
+    return true;
+}
+
+static const ggml_ext_vulkan_compute_api * ggml_vk_ext_compute_api() {
+    static const ggml_ext_vulkan_compute_api api = {ggml_vk_ext_compute_info, ggml_vk_ext_matrix_properties};
+    return &api;
+}
+
+static bool ggml_vk_ext_device_info(ggml_backend_dev_t dev, ggml_ext_vulkan_device_info * info) {
+    if (!dev || !info || ggml_backend_dev_backend_reg(dev) != ggml_backend_vk_reg()) {
+        return false;
+    }
+    const auto device = ggml_vk_get_device(static_cast<ggml_backend_vk_device_context *>(dev->context)->device);
+    const auto & limits = device->properties.limits;
+    *info = {};
+    for (int i = 0; i < 3; ++i) {
+        info->max_group_count[i] = limits.maxComputeWorkGroupCount[i];
+        info->max_group_size[i] = limits.maxComputeWorkGroupSize[i];
+    }
+    info->max_group_invocations = limits.maxComputeWorkGroupInvocations;
+    info->max_push_constants = limits.maxPushConstantsSize;
+    info->max_buffer_range = limits.maxStorageBufferRange;
+    info->buffer_alignment = limits.minStorageBufferOffsetAlignment;
+    info->subgroup_size = device->subgroup_size;
+    info->subgroup_min_size = device->subgroup_min_size;
+    info->subgroup_max_size = device->subgroup_max_size;
+    info->subgroup_size_control = device->subgroup_size_control;
+    info->full_subgroups = device->subgroup_require_full_support;
+    info->subgroup_shuffle = device->subgroup_shuffle;
+    info->float16 = device->fp16;
+    info->integer_dot_product = device->integer_dot_product;
+    info->fusion_disabled = device->disable_fusion;
+    return true;
+}
+
+static bool ggml_vk_ext_resolve(ggml_backend_t backend, const ggml_ext_vulkan_binding * binding, vk_subbuffer & result) {
+    if (!backend || !ggml_backend_is_vk(backend) || !binding || bool(binding->tensor) == bool(binding->buffer)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    const auto * tensor = binding->tensor;
+    const auto buffer = tensor ? tensor->buffer : binding->buffer;
+    if (!buffer || (tensor && !tensor->data)) {
+        return false;
+    }
+    size_t offset = 0;
+    vk_buffer storage;
+    if (tensor && ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, tensor->data, storage, offset);
+    }
+    if (!storage) {
+        if (!ggml_backend_buffer_is_vk(buffer)) {
+            return false;
+        }
+        auto * buf_ctx = static_cast<ggml_backend_vk_buffer_context *>(buffer->context);
+        if (buf_ctx->device.lock() != ctx->device) {
+            return false;
+        }
+        storage = buf_ctx->dev_buffer;
+        offset = tensor ? vk_tensor_offset(tensor) + tensor->view_offs : 0;
+    }
+    const size_t available = tensor ? ggml_nbytes(tensor) : ggml_backend_buffer_get_size(buffer);
+    if (!storage || binding->offset > available) {
+        return false;
+    }
+    const size_t size = binding->size ? binding->size : available - binding->offset;
+    if (!size || size > available - binding->offset || offset > storage->size ||
+        binding->offset > storage->size - offset || size > storage->size - offset - binding->offset) {
+        return false;
+    }
+    result = {storage, offset + binding->offset, size};
+    return true;
+}
+
+static bool ggml_vk_ext_buffer_info(ggml_backend_t backend, const ggml_ext_vulkan_binding * binding,
+                                   ggml_ext_vulkan_buffer_info * info) {
+    vk_subbuffer buffer;
+    if (!info || !ggml_vk_ext_resolve(backend, binding, buffer)) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    const auto misalign = buffer.offset % ctx->device->properties.limits.minStorageBufferOffsetAlignment;
+    if (misalign > UINT32_MAX) {
+        return false;
+    }
+    *info = {buffer.buffer.get(), buffer.offset, buffer.size, uint32_t(misalign)};
+    return true;
+}
+
+static std::mutex ggml_vk_ext_mutex;
+static std::map<const vk_device_struct *, std::map<std::vector<uint32_t>, vk_pipeline>> ggml_vk_ext_pipelines;
+
+static vk_context ggml_vk_ext_begin(ggml_backend_vk_context * ctx) {
+    if (ggml_vk_submit_transfer_ctx(ctx)) {
+        ctx->submit_pending = true;
+    }
+    auto subctx = ggml_vk_get_compute_ctx(ctx);
+    ggml_vk_sync_buffers(ctx, subctx);
+    // An extension can overwrite an operand whose converted native scratch was cached.
+    ctx->prealloc_y_last_pipeline_used = nullptr;
+    ctx->prealloc_y_last_tensor_used = nullptr;
+    ctx->prealloc_y_last_k_padded = false;
+    return subctx;
+}
+
+static ggml_status ggml_vk_ext_dispatch(ggml_backend_t backend, const ggml_ext_vulkan_pipeline * desc,
+                                      const ggml_ext_vulkan_binding * bindings, const void * constants,
+                                      const uint32_t groups[3]) {
+    if (!backend || !ggml_backend_is_vk(backend) || !desc || !bindings || !groups || !desc->name ||
+        !desc->spirv || desc->spirv_size < 20 || desc->spirv_size % 4 || desc->spirv[0] != 0x07230203 ||
+        !desc->binding_count || desc->binding_count > MAX_PARAMETER_COUNT || desc->push_constant_size % 4 ||
+        (desc->push_constant_size && !constants) || (desc->constant_count && !desc->constants)) {
+        return GGML_STATUS_FAILED;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    const auto & limits = ctx->device->properties.limits;
+    if (desc->push_constant_size > limits.maxPushConstantsSize ||
+        (desc->full_subgroups && !ctx->device->subgroup_require_full_support) ||
+        (desc->required_subgroup_size && (!ctx->device->subgroup_size_control ||
+            (desc->required_subgroup_size & (desc->required_subgroup_size - 1)) ||
+            desc->required_subgroup_size < ctx->device->subgroup_min_size ||
+            desc->required_subgroup_size > ctx->device->subgroup_max_size))) {
+        return GGML_STATUS_FAILED;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!groups[i] || groups[i] > limits.maxComputeWorkGroupCount[i]) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+    try {
+        std::vector<vk::DescriptorBufferInfo> infos;
+        for (uint32_t i = 0; i < desc->binding_count; ++i) {
+            vk_subbuffer buffer;
+            if (!ggml_vk_ext_resolve(backend, bindings + i, buffer)) {
+                return GGML_STATUS_FAILED;
+            }
+            const auto misalign = buffer.offset % limits.minStorageBufferOffsetAlignment;
+            buffer.offset -= misalign;
+            buffer.size += misalign;
+            if (buffer.size > limits.maxStorageBufferRange) {
+                return GGML_STATUS_FAILED;
+            }
+            infos.push_back(buffer);
+        }
+        std::vector<uint32_t> key = {desc->binding_count, desc->push_constant_size, desc->constant_count,
+                                    desc->required_subgroup_size, uint32_t(desc->full_subgroups)};
+        if (desc->constant_count) {
+            key.insert(key.end(), desc->constants, desc->constants + desc->constant_count);
+        }
+        key.insert(key.end(), desc->spirv, desc->spirv + desc->spirv_size / 4);
+        vk_pipeline pipeline;
+        {
+            std::lock_guard<std::mutex> lock(ggml_vk_ext_mutex);
+            auto & cached = ggml_vk_ext_pipelines[ctx->device.get()][key];
+            if (!cached) {
+                pipeline = std::make_shared<vk_pipeline_struct>();
+                pipeline->name = desc->name;
+                pipeline->parameter_count = desc->binding_count;
+                pipeline->push_constant_size = desc->push_constant_size;
+                pipeline->wg_denoms = {1, 1, 1};
+                pipeline->align = 1;
+                pipeline->initialized = true;
+                std::vector<uint32_t> specialization;
+                if (desc->constant_count) {
+                    specialization.assign(desc->constants, desc->constants + desc->constant_count);
+                }
+                try {
+                    ggml_vk_create_pipeline_func(ctx->device, pipeline, desc->spirv_size, desc->spirv, "main",
+                        desc->binding_count, {1, 1, 1}, specialization, false,
+                        desc->full_subgroups, desc->required_subgroup_size);
+                } catch (...) {
+                    ggml_vk_destroy_pipeline(ctx->device->device, pipeline);
+                    ggml_vk_ext_pipelines[ctx->device.get()].erase(key);
+                    throw;
+                }
+                cached = pipeline;
+            }
+            pipeline = cached;
+        }
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        auto subctx = ggml_vk_ext_begin(ctx);
+        ggml_vk_dispatch_pipeline_impl(ctx, subctx, pipeline, infos, constants, desc->push_constant_size,
+                                      {groups[0], groups[1], groups[2]});
+        ggml_vk_sync_buffers(ctx, subctx);
+        return GGML_STATUS_SUCCESS;
+    } catch (const std::exception & error) {
+        GGML_LOG_ERROR("Vulkan extension dispatch: %s\n", error.what());
+        return GGML_STATUS_FAILED;
+    }
+}
+
+static ggml_status ggml_vk_ext_copy(ggml_backend_t backend, const ggml_ext_vulkan_binding * src,
+                                  const ggml_ext_vulkan_binding * dst) {
+    vk_subbuffer a, b;
+    if (!ggml_vk_ext_resolve(backend, src, a) || !ggml_vk_ext_resolve(backend, dst, b) ||
+        a.size != b.size || ((a.offset | b.offset | a.size) & 3) ||
+        (a.buffer == b.buffer && a.offset < b.offset + b.size && b.offset < a.offset + a.size)) {
+        return GGML_STATUS_FAILED;
+    }
+    auto * ctx = static_cast<ggml_backend_vk_context *>(backend->context);
+    try {
+        auto subctx = ggml_vk_ext_begin(ctx);
+        ggml_vk_buffer_copy_async(subctx, b.buffer, b.offset, a.buffer, a.offset, a.size);
+        ggml_vk_sync_buffers(ctx, subctx);
+        return GGML_STATUS_SUCCESS;
+    } catch (const std::exception & error) {
+        GGML_LOG_ERROR("Vulkan extension copy: %s\n", error.what());
+        return GGML_STATUS_FAILED;
+    }
+}
+
+static const ggml_ext_vulkan_api * ggml_vk_ext_api() {
+    static const ggml_ext_vulkan_api api = {GGML_EXT_VULKAN_ABI_VERSION, ggml_vk_ext_device_info,
+        ggml_vk_ext_buffer_info, ggml_vk_ext_dispatch, ggml_vk_ext_copy};
+    return &api;
+}
+
 static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t reg) {
     static ggml_backend_feature features[] = {{"NATIVE_FP8", "1"}, {nullptr, nullptr}};
     const size_t count = ggml_backend_vk_reg_get_device_count(reg);
@@ -21221,6 +21536,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
         return (void *) ggml_backend_vk_comm_allreduce_tensor;
     }
 #endif
+    if (strcmp(name, "ggml_ext_vulkan_compute_v1") == 0) {
+        return reinterpret_cast<void *>(ggml_vk_ext_compute_api);
+    }
+    if (strcmp(name, "ggml_ext_vulkan_v1") == 0) {
+        return reinterpret_cast<void *>(ggml_vk_ext_api);
+    }
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_vk_fusion_get;
     }

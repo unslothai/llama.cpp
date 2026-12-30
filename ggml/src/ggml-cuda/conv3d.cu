@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "conv3d.cuh"
+#include "conv-scratch.h"
 #include "convert.cuh"
 #include "mma.cuh"
 
@@ -278,6 +281,22 @@ static void conv3d_launch_implicit_gemm(const half *          input,
         conv3d_implicit_gemm_f16<0, 0, 0, use_mma>
             <<<grid, block, 0, stream>>>(input, weight, output, params, split_k, aligned_weights);
     }
+}
+
+// bytes the op below takes from the pool; the same conditions, without its launches
+size_t ggml_cuda_conv3d_scratch_size(int device_id, const ggml_tensor * dst) {
+    const ggml_tensor * kernel = dst->src[0];
+    const ggml_tensor * input  = dst->src[1];
+    const int32_t *     p      = dst->op_params;
+    const auto &        device = ggml_cuda_info().devices[device_id];
+    if (kernel->type != GGML_TYPE_F16) {
+        return 0;
+    }
+    const bool use_blas = kernel->ne[0] == 1 && kernel->ne[1] == 1 && kernel->ne[2] == 1 && p[0] == 1 && p[1] == 1 && p[2] == 1 &&
+                          p[3] == 0 && p[4] == 0 && p[5] == 0 && fast_fp16_hardware_available(device.cc);
+    return ggml_cuda_plan_conv({ input->ne[0], input->ne[1], input->ne[2], dst->ne[0], dst->ne[1], dst->ne[2],
+                                 kernel->ne[0], kernel->ne[1], kernel->ne[2], p[0], p[1], p[2], p[3], p[4], p[5],
+                                 p[6], p[7], p[8], p[9], p[11], p[10] }, use_blas, device.nsm).scratch;
 }
 
 void ggml_cuda_op_conv3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

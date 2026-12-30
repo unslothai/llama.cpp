@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit target directories.
 
 project("ggml" C CXX ASM)
@@ -337,6 +339,9 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-cpu.h
     include/ggml-alloc.h
     include/ggml-backend.h
+    include/ggml-ext.h
+    include/ggml-ext-metal.h
+    include/ggml-ext-vulkan.h
     include/ggml-blas.h
     include/ggml-cann.h
     include/ggml-cpp.h
