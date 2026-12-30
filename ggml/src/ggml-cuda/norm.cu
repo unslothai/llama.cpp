@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -340,6 +342,10 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // sum = a + b and dst = rms_norm(sum): the vector path of rms_norm_f32 with one float4 per thread (no mul, add or
 // scale) over rows of the sum; a, b, sum and dst contiguous and 16-byte aligned. The sum is rounded as in the ADD kernel,
 // the reduction is the same, and the mean and the eps add are rounded separately like that rms_norm_f32 instantiation.
@@ -376,6 +382,7 @@ static __global__ void add_rms_norm_f32(const float * a, const float * b, float 
         dst4[tid] = make_float4(scale*x.x, scale*x.y, scale*x.z, scale*x.w);
     }
 }
+// SPDX-SnippetEnd
 
 template <int block_size>
 static __global__ void __launch_bounds__(block_size, 1) rms_norm_back_f32(
@@ -961,6 +968,10 @@ void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     });
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool ggml_cuda_add_rms_norm_supported(const ggml_tensor * add, const ggml_tensor * rms) {
     const ggml_tensor * a = add->src[0];
     const ggml_tensor * b = add->src[1];
@@ -1025,6 +1036,7 @@ void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tenso
     }
 #undef ADD_RMS_NORM_LAUNCH
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor) {
     const ggml_tensor * src0   = dst->src[0];
