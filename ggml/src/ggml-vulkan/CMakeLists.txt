@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 cmake_minimum_required(VERSION 3.22.1)
 if (POLICY CMP0147)
     # Parallel build custom build steps

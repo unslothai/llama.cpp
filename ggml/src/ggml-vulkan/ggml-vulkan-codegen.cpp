@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-codegen.h"
 #include "ggml-vulkan-common.h"
 #include "ggml-impl.h"
@@ -1298,6 +1300,10 @@ static std::string epilogue_signature(const vk_epilogue & ep) {
     return sig;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 vk_pipeline ggml_vk_codegen_build_variant(vk_device & device, const vk_pipeline & anchor, const std::string & epilogue, size_t n_slots,
                                           uint32_t push_constant_size, uint32_t parameter_count) {
     vk_device_struct::generated_pipeline * entry; // stays where it is when the map grows
@@ -1347,6 +1353,7 @@ vk_pipeline ggml_vk_codegen_build_variant(vk_device & device, const vk_pipeline 
     done();
     return pipeline;
 }
+// SPDX-SnippetEnd
 
 static vk_pipeline find_or_compile_pipeline(ggml_backend_vk_context * ctx, const vk_pipeline & anchor, const vk_epilogue & ep) {
     vk_device & device = ctx->device;

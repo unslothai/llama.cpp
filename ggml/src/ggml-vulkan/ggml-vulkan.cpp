@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -9135,6 +9137,10 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     return pipeline;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // A driver takes up to 3 s for one mat-vec kernel of 8 columns, and each number of columns from 2 to 8 has its own. So the first
 // short step of each width (the rest of a prompt, a draft) stood still for 1 to 14 s. With the first of them the others are
 // built too, on other threads; 4 columns first, that is how the server ends a prompt.
@@ -9166,6 +9172,7 @@ void ggml_vk_prepare_mat_vec(ggml_backend_vk_context * ctx, const ggml_tensor * 
         }
     }
 }
+// SPDX-SnippetEnd
 
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 # Embeds the shader sources (*.comp, *.glsl) in a C++ file, so Shaderc can compile shader variants at runtime.
 #
 # Usage: cmake -DINPUT_DIR=<vulkan-shaders dir> -DOUTPUT=<cpp file> -P embed-shader-sources.cmake
