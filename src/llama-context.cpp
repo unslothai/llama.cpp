@@ -13001,6 +13001,13 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
+size_t llama_state_seq_set_data_cells(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id id, uint32_t & need) {
+    llama_kv_cache_restore_need = 0; // a failure before the KV cache is read must not report the last one
+    const size_t n = llama_state_seq_set_data_ext(ctx, src, size, id, 0);
+    need = n == 0 ? llama_kv_cache_restore_need : 0;
+    return n;
+}
+
 uint32_t llama_kv_lend_stuck_cells(const llama_context * ctx) {
     return ctx->kv_lend_stuck();
 }
