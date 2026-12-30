@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -332,6 +334,10 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The delta net of NemoChonk: three updates per token, 64 value columns padded to 128. The state behind the padding is zero in the model.
 // zero_state = false: it is not, so the padded columns still have outputs
 struct test_gated_delta_net_padded : public test_case {
@@ -394,6 +400,7 @@ struct test_gated_delta_net_padded : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 // GGML_OP_GATED_DELTA_NET with a replay of pending tokens (ggml_gated_delta_net_replay)
 struct test_gated_delta_net_replay : public test_case {
