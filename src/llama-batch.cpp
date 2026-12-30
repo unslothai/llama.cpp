@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-batch.h"
 #include "llama-ext.h"
 
@@ -729,6 +731,10 @@ void llama_batch_allocr::split_reset() {
     used.resize(get_n_tokens(), false);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint32_t llama_batch_allocr::find_cut(llama_seq_id seq_id, llama_pos pos, bool & passed) const {
     passed = false;
     if (seq_id < 0 || pos < 0 || batch.n_tokens <= 1) {
@@ -785,6 +791,7 @@ bool llama_batch_allocr::cut_limit(uint32_t & n_ubatch, uint32_t & n_keep_tail) 
     n_keep_tail = 0;
     return true;
 }
+// SPDX-SnippetEnd
 
 llama_ubatch llama_batch_allocr::split_simple(uint32_t n_ubatch) {
     {
