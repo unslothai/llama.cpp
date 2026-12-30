@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -430,6 +432,10 @@ struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // accumulation precision GGML_PREC_BF16, as the picture encoders and some text models ask for it, with src1 values outside the F16 range:
 // the implementation may compute in a scaled F16, but the values must not become inf or 0
 struct test_mul_mat_prec_acc_bf16 : public test_mul_mat {
@@ -470,6 +476,7 @@ struct test_mul_mat_prec_acc_bf16 : public test_mul_mat {
         return "MUL_MAT_PREC_ACC_BF16";
     }
 };
+// SPDX-SnippetEnd
 
 // src1 GGML_PREC_F32: the implementation can not convert src1 or the F32 src0 tiles down to F16 or TF32
 struct test_mul_mat_prec_src1_f32 : public test_mul_mat {
