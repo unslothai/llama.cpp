@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -188,6 +190,10 @@ kernel void kernel_mul_mm_tensor(
     cT.store(tD);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // whole sub-blocks: a thread unpacks 32 weights and reads their scales once, and a K step takes 64 weights
 // same values as dequantize_*, sb = number of the 32 weights within the row
 static inline void mul_mm_tensor_unpack(device const block_q4_K * x, int sb, threadgroup half4 * out) {
@@ -338,6 +344,7 @@ template [[host_name("kernel_mul_mm_tensor_sub_q5_K_nr128")]] kernel mul_mm_tens
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr32")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 32>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr64")]]  kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 64>;
 template [[host_name("kernel_mul_mm_tensor_sub_q6_K_nr128")]] kernel mul_mm_tensor_sub_t kernel_mul_mm_tensor_sub<block_q6_K, 128>;
+// SPDX-SnippetEnd
 
 // src0 is already stored in the operand type, so the A operand can wrap device memory directly
 template<typename SA, typename T1>
