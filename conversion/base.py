@@ -528,6 +528,17 @@ class ModelBase:
 
                 return (unpacked * scale.unsqueeze(-1).float()).reshape(shape)
 
+            def dequant_packed_channel(w: Tensor, scale: Tensor, shape_tensor: Tensor, zero_point: Tensor | None, num_bits: int):
+                # one scale per row, or one for the whole weight
+                shape = tuple(shape_tensor.tolist())
+                assert len(shape) == 2
+                assert scale.shape[0] in (1, shape[0]) and prod(scale.shape) == scale.shape[0]
+                scale = scale.reshape(-1, 1)
+                if num_bits == 8 and zero_point is None:
+                    # whole bytes with an offset of 128: no copies of 32 bits per value of a large table
+                    return (w.view(torch.uint8)[:, :shape[1]] ^ 0x80).view(torch.int8) * scale.float()
+                return dequant_packed(w, scale, shape_tensor, zero_point, num_bits, shape[1])
+
             def dequant_fp8(fp8_configs: list[dict[str, Any]] | None = None) -> None:
                 for name in self.model_tensors.keys():
                     if name.endswith(".weight_scale"):
@@ -624,6 +635,28 @@ class ModelBase:
                 nvfp4_compressed_tensors = self._is_nvfp4_compressed_tensors(quant_method, quant_format, groups)
 
                 if nvfp4_compressed_tensors:
+                    # an integer group next to NVFP4, e.g. the per-layer embeddings of Gemma 4; its weights are packed into int32
+                    packed = [name for name in self.model_tensors if name.endswith(".weight_packed")]
+                    if packed:
+                        packed_configs = {
+                            (w.get("type", "int"), w.get("strategy"), w.get("num_bits"))
+                            for g in groups.values() if isinstance(g, dict) and g.get("format") == "pack-quantized"
+                            for w in (g.get("weights") or {},)
+                        }
+                        if len(packed_configs) != 1:
+                            raise NotImplementedError(f"Cannot tell the layout of the packed weights {packed[:3]} from {sorted(map(str, packed_configs))}")
+                        int_type, strategy, num_bits = next(iter(packed_configs))
+                        if int_type != "int" or strategy not in ("channel", "tensor") or not isinstance(num_bits, int):
+                            raise NotImplementedError(f"Packed {int_type!r} weights of {num_bits} bits with strategy {strategy!r} next to NVFP4 are not yet supported")
+                        for name in packed:
+                            base_name = name.removesuffix("_packed")
+                            w, scale, shape = (self.model_tensors[base_name + n] for n in ("_packed", "_scale", "_shape"))
+                            zero_point = self.model_tensors.get(base_name + "_zero_point", lambda: None)
+                            new_tensors[base_name] = (
+                                lambda w=w, scale=scale, shape=shape, zero_point=zero_point, num_bits=num_bits:
+                                    dequant_packed_channel(w(), scale(), shape(), zero_point(), num_bits)
+                            )
+                            tensors_to_remove += [base_name + n for n in ("_packed", "_shape", "_scale", "_zero_point")]
                     fp8_configs = [
                         g["weights"] for g in groups.values()
                         if isinstance(g, dict) and g.get("format") == "float-quantized"
@@ -1630,6 +1663,9 @@ class ModelBase:
                 for name in list(self.model_tensors.keys()):
                     if name.endswith(".weight_packed"):
                         weight_name = name.removesuffix("_packed")
+                        # NVFP4 is packed into bytes, integer groups into int32 (dequant_model)
+                        if self.model_tensors[name]().dtype != torch.uint8:
+                            continue
                         if weight_name not in self.model_tensors:
                             self.model_tensors[weight_name] = self.model_tensors.pop(name)
                     elif name.endswith(".weight_global_scale"):
