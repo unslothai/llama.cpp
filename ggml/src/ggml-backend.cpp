@@ -1375,6 +1375,7 @@ struct ggml_backend_sched {
 
     char * context_buffer;
     size_t context_buffer_size;
+    bool   fit_context;         // the context buffer grows to what each graph needs (GGML_SCHED_FIT_CONTEXT=0: sized for the largest possible graph)
 
     bool op_offload;
 
@@ -1684,13 +1685,66 @@ static bool ggml_backend_sched_early_mask(ggml_backend_sched_t sched, ggml_backe
             strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && ggml_backend_reg_dev_count(reg) == 1;
 }
 
-// assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
-void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
-    // reset splits
-    sched->n_splits = 0;
-    sched->n_graph_inputs = 0;
-    sched->is_reset = false;
-    sched->pf_active = false;
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+// grows node_backend_ids, leaf_backend_ids and their prev_ copies to n entries, the new ones are 0
+static void ggml_backend_sched_grow_ids(ggml_backend_sched_t sched, size_t n) {
+    if (n <= sched->nodes_capacity) {
+        return;
+    }
+    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
+    for (int ** p : ids) {
+        *p = (int *) realloc(*p, n * sizeof(int));
+        GGML_ASSERT(*p != NULL);
+        memset(*p + sched->nodes_capacity, 0, (n - sched->nodes_capacity) * sizeof(int));
+    }
+    sched->nodes_capacity = n;
+}
+
+// makes the context for the split inputs of a graph whose tensors all have a backend. The buffer is sized for this graph: room for
+// GGML_SCHED_MAX_SPLIT_INPUTS inputs of a split per node is gigabytes for a large graph, never used, and Windows charges it to commit
+static void ggml_backend_sched_init_context(ggml_backend_sched_t sched, const struct ggml_cgraph * graph) {
+    ggml_free(sched->ctx);
+    sched->ctx = NULL;
+
+    if (sched->fit_context) {
+        // each copy made for a split is for a source on another backend, and has a view in the graph copy
+        size_t n_tensors = 0;
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            if (ggml_is_view_op(node->op)) {
+                continue;
+            }
+            const int node_backend_id = tensor_backend_id(node);
+            for (int j = 0; j < GGML_MAX_SRC; j++) {
+                struct ggml_tensor * src = node->src[j];
+                if (src != NULL && tensor_backend_id(src) != node_backend_id && !ggml_backend_sched_buffer_supported(sched, src, node_backend_id)) {
+                    n_tensors += sched->n_copies + 1;
+                }
+            }
+        }
+        if (sched->n_copies > 1) {
+            for (int i = 0; i < graph->n_leafs; i++) {
+                n_tensors += (graph->leafs[i]->flags & GGML_TENSOR_FLAG_INPUT) ? sched->n_copies : 0;
+            }
+        }
+        // the scratch tensors and allocation dependencies of the backends, a few per fused node
+        n_tensors += 4*(size_t) graph->n_nodes + 1024;
+
+        const size_t size = n_tensors*ggml_tensor_overhead();
+        if (size > sched->context_buffer_size) {
+            // the previous graph may still use the split inputs in the context buffer
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
+            free(sched->context_buffer);
+            sched->context_buffer_size = size + size/4;
+            sched->context_buffer = (char *) malloc(sched->context_buffer_size);
+            GGML_ASSERT(sched->context_buffer != NULL);
+        }
+    }
 
     struct ggml_init_params params = {
         /* .mem_size =   */ sched->context_buffer_size,
@@ -1698,12 +1752,21 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         /* .no_alloc =   */ true
     };
 
-    ggml_free(sched->ctx);
-
     sched->ctx = ggml_init(params);
     if (sched->ctx == NULL) {
         GGML_ABORT("%s: failed to initialize context\n", __func__);
     }
+}
+
+// SPDX-SnippetEnd
+
+// assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    // reset splits
+    sched->n_splits = 0;
+    sched->n_graph_inputs = 0;
+    sched->is_reset = false;
+    sched->pf_active = false;
 
     graph->uid = ggml_graph_next_uid();
 
@@ -1927,6 +1990,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         GGML_ASSERT(*cur_backend_id != -1);
     }
+
+    // the split inputs of this graph go into the context, the passes above do not use it
+    ggml_backend_sched_init_context(sched, graph);
 
     // pass 5: split graph, find tensors that need to be copied
     {
@@ -2218,6 +2284,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(sched->graph.nodes != NULL);
         GGML_ASSERT(sched->graph.leafs != NULL);
     }
+    ggml_backend_sched_grow_ids(sched, graph_size);
     sched->graph.n_nodes = 0;
     sched->graph.n_leafs = 0;
 
@@ -3892,15 +3959,12 @@ static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t
         sched->hash_size_small = 0;
     }
 
-    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
-    int ** ids[] = { &sched->node_backend_ids, &sched->leaf_backend_ids, &sched->prev_node_backend_ids, &sched->prev_leaf_backend_ids };
-    for (int ** p : ids) {
-        *p = (int *) realloc(*p, nodes_size * sizeof(int));
-        GGML_ASSERT(*p != NULL);
-        memset(*p + sched->nodes_capacity, 0, (nodes_size - sched->nodes_capacity) * sizeof(int));
+    if (sched->fit_context) {
+        return; // the ids and the context buffer are sized for each graph when it is split
     }
-    sched->nodes_capacity = nodes_size;
+
+    const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
+    ggml_backend_sched_grow_ids(sched, graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2);
 
     free(sched->context_buffer);
     sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
@@ -3953,6 +4017,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+
+    const char * GGML_SCHED_FIT_CONTEXT = getenv("GGML_SCHED_FIT_CONTEXT");
+    sched->fit_context = GGML_SCHED_FIT_CONTEXT == NULL || atoi(GGML_SCHED_FIT_CONTEXT) != 0;
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
     sched->hash_size_small = 0;
@@ -4273,6 +4340,7 @@ struct ggml_backend_sched_plan {
     ggml_backend_sched_t sched;
     uint64_t             generation; // ggml_gallocr_get_generation at save
 
+    const char *      ctx_buffer; // the buffer of the split context, which the tensors below point into
     std::vector<char> ctx_bytes; // the used part of the split context
 
     size_t                            hash_size;
@@ -4316,6 +4384,7 @@ ggml_backend_sched_plan_t ggml_backend_sched_plan_save(ggml_backend_sched_t sche
     p->sched      = sched;
     p->generation = ggml_gallocr_get_generation(sched->galloc);
 
+    p->ctx_buffer = sched->context_buffer;
     p->ctx_bytes.assign(sched->context_buffer, sched->context_buffer + ggml_used_mem(sched->ctx));
 
     const size_t n_backends = sched->n_backends;
@@ -4354,7 +4423,7 @@ bool ggml_backend_sched_plan_restore(ggml_backend_sched_t sched, ggml_backend_sc
     GGML_ASSERT(sched);
     if (p == NULL || p->sched != sched || sched->is_alloc || sched->n_copies != 1 || sched->copies_weights ||
         p->generation  != ggml_gallocr_get_generation(sched->galloc) || p->hash_size != sched->hash_set.size ||
-        p->graph_nodes != sched->graph.nodes || p->graph_leafs != sched->graph.leafs) {
+        p->graph_nodes != sched->graph.nodes || p->graph_leafs != sched->graph.leafs || p->ctx_buffer != sched->context_buffer) {
         return false;
     }
 
