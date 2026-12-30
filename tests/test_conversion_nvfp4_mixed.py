@@ -112,6 +112,15 @@ class TestMixedNVFP4(unittest.TestCase):
         np.testing.assert_array_equal(result["blk.0.ffn_up_shexp.scale"][1], [0.25])
         np.testing.assert_array_equal(result["blk.0.attn_output.weight"][1], want.numpy())
 
+    def test_gemma4_experts(self):
+        layer = "model.language_model.layers.0."
+        extra = {k: v for e in range(2) for p in ("gate_proj", "up_proj", "down_proj") for k, v in self.nvfp4(f"{layer}experts.{e}.{p}").items()}
+        extra[layer + "router.per_expert_scale"] = torch.tensor([1.0, 2.0])
+        result = self.gemma(extra, {}, num_experts=2)
+        for name, scale in (("gate", [0.25, 0.25]), ("up", [0.25, 0.25]), ("down", [0.25, 0.5])):
+            self.assertEqual(result[f"blk.0.ffn_{name}_exps.weight"][0], gguf.GGMLQuantizationType.NVFP4)
+            np.testing.assert_array_equal(result[f"blk.0.ffn_{name}_exps.scale"][1], scale)
+
     def test_packed_int(self):
         for num_bits in (8, 4):
             for zero_point in (False, True):
