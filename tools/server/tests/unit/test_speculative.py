@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -436,6 +438,10 @@ def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monke
     assert a == b
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 def ngram_mtp_server():
     global server
     server = ServerPreset.small_test()
@@ -483,6 +489,7 @@ def test_ngram_mod_learns_from_the_chat(monkeypatch):
         return out
 
     assert chat("1") == chat("0")
+# SPDX-SnippetEnd
 
 
 @pytest.mark.parametrize("params", [{"temperature": 0.0}, {"temperature": 0.8, "mirostat": 2, "mirostat_tau": 1.0}], ids=["greedy", "mirostat"])
