@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "convert.cuh"
@@ -436,6 +438,10 @@ struct alignas(4) hc_mmq_i8x4 {
 static_assert(sizeof(hc_mmq_i8x4) == 4);
 } // namespace
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the q8_1 layout MMQ reads for a weight type: a copy of mmq_get_q8_1_ds_layout in quantize.cu (static there since #34513)
 static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
@@ -486,6 +492,7 @@ static mmq_q8_1_ds_layout dsv4_hc_q8_1_ds_layout(const ggml_type type_x) {
 //   inv_rms[ih, it] = rsqrt(mean(x^2) + eps) -> hc_scales[it * hc + ih]
 //   xn = (x * inv_rms) * w_norm -> quantized directly to block_q8_1_mmq (no intermediate xn tensor in HBM).
 // One CUDA block per (ih, it); blockDim.x is a multiple of WARP_SIZE (n_embd / 4 when n_embd <= 2048, else 512 with vpt = 2).
+// SPDX-SnippetEnd
 template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout, int vpt>
 static __global__ void dsv4_hc_post_rms_q8_1_f32(
         const float * __restrict__ x_in,
@@ -505,6 +512,10 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
         const float   gate_scale_in,
         const float   gate_scale_out,
         const float   eps) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     ggml_cuda_pdl_lc();
 
     const int64_t it      = blockIdx.x;
@@ -619,8 +630,13 @@ static __global__ void dsv4_hc_post_rms_q8_1_f32(
             }
         }
     }
+    // SPDX-SnippetEnd
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 template <bool has_post, bool gated, mmq_q8_1_ds_layout ds_layout>
 static void dsv4_hc_post_rms_q8_1_launch_vpt(
         const ggml_cuda_kernel_launch_params & launch_params,
@@ -691,6 +707,7 @@ static void dsv4_hc_post_rms_q8_1_launch_ds(
             GGML_ABORT("unsupported mmq_q8_1_ds_layout");
     }
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         ggml_backend_cuda_context & ctx,
@@ -703,6 +720,10 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
         const ggml_type type_w_down,
         void * src1_q8_1,
         float * hc_scales) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     GGML_ASSERT(x_in->type == GGML_TYPE_F32 && ggml_is_contiguous(x_in));
     GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm));
 
@@ -757,6 +778,7 @@ void ggml_cuda_op_dsv4_hc_post_rms_q8_1(
     const dim3 grid_dims((unsigned int) n_tokens, (unsigned int) hc, 1);
     const dim3 block_dims((unsigned int) block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+    // SPDX-SnippetEnd
     const mmq_q8_1_ds_layout ds_layout = dsv4_hc_q8_1_ds_layout(type_w_down);
 
     if (has_post) {

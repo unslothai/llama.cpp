@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2019,6 +2021,10 @@ static bool ggml_cuda_hc_prompt_fuse_enabled() {
     return enabled;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct ggml_cuda_hc_prompt_match {
     const ggml_tensor * sc_in    = nullptr;
     const ggml_tensor * sc_out   = nullptr;
@@ -2065,6 +2071,7 @@ static bool ggml_cuda_hc_prompt_mmq_type_supported(const ggml_tensor * mm, const
 //   [[SCALE ->] SIGMOID -> SCALE ->] DSV4_HC_POST (optional, comb == nullptr)
 //   -> RMS_NORM -> MUL(w_norm) -> RESHAPE(xn2) -> RESHAPE(xn3)
 //   -> MUL_MAT(mm_down) -> SCALE -> [VIEW ->] SILU -> MUL_MAT(mm_up) -> RESHAPE(g3) -> DSV4_HC_PRE(gated)
+// SPDX-SnippetEnd
 static bool ggml_cuda_match_hc_prompt(
         const ggml_cgraph * cgraph, const int i, const int device, ggml_cuda_hc_prompt_match & m) {
     if (!ggml_cuda_hc_prompt_fuse_enabled()) {
@@ -2077,6 +2084,10 @@ static bool ggml_cuda_match_hc_prompt(
         return false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     m = {};
     const ggml_tensor * node = cgraph->nodes[i];
     if (node->op != GGML_OP_SCALE && node->op != GGML_OP_UNARY &&
@@ -2294,6 +2305,7 @@ static bool ggml_cuda_match_hc_prompt(
     m.hc_pre  = hc_pre;
     m.n_nodes = n_ops;
     return true;
+    // SPDX-SnippetEnd
 }
 
 static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
