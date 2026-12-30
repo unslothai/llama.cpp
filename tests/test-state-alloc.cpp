@@ -14,6 +14,7 @@
 
 #if defined(__linux__)
 #include <malloc.h>
+#include <sys/mman.h>
 #endif
 
 #ifndef TEST_SET_EXACT_LIMIT // for a tree without it
@@ -78,7 +79,69 @@ static int test_hidden_buddyinfo() {
     return 0;
 }
 
+// no huge page may be left to the copy, where the kernel may compact for seconds for each of them. "rest": the server was idle for a moment and began
+// the buffer, "unasked": the kernel may give huge pages also to those who did not ask, and the server wants none. An own process for each
+static int test_left_to_the_copy(const std::string & mode) {
+#if defined(__linux__)
+    const bool rest = mode == "rest";
+    std::string thp;
+    std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), thp);
+    if (thp.empty() || thp.find("[never]") != std::string::npos) {
+        printf("%s: no huge pages here\n", mode.c_str());
+        return 0;
+    }
+    const std::string file = "test-state-alloc-" + mode + ".txt";
+    std::ofstream(file) << (rest ? "always defer defer+madvise [madvise] never" : "Node 0, zone   Normal   9 0 0 0 0 0 0 0 0 0 0") << std::endl;
+    setenv("LLAMA_STATE_THP_DEFRAG", rest ? file.c_str() : "/nonexistent/defrag", 1);
+    setenv("LLAMA_STATE_BUDDYINFO",  rest ? "/nonexistent/buddyinfo" : file.c_str(), 1);
+    for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
+        unsetenv(name);
+    }
+    const size_t size = size_t(200) << 20;
+    if (rest) {
+        const bool begun = common_state_prepare({ size }, size_t(1) << 30);
+        assert(begun);
+    }
+    char * ptr = static_cast<char *>(common_state_alloc(size));
+
+    // blocks of 2 MiB without a page: the copy would get a huge page there, if small pages are not asked for
+    size_t n_missing = 0;
+    for (size_t off = 0; off < size; off += size_t(2) << 20) {
+        unsigned char here = 0;
+        const int err = mincore(ptr + off, 4096, &here);
+        assert(err == 0);
+        n_missing += (here & 1) == 0;
+    }
+    std::ifstream f("/proc/self/smaps");
+    std::string line;
+    std::string flags; // of the mapping that holds the last byte
+    bool is_here = false;
+    while (std::getline(f, line)) {
+        unsigned long long beg = 0;
+        unsigned long long end = 0;
+        if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
+            is_here = beg <= (uintptr_t) (ptr + size - 1) && (uintptr_t) (ptr + size - 1) < end;
+        } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
+            flags = line + " ";
+        }
+    }
+    printf("%s: %zu of 100 blocks left to the copy, %s\n", mode.c_str(), n_missing, flags.c_str());
+    const bool small = flags.empty() || flags.find(" nh ") != std::string::npos;
+    assert(rest ? n_missing == 0 || small : small); // rest: small pages after a slow one
+    memset(ptr, 3, size);
+    common_state_free(ptr, size);
+    common_state_trim();
+    std::remove(file.c_str());
+#else
+    (void) mode;
+#endif
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && (std::string(argv[1]) == "rest" || std::string(argv[1]) == "unasked")) {
+        return test_left_to_the_copy(argv[1]);
+    }
     if (argc > 1 && std::string(argv[1]) == "hidden") {
         return test_hidden_buddyinfo();
     }

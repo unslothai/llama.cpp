@@ -3935,7 +3935,8 @@ static constexpr size_t COMMON_STATE_HUGE_ALIGN = size_t(2) << 20;
 // "defer+madvise"; on a host whose RAM is mostly page cache that stalls each new buffer for up to seconds
 static const std::string & common_state_thp_defrag() {
     static const std::string mode = [] {
-        std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
+        const char * env = getenv("LLAMA_STATE_THP_DEFRAG"); // another file instead of it, for tests
+        std::ifstream f(env ? env : "/sys/kernel/mm/transparent_hugepage/defrag");
         std::string line;
         if (!f || !std::getline(f, line)) {
             return std::string();
@@ -3954,6 +3955,20 @@ static bool common_state_thp_defrag_inline() {
 // here also a buffer that did not ask for huge pages waits for them
 static bool common_state_thp_defrag_always() {
     return common_state_thp_defrag() == "always";
+}
+
+// LLAMA_STATE_HUGE_STALL=0: huge pages of an unfinished buffer are left to the copy, as before
+static bool common_state_stall_rule() {
+    static const bool res = [] {
+        const char * env = getenv("LLAMA_STATE_HUGE_STALL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return res;
+}
+
+// a buffer that did not ask for huge pages waits for them, or may: the setting cannot be read
+static bool common_state_thp_may_wait_unasked() {
+    return common_state_thp_defrag_always() || (common_state_stall_rule() && common_state_thp_defrag().empty());
 }
 
 // LLAMA_STATE_BUDDYINFO: another file instead of it, for tests
@@ -4327,10 +4342,14 @@ static void * common_state_alloc_impl(size_t size) {
             char * ptr = static_cast<char *>(std::exchange(pool.part_ptr, nullptr));
             const size_t done = pool.part_done;
             const size_t cap  = pool.part_cap;
+            const bool   huge = pool.part_huge;
             pool.capacity[ptr] = cap;
             pool.bytes += cap;
             lock.unlock();
-            common_state_populate(ptr + done, cap - done);
+            // the rest needs the same watch as a new buffer: without it each of its huge pages may wait for a compaction during the copy
+            if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_fault_huge(ptr + done, cap - done, cap - done))) {
+                common_state_populate(ptr + done, cap - done);
+            }
             return ptr;
         }
     }
@@ -4351,8 +4370,8 @@ static void * common_state_alloc_impl(size_t size) {
     bool is_ready = false;
     if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0) {
         is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap);
-    } else if (common_state_thp_defrag_always() && common_state_populate_threads() > 0) {
-        madvise(ptr, cap, MADV_NOHUGEPAGE);
+    } else if (common_state_thp_may_wait_unasked() && (common_state_stall_rule() || common_state_populate_threads() > 0)) {
+        madvise(ptr, cap, MADV_NOHUGEPAGE); // the kernel would try huge pages all the same, and nobody would see that they are slow
     }
     if (!is_ready) {
         common_state_populate(ptr, cap);
@@ -4494,7 +4513,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
             return false;
         }
         pool.part_huge = common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0;
-        if (!pool.part_huge && common_state_thp_defrag_always()) {
+        if (!pool.part_huge && common_state_thp_may_wait_unasked()) {
             madvise(ptr, cap, MADV_NOHUGEPAGE);
         }
         pool.part_ptr  = ptr;
@@ -4506,7 +4525,8 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     const size_t left = pool.part_cap - pool.part_done;
     const size_t n    = std::min(left, size_t(8) << 20);
     if (pool.part_huge && common_state_thp_defrag_inline()) {
-        common_state_fault_huge(beg, left, n);
+        const bool ok = common_state_fault_huge(beg, left, n);
+        pool.part_huge = ok || !common_state_stall_rule(); // the rest has small pages now
     }
     common_state_populate(beg, n);
     for (size_t off = 0; off < n; off += 4096) {
