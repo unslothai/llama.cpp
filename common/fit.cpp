@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -491,6 +493,10 @@ struct common_fit_draft_target {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // device memory each further context takes on dev beyond its buffers: its own backend, which on CUDA/HIP with the cuBLAS
 // handle created at init (GGML_CUDA_BLAS_PREINIT) holds a handle and workspace. A first backend loads what the process shares
 // (BLAS libraries), a second one shows the per-context part. Measured once per device; LLAMA_FIT_CTX_OVERHEAD=0: not counted
@@ -530,6 +536,7 @@ int64_t common_fit_backend_overhead(ggml_backend_dev_t dev) {
     }
     return overhead;
 }
+// SPDX-SnippetEnd
 
 // the extra model runs in a context of its own: one backend overhead on each device of the extra model
 static void common_fit_add_extra_ctx_overhead(const std::vector<ggml_backend_dev_t> & devs, const std::vector<ggml_backend_dev_t> & devs_extra,
@@ -1665,6 +1672,10 @@ void common_fit_print(
     printf("\n");
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #include "fit-host-budget.h"
 
 #if defined(_WIN32)
@@ -1897,3 +1908,4 @@ bool common_fit_extra_split(float * tensor_split, size_t n) {
     }
     return true;
 }
+// SPDX-SnippetEnd

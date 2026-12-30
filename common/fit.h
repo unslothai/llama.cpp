@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml.h"
@@ -52,6 +54,10 @@ void common_fit_print(
 
 void common_memory_breakdown_print(const llama_context * ctx);
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // devices the last common_fit_params left below their free memory target, e.g. the context is fixed by --fit-ctx and nothing
 // more could move to system memory: the fit still loads, so a projector or draft model loaded next goes into the missing memory
 struct common_fit_shortfall {
@@ -93,6 +99,7 @@ int64_t common_fit_backend_overhead(ggml_backend_dev_t dev);
 // dev_free: free memory per device, model_total: weight bytes of the whole model
 void common_fit_add_igpu_mapped_reserve(const std::vector<ggml_backend_dev_t> & devs, const std::vector<int64_t> & dev_free,
         int64_t model_total, bool weights_mapped, std::vector<int64_t> & margins);
+// SPDX-SnippetEnd
 
 // one row of the memory breakdown: a device, the host or another buffer type
 struct common_memory_breakdown_row {
