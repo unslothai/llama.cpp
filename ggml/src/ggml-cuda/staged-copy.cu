@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "staged-copy.h"
 
-#if defined(GGML_USE_HIP)
+#if !defined(GGML_USE_MUSA)
 
 #include "common-context.cuh"
 
@@ -23,11 +23,15 @@
 // (unslothai/unsloth#24619). Never seen on a card in a slot. The direct copies are the likely cause, so such cards use the buffer for single tensors too.
 // Saved chats use it on every card but RDNA2 (RX 6000): on an R9700 a save took 74 ms instead of 121 and a restore 52 instead of 94, on a Radeon PRO
 // W6800 it was slower than the direct copy. Loading a model stays as it was.
+//
+// NVIDIA: batch-copy.cu pins the memory of the whole chat for each save and restore. With 4 KiB pages that is a large part of the time. On an RTX 4090
+// a save of 436 MiB took 138 ms this way instead of 195 (with pages of 4 KiB in both), and the times of equal saves no longer differ by 3 times.
 
 static constexpr int    STAGED_N_SLOTS   = 4;
 static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less than this goes through the runtime's own buffer
 static constexpr int    STAGED_MAX_THREADS = 4;
 
+#ifdef GGML_USE_HIP
 // Linux marks a PCI device below an external port (Thunderbolt, USB4) as removable
 static bool staged_card_is_external(const int device) {
 #ifdef __linux__
@@ -45,8 +49,10 @@ static bool staged_card_is_external(const int device) {
     return false;
 #endif
 }
+#endif
 
 bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
+#ifdef GGML_USE_HIP
     static const int mode = [] {
         const char * e = getenv("GGML_HIP_STAGED_COPY");
         return getenv("GGML_CUDA_NO_PINNED") != nullptr ? 0 : e != nullptr && *e != 0 ? (atoi(e) != 0 ? 1 : 0) : -1;
@@ -67,12 +73,36 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
         return res;
     }();
     return device >= 0 && (size_t) device < external.size() && external[device];
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(many);
+    return false;
+#endif
 }
 
-// a quarter of the buffer: GGML_HIP_STAGED_COPY_MIB for all of it (default 8)
+bool ggml_cuda_staged_copy_state_enabled() {
+#if !defined(GGML_USE_HIP) && defined(__linux__) && defined(__x86_64__)
+    static const bool res = [] {
+        const char * e = getenv("GGML_CUDA_STAGED_COPY");
+        // fewer threads than STAGED_MAX_THREADS move the data slower than the card reads pinned memory
+        return getenv("GGML_CUDA_NO_PINNED") == nullptr && (e != nullptr && *e != 0 ? atoi(e) != 0 : std::thread::hardware_concurrency() >= 2*STAGED_MAX_THREADS);
+    }();
+    return res;
+#else
+    return false;
+#endif
+}
+
+#ifdef GGML_USE_HIP
+#define STAGED_ENV "GGML_HIP_STAGED_COPY"
+#else
+#define STAGED_ENV "GGML_CUDA_STAGED_COPY"
+#endif
+
+// a quarter of the buffer: GGML_HIP_STAGED_COPY_MIB or GGML_CUDA_STAGED_COPY_MIB for all of it (default 8)
 static size_t staged_slot_size() {
     static const size_t size = [] {
-        const char * e = getenv("GGML_HIP_STAGED_COPY_MIB");
+        const char * e = getenv(STAGED_ENV "_MIB");
         return (size_t) std::min(256, std::max(1, e != nullptr && *e != 0 ? atoi(e) : 8))*1024*1024/STAGED_N_SLOTS;
     }();
     return size;
@@ -118,7 +148,7 @@ struct staged_part {
 } // namespace
 
 bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda_staged_seg * segs, const size_t n_segs, const bool many) {
-    if (!ggml_cuda_staged_copy_enabled(device, many)) {
+    if (!ggml_cuda_staged_copy_enabled(device, many) && !(many && ggml_cuda_staged_copy_state_enabled())) {
         return false;
     }
     size_t total = 0;
@@ -255,7 +285,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
     static bool logged = false; // under the lock
     if (!logged) {
         logged = true;
-        GGML_LOG_INFO("%s: copies through a pinned buffer (GGML_HIP_STAGED_COPY=0 turns it off): engaged (%s, %zu pieces, %.1f MiB, %d threads)\n", __func__, to_host ? "to the host" : "to the card", n_segs, total/1024.0/1024.0, nth);
+        GGML_LOG_INFO("%s: copies through a pinned buffer (" STAGED_ENV "=0 turns it off): engaged (%s, %zu pieces, %.1f MiB, %d threads)\n", __func__, to_host ? "to the host" : "to the card", n_segs, total/1024.0/1024.0, nth);
     }
     return true;
 }
@@ -263,6 +293,10 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
 #else
 
 bool ggml_cuda_staged_copy_enabled(int, bool) {
+    return false;
+}
+
+bool ggml_cuda_staged_copy_state_enabled() {
     return false;
 }
 
