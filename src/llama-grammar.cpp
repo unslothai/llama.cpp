@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1401,6 +1403,10 @@ struct llama_grammar_piece_filter {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Only an ASCII-bounded character class can rule out the high-byte subtree.
 static bool grammar_index_ascii(const llama_grammar_element * p) {
     do {
@@ -1570,6 +1576,7 @@ static bool grammar_index_apply(const llama_grammar & grammar, llama_token_data_
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 void llama_grammar_accept(struct llama_grammar * grammar, uint32_t chr) {
     llama_grammar_stacks stacks_new;

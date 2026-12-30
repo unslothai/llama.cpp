@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-vocab.h"
 
 #include "ggml.h"
@@ -4718,6 +4720,10 @@ enum llama_vocab_pre_type llama_vocab::get_pre_type() const {
     return pimpl->pre_type;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Admit only complete, canonical UTF-8 without embedded NULs. Keep unusual
 // encodings in the original decoder, which can discard an earlier prefix.
 static bool grammar_index_word(const std::string & s, bool & plain) {
@@ -4794,6 +4800,7 @@ const llama_grammar_index & llama_vocab::grammar_index() const {
     });
     return *pimpl->grammar_index;
 }
+// SPDX-SnippetEnd
 
 uint32_t llama_vocab::n_tokens() const {
     return (uint32_t) pimpl->id_to_token.size();
