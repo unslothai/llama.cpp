@@ -1,4 +1,6 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 
 # ensure grandparent path is in sys.path
@@ -342,6 +344,10 @@ def test_completion_without_tool_call_fast(template_name: str, n_predict: int, t
     do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @pytest.mark.parametrize("tools", [None, [TEST_TOOL]])
 @pytest.mark.parametrize("opening", ["<|channel><channel|>", "<|channel> ability:"])
 def test_gemma4_channel_without_thought(opening: str, tools: list[dict] | None, tmp_path):
@@ -377,6 +383,7 @@ def test_gemma4_channel_without_thought(opening: str, tools: list[dict] | None, 
     parts = [p for p in parts if p]
     assert len(parts) > 1
     assert "".join(parts) == message["content"]
+# SPDX-SnippetEnd
 
 
 @pytest.mark.slow

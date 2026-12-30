@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 //  Tests chat handling, including grammar genration and parsing for tool calling, for various templates.
 //
 //  Also acts as a CLI to generate a Markdown summary of the formats of Jinja templates,
@@ -10385,6 +10387,10 @@ static void test_qwen4_chat_session() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Output the format of the template does not describe: the text arrives, streamed and whole, and no broken tool call does
 static void test_chat_session_unparsed_output() {
     LOG_DBG("%s\n", __func__);
@@ -10462,6 +10468,7 @@ static void test_chat_session_unparsed_output() {
         }
     }
 }
+// SPDX-SnippetEnd
 
 static void test_chat_json_depth() {
     LOG_DBG("%s\n", __func__);
