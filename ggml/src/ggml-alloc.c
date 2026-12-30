@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -1222,6 +1224,10 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_ALLOC_CHECK_CHUNKS=trace: log each plan that the chunk check below sends back to a reserve
 static bool ggml_gallocr_trace_chunks(void) {
     static int trace = -1;
@@ -1253,6 +1259,7 @@ static bool ggml_gallocr_chunks_lost(ggml_gallocr_t galloc) {
     }
     return false;
 }
+// SPDX-SnippetEnd
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
