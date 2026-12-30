@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -824,6 +826,10 @@ struct test_argmax : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Ties both inside a workgroup and between workgroups. These maxima all belong
 // to lane zero in the original Vulkan reduction; it must retain the first ID.
 struct test_argmax_lane_ties : public test_argmax {
@@ -863,6 +869,7 @@ struct test_argmax_lane_ties : public test_argmax {
         return strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0 ? 0.0 : 1.0;
     }
 };
+// SPDX-SnippetEnd
 
 // GGML_OP_COUNT_EQUAL
 struct test_count_equal : public test_case {
