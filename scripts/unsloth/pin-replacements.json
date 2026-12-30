@@ -1385,6 +1385,126 @@
       "replaces": "unslothai#887",
       "lines": 9,
       "why": "with little free RAM a chat keeps its last checkpoints instead of making none; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1117",
+      "replaces": "unslothai#1062",
+      "lines": 2,
+      "why": "the step that gives up old checkpoints now first asks whether the new one fits in their place; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1117",
+      "replaces": "unslothai#1103",
+      "lines": 15,
+      "why": "the step that gives up old checkpoints now first asks whether the new one fits in their place; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1118",
+      "replaces": "unslothai#1020",
+      "lines": 1,
+      "why": "the size of a new state also counts what giving up old checkpoints brings back; LLAMA_SERVER_CACHE_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#1104",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#781",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1119",
+      "replaces": "unslothai#1118",
+      "lines": 1,
+      "why": "the prompt cache chooses in another order what it gives up; LLAMA_SERVER_CACHE_KEEP_CKPT=0 and LLAMA_SERVER_CACHE_DISK_EVICT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1120",
+      "replaces": "unslothai#1103",
+      "lines": 1,
+      "why": "the copy of a chat that leaves its slot may use the RAM down to 512 MiB; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1120",
+      "replaces": "unslothai#887",
+      "lines": 3,
+      "why": "the copy of a chat that leaves its slot may use the RAM down to 512 MiB; LLAMA_SERVER_RAM_KEEP_CKPT=0 = as before"
+    },
+    {
+      "pin": "unslothai#1121",
+      "replaces": "unslothai#585",
+      "lines": 1,
+      "why": "CUDA has a limit of its own for this path; LLAMA_QSA_ALLFIT_MAX_TOKENS=0 = as before"
+    },
+    {
+      "pin": "unslothai#1124",
+      "replaces": "unslothai#583",
+      "lines": 4,
+      "why": "a score that is not a number is treated as the lowest one; all other picks stay"
+    },
+    {
+      "pin": "unslothai#1127",
+      "replaces": "unslothai#977",
+      "lines": 1,
+      "why": "the CUDA path also takes cards before Turing; the others keep their path"
+    },
+    {
+      "pin": "unslothai#1130",
+      "replaces": "unslothai#514",
+      "lines": 6,
+      "why": "the prompt chunk has a limit and mapped experts count as used RAM; --fit-ubatch off = no growth"
+    },
+    {
+      "pin": "unslothai#1131",
+      "replaces": "unslothai#839",
+      "lines": 7,
+      "why": "the loading of the driver library moves into a function that also reads how much of the card is in use; GGML_CUDA_GRAPH_OOM_TRY=0 = as before"
+    },
+    {
+      "pin": "unslothai#1132",
+      "replaces": "unslothai#796",
+      "lines": 3,
+      "why": "one more condition before the cache is built; only with LLAMA_KV_LEND_SKIP_REFUSED=1"
+    },
+    {
+      "pin": "unslothai#1132",
+      "replaces": "unslothai#854",
+      "lines": 4,
+      "why": "one more condition before the cache is built; only with LLAMA_KV_LEND_SKIP_REFUSED=1"
+    },
+    {
+      "pin": "unslothai#1134",
+      "replaces": "unslothai#536",
+      "lines": 1,
+      "why": "one slow page alone no longer turns huge pages off; LLAMA_STATE_HUGE_STALL=0 = as before"
+    },
+    {
+      "pin": "unslothai#1134",
+      "replaces": "unslothai#976",
+      "lines": 8,
+      "why": "one slow page alone no longer turns huge pages off; LLAMA_STATE_HUGE_STALL=0 = as before"
+    },
+    {
+      "pin": "unslothai#1137",
+      "replaces": "unslothai#385",
+      "lines": 2,
+      "why": "one copy of the mask per slice is shared; LLAMA_INKLING_SHARE_CHUNK_MASK=0 = as before"
+    },
+    {
+      "pin": "unslothai#1139",
+      "replaces": "unslothai#936",
+      "lines": 1,
+      "why": "a test only"
+    },
+    {
+      "pin": "unslothai#1107",
+      "replaces": "unslothai#837",
+      "lines": 1,
+      "why": "the FP32 total of the tile kernel is divided before it goes back to FP16; NVIDIA keeps its lines"
     }
   ]
 }
