@@ -130,6 +130,32 @@
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static dl_handle_ptr ggml_cuda_nvml_library() {
+#if defined(_WIN32)
+    // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
+    dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    if (!library) {
+        const DWORD size = GetEnvironmentVariableW(L"ProgramW6432", nullptr, 0);
+        if (size > 0) {
+            std::wstring path(size, L'\0');
+            const DWORD length = GetEnvironmentVariableW(L"ProgramW6432", &path[0], size);
+            if (length > 0 && length < size) {
+                path.resize(length);
+                path += L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+                if (fs::path(path).is_absolute()) {
+                    library.reset(LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+                }
+            }
+        }
+    }
+#else
+    dl_handle_ptr library(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL));
+#endif // defined(_WIN32)
+    return library;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+
 #define GGML_LOG_WARN_ONCE(str) \
     { static std::once_flag warn_flag; std::call_once(warn_flag, []() { GGML_LOG_WARN(str); }); }
 
@@ -667,26 +693,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     total_vram = 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#if defined(_WIN32)
-    // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
-    dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
-    if (!library) {
-        const DWORD size = GetEnvironmentVariableW(L"ProgramW6432", nullptr, 0);
-        if (size > 0) {
-            std::wstring path(size, L'\0');
-            const DWORD length = GetEnvironmentVariableW(L"ProgramW6432", &path[0], size);
-            if (length > 0 && length < size) {
-                path.resize(length);
-                path += L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
-                if (fs::path(path).is_absolute()) {
-                    library.reset(LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
-                }
-            }
-        }
-    }
-#else
-    dl_handle_ptr library(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL));
-#endif // defined(_WIN32)
+    dl_handle_ptr library = ggml_cuda_nvml_library();
     const auto get_symbol = [&](const char * name) {
 #if defined(_WIN32)
         return library ? GetProcAddress(library.get(), name) : nullptr;
@@ -4245,6 +4252,70 @@ static size_t ggml_cuda_graph_reserve() {
     return reserve;
 }
 
+// memory of the device that no program uses, as the driver counts it, 0 = unknown.
+// tests: GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE=N, always N MiB
+static size_t ggml_cuda_driver_free(int device) {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE");
+    if (env != nullptr && *env != '\0') {
+        return (size_t) std::max(atoi(env), 0) << 20;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    struct nvml_api {
+        dl_handle_ptr library = ggml_cuda_nvml_library();
+        decltype(&nvmlDeviceGetHandleByPciBusId_v2) get_device = nullptr;
+        decltype(&nvmlDeviceGetMemoryInfo)          get_memory = nullptr;
+
+        nvml_api() {
+            const auto get = [&](const char * name) {
+#if defined(_WIN32)
+                return library ? GetProcAddress(library.get(), name) : nullptr;
+#else
+                return library ? dlsym(library.get(), name) : nullptr;
+#endif
+            };
+            const auto init = reinterpret_cast<decltype(&nvmlInit_v2)>(get("nvmlInit_v2"));
+            if (init != nullptr && init() == NVML_SUCCESS) {
+                get_device = reinterpret_cast<decltype(get_device)>(get("nvmlDeviceGetHandleByPciBusId_v2"));
+                get_memory = reinterpret_cast<decltype(get_memory)>(get("nvmlDeviceGetMemoryInfo"));
+            }
+        }
+    };
+    static const nvml_api & api = *new nvml_api(); // kept until the process ends, no call into the driver at exit
+    char          id[32] = {};
+    nvmlDevice_t  dev    = nullptr;
+    nvmlMemory_t  mem    = {};
+    if (api.get_device != nullptr && api.get_memory != nullptr &&
+            cudaDeviceGetPCIBusId(id, sizeof(id), ggml_cuda_get_physical_device(device)) == cudaSuccess &&
+            api.get_device(id, &dev) == NVML_SUCCESS && api.get_memory(dev, &mem) == NVML_SUCCESS) {
+        return mem.free;
+    }
+    (void) cudaGetLastError();
+#endif
+    GGML_UNUSED(device);
+    return 0;
+}
+
+// GGML_CUDA_GRAPH_OOM_TRY (=1 on, =0 off, default on where Windows manages the memory of the card): cudaMemGetInfo reports less than the
+// driver there: an RTX 5090 with 471 free MiB by the driver reported 0, and a decode without captures wrote at 0.64x. So a capture that
+// does not fit by that number is tried when the driver still has GGML_CUDA_GRAPH_TRY_SPARE afterwards. Never below that: Windows
+// would move memory of this or another program to RAM. If CUDA refuses the capture, the graph runs without one
+static constexpr size_t GGML_CUDA_GRAPH_TRY_SPARE = (size_t) 256 << 20;
+
+static bool ggml_cuda_graph_oom_try(int device, size_t size) {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_TRY"); // read only where a capture is due and memory is short
+    bool enabled = env != nullptr && atoi(env) != 0;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (env == nullptr || *env == '\0') {
+        int tcc = 1; // the driver model that leaves the memory to CUDA alone
+        if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, ggml_cuda_get_physical_device(device)) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        enabled = tcc == 0;
+    }
+#endif
+    return enabled && ggml_cuda_driver_free(device) >= size + GGML_CUDA_GRAPH_TRY_SPARE;
+}
+
 // tests: GGML_CUDA_GRAPH_OOM_TEST_FREE=N, the device always reports N MiB free, as CUDA does when only destroyed executables free memory
 static bool ggml_cuda_graph_oom_test_free(size_t & free_b) {
     const char * env = getenv("GGML_CUDA_GRAPH_OOM_TEST_FREE");
@@ -4290,12 +4361,12 @@ static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, con
     }
 }
 
-static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, size_t free_b, int n_dropped, bool captured) {
-    static std::atomic<bool> logged[2] = { { false }, { false } };
+static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, size_t free_b, int n_dropped, bool captured, bool tried = false) {
+    static std::atomic<bool> logged[3] = { { false }, { false }, { false } };
     size_t test_free = 0;
-    if (!logged[captured].exchange(true) || ggml_cuda_graph_oom_test_free(test_free)) {
+    if (!logged[tried ? 2 : captured].exchange(true) || ggml_cuda_graph_oom_test_free(test_free)) {
         GGML_LOG_WARN("%s: device %d has %zu MiB free, too little for another CUDA graph: %d unused graphs destroyed, %s (GGML_CUDA_GRAPH_OOM_FALLBACK=0 off)\n",
-            __func__, cuda_ctx->device, free_b >> 20, n_dropped, captured ? "captured after that" : "this one runs without a capture");
+            __func__, cuda_ctx->device, free_b >> 20, n_dropped, tried ? "tried all the same" : captured ? "captured after that" : "this one runs without a capture");
     }
 }
 
@@ -4319,14 +4390,15 @@ static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, g
     // the memory of destroyed executables is not reported as free, but the next ones get it; if another backend took it,
     // the capture fails and the graph runs without it
     const bool   fits   = free_b >= size + low || ggml_cuda_graph_reuse_fits(cuda_ctx, n_nodes);
+    const bool   tried  = !fits && ggml_cuda_graph_oom_try(cuda_ctx->device, 2*size); // up to 8 KiB per node
     if (fits) {
         cuda_ctx->graph_nodes_freed -= std::min(cuda_ctx->graph_nodes_freed, (size_t) n_nodes);
     }
     if (n > 0 || !fits) {
-        ggml_cuda_graph_oom_log(cuda_ctx, free_b, n, fits);
+        ggml_cuda_graph_oom_log(cuda_ctx, free_b, n, fits, tried);
     }
-    graph->oom_time = fits ? 0 : ggml_time_us();
-    return fits;
+    graph->oom_time = fits || tried ? 0 : ggml_time_us();
+    return fits || tried;
 }
 
 // destroys the executables of a graph, the next evaluation starts from the warmup again
