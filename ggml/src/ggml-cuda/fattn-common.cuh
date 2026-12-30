@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-arch.cuh"
@@ -593,6 +595,10 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #ifdef GGML_USE_HIP
 // Bit masks (ggml_top_k_mask_bits): the mask stride of the kernels is this flag | words per row.
 #define FATTN_BIT_MASK_FLAG (1 << 30)
@@ -628,6 +634,7 @@ static __global__ void fattn_bit_mask_batches(
     occ[id] = res;
 }
 #endif // GGML_USE_HIP
+// SPDX-SnippetEnd
 
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -146,6 +148,10 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             vec);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #ifdef GGML_USE_HIP
 // one bit per cell instead of one fp16 value: one block per row clears its words, then sets the bits of the live picks and the extra cells
 static __global__ void top_k_mask_bits_kernel(
@@ -213,6 +219,7 @@ static void top_k_mask_bits_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * 
         (int64_t) (top_k->nb[1]/4), (int64_t) (score->nb[1]/4), (int64_t) (blocks->nb[1]/4), (int64_t) (extra->nb[1]/4));
 }
 #endif // GGML_USE_HIP
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (ggml_cuda_qsa_topk_sparse_skip(dst)) {
