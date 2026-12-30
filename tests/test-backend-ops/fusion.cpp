@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4106,6 +4108,10 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // TOP_K_MASK feeding FLASH_ATTN_EXT as its mask (QSA): picked pools of kpool cells plus a tail of extra cells
 struct test_qsa_topk_fa : public test_case {
     const int64_t     n_kv;
@@ -4239,6 +4245,7 @@ struct test_qsa_topk_fa : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
