@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -990,6 +992,10 @@ public:
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // set_input_allfit_mask for the compact I32 [2, n_tokens] pool range mask: the same cells, only the visible
     // blocks [lo, hi) of each token are walked
     void set_input_allfit_mask_range() {
@@ -1038,6 +1044,7 @@ public:
             fill((float *) allfit_mask->data);
         }
     }
+    // SPDX-SnippetEnd
 
     // the cells are the ubatch tokens, the blocks are kpool consecutive tokens of one sequence
     void set_input_no_mem(const llama_ubatch * ubatch) {
