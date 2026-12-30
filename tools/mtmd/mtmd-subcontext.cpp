@@ -196,11 +196,11 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
     return sig;
 }
 
-// LLAMA_MMPROJ_VISIT_EXACT=0: what a picture needs next to its compute buffer is reckoned as before, without the weights that the backend converts
-// for a matrix product and without the memory of its BLAS library
+// LLAMA_MMPROJ_VISIT_EXACT=1 (default 0): what a picture needs next to its compute buffer counts the weights that the backend converts for a matrix
+// product and the memory of its BLAS library too. Off, since with the reserve of 384 MiB it would send pictures to the CPU that fit
 static bool mtmd_visit_exact() {
     const char * env = getenv("LLAMA_MMPROJ_VISIT_EXACT");
-    return env == nullptr || atoi(env) != 0;
+    return env != nullptr && atoi(env) != 0;
 }
 
 // what ggml-cuda (and HIP) allocates in its pool for the matrix products of half precision weights: both the input and the result as F16
