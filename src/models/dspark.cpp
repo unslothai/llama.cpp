@@ -283,7 +283,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_inkling2_embd(ggml_tensor * 
     GGML_ASSERT(n_seq > 0 && n_tokens % n_seq == 0 && "Inkling2 DSpark requires equal-size blocks");
     const int64_t rows = n_tokens/n_seq;
     auto * anchor = ggml_cont_1d(ctx0, ggml_view_2d(ctx0, inp_tokens, 1, n_seq, rows*inp_tokens->nb[0], 0), n_seq);
-    auto * inpL = ggml_get_rows(ctx0, target.tok_embd, anchor);
+    auto * inpL = build_get_rows_scaled(target.tok_embd, anchor);
     inpL = ggml_mul(ctx0, ggml_rms_norm(ctx0, inpL, target.hparams.f_norm_rms_eps), target.tok_norm);
     inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_seq);
     if (rows > 1) {

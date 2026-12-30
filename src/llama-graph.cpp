@@ -3600,7 +3600,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
 
     bool tok_host = host_gather && !has_mixed && n_embd_inp == n_embd && llm_graph_host_rows_supported(tok_embd) &&
-        tok_embd->ne[0] == n_embd && !(hdmd && hdmd->inv.count(tok_embd));
+        tok_embd->ne[0] == n_embd && !(hdmd && hdmd->inv.count(tok_embd)) && get_weight_scale(tok_embd) == nullptr;
     for (const auto & lora : *loras) {
         tok_host = tok_host && lora.first->get_weight(tok_embd) == nullptr;
     }
