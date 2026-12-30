@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4116,6 +4118,10 @@ struct test_moe_down_sum : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The routed experts of Inkling 2 as llama-graph builds them: gate and up in one matrix, the SiTU activation, down, the weighted sum
 struct test_moe_ffn_situ : public test_case {
     const ggml_type type;
@@ -4178,6 +4184,7 @@ struct test_moe_ffn_situ : public test_case {
         init_mul_mat_id_tensors(ctx, n_mats);
     }
 };
+// SPDX-SnippetEnd
 
 enum mul_mat_add_mode {
     MUL_MAT_ADD_MM_RES,     // mm + res
