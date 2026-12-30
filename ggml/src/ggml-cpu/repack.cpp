@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -4554,6 +4556,10 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
     virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Width-routed MUL_MAT_ID (GGML_CPU_REPACK_MMID_GEMM=1): at prompt widths, run each expert's routed
 // rows through the repacked gemm kernel (4-row interleaved activations) instead of one gemv per
 // row. The activations are the same row-quantized src1 blocks the gemv path reads (from_float);
@@ -4605,6 +4611,7 @@ template <int64_t INTER_SIZE, ggml_type PARAM_TYPE>
 static constexpr bool ggml_repack_mmid_gemm_supported() {
     return (INTER_SIZE == 4 || INTER_SIZE == 8) && PARAM_TYPE == GGML_TYPE_Q8_0;
 }
+// SPDX-SnippetEnd
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
 
