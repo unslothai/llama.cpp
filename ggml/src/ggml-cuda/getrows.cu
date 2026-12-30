@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
@@ -132,6 +134,10 @@ static __global__ void k_get_rows_float_vec(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // vector width for the type-converting path: the wider of load and store is capped at 16 bytes
 template<typename src0_t, typename dst_t>
 struct get_rows_vec_width {
@@ -218,6 +224,7 @@ static __global__ void k_get_rows_float_flat(
 
 // max elements (or int4 vectors) per row for k_get_rows_float_flat
 #define GET_ROWS_FLAT_MAX_NE00 64
+// SPDX-SnippetEnd
 
 template<typename grad_t, typename dst_t>
 static __global__ void k_get_rows_back_float(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
@@ -373,6 +375,10 @@ static void launch_mm_ids_helper_switch_n_expert_used(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Stable counting sort: the same mapping as mm_ids_helper, with work proportional to the number of assignments instead of n_experts*n_tokens.
 // It sorts into n_experts + 1 buckets: bucket 0 holds the skipped slots (id -1), bucket e + 1 expert e, so the skipped slots come first as in mm_ids_helper.
 
@@ -792,6 +798,7 @@ void ggml_cuda_launch_mm_ids_sort(
     MM_IDS_SWITCH(launch_mm_ids_counting_sort<neu>(pool, ids, ids_src1, ids_dst, expert_bounds,
         n_experts, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, stream));
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_launch_mm_ids_helper(
         ggml_cuda_pool & pool,
