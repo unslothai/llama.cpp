@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -637,6 +639,10 @@ struct test_mul_mat_id_dup : public test_mul_mat_id {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MUL_MAT_ID with fixed per-expert token counts around the 16 / 64 / 128 column edges of the CUDA kernels and optionally
 // padded src1 rows. BF16 weights get a tight tolerance: every BF16 path accumulates in FP32.
 struct test_mul_mat_id_tiles : public test_case {
@@ -710,6 +716,7 @@ struct test_mul_mat_id_tiles : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 // MUL_MAT_ID with weights beyond the f16 range (|w| up to 1e5), which a BF16 weight can hold
 struct test_mul_mat_id_wide_range : public test_mul_mat_id {
