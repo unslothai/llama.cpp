@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-inkling.h"
 
@@ -3909,6 +3911,10 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // see llama_moe_cache::hold_host_locks
     struct host_locks {
         moe_cache_pins pins;
@@ -4143,6 +4149,7 @@ struct llama_moe_cache::impl {
         }
         return bytes;
     }
+    // SPDX-SnippetEnd
 
     // call only after the seeding ubatch has completed on the devices
     void seed_verify() {

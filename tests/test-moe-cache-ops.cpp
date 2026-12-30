@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // MoE cache internal ops and compute buffer borrowing, against a reference on the host
 // ggml_internal_cache_assign, ggml_internal_cache_fill, ggml_internal_cache_book, ggml_internal_host_call and ggml_internal_host_add
 // (see ggml-cuda/internal-ops.cu)
@@ -1080,6 +1082,10 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err, borrow
     return TEST_OK;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a layer-major prompt group of another context frees the compute buffer of an idle one (lm_lend_idle). The next small ubatch of that one
 // allocates it again, often at the same address and size: its banks have to be filled again, the results are those of a run that never lent
 static test_result test_borrow_idle(ggml_backend_dev_t dev, std::string & err) {
@@ -1182,6 +1188,7 @@ static test_result test_borrow_idle(ggml_backend_dev_t dev, std::string & err) {
     }
     return TEST_OK;
 }
+// SPDX-SnippetEnd
 
 struct test_case {
     std::string name;
