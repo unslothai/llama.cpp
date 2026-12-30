@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 from __future__ import annotations
 
 from typing import Callable, Iterable, TYPE_CHECKING
@@ -179,6 +181,10 @@ class Glm5vModel(KimiK25Model):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @ModelBase.register("KimiK3ForConditionalGeneration")
 class KimiK3VisionModel(MmprojModel):
     """Kimi-K3 MoonViT-3d vision tower (image path).
@@ -253,6 +259,7 @@ class KimiK3VisionModel(MmprojModel):
             name = name.replace(".proj.2.", ".proj.linear_2.")
 
         yield from super().modify_tensors(data_torch, name, bid)
+# SPDX-SnippetEnd
 
 
 @ModelBase.register("KimiK31ForConditionalGeneration")
