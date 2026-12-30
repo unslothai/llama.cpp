@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -879,6 +881,10 @@ bool llm_graph_input_attn_k_dsa_iswa::can_reuse(const llm_graph_params & params)
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Older graphs have only a dense mask. Overload resolution keeps their original path.
 template<class Input>
 static bool try_pack_base_rows(const Input &, const llama_ubatch *, long) {
@@ -920,6 +926,7 @@ static auto try_pack_base_rows(const Input & in, const llama_ubatch * ub, int)
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 void llm_graph_input_attn_kv_iswa::set_input_base(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
