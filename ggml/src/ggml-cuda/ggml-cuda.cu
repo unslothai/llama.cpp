@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -7115,6 +7117,10 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 #endif
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // "ggml_backend_experts_at": the expert products of graph with the weights w (a MUL_MAT_ID source) read expert e at
 // base + place[e]*w->nb[2] instead of w->data + e*w->nb[2], for one computation of the graph, in one piece or in several views.
 // The places must stay as they are until the products are done; place[e] >= 0, also for an expert without tokens, which is not read.
@@ -7173,6 +7179,7 @@ static bool ggml_backend_cuda_experts_at(ggml_backend_t backend, const ggml_cgra
     return true;
 #endif
 }
+// SPDX-SnippetEnd
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
