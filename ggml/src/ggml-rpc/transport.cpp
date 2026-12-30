@@ -1050,6 +1050,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
     if (!is_valid_fd(sockfd)) {
         return nullptr;
     }
+    auto owner = std::make_unique<impl>(sockfd); // closes the socket when a step below fails
     if (!set_no_delay(sockfd)) {
         LOG_ERROR("Failed to set TCP_NODELAY\n");
         return nullptr;
@@ -1067,7 +1068,7 @@ socket_ptr socket_t::connect(const char * host, int port) {
         return nullptr;
     }
     LOG_DBG("[%s] connected to %s:%d\n", __func__, host, port);
-    return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
+    return socket_ptr(new socket_t(std::move(owner)));
 }
 
 #ifdef _WIN32

@@ -155,6 +155,9 @@ llama_build_and_test(test-embd-host.cpp)
 # the weight scale of an NVFP4 token embedding (token_embd.scale)
 llama_build_and_test(test-nvfp4-token-embd.cpp)
 
+# an RPC server that is gone when the client ends
+llama_build_and_test(test-rpc-lost-server.cpp)
+
 # KV lending keeps the host experts page-locked while it makes the MoE cache again (on the mock GPU of test-moe-cache-loop-logits)
 # the mock GPU calls the CPU backend directly: not buildable with dynamic loading
 if (GGML_CPU AND NOT GGML_BACKEND_DL AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/test-moe-cache-loop-logits.cpp)
