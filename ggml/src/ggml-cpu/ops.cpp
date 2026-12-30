@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ops.h"
 
 #include "ggml-fa-hot.h"
@@ -5611,6 +5613,10 @@ static void ggml_compute_forward_get_rows_f32(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
 static void ggml_compute_forward_get_rows_hot(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -5649,6 +5655,7 @@ static void ggml_compute_forward_get_rows_hot(const ggml_compute_params * params
         }
     }
 }
+// SPDX-SnippetEnd
 
 void ggml_compute_forward_get_rows(
         const ggml_compute_params * params,

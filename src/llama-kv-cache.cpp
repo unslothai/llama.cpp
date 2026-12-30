@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -2029,6 +2031,10 @@ void llama_kv_cache::kv_resident_update(const slot_info & sinfo) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void llama_kv_cache::hot_init(uint32_t kv_size, bool offload, bool no_alloc) {
     const llama_kv_hot_params * req = llama_kv_hot_scope::request();
     if (!req || layers.empty() || hot_why) {
@@ -2319,6 +2325,7 @@ void llama_kv_cache::hot_failed(const llama_kv_hot_plan & plan) {
     hot_plan.promote.clear();
     hot_plan.pad.clear();
 }
+// SPDX-SnippetEnd
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
@@ -4945,6 +4952,10 @@ static std::vector<cell_run> cell_runs(const uint32_t * idxs, uint32_t n) {
     return runs;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 llama_kv_cache::slot_info llama_kv_cache::hot_find_cells(uint32_t strm, const std::vector<uint32_t> & saved) const {
     const auto & cells = v_cells[strm];
     const int64_t first = saved.front()/GGML_FA_HOT_BLOCK;
@@ -5197,6 +5208,7 @@ bool llama_kv_cache::state_read_data_hot(llama_io_read_i & io, uint32_t strm, co
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];

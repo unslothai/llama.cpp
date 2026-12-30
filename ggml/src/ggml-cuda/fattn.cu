@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -2334,6 +2336,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 #include "fattn-verify6-list.cuh"
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // one warp per listed cell: its row as q8_0, from the pool or widened from q4_0. Both types have one scale per 32 values, so
 // a q4_0 row is copied exactly: the same scale and the same integers
@@ -2532,6 +2538,7 @@ bool ggml_cuda_fattn_hot_in_place(const ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
     return ggml_cuda_flash_attn_ext_supported(device, &plain) && ggml_cuda_flash_attn_ext_get_alloc_size(device, &plain) > ggml_nbytes(&plain);
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)

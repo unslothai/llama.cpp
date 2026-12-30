@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -5974,6 +5976,10 @@ void ggml_flash_attn_ext_add_indexed_bias(
     ggml_flash_attn_ext_set_bias(a, bias, bias_idxs);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // blocks of cells in a second K/V type, see ggml-fa-hot.h
 
 #define GGML_FA_HOT_N_ROWS_PARAM     12
@@ -6066,6 +6072,7 @@ struct ggml_fa_hot ggml_flash_attn_ext_get_hot(const struct ggml_tensor * a) {
 
     return res;
 }
+// SPDX-SnippetEnd
 
 // ggml_flash_attn_back
 

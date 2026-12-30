@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 #include "ggml-vulkan-types.h"
 
@@ -1110,6 +1112,10 @@ struct vk_quantize_q8_1_push_constants {
     uint32_t num_blocks;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct vk_op_flash_attn_hot_push_constants {
     uint32_t n_kv;
     uint32_t ne1;
@@ -1142,6 +1148,7 @@ struct vk_op_flash_attn_hot_push_constants {
     uint32_t o_lm;
 };
 static_assert(sizeof(vk_op_flash_attn_hot_push_constants) <= 128, "sizeof(vk_op_flash_attn_hot_push_constants) must be <= 128");
+// SPDX-SnippetEnd
 
 struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t D;

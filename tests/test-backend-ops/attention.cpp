@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include "ggml-fa-hot.h"
@@ -2322,6 +2324,10 @@ struct test_flash_attn_ext_kv_rows_padding : public test_flash_attn_ext_kv_rows 
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_OP_FLASH_ATTN_EXT with blocks of 256 cells in a second K/V type (ggml-fa-hot.h), in the layout of a KV cache.
 // type_H = GGML_TYPE_COUNT: the same node without a pool (the plain arm of the timing)
 struct test_flash_attn_ext_hot : public test_case {
@@ -2695,6 +2701,7 @@ static void add_fa_hot_perf_cases(std::vector<std::unique_ptr<test_case>> & test
         }
     }
 }
+// SPDX-SnippetEnd
 
 void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
     std::default_random_engine rng(0);

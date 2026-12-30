@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1790,6 +1792,10 @@ static void server_mtp_default_n_max(common_params & params, const llama_model *
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // KV window (--kv-window) with a drafter on Vulkan: attention with several queries, as drafting needs it, is up to 2 times slower
 // there than over a q8_0 cache. The whole cache is made in the type of the window instead, never in the smaller type.
 // Not on a discrete AMD card: with 2 drafted tokens a call takes 11 to 20% less time there (R9700, Gemma-4-12B, 32K and 100K; Qwen3.5-9B 0 to 13%).
@@ -1853,6 +1859,7 @@ static void kv_window_check_draft(common_params & params) {
         return;
     }
 }
+// SPDX-SnippetEnd
 
 struct server_context_impl {
     friend struct server_context;
@@ -8043,6 +8050,10 @@ private:
         return res;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // KV window (--kv-window-slots): with more busy slots than windows in device memory the slots take turns, so that the recent
     // tokens of each move only between turns
     std::vector<int>     window_turn;      // slots of the current turn
@@ -8097,6 +8108,7 @@ private:
     bool window_waits(const server_slot & slot) const {
         return window_limited && std::find(window_turn.begin(), window_turn.end(), slot.id) == window_turn.end();
     }
+    // SPDX-SnippetEnd
 
     void pre_decode() {
         update_window_turn();

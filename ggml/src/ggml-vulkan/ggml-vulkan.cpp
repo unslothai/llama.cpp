@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include <atomic>
@@ -11536,6 +11538,10 @@ static void ggml_vk_try_direct_512(const vk_device& device, vk_fa_tuning_params&
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // K/V with blocks of cells in two types (ggml-fa-hot.h)
 
 static uint32_t ggml_vk_fa_hot_subgroup_size(const vk_device & device) {
@@ -11729,6 +11735,7 @@ static void ggml_vk_flash_attn_hot(ggml_backend_vk_context * ctx, vk_context & s
         GGML_LOG_INFO("%s: decode kernel for a KV cache with a window is on (head size %u, %u heads per workgroup, subgroup size %u)\n", __func__, DK, nh, sg);
     }
 }
+// SPDX-SnippetEnd
 
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
@@ -14264,6 +14271,10 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
 static bool ggml_vk_get_rows_hot_supported(const vk_device & device, const ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
@@ -14301,6 +14312,7 @@ static void ggml_vk_get_rows_hot(ggml_backend_vk_context * ctx, vk_context & sub
         { ggml_vk_tensor_subbuffer(ctx, src0), ggml_vk_tensor_subbuffer(ctx, src1), ggml_vk_tensor_subbuffer(ctx, hot),
           ggml_vk_tensor_subbuffer(ctx, map), ggml_vk_tensor_subbuffer(ctx, dst) }, pc, { nel, 1, 1 });
 }
+// SPDX-SnippetEnd
 
 void ggml_vk_get_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (dst->src[2]) {

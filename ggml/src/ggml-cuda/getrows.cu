@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
@@ -611,6 +613,10 @@ void get_rows_cuda(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rows of single heads of a K/V cache with blocks of cells in a second type (ggml_get_rows_set_hot)
 template <typename T>
 static __device__ __forceinline__ float get_rows_hot_value(const char * row, const int i) {
@@ -667,6 +673,7 @@ static void ggml_cuda_op_get_rows_hot(ggml_backend_cuda_context & ctx, ggml_tens
     else if (c == GGML_TYPE_Q8_0 && h == GGML_TYPE_Q8_0) { launch(k_get_rows_hot<block_q8_0, block_q8_0>); }
     else { GGML_ABORT("fatal error"); }
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (dst->src[2]) {
