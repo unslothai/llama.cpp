@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4105,6 +4107,10 @@ struct test_l2_norm_batch : public test_case {
         return out;
     }
 };
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Q8_0 products over one F32 activation column (CUDA multi-matrix F32-activation mat-vec).
 // pattern 0: a large product, ops on it, then a small one (GDN in_proj and beta / alpha); 1: five products (more than one launch
 // takes); 2: a Q4_0 product between two Q8_0 ones; 3: a copy into the second weight between the products
@@ -4157,6 +4163,7 @@ struct test_mul_mat_vec_f32_multi : public test_case {
         return 5e-4;
     }
 };
+// SPDX-SnippetEnd
 
 
 // Dense quantized products over one activation (CUDA multi-matrix mat-vec); row counts are not multiples of the rows per block.

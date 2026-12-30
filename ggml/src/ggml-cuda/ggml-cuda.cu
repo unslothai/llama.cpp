@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1960,6 +1962,10 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // mirrors the dispatch of ggml_cuda_mul_mat, so a member never changes kernels
 static bool ggml_cuda_mmvq_f32_multi_candidate(const ggml_backend_cuda_context * ctx, const ggml_tensor * node) {
     if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->view_src != nullptr ||
@@ -1990,6 +1996,7 @@ static bool ggml_cuda_mmvq_f32_multi_overlap(const ggml_tensor * a, const ggml_t
 }
 
 // later members run early, so no node in between may touch their output or src1; returns true if node i is done
+// SPDX-SnippetEnd
 static bool ggml_cuda_mmvq_f32_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_MMVQ_F32_MULTI");
     static constexpr int lookahead = 64;
