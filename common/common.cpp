@@ -68,6 +68,7 @@
 #include <sys/stat.h>
 #include <atomic>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 #endif
@@ -4244,7 +4245,13 @@ struct common_state_fill {
     char * const ptr;
     const size_t size;
     std::atomic<size_t> next{0};
-    std::vector<std::thread> workers;
+
+    // the threads are detached, so a saved chat that stays for hours keeps no stacks of finished ones. They begin when all are there: a new thread needs a
+    // stack, and the kernel lets it wait for the pages that the others are making
+    std::mutex              mutex;
+    std::condition_variable cv;
+    bool                    is_go = false;
+    int                     n_run = 0;
 
     common_state_fill(char * ptr, size_t size) : ptr(ptr), size(size) {}
 
@@ -4276,11 +4283,39 @@ struct common_state_fill {
         }
     }
 
-    void join() {
-        for (auto & w : workers) {
-            w.join();
+    static void start(const std::shared_ptr<common_state_fill> & fill, size_t n_thr) {
+        for (size_t i = 0; i < n_thr; i++) {
+            {
+                std::lock_guard<std::mutex> lock(fill->mutex);
+                fill->n_run++;
+            }
+            try {
+                std::thread([fill] {
+                    {
+                        std::unique_lock<std::mutex> lock(fill->mutex);
+                        fill->cv.wait(lock, [&] { return fill->is_go; });
+                    }
+                    fill->run();
+                    std::lock_guard<std::mutex> lock(fill->mutex);
+                    fill->n_run--;
+                    fill->cv.notify_all();
+                }).detach();
+            } catch (const std::exception &) {
+                std::lock_guard<std::mutex> lock(fill->mutex);
+                fill->n_run--;
+                break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
+            }
         }
-        workers.clear();
+        std::lock_guard<std::mutex> lock(fill->mutex);
+        fill->is_go = true;
+        fill->cv.notify_all();
+    }
+
+    // what is missing is not needed any more
+    void stop() {
+        next.store(size);
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return n_run == 0; });
     }
 };
 
@@ -4316,14 +4351,7 @@ static std::shared_ptr<common_state_fill> common_state_make_pages(char * ptr, si
         return nullptr;
     }
     auto fill = std::make_shared<common_state_fill>(ptr, size);
-    const size_t n_thr = std::min<size_t>(n_max, std::max<size_t>(1, size >> 24)); // 16 MiB or more for each
-    for (size_t i = 0; i < n_thr; i++) {
-        try {
-            fill->workers.emplace_back([fill_ptr = fill.get()] { fill_ptr->run(); });
-        } catch (const std::exception &) {
-            break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
-        }
-    }
+    common_state_fill::start(fill, std::min<size_t>(n_max, std::max<size_t>(1, size >> 24))); // 16 MiB or more for each
     return fill;
 }
 
@@ -4602,7 +4630,7 @@ static void * common_state_alloc_impl(size_t size) {
     } catch (...) {
         pool.capacity.erase(ptr);
         if (fill) {
-            fill->join();
+            fill->stop();
         }
         free(ptr);
         throw;
@@ -4630,8 +4658,7 @@ void common_state_free(void * ptr, size_t size) {
         }
     }
     if (fill) {
-        fill->next.store(fill->size); // what is missing is not needed any more
-        fill->join();
+        fill->stop();
     }
     // keep nothing back when the system is short of memory
     const bool keep = pool.limit > 0 && common_state_meminfo("MemAvailable:") >= (size_t(2) << 30);
