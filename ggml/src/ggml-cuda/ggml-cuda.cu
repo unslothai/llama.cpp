@@ -4271,6 +4271,12 @@ static size_t ggml_cuda_graph_driver_free(int physical_device) {
         }
 #if defined(_WIN32)
         dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+        wchar_t programs[MAX_PATH];
+        const DWORD length = library ? 0 : GetEnvironmentVariableW(L"ProgramW6432", programs, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) { // older drivers, as in ggml_cuda_init
+            library.reset(LoadLibraryExW((std::wstring(programs) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+        }
         const auto symbol = [&](const char * name) { return GetProcAddress(library.get(), name); };
 #else
         std::error_code ec;
