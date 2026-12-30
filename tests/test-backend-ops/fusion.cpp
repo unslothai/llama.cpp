@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1462,6 +1464,10 @@ struct test_loop_ctrl : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct test_vk_shexp_gate_add : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -1499,6 +1505,7 @@ struct test_vk_shexp_gate_add : public test_case {
         return out;
     }
 };
+// SPDX-SnippetEnd
 
 struct test_snake_fuse : public test_case {
     const ggml_type type;

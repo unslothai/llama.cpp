@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -18242,6 +18244,10 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_vk_shexp_gate_add_shape_ok(const vk_device & device,
         const ggml_tensor * mm, const ggml_tensor * sig,
         const ggml_tensor * mul, const ggml_tensor * add) {
@@ -18324,6 +18330,7 @@ static bool ggml_vk_can_fuse_shexp_gate_add(ggml_backend_vk_context * ctx, const
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
@@ -19753,6 +19760,10 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Runs from ggml_vk_graph_optimize_entry, right after the base reorder.
 static void ggml_vk_graph_optimize_shexp(ggml_backend_t backend, struct ggml_cgraph * graph, struct ggml_backend_graph_optimize_params * params) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
@@ -19913,6 +19924,7 @@ static void ggml_vk_graph_optimize_shexp(ggml_backend_t backend, struct ggml_cgr
         }
     }
 }
+// SPDX-SnippetEnd
 
 static void ggml_backend_vk_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     VK_LOG_DEBUG("ggml_backend_vk_event_record(backend=" << backend << ", event=" << event << ")");
