@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -6352,6 +6354,10 @@ private:
         preempt_reserved_for = head;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // [TAG_PREEMPT] Whether any request takes a step: neither parked, nor held, nor waiting for another one's prompt. If none does, no cell ever comes
     // free by itself.
     bool preempt_any_step() const {
@@ -6411,6 +6417,7 @@ private:
             return other.is_parent() && other.id < task.id && !on_endless && other.child_tasks.size() + 1 <= n_ending;
         });
     }
+    // SPDX-SnippetEnd
 
     // [TAG_PREEMPT] Resume order: arrival.
     bool preempt_resumes_before(const server_slot & a, const server_slot & b) const {

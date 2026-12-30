@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -11539,6 +11541,10 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     return mem->get_can_shift();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint32_t llama_n_seq_resident(const llama_context * ctx) {
     return ctx ? ctx->get_cparams().n_seq_resident : 0;
 }
@@ -11576,6 +11582,7 @@ int32_t llama_swa_n_cells(const llama_context * ctx, int32_t * n_window) {
 
     return (int32_t) iswa->get_swa()->get_size();
 }
+// SPDX-SnippetEnd
 
 bool llama_memory_shares_cells(llama_memory_t mem) {
     if (!mem) {
