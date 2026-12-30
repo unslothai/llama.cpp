@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "allreduce.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -203,6 +205,10 @@ static __global__ void ggml_cuda_ar_kernel(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP)
 // writes into the peer's memory so data crosses the link once and the spin is local; spin_limit_cycles > 0 only in the probe
 template <typename T_dst, typename T_wire>
@@ -312,6 +318,7 @@ static __global__ void ggml_cuda_ar_probe_check(const float * buf, int count, in
     }
 }
 #endif // !defined(GGML_USE_HIP)
+// SPDX-SnippetEnd
 
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
 // (which may be a lower-precision type than T_dst when the BF16 round-trip is
@@ -522,6 +529,10 @@ static void ggml_cuda_ar_wait_for_compute(
 }
 
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // peer access is per context: refcount the pairs we enabled so freeing one pipeline does not revoke it under another
 static std::mutex ggml_cuda_ar_peer_mutex;
 static int        ggml_cuda_ar_peer_refs[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
@@ -840,6 +851,7 @@ static bool ggml_cuda_ar_p2p_setup(ggml_cuda_ar_pipeline * p, char * why, size_t
     return true;
 #endif // defined(GGML_USE_HIP)
 }
+// SPDX-SnippetEnd
 
 // ---------------------------------------------------------------------------
 // Init / free
@@ -1044,6 +1056,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 // Dispatch
 // ---------------------------------------------------------------------------
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP)
 template <typename T_src, typename T_dst>
 static bool ggml_cuda_ar_allreduce_copy_impl_p2p(
@@ -1096,6 +1112,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl_p2p(
     return true;
 }
 #endif // !defined(GGML_USE_HIP)
+// SPDX-SnippetEnd
 
 // Asymmetric copy_impl: data sent over PCIe in T_src precision (one element of
 // nbytes per ne element); accumulated locally into a T_dst buffer.  When
