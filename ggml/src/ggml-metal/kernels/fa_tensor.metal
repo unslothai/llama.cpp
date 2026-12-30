@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -764,6 +766,10 @@ template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk128_h16")]] kernel
 template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 8>;
 template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 16>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the same for GT neighbouring query rows at once: they share one list, the union of their cells (kernel_flash_attn_ext_sel_idx).
 // A row does not see the cells that its own mask leaves out. 32 rows of the product = GT query rows times HG heads.
 // Simdgroup s scores C/NSG cells of a step over all dimensions, then sums the dimensions s*KD to s*KD + KD - 1 of V
@@ -1031,6 +1037,7 @@ template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk128_h8" )]] kerne
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk128_h16")]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 128, 16>;
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 8>;
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 16>;
+// SPDX-SnippetEnd
 
 #endif // OS 26.2
 
