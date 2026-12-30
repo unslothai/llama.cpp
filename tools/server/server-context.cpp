@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -6881,6 +6883,10 @@ private:
         });
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // several chats at once (server-step-plan.h): what the next step holds. Also closes the timing of the step before
     server_step_kind plan_step() {
         const int64_t t_now = ggml_time_us();
@@ -6920,6 +6926,7 @@ private:
 
         return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
     }
+    // SPDX-SnippetEnd
 
     void pre_decode() {
         // start populating the batch for this iteration
