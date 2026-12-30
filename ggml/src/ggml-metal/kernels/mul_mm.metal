@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -410,6 +412,10 @@ kernel void kernel_mul_mm_id_map0(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the same map in chunks of ntg = n_expert tokens, one threadgroup each: count, base, fill
 // hcnt [n_expert, n_chunks + 1]: the entries of an expert in a chunk, then the place of the first of them in the list
 // the row after the last chunk holds the padding slot of each expert
@@ -568,6 +574,7 @@ kernel void kernel_mul_mm_id_map_fill(
         ient += n_ents;
     }
 }
+// SPDX-SnippetEnd
 
 // kernel_mul_mm_id only writes the rows that an expert owns, so the skipped rows are zeroed here
 kernel void kernel_mul_mm_id_zero(
@@ -622,6 +629,10 @@ template [[host_name("kernel_mul_mm_id_map0_ne20_23")]] kernel kernel_mul_mm_id_
 template [[host_name("kernel_mul_mm_id_map0_ne20_24")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<24>;
 template [[host_name("kernel_mul_mm_id_map0_ne20_32")]] kernel kernel_mul_mm_id_map0_t kernel_mul_mm_id_map0<32>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 typedef decltype(kernel_mul_mm_id_map_count<1>) kernel_mul_mm_id_map_count_t;
 typedef decltype(kernel_mul_mm_id_map_fill<1>)  kernel_mul_mm_id_map_fill_t;
 
@@ -675,6 +686,7 @@ template [[host_name("kernel_mul_mm_id_map_fill_ne20_22")]] kernel kernel_mul_mm
 template [[host_name("kernel_mul_mm_id_map_fill_ne20_23")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<23>;
 template [[host_name("kernel_mul_mm_id_map_fill_ne20_24")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<24>;
 template [[host_name("kernel_mul_mm_id_map_fill_ne20_32")]] kernel kernel_mul_mm_id_map_fill_t kernel_mul_mm_id_map_fill<32>;
+// SPDX-SnippetEnd
 
 template<typename S0, typename S1, typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
 kernel void kernel_mul_mm_id(

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -626,6 +628,10 @@ kernel void kernel_mul_mm_id_tensor(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // up to 64 entries of an expert per tile: the weights are unpacked once for all of them, whole sub-blocks per thread
 // the products are those of kernel_mul_mm_id_tensor in the same order, 16 entries and 32 weights of K at a time
 template<typename block_q>
@@ -777,6 +783,7 @@ typedef decltype(kernel_mul_mm_id_tensor_sub<block_q4_K>) mul_mm_id_tensor_sub_t
 template [[host_name("kernel_mul_mm_id_tensor_sub_q4_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q4_K>;
 template [[host_name("kernel_mul_mm_id_tensor_sub_q5_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q5_K>;
 template [[host_name("kernel_mul_mm_id_tensor_sub_q6_K")]] kernel mul_mm_id_tensor_sub_t kernel_mul_mm_id_tensor_sub<block_q6_K>;
+// SPDX-SnippetEnd
 
 // matrix-matrix multiplication
 //
