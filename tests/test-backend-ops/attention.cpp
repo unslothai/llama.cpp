@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include "ggml-fa-hot.h"
@@ -586,6 +588,10 @@ struct test_flash_attn_ext_large_sum : public test_flash_attn_ext {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Attention without a mask over cells with the same key and value, like the patches of a plain area in a picture encoder,
 // or with a mask that hides nothing, like a long text.
 // The output is the value itself. One FP16 sum over all cells rounds each step in the same direction and is off by a few percent.
@@ -630,6 +636,7 @@ struct test_flash_attn_ext_spread : public test_flash_attn_ext {
         }
     }
 };
+// SPDX-SnippetEnd
 
 static void add_fa_q8_verify6_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Interleaved Q8 KV heads, three-token GQA-6 verification and dispatch controls.
