@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -5299,6 +5301,10 @@ static int check_share() {
     return n_fail;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // two images of a request go through the encoder together only when their grids are the same, not just the number of tokens
 //
@@ -5382,6 +5388,7 @@ static int check_batch_shape() {
     }
     return n_fail;
 }
+// SPDX-SnippetEnd
 
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);
