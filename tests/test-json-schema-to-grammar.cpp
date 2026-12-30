@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -554,6 +556,10 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         )"""
     });
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // "items": false allows no items, pydantic and zod emit it for empty and tuple arrays
     test({
         SUCCESS,
@@ -706,6 +712,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         R"""(false)""",
         ""
     });
+    // SPDX-SnippetEnd
 
     // items {} constrains nothing, the same as no items at all
     test({
