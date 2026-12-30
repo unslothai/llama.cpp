@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -1188,6 +1190,10 @@ void kernel_mul_mm_id_nax(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 constant bool FC_indexer_nax_w_const [[function_constant(FC_LIGHTNING_INDEXER + 1)]]; // head weights = args.w_val
 constant bool FC_indexer_nax_gather  [[function_constant(FC_LIGHTNING_INDEXER + 2)]]; // key i is the k row kcells[i]
 
@@ -1308,6 +1314,7 @@ typedef decltype(kernel_lightning_indexer_nax<half>) lightning_indexer_nax_t;
 
 template [[host_name("kernel_lightning_indexer_nax_f16")]] kernel lightning_indexer_nax_t kernel_lightning_indexer_nax<half>;
 template [[host_name("kernel_lightning_indexer_nax_f32")]] kernel lightning_indexer_nax_t kernel_lightning_indexer_nax<float>;
+// SPDX-SnippetEnd
 
 typedef decltype(kernel_mul_mm_id_nax<block_q4_K, 4>) mul_mm_id_nax_t;
 
