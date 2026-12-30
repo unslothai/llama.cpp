@@ -144,6 +144,32 @@ static void test_depth() {
     assert(sim_depth(4, 2, 10.0, 1.0, 10.0, 0.60, &g) == 1 && g > 1.05); // a step past 8 rows is dear: 4 chats draft 1
     assert(sim_depth(4, 7, 5.0, 3.0, 0.0, 0.35, &g) == 0 && g > 1.3);    // rows cost nearly a pass: no drafts
     assert(sim_depth(4, 7, 20.0, 0.6, 0.0, 0.75, &g) >= 3 && g > 0.97);
+    // Two writers. Only the first position usually pays; in the middle both copy.
+    // A slow capture on the first two steps of each shape must not distort the choice.
+    {
+        server_depth_load load;
+        load.init("1", 2);
+        const int us[] = { 4030, 5380, 6620 };
+        int prev = -1, skip = 0;
+        for (int i = 0; i < 480; ++i) {
+            const int d = load.pick(2);
+            assert(d >= 0 && d <= 2);
+            if (d != prev) {
+                prev = d;
+                skip = 2;
+            }
+            for (int j = 0; j < 2; ++j) {
+                const int k = (2*i + j) % 5;
+                const int hits = i >= 300 && i < 380 ? 2 : (k == 0) + (k < 3);
+                load.accept(d, std::min(d, hits));
+            }
+            load.step(2, d, skip > 0 ? 100000 : us[d]);
+            skip = std::max(0, skip - 1);
+            if (i >= 100 && i < 300) { assert(d == 1); }
+            if (i >= 320 && i < 380) { assert(d == 2); }
+            if (i >= 410)            { assert(d == 1); }
+        }
+    }
     // fixed lengths
     server_depth_load dl;
     dl.init("2:2,3:1,5:0", 3);
