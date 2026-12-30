@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
@@ -1068,6 +1070,10 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint64_t llama_mlock::available_memory() {
 #if defined(__linux__)
     // MemAvailable, capped by the cgroup v2 limits of this process and its ancestors
@@ -1211,6 +1217,7 @@ uint64_t llama_mlock::lock_limit_left() {
     return UINT64_MAX;
 #endif
 }
+// SPDX-SnippetEnd
 
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)

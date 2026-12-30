@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2047,6 +2049,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // locking more than the memory left cannot succeed: with an unlimited RLIMIT_MEMLOCK (root, DGX OS) mlock faults in and
     // pins every page until the OOM killer ends the process, so load pageable instead. Counted: the non-lazy weights in host
     // buffers (lazy ones are never locked) and, on an integrated GPU, its weights, which come from the same memory.
@@ -2108,6 +2114,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             use_mlock = false;
         }
     }
+    // SPDX-SnippetEnd
 
     // simple heuristic to disable prefetch when it is (probably) not helpful
     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
