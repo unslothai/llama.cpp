@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SYNC = json.loads(Path(__file__).with_name("upstream-sync.json").read_text())
+SYNC = json.loads(Path(__file__).with_name("upstream-sync.json").read_text(encoding="utf-8"))
 FILES = [*SYNC["added_ok"], *SYNC["replaced_ok"]]
 FOOTER = Path(__file__).with_name("readme-footer.md")
 

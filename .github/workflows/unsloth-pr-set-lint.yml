@@ -45,6 +45,7 @@ on:
       - scripts/unsloth/check_fork_delta.py
       - scripts/unsloth/readme-footer.md
       - scripts/unsloth/upstream-sync.json
+      - licenses/**
       - COPYING
       - NOTICE
       - AGENTS.md
@@ -97,6 +98,7 @@ on:
       - scripts/unsloth/check_fork_delta.py
       - scripts/unsloth/readme-footer.md
       - scripts/unsloth/upstream-sync.json
+      - licenses/**
       - COPYING
       - NOTICE
       - AGENTS.md

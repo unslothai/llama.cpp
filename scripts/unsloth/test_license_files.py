@@ -15,10 +15,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 SYNC = json.loads((HERE / "upstream-sync.json").read_text(encoding="utf-8"))
 PORTED = ("DeepSeek-V4.1", "PolyStrata", "Strata", "chonk.cpp", "glimmer-turbo", "llama-cpp-rdna-boosts", "llama.cpp-LXD-8", "llama.cpp-potto007", "mlx")   # MIT code in the pins
-SUPPORTED = {"exllamav3": "MIT License", "pytorch": "From PyTorch:", "sglang": "Apache License", "transformers": "Apache License",
-             "vllm": "Apache License"}   # projects that Unsloth supports or is built on
+KEPT = {"exllamav3": "MIT License", "llama.cpp": "The ggml authors", "llamacpp-rocm": "MIT License", "pytorch": "From PyTorch:", "sglang": "Apache License",
+        "vllm": "Apache License"}   # in the repository only
 FILES = ("COPYING", "NOTICE", "AGENTS.md", "CLAUDE.md", "licenses/README.md", "licenses/LICENSE-Unsloth-AGPL-3.0",
-         *(f"licenses/LICENSE-{p}" for p in PORTED))
+         "licenses/LICENSE-transformers", *(f"licenses/LICENSE-{p}" for p in PORTED))
 AGPL = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"  # https://www.gnu.org/licenses/agpl-3.0.txt
 
 
@@ -46,11 +46,12 @@ class Master(unittest.TestCase):
             self.assertRegex(text, r"Copyright (\(c\)|\u00a9) 20\d\d\S* \S+", p)
             self.assertIn("Permission is hereby granted, free of charge", text, p)
 
-    def test_licenses_of_supported_projects(self):
-        files = [f"licenses/LICENSE-{p}" for p in (*SUPPORTED, "llama.cpp")] + ["licenses/NOTICE-pytorch"]
+    def test_licenses_kept_in_the_repository(self):
+        files = [f"licenses/LICENSE-{p}" for p in KEPT] + ["licenses/NOTICE-pytorch"]
         self.assertEqual(sorted(SYNC["master_only_ok"]), sorted(files))
         self.assertFalse(set(files) & {*SYNC["added_ok"]})
-        for p, name in SUPPORTED.items():
+        self.assertIn("Apache License", read(ROOT / "licenses/LICENSE-transformers").decode())   # gguf-py/gguf/vocab.py has code of it
+        for p, name in KEPT.items():
             self.assertIn(name, read(ROOT / "licenses" / f"LICENSE-{p}").decode(), p)
         self.assertEqual(read(ROOT / "licenses/LICENSE-llama.cpp"), read(ROOT / "LICENSE"))
 
