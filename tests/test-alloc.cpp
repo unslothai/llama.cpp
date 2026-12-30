@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -2442,6 +2444,10 @@ static void test_sched_share_buffers_stale_plan() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a model split over two devices with four input copies: one plan serves the copies in turn, each copy keeps memory of its own, and steps of another
 // shape between prompt steps that grow do not cost a new plan
 static void test_sched_keeps_plans_with_copies(bool keeps) {
@@ -2520,6 +2526,7 @@ static void test_sched_keeps_plans_with_copies(bool keeps) {
     }
     GGML_ASSERT(keeps ? n_plans <= 7 : n_plans >= 20);
 }
+// SPDX-SnippetEnd
 
 static void test_sched_keeps_plans() {
     // read when a scheduler is created
