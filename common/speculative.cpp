@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -4124,6 +4126,10 @@ void common_speculative_sync(common_speculative * spec) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool common_speculative_can_overlap_target(const common_speculative * spec) {
     if (spec == nullptr || spec->impls.empty()) {
         return false;
@@ -4171,6 +4177,7 @@ void common_speculative_finish_target_read(common_speculative * spec) {
         impl->finish_target_read();
     }
 }
+// SPDX-SnippetEnd
 
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
