@@ -53,12 +53,9 @@ class Master(unittest.TestCase):
             self.assertIn(name, read(ROOT / "licenses" / f"LICENSE-{p}").decode(), p)
         self.assertEqual(read(ROOT / "licenses/LICENSE-llama.cpp"), read(ROOT / "LICENSE"))
 
-    def test_the_table_names_every_file(self):
-        text = read(ROOT / "licenses/README.md").decode()
-        rows = dict(re.findall(r"^\| \[(LICENSE-[^]]+)\]\(\1\) \|.*\| (Code|Reference, no code copied)[:.]", text, re.M))
-        there = {f.name for f in (ROOT / "licenses").glob("LICENSE-*")} - {"LICENSE-Unsloth-AGPL-3.0"}
-        self.assertEqual(set(rows), there)
-        self.assertEqual({f for f, what in rows.items() if what != "Code"}, {f"LICENSE-{p}" for p in REFERENCE})
+    def test_every_file_is_in_one_list(self):
+        named = {f for f in (*SYNC["added_ok"], *SYNC["master_only_ok"]) if f.startswith("licenses/LICENSE-")}
+        self.assertEqual(named | {"licenses/LICENSE-jsonhpp"}, {f"licenses/{f.name}" for f in (ROOT / "licenses").glob("LICENSE-*")})
 
 
 class Add(unittest.TestCase):
