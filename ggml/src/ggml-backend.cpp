@@ -4775,7 +4775,8 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);
     GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
-    size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_index) + ggml_backend_sched_ext_size(sched, backend_index);
+    size_t size = ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+    size += ggml_backend_sched_ext_size(sched, backend_index);
     if (sched->pf[backend_index].arena != NULL) {
         size += ggml_backend_buffer_get_size(sched->pf[backend_index].arena);
     }
