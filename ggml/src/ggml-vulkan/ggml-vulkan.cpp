@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -18192,6 +18194,10 @@ bool ggml_vk_qk_rms_keeps(ggml_backend_vk_context * ctx, const ggml_cgraph * cgr
     return qk_view && (plan || ggml_vk_qk_rms_span(ctx, cgraph, node_idx) > 0);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // In one graph with all layers the ordering window puts nodes of other branches between the two norms and their scales, so the pair
 // is put together here: the K view chain, both norms and both scales move up to the Q norm. Everything that reads them comes later.
 static void ggml_vk_group_qk_rms(ggml_backend_vk_context * ctx, ggml_cgraph * g, ggml_backend_graph_optimize_params * params) {
@@ -18271,6 +18277,7 @@ static void ggml_vk_group_qk_rms(ggml_backend_vk_context * ctx, ggml_cgraph * g,
         i = first + 3;
     }
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
