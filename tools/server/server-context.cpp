@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -3701,6 +3703,10 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // A chat sends the reply back as text. The tokens made of it can differ from the ones that the model wrote (" Schiffs" + "bau" or " Schiffsb" + "au"), then the
     // prompt parts from the cache in the middle of the last reply: the rest of the reply is evaluated again, or the whole chat, if the memory cannot go back
     // (SWA, recurrent) and there is no checkpoint. The text is the same, so the prompt takes the tokens of the cached chat that it shares most text with.
@@ -3763,6 +3769,7 @@ private:
         SRV_TRC("the prompt of task %d takes the tokens that the model wrote at %zu places, the first at n_tokens = %zu of %d (%.2f ms)\n", task.id, best.places.size(), best.places[0].pos,
                 task.n_tokens(), (ggml_time_us() - t_start) / 1000.0);
     }
+    // SPDX-SnippetEnd
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);

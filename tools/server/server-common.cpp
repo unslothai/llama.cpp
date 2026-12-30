@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "arg.h"
 #include "common.h"
 #include "download.h"
@@ -905,6 +907,10 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 size_t server_tokens::spelling::moved(size_t idx) const {
     for (const auto & p : places) { // in their order: idx is already where the places before put it
         if (idx >= p.pos + p.n_old) {
@@ -989,6 +995,7 @@ void server_tokens::take_spelling(const server_tokens & cached, const spelling &
     map_idx_to_media = std::move(media);
     tokens           = std::move(out);
 }
+// SPDX-SnippetEnd
 
 server_tokens::prompt_hash server_tokens::get_hash() const {
     std::string buf;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -94,6 +96,10 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static void test_server_tokens_take_spelling(testing & t) {
     // 1 "a", 2 "b", 3 "ab", 4 "c", 5 "bc", 6 "abc", 7 and 8: control tokens
     const auto piece = [](llama_token id) -> std::string {
@@ -149,6 +155,7 @@ static void test_server_tokens_take_spelling(testing & t) {
     t.assert_true("a long chat", c.get_tokens() == cached && large.places.size() == 500);
     t.assert_true("fast", t_ms < 100);
 }
+// SPDX-SnippetEnd
 
 static void test_server_tokens_serialize(testing & t) {
     // same packing as slot save/restore in server-context.cpp
