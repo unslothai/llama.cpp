@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "top-k-mask.cuh"
 #include "convert.cuh"
 
@@ -206,6 +208,10 @@ static __global__ void top_k_rows_kernel(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // one block per row, the same list as top_k_rows_kernel without its loop over all picks for every list entry: a counting sort of
 // the picks over the n_pick cells in shared memory. A list entry depends only on the cell of its pick, so picks of the same cell
 // need no order among them; the picks below 0 come first and the picks at or past n_pick last, as in the sorted CPU list
@@ -341,6 +347,7 @@ static __global__ void top_k_rows_count_kernel(
         }
     }
 }
+// SPDX-SnippetEnd
 
 // one block per group of n_group rows: mark the rows in which each pick is live, then list the marked picks in pick order
 // the rows past ne1 that complete the last group have no picks and no extra cells
