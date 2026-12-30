@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4255,6 +4257,10 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_OP_RMS_NORM x3 + MUL + ADD: two branch post-norms, their join, the final norm with a residual, optional scalar scale
 // (the Gemma 4 FFN tail, fused on CUDA)
 struct test_rms_norm_join : public test_case {
@@ -4305,6 +4311,7 @@ struct test_rms_norm_join : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 #ifdef _MSC_VER
 // Workaround long compile time with msvc

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -1109,6 +1111,10 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
     });
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Two branch post-norms, their join, the final norm and residual, and an optional scalar output scale in one kernel:
 //   q = rms_norm(xb)*wb + rms_norm(xa)*wa;  dst = (rms_norm(q)*wc + res) [* s]
 // Each step uses the arithmetic and reduction order of rms_norm_f32's vector path at the same block size as the separate
@@ -1283,6 +1289,7 @@ void ggml_cuda_op_rms_norm_join(ggml_backend_cuda_context & ctx,
     }
 #undef RMS_NORM_JOIN_LAUNCH
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients

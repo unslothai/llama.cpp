@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2061,6 +2063,10 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Gemma 4 FFN tail: two branch post-norms, their join, the final norm with the residual and the layer scalar
 //   RMS_NORM(xa) -> MUL(wa), RMS_NORM(xb) -> MUL(wb) -> ADD, RMS_NORM -> MUL(wc) -> ADD(res) [-> MUL(scalar)]
 // Off with GGML_CUDA_FUSE_NORM_JOIN=0.
@@ -2177,6 +2183,7 @@ static int ggml_cuda_try_fuse_norm_join(ggml_backend_cuda_context * cuda_ctx, gg
         res, scale, dst);
     return n - 1;
 }
+// SPDX-SnippetEnd
 
 // NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
 static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
