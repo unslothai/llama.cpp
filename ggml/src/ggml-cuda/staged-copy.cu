@@ -14,6 +14,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 
 // A direct copy between the card and pageable host memory leaves that memory registered with the driver for as long as it is mapped. From then on the
 // driver stops all queues of the process whenever the kernel changes one of those pages: when it packs them into huge pages, when they are given back,
@@ -24,7 +27,7 @@
 // Saved chats use it on every card: on an R9700 a save took 74 ms instead of 121 and a restore 52 instead of 94. Loading a model stays as it was.
 //
 // NVIDIA: batch-copy.cu pins the memory of the whole chat for each save and restore. With 4 KiB pages that is a large part of the time. On an RTX 4090
-// a save of 436 MiB took 138 ms this way instead of 195 (with pages of 4 KiB in both), and the times of equal saves no longer differ by 3 times.
+// saves of 436 MiB in llama-server took 116 ms this way instead of 173, and restores of 47,400 tokens 88 ms instead of 161 (medians).
 
 static constexpr int    STAGED_N_SLOTS   = 4;
 static constexpr size_t STAGED_MIN_BYTES = 64*1024; // a single copy of less than this goes through the runtime's own buffer
@@ -136,6 +139,30 @@ struct staged_state {
     }
 };
 
+// Slot to the caller's memory, past the processor's cache. A normal copy reads each line of the target before it writes it. The card has just written the
+// slot to RAM, so that is a quarter of all traffic. Ryzen 7 5700X: 436 MiB into memory that is there took 47 ms instead of 66 with memcpy.
+void staged_copy_to_host(char * dst, const char * src, size_t size) {
+#if !defined(GGML_USE_HIP) && defined(__x86_64__)
+    if (size >= 4096) {
+        const size_t head = -(uintptr_t) dst & 63;
+        memcpy(dst, src, head);
+        dst += head, src += head, size -= head;
+        for (; size >= 64; dst += 64, src += 64, size -= 64) {
+            const __m128i a = _mm_loadu_si128((const __m128i *) src + 0);
+            const __m128i b = _mm_loadu_si128((const __m128i *) src + 1);
+            const __m128i c = _mm_loadu_si128((const __m128i *) src + 2);
+            const __m128i d = _mm_loadu_si128((const __m128i *) src + 3);
+            _mm_stream_si128((__m128i *) dst + 0, a);
+            _mm_stream_si128((__m128i *) dst + 1, b);
+            _mm_stream_si128((__m128i *) dst + 2, c);
+            _mm_stream_si128((__m128i *) dst + 3, d);
+        }
+        _mm_sfence();
+    }
+#endif
+    memcpy(dst, src, size);
+}
+
 // what one filled slot holds
 struct staged_part {
     char * dev;
@@ -206,7 +233,7 @@ bool ggml_cuda_staged_copy(const int device, const bool to_host, const ggml_cuda
         char * slot = st.buf + (f % STAGED_N_SLOTS)*slot_size;
         for (size_t p = slot_begin[f]; p < slot_begin[f + 1]; ++p) {
             if (to_host) {
-                memcpy(parts[p].host, slot + parts[p].offset, parts[p].size);
+                staged_copy_to_host(parts[p].host, slot + parts[p].offset, parts[p].size);
             } else {
                 memcpy(slot + parts[p].offset, parts[p].host, parts[p].size);
             }
