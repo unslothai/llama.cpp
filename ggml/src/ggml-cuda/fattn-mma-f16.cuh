@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1504,6 +1506,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     }
 
 #if defined(AMD_WMMA_AVAILABLE)
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Head size 512 (fattn-wmma512.cuh): one FP16 sum of the values has an error of up to 6% at 32K cells. The sum stays in FP16 for ggml_fa_wmma512_sum_cells K/V cells,
     //     then it is added to an FP32 total. The total does not fit into registers (256 values per thread), so it lives in private memory, which is read
     //     and written once per block of cells and not once per K/V tile. The total keeps the scale of KQ_max at its last update.
@@ -1557,6 +1563,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             VKQ_T_used   = true;
         }
     };
+    // SPDX-SnippetEnd
 #else
     auto vkq_block_end = [&]() {};
 #endif // defined(AMD_WMMA_AVAILABLE)
