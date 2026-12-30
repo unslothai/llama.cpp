@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3209,6 +3211,10 @@ static ggml_tensor * ggml_cuda_mixer_q_proj(ggml_tensor * t, bool * via_pad) {
     return nullptr;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Qwen4 attention layers: the QSA indexer and the attention projections both read the block input x, and meet only at the
 // attention. The projections (q, k, v, their norms and rope, the K/V cache stores) go to a second stream, the indexer stays
 // on the main stream with its stream-0 fusions (pooled key gather, top-k mask plan); the attention joins them.
@@ -3451,6 +3457,7 @@ static void ggml_cuda_mixer_stream_plan(ggml_backend_cuda_context * cuda_ctx, gg
     }
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
+// SPDX-SnippetEnd
 
 // GGML_CUDA_GRAPH_OPT=1 turns on the concurrent stream interleave of graph_optimize
 static bool ggml_cuda_graph_opt_enabled() {
