@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1719,6 +1721,10 @@ struct test_ssm_conv_bias_silu : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the short convolution of a delta net layer at decode: CONCAT(state, x^T), the state store CPY, SSM_CONV, SILU and the q / k
 // L2 norms (RMS_NORM + SCALE of 128-wide heads)
 struct test_gdn_conv_l2 : public test_case {
@@ -1783,6 +1789,7 @@ struct test_gdn_conv_l2 : public test_case {
         return out;
     }
 };
+// SPDX-SnippetEnd
 
 // GGML_OP_CONCAT(conv_state, transpose(x), 0) + optional GGML_OP_CPY(state_out) + GGML_OP_SSM_CONV + optional GGML_OP_UNARY(SILU)
 struct test_ssm_conv_concat_fusion : public test_case {
