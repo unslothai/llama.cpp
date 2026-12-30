@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1814,6 +1816,10 @@ static bool mul_mat_vec_q_nvfp4_pack_launch(
     return false;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(GGML_USE_HIP)
 // RDNA4: rows of 1-4 warp passes run on 1 (warp per row), 2 or 4 warps instead of 8; only idle +0.0 partials are dropped, so output is bitwise unchanged.
 template <ggml_type type, int c_nwarps, int c_wpr>
@@ -1915,6 +1921,7 @@ static bool mul_mat_vec_q_rdna4_short_launch(
     return true;
 }
 #endif // defined(GGML_USE_HIP)
+// SPDX-SnippetEnd
 
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
