@@ -1541,7 +1541,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     constexpr bool vkq_quot   = vkq_blocks || vkq_float;
     constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
     float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
-    float * VKQ_T = VKQ_T_mem;
+    typedef __attribute__((address_space(5))) float vkq_private; // private memory: generic pointers put waits into the loop over the K/V tiles
+    vkq_private * VKQ_T = (vkq_private *) VKQ_T_mem;
     float   VKQ_T_KQ_max = 0.0f;
     bool    VKQ_T_used   = false;
     int     VKQ_cells    = 0;
@@ -1564,7 +1565,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                     for (int l = 0; l < T_C_VKQ::ne; ++l) {
                         const float2 v = __half22float2(VKQ_C[i].x[l]);
-                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                         t[0] = t[0]*s + v.x;
                         t[1] = t[1]*s + v.y;
                         VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
@@ -1576,7 +1577,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                     for (int l = 0; l < T_C_VKQ::ne; ++l) {
                         const float2 v = __half22float2(VKQ_C[i].x[l]);
-                        float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                        vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                         t[0] = v.x;
                         t[1] = v.y;
                         VKQ_C[i].x[l] = make_half2(0.0f, 0.0f);
@@ -1758,10 +1759,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 vkq_block_end();
             }
         }
-        if (vkq_loop && kb0 < kb0_stop-1) {
+        if (vkq_loop && __builtin_expect(kb0 < kb0_stop-1, 0)) { // rare: once per GGML_FA_VKQ_LOOP_CELLS cells
             vkq_block_end();
         }
-        } while (vkq_loop && kb0 < kb0_stop-1);
+        } while (vkq_loop && __builtin_expect(kb0 < kb0_stop-1, 0));
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - kb0*nbatch_fa;
         flash_attn_ext_f16_iter
@@ -1796,10 +1797,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                 vkq_block_end();
             }
         }
-        if (vkq_loop && kb0 < kb0_stop-1) {
+        if (vkq_loop && __builtin_expect(kb0 < kb0_stop-1, 0)) { // rare: once per GGML_FA_VKQ_LOOP_CELLS cells
             vkq_block_end();
         }
-        } while (vkq_loop && kb0 < kb0_stop-1);
+        } while (vkq_loop && __builtin_expect(kb0 < kb0_stop-1, 0));
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
@@ -1872,7 +1873,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 #pragma unroll
                 for (int l = 0; l < T_C_VKQ::ne; ++l) {
                     const float2  v = __half22float2(VKQ_C[i].x[l]);
-                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                    const vkq_private * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
                     VKQ_C[i].x[l] = make_half2((t[0]*s + v.x)*vkq_norm_inv[0], (t[1]*s + v.y)*vkq_norm_inv[0]);
                 }
             }
