@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 #include "fit-moe-cache.h"
 
@@ -73,6 +75,10 @@ static bool common_fit_moe_cache_auto_vulkan_allowed() {
     return allowed;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // --moe-cache-mib auto: the cache is allocated in whole expert slots, so a budget that overshoots the target by less than a slot
 // measures the same after a 1 MiB step and the plain overshoot steps can stall above the target. After those MOE_CACHE_AUTO_TRIES
 // tries the back-off keeps shrinking with a step that doubles from 2 MiB per try (at most 8 GiB in total), ending at a smaller cache
@@ -124,6 +130,7 @@ int64_t common_fit_moe_cache_search(
     }
     return 0;
 }
+// SPDX-SnippetEnd
 
 // RAII: send llama logs below min_level to the debug log
 struct common_fit_log_scope {
