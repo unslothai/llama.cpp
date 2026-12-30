@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 
 #include "llama-ext.h"
@@ -1303,6 +1305,10 @@ struct llama_moe_cache::impl {
     // Host-routed Gemma: only the down projection can arrive after the gate/up matmul.
     // The cache owns one copy queue. Source pointers refer to immutable expert weights.
     struct down_dma {
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         bool enabled = false;
         bool tried   = false;
         ggml_backend_ptr queue;
@@ -1357,6 +1363,7 @@ struct llama_moe_cache::impl {
             }
             return 0;
         }
+        // SPDX-SnippetEnd
 
         void submit(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_sched_t sched) {
             if (!tried) {
