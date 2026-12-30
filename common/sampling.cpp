@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -201,6 +203,10 @@ std::string common_params_sampling::print() const {
     return std::string(result);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_SAMPLE_GREEDY_FAST=0: greedy chains run the full candidate array as before
 static bool common_sampler_greedy_fast_enabled() {
     static const bool on = [] {
@@ -306,6 +312,7 @@ static bool common_sampler_can_argmax(const common_params_sampling & params, con
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 struct common_sampler * common_sampler_init(
         const struct llama_model * model,
@@ -752,6 +759,10 @@ uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
     return gsmpl ? gsmpl->greedy.n_sampled : 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_SERVER_NONFINITE_GUARD=0 (the switch of llama-server's non-finite logits guard): the greedy argmax does not mark NaN rows
 static bool common_sampler_nonfinite_enabled() {
     static const bool on = [] {
@@ -905,6 +916,7 @@ static llama_token common_sampler_sample_argmax(struct common_sampler * gsmpl, c
 
     return best;
 }
+// SPDX-SnippetEnd
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
