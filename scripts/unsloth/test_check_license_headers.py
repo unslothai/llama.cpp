@@ -73,6 +73,12 @@ check("a lost license text fails, also when the copyright line stays", rc == 1 a
 rc, out = run({"plain.c": f"// {OURS}\nint b;\n"})
 check("our header on an upstream file fails", rc == 1 and "plain.c is a file of upstream and keeps" in out, out)
 
+rc, out = run({"plain.c": f"// {OURS} AND MIT\nint c;\n", "mit.c": f"// {OURS} AND MIT\n{MIT}int c;\n"})
+check("the header for our changes in an upstream file passes", rc == 0, out)
+
+rc, out = run({"plain.c": f"// {OURS} AND Apache-2.0\nint b;\n"})
+check("a header without MIT on an upstream file fails", rc == 1, out)
+
 allow = json.loads((HERE / "license-headers.json").read_text())["files"]
 check("every entry has a reason", all(isinstance(v, str) and v for v in allow.values()))
 

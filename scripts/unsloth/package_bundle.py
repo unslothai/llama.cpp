@@ -39,6 +39,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ship_licenses import own_files
+
 # Force C locale so tool output (readelf/otool) is not localized.
 _C_ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
 
@@ -304,8 +306,8 @@ def write_metadata(stage: Path, strategy: PlatformStrategy, cfg: dict, sms: list
     licenses = [f"Third-party licenses bundled with this llama.cpp prebuilt ({cfg['tag']}).",
                 f"Source: https://github.com/{cfg['source_repo']} @ {cfg['commit']}", ""]
     src = Path(cfg["src_dir"])
-    if (src / "LICENSE").is_file():
-        licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(), ""]
+    own_files(src, stage)
+    licenses += ["=== llama.cpp LICENSE ===", (src / "LICENSE").read_text(), ""]
     lic_dir = src / "licenses"
     if lic_dir.is_dir():
         for lic in sorted(lic_dir.glob("*")):

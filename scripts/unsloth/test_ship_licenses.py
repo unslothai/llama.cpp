@@ -23,6 +23,8 @@ class ShipLicenses(unittest.TestCase):
         self.write("src/LICENSE", "MIT of llama.cpp\n")
         self.write("src/licenses/LICENSE-jsonhpp", "MIT of json\n")
         self.write("src/licenses/LICENSE-Unsloth-AGPL-3.0", "AGPL text\n")
+        self.write("src/COPYING", "AGPL\n")
+        self.write("src/NOTICE", "Based on unslothai/llama.cpp\n")
         self.bin.mkdir()
 
     def write(self, name, content):
@@ -41,6 +43,29 @@ class ShipLicenses(unittest.TestCase):
         self.assertEqual((self.bin / "LICENSE").read_text(), "MIT of llama.cpp\n")
         for part in ("=== LICENSE-Unsloth-AGPL-3.0 ===\nAGPL text\n", "=== LICENSE-jsonhpp ===\nMIT of json\n"):
             self.assertIn(part, self.out())
+
+    def test_the_files_of_this_fork(self):
+        self.assertEqual(self.run_it().returncode, 0)
+        for f in ("LICENSE", "COPYING", "NOTICE"):
+            self.assertEqual((self.bin / f).read_text(), (self.src / f).read_text())
+        (self.src / "NOTICE").unlink()
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOTICE is missing", r.stderr)
+
+    def test_the_cuda_packager_ships_them_too(self):
+        import package_bundle as pb
+        cfg = dict.fromkeys(("tag", "source_repo", "commit", "source_ref_kind", "arch", "profile", "klass", "toolkit_line", "docker_image"), "x")
+        pb.write_metadata(self.bin, pb.STRATEGIES["linux"], {**cfg, "src_dir": str(self.src), "bin_dir": str(self.bin), "line": "cuda13", "rank": "1"}, ["75"])
+        for f in ("LICENSE", "COPYING", "NOTICE"):
+            self.assertEqual((self.bin / f).read_text(), (self.src / f).read_text())
+        self.assertIn("AGPL text", self.out())
+
+    def test_a_tree_without_our_code(self):
+        for f in ("licenses/LICENSE-Unsloth-AGPL-3.0", "COPYING", "NOTICE"):
+            (self.src / f).unlink()
+        self.assertEqual(self.run_it().returncode, 0)
+        self.assertEqual(sorted(p.name for p in self.bin.iterdir()), ["LICENSE", lib.OUT])
 
     def test_twice_and_beside_another_notice(self):
         self.write(f"bin/{lib.OUT}", "=== libgomp.so.1 ===\nGPL\n")

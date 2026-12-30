@@ -96,6 +96,10 @@ RPC_PATCH_RE = re.compile(r"^#\s*define\s+RPC_PROTO_PATCH_VERSION\b")
 # Binary and generated paths whose "lines" are meaningless.
 SKIP_SUFFIXES = (".npy", ".png", ".jpg", ".gguf", ".bin", ".safetensors", ".ico", ".pdf")
 
+# add_license_files.py replaces these with the text of master after the merge, so their lines are not owed. The files still are.
+SYNC = json.loads(Path(__file__).with_name("upstream-sync.json").read_text())
+MASTER_FILES = {*SYNC["added_ok"], *SYNC["replaced_ok"]}
+
 
 class Failure(Exception):
     """A pin whose contract the merged tree does not satisfy."""
@@ -255,7 +259,7 @@ def derive(pin: dict, base: str, cwd: Path) -> dict:
         "owned_paths": owned,
         "main_op_pin": main_op_pin,
         "lines": {p: v for p, v in lines.items()
-                  if not p.endswith(SKIP_SUFFIXES)},
+                  if not p.endswith(SKIP_SUFFIXES) and p not in MASTER_FILES},
     }
 
 

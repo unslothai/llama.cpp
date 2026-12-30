@@ -91,6 +91,7 @@ class HostLibs(unittest.TestCase):
 
     def test_cuda_bundle_carries_the_library_and_its_license(self):
         quiet(lib.add, self.bin)
+        (self.tmp / "LICENSE").write_text("MIT\n")
         env = {**os.environ, "PLATFORM": "linux", "ARCH": "x64", "BIN_DIR": str(self.bin), "SRC_DIR": str(self.tmp),
                "OUT_DIR": str(self.tmp / "out"), "TAG": "b1-mix-test", "SOURCE_COMMIT": "0" * 40,
                "PROFILE": "cuda13-newer", "LINE": "cuda13", "KLASS": "newer", "RANK": "1", "TOOLKIT_LINE": "13.3",

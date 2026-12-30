@@ -608,6 +608,29 @@ check("a line the base tag still has and the merge lost is still a loss", rc == 
 rc, rep, err = upstream_line(False, False, other_pin=True)
 check("a line another pin dropped is still a loss", rc == 1 and "compute_upstream_value" in err, err)
 
+# --- a license file of master replaces the one a pin carries ---------------
+repo, pr_set, sha = make_repo()
+git(repo, "checkout", "-q", "pin")
+(repo / "licenses").mkdir()
+(repo / "licenses" / "README.md").write_text("the text that the pin has for the licenses\n")
+(repo / "licenses" / "other.md").write_text("another text that the pin has\n")
+git(repo, "add", "-A"); git(repo, "commit", "-qm", "license text")
+sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+git(repo, "checkout", "-q", "-B", "licensed", "b1"); git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pin")
+pr_set.write_text(json.dumps({"prs": [f"https://github.com/unslothai/llama.cpp/pull/1/commits/{sha}"]}))
+previous = lambda: subprocess.run([sys.executable, str(SCRIPT.with_name("pin_contract_previous.py")), "--root", str(repo), "--pr-set", str(pr_set), "--base", "b1"],
+                                  capture_output=True, text=True).returncode
+(repo / "licenses" / "README.md").write_text("the text of master\n")
+rc, rep, err = run(repo, pr_set)
+check("the text of master may replace a license file of a pin", rc == 0 and previous() == 0, err)
+(repo / "licenses" / "other.md").write_text("changed\n")
+rc, rep, err = run(repo, pr_set)
+check("any other file beside it is still owed", rc == 1 and "licenses/other.md kept 0/1" in err and previous() == 1, err)
+git(repo, "checkout", "-q", "licenses/other.md")
+(repo / "licenses" / "README.md").unlink()
+rc, rep, err = run(repo, pr_set)
+check("a license file that is gone still fails", rc == 1 and "licenses/README.md is added by the pin and missing" in err and previous() == 1, err)
+
 # --- the parallel run and the shared object reader --------------------------
 repo, pr_set, sha = make_repo()
 fake = "f" * 40
