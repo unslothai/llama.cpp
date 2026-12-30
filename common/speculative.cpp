@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -4144,6 +4146,10 @@ int32_t common_speculative_n_max_verify(const common_params_speculative * spec) 
     return n_max;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 int32_t common_speculative_long_rows() {
     static const int32_t v = common_speculative_env_int("LLAMA_SPEC_LONG_ROWS", 0, 0, 4096);
     return v;
@@ -4176,6 +4182,7 @@ int32_t common_speculative_share_rows(std::vector<int32_t> & n_draft, int32_t n_
     }
     return n_rows;
 }
+// SPDX-SnippetEnd
 
 int32_t common_speculative_n_max(const common_speculative * spec) {
     int32_t n_max = 0;
