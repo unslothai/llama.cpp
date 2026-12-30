@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -9226,6 +9228,10 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     return usable;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the compute buffers of the draft contexts that view this KV, after it was made again: with the ones of this context, while the MoE cache
 // can still give them memory (the budget counts them, see kv_lend_take_dep). Throws as sched_reserve does; the next call tries again
 void llama_context::kv_lend_reserve_deps() {
@@ -9396,8 +9402,13 @@ void llama_context::kv_lend_cache_retry() {
     LLAMA_LOG_INFO("%s: KV lend: there is device memory again, MoE cache %.2f -> %.2f of %.2f MiB, %.1f ms\n", __func__,
         cache_old/1048576.0, cache_new/1048576.0, want/1048576.0, (ggml_time_us() - t_start_us)/1000.0);
 }
+// SPDX-SnippetEnd
 
 bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     static bool logged = false;
     // a cache that a growth made again has no room for more slots than it was made with: it is made again too
     const size_t kv_now  = kv_lend_dev_bytes(memory.get());
@@ -9442,6 +9453,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
     int res = 0;
     llama_moe_cache_carry carry; // both as in kv_lend_grow
     const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
+    // SPDX-SnippetEnd
     if (lost) {
         if (moe_cache && llama_kv_lend_carry()) {
             carry = moe_cache->carry_export();
@@ -9551,6 +9563,10 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
         llama_log_set(cb, cb_data);
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the cache at the end: as in kv_lend_grow
     const bool shrink = n_new < kv_lend.n_phys;
     cache_new = kv_lend_cache_size(n_new, kv_new);
@@ -9667,6 +9683,7 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
         return 1;
     }
     const size_t free1 = kv_lend_dev_free();
+    // SPDX-SnippetEnd
     if (free1 < kv_lend.free_keep) {
         LLAMA_LOG_WARN("%s: KV lend: the kept MoE cache leaves only %.2f MiB of device memory free, %.2f MiB are kept: it is made again\n", __func__,
             free1/1048576.0, kv_lend.free_keep/1048576.0);

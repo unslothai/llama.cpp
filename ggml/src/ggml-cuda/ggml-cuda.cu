@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1893,6 +1895,10 @@ static CUmemAccessDesc ggml_cuda_lendable_access(int phys) {
     return acc;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the address of chunk c
 static CUdeviceptr ggml_cuda_lendable_at(const ggml_cuda_lendable_mem * mem, size_t c) {
     return (CUdeviceptr) (c*mem->chunk + (uintptr_t) mem->va);
@@ -1943,6 +1949,7 @@ static CUresult ggml_cuda_lendable_unmap(ggml_cuda_lendable_mem * mem, size_t c,
     return cuMemUnmap(ggml_cuda_lendable_at(mem, c), n*mem->chunk);
 #endif // defined(GGML_USE_HIP)
 }
+// SPDX-SnippetEnd
 
 // map chunk c; the handle is released at once, the mapping keeps the memory until it is unmapped
 static CUresult ggml_cuda_lendable_map(ggml_cuda_lendable_mem * mem, size_t c, bool access = true) {

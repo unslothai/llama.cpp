@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-cache-lend.h"
@@ -2127,6 +2129,10 @@ struct llama_moe_cache::impl {
         return still == 0;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // LLAMA_KV_LEND_KEEP: the size of the cache can change while it holds experts (its device buffer is lendable)
     bool   resize_on = false;
     size_t size_made = 0; // the device memory the cache was made with: less than its budget if it holds every expert
@@ -2502,6 +2508,7 @@ struct llama_moe_cache::impl {
         }
         return true;
     }
+    // SPDX-SnippetEnd
 
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
@@ -6768,6 +6775,10 @@ bool llama_moe_cache::prompt_return() {
     return pimpl->prompt_return();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool llama_moe_cache::resizable() const {
     return pimpl->resize_on;
 }
@@ -6806,6 +6817,7 @@ size_t llama_moe_cache::n_cached() {
     }
     return res;
 }
+// SPDX-SnippetEnd
 
 bool llama_moe_cache::prompt_lendable() const {
     return pimpl->lend_on && !pimpl->reader && !pimpl->lend_stuck;
