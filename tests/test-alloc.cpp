@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -1972,6 +1974,10 @@ static void test_sched_share_buffers_grow_fail() {
     test_alloc_limit = SIZE_MAX;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a scheduler that releases the shared buffers: the graphs of the others are no longer allocated, and a plan larger than
 // the buffers allocated since is made again instead of using its old offsets
 static void test_sched_share_buffers_release() {
@@ -2062,6 +2068,7 @@ static void test_sched_share_buffers_stale_plan() {
         }
     }
 }
+// SPDX-SnippetEnd
 
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -2808,6 +2810,10 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_SHARED_LOGITS_PRESERVE=0 disables preserving unfetched device logits across shared-compute-buffer siblings
 static bool llama_shared_logits_preserve_enabled() {
     static const bool on = [] {
@@ -2879,6 +2885,7 @@ void llama_context::logits_dev_preserve() {
             __func__, nbytes / (1024.0 * 1024.0));
     }
 }
+// SPDX-SnippetEnd
 
 static std::vector<int32_t> moe_ids_count(const ggml_tensor * w, const ggml_tensor * ids) {
     GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->buffer != nullptr);
@@ -2912,6 +2919,10 @@ void llama_context::compute_bufs_park(bool to_host) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void llama_context::logits_dev_preserve_family() {
     if ((!sched_child && ctx_children.empty()) || !llama_shared_logits_preserve_enabled()) {
         return;
@@ -2944,6 +2955,7 @@ void llama_context::compute_bufs_claim(bool self) {
         }
     }
 }
+// SPDX-SnippetEnd
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     compute_bufs_claim(false);
