@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
@@ -2281,6 +2283,10 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // chats that share a sliding-window cache: each must get the logits it gets alone
 struct swa_batch_chat {
     std::vector<llama_token> tokens;
@@ -2420,6 +2426,7 @@ static swa_batch_result get_logits_swa_batch(llama_model * model, const std::vec
 
     return res;
 }
+// SPDX-SnippetEnd
 
 static int test_swa_batch(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
@@ -2428,6 +2435,10 @@ static int test_swa_batch(const std::string & arch_filter, const size_t seed, co
         }
     }, (void *) &verbosity);
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
     // long prompts beside short replies: several ubatches of one chat per batch while the others move on
@@ -2523,6 +2534,7 @@ static int test_swa_batch(const std::string & arch_filter, const size_t seed, co
 
     // no run at all would prove nothing
     return n_fail == 0 && n_tests > 0 ? 0 : 1;
+    // SPDX-SnippetEnd
 }
 
 int main(int argc, char ** argv) {
