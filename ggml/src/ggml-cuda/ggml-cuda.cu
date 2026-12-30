@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3155,6 +3157,10 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     return cgraph->nodes[0];
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_GRAPH_STABLE=0: a graph whose properties changed runs eagerly, and is captured again on the next evaluation, as before
 static bool ggml_cuda_graph_stable_enabled() {
     static const bool enabled = [] {
@@ -3217,6 +3223,7 @@ static int ggml_cuda_graph_stable_seen(ggml_cuda_graph::stable_state & st, uint6
 }
 
 // free device memory needed to keep an executable (GGML_CUDA_GRAPH_STABLE_MIN_FREE_MB, default the larger of 1024 MiB and 4% of the device)
+// SPDX-SnippetEnd
 static bool ggml_cuda_graph_stable_memory_ok() {
     size_t free_b = 0, total = 0;
     if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
@@ -3231,6 +3238,10 @@ static bool ggml_cuda_graph_stable_memory_ok() {
     return free_b >= need;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // called before node_props is overwritten by a change: keep the properties the current capture belongs to
 static void ggml_cuda_graph_stable_stash(ggml_cuda_graph * graph) {
     ggml_cuda_graph::stable_state & st = graph->stable;
@@ -3343,6 +3354,7 @@ static int ggml_cuda_graph_stable_select(ggml_cuda_graph * graph, bool propertie
     }
     return res;
 }
+// SPDX-SnippetEnd
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     bool res = false;
