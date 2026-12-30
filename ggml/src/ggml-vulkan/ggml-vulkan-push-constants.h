@@ -767,6 +767,7 @@ struct vk_op_topk_push_constants {
     uint32_t nrows;
     uint32_t first_pass;
     uint32_t last_pass;
+    uint32_t k1_mode;
 };
 
 struct vk_op_topk_radix_push_constants {
