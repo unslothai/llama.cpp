@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -18141,6 +18143,10 @@ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool 
     return false;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Two independent 128-wide RMS norms followed by their two scalar scales.
 // The optimizer can put metadata-only views between the pairs. Leave them
 // in place and validate the actual four compute nodes, including both users.
@@ -18191,6 +18197,7 @@ bool ggml_vk_qk_rms_keeps(ggml_backend_vk_context * ctx, const ggml_cgraph * cgr
         view->ne[2] >= 1 && view->ne[2] <= 4 && view->ne[3] == 1 && view->nb[1] == 128*sizeof(float) && view->nb[2] == 8192*sizeof(float);
     return qk_view && (plan || ggml_vk_qk_rms_span(ctx, cgraph, node_idx) > 0);
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
