@@ -5536,6 +5536,8 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     static const bool lm_lend_short = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0;
     const bool lm_lend_topup = lm_prompt_lend || (this->lm_prompt_lend && lm_lend_short);
     int        lm_ub_max      = this->lm_ub_max;
+    // LLAMA_MOE_PROMPT_JOIN pays with large groups only (a 32K prompt in groups of 4,096 tokens: 0.75x), so a windowed group does not join
+    const int lm_n_join = lm_window == 0 || lm_share != nullptr ? lm_join() : 0;
     // LLAMA_MOE_LAYER_MAJOR_SMALL=<n> (default 0 = off): up to n short ubatches of a prompt (more than llama_moe_cache::n_small_max
     // tokens, fewer than the prefetch takes) join the group and read its expert copies. Such a piece ends at a checkpoint cut when the
     // prompt length leaves a small remainder: on its own it is a sweep over all layers and ends the group, so the ubatches after it
@@ -6358,10 +6360,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // LLAMA_MOE_PROMPT_JOIN: the products of the members with one expert tensor directly after each other, then what follows each of them.
         // The down products have large outputs (8 rows of n_embd per token), so only a few members at a time
         auto join_width = [&](size_t s) -> size_t {
-            if (lm_join() == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
+            if (lm_n_join == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
                 return 1;
             }
-            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_join() : b - a;
+            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_n_join : b - a;
         };
         for (size_t s = 0, s_end; s < n_pieces; s = s_end) {
             s_end = s + 1;
@@ -6836,7 +6838,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         ggml_backend_sched_set_prefetch_hold(sched.get(), by_member);
-        lm_join_set(b - a);
+        lm_join_set(lm_n_join > 0 ? b - a : 0);
         ggml_status st = run(g);
         lm_join_set(0);
         ggml_backend_sched_set_prefetch_hold(sched.get(), false);
