@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-math.cuh"
@@ -111,6 +113,10 @@ static __global__ void moe_tail_f32(const float * experts_ptr,
                                     float *       dst_ptr,
                                     const int64_t n_embd,
                                     const int     n_expert_used) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     static_assert(block_size > warp_size && block_size % warp_size == 0 && block_size / warp_size <= warp_size,
                   "the gate dot product needs a multi-warp block");
@@ -172,6 +178,7 @@ static __global__ void moe_tail_f32(const float * experts_ptr,
     // gate_mul_add_f32: sigmoid, then a product and a sum rounded like the separate MUL and ADD
     const float gv  = gate_sum;
     const float s   = 1.0f / (1.0f + expf(-gv));
+    // SPDX-SnippetEnd
     const float sum = moe_weighted_reduction_col(experts, expert_scale, weights, n_embd, n_expert_used, token, col);
     dst[token*n_embd + col] = __fadd_rn(sum, __fmul_rn(shexp[token*n_embd + col], s));
 }

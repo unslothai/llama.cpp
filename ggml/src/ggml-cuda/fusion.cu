@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -1105,6 +1107,10 @@ static bool ggml_cuda_moe_tail_enabled() {
     return enabled;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // planning: graph_optimize time, before allocation (no data pointers, no memory checks)
 static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i,
                                      ggml_cuda_moe_tail_match & m, const bool planning) {
@@ -1200,6 +1206,7 @@ static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml
     m.node_count = node_count;
     return true;
 }
+// SPDX-SnippetEnd
 
 int ggml_cuda_moe_tail_nodes(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
     ggml_cuda_moe_tail_match m;
