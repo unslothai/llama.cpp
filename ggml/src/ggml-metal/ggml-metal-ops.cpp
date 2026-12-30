@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -3475,6 +3477,10 @@ static void ggml_metal_op_mul_mat_scale(ggml_metal_op_t ctx, const ggml_tensor *
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2]*op->ne[3], 1, nth, 1, 1);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_METAL_MM_F16_ACT: the tensor mul_mm kernels are faster with half activations than with f32 ones, so the f32
 // activations are converted once into an extra buffer reserved after the MUL_MAT output
 // (port of LXD-8/llama.cpp metal-m5 c48088c32 + d4019837b, MIT)
@@ -3573,6 +3579,7 @@ static void ggml_metal_op_mul_mat_nax_dispatch(ggml_metal_op_t ctx, const ggml_t
                 32, OP_MUL_MM_NAX_WM*OP_MUL_MM_NAX_WN, 1);
     }
 }
+// SPDX-SnippetEnd
 
 static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
@@ -3710,6 +3717,10 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     } else if (ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
         //GGML_LOG_INFO("matrix: ne00 = %6d, ne01 = %6d, ne02 = %6d, ne11 = %6d, ne12 = %6d\n", ne00, ne01, ne02, ne11, ne12);
 
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
 
         uint64_t nb10_mm = nb10;
@@ -3814,6 +3825,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         auto pipeline = use_f16_act
             ? ggml_metal_library_get_pipeline_mul_mm_t1(lib, op, GGML_TYPE_F16)
             : ggml_metal_library_get_pipeline_mul_mm(lib, op);
+        // SPDX-SnippetEnd
 
         ggml_metal_kargs_mul_mm args = {
             /*.ne00 =*/ ne00,

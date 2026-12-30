@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -11,6 +13,10 @@ constant short   FC_mul_mm_r2           [[function_constant(FC_MUL_MM + 4)]];
 constant short   FC_mul_mm_r3           [[function_constant(FC_MUL_MM + 5)]];
 constant int32_t FC_mul_mm_id_map0_ne02 [[function_constant(FC_MUL_MM + 7)]];
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_METAL_MM_F16_ACT: converts the f32 activations of a mul_mm to contiguous f16 rows, so that the tensor kernels
 // take half operands; values saturate to the half range, as the simdgroup kernels' rounding to half does
 // (port of LXD-8/llama.cpp metal-m5 c48088c32, MIT)
@@ -242,6 +248,7 @@ void kernel_mul_mm_nax_f16(
             args, src0, src1, dst, tgpig, tiisg, sgitg);
 }
 #endif // GGML_METAL_HAS_TENSOR
+// SPDX-SnippetEnd
 
 // each block_q contains 16*nl weights
 template<

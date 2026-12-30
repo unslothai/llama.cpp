@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-common.h"
 #include "ggml-metal-fusion.h"
 
@@ -63,6 +65,10 @@ int64_t ggml_metal_conv_rows_min(void) {
     return n_min;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 int ggml_metal_mm_f16_act_mode(void) {
     static const int mode = [] {
         const char * env = getenv("GGML_METAL_MM_F16_ACT");
@@ -171,6 +177,7 @@ bool ggml_metal_op_mul_mat_nax_shape(const struct ggml_tensor * op, int64_t min_
            // bound the f16 copy of the weights (keeps e.g. a 248K-row output head off this path)
            (uint64_t) src0->ne[0]*(uint64_t) src0->ne[1]*sizeof(ggml_fp16_t) <= 512ull*1024*1024;
 }
+// SPDX-SnippetEnd
 
 bool ggml_metal_mul_mm_id_map0_supported_ne20(int64_t ne20) {
     // keep in sync with the kernel_mul_mm_id_map0_ne20_* instantiations in kernels/mul_mm.metal

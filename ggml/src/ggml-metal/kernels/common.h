@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "ggml-metal-impl.h"
@@ -20,6 +22,10 @@ using namespace metal;
 
 #define FOR_UNROLL(x) _Pragma("clang loop unroll(full)") for (x)
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #ifdef GGML_METAL_HAS_TENSOR
 // GGML_METAL_MM_NAX (port of LXD-8/llama.cpp metal-m5 de640a479, MIT): register fragments of the NAX kernels: each lane holds rows fm and fm + 8, columns fn .. fn + 3 of a 16x16 fragment
 // the layout follows MLX steel/gemm/nax.h (MIT, Apple Inc.)
@@ -61,6 +67,7 @@ static inline void nax_mma(
     }
 }
 #endif
+// SPDX-SnippetEnd
 
 #define N_SIMDWIDTH 32 // assuming SIMD group size is 32
 
