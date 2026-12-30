@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -2985,6 +2987,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // LLAMA_MTP_CHAIN=1: a chat that drafts alone gets all drafts of a step from one graph, see llama_mtp_chain_begin(). The rules for the
     // length of a draft are those of the other path. Several chats at a time draft as they do without the switch
     bool dev_chain = false;
@@ -3090,6 +3096,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         return true;
     }
+    // SPDX-SnippetEnd
 
     ~common_speculative_impl_draft_mtp() override {
         if (dev_chain) {

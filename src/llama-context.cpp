@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -3204,6 +3206,10 @@ void llama_context::set_draft_head_full(llama_seq_id seq_id, bool value) {
     draft_head_full_seq[seq_id] = value;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool llama_context::mtp_chain_begin(int32_t n, const float * noise) {
     const auto & hparams = model.hparams;
     const int il = (int) hparams.n_layer();
@@ -3313,6 +3319,7 @@ int32_t llama_context::mtp_chain_end(llama_token * ids, llama_token * cand, floa
     }
     return n;
 }
+// SPDX-SnippetEnd
 
 bool llama_context::set_embeddings_nextn_dev(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);

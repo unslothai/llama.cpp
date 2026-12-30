@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "../llama-mtp-chain.h"
 #include "models.h"
 #include "llama-impl.h"
@@ -1350,6 +1352,10 @@ public:
     uint32_t n_group = 0; // see sel_group
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The inputs of the stages of a draft chain. The whole-ubatch inputs are filled as always, this one hands them out: one I32 list with
 // everything a stage reads by index, so the device gets one copy and the stages take views of it.
 //
@@ -1557,6 +1563,7 @@ void llama_model_qwen4exp::graph_mtp::build_chain(const llm_graph_params & param
     // each stage registered its own parameters
     res->set_params(params);
 }
+// SPDX-SnippetEnd
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
