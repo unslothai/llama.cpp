@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1722,6 +1724,10 @@ struct test_dsv4_hc : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // softplus vs a double log1p(exp(x)) reference: for x < -16.6 the naive log(1 + exp(x)) returns 0 in F32
 struct test_softplus_range : public test_case {
     const int64_t n;
@@ -1779,6 +1785,7 @@ struct test_softplus_range : public test_case {
         return 1e-4;
     }
 };
+// SPDX-SnippetEnd
 
 struct test_dsv4_hc_comb : public test_dsv4_hc {
     const int64_t n_tokens;

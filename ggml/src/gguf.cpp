@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
@@ -789,6 +791,10 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
     // store the current file offset - this is where the data section starts
     ctx->offset = gr.tell();
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // MXFP8 was type 43 in this fork until upstream took 43 for F8_E4M3, so files written before that store their MXFP8
     // tensors as 43. Tell them apart by the bytes a type-43 tensor occupies in the data section: the span to the next
     // tensor in data order (or to the end of the file for the last one) fits MXFP8 (33 bytes per 32 values) or F8_E4M3
@@ -869,6 +875,7 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
             }
         }
     }
+    // SPDX-SnippetEnd
 
     // compute the total size of the data section, taking into account the alignment
     {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -304,6 +306,10 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // drafts that borrow token_embd/output from their target (DFlash, DSpark, Eagle3) cannot create a context on their
 // own: while measuring such a draft, give it an allocation-free target context as ctx_other (its memory is counted with
 // the main model, not here) and the backend top-k samplers the speculative decoder installs on the draft
@@ -460,6 +466,7 @@ struct common_fit_draft_target {
         llama_model_free(model);
     }
 };
+// SPDX-SnippetEnd
 
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #
 # GGUF file reading/modification support. For API usage information,
 # please see the files scripts/ for some fairly simple examples.
@@ -347,6 +349,10 @@ class GGUFReader:
             tensor_fields.append(field)
         return offs, tensor_fields
 
+    # SPDX-SnippetBegin
+    # Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    # SPDX-License-Identifier: AGPL-3.0-only
+    # SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     def _legacy_mxfp8(self, start_offs: int, fields: list[ReaderField]) -> set[int]:
         # MXFP8 was type 43 in this fork until upstream took 43 for F8_E4M3, so files written before that store their
         # MXFP8 tensors as 43. Tell them apart by the bytes a type-43 tensor occupies in the data section: the span to
@@ -398,6 +404,7 @@ class GGUFReader:
             if fit == 'mx':
                 legacy.add(i_field)
         return legacy
+    # SPDX-SnippetEnd
 
     def _build_tensors(self, start_offs: int, fields: list[ReaderField]) -> None:
         tensors = []
