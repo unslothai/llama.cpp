@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-inkling.h"
 #include "llama-moe-early-scope.h"
@@ -1646,6 +1648,10 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     struct early_state {
         bool enabled     = false;
         bool queue_tried = false;
@@ -1746,6 +1752,7 @@ struct llama_moe_cache::impl {
         int32_t ig;
         bool exports;
     };
+    // SPDX-SnippetEnd
 
     bool device_lookup = false;
     bool device_lookup_forced = false; // LLAMA_MOE_CACHE_DEVICE=1: also for pools below LLAMA_MOE_CACHE_DEVICE_MIN_TOKENS tokens
@@ -4429,6 +4436,10 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the weight that an expert tensor reads: a looped layer may hold its own view of the weight of an earlier layer
     static const ggml_tensor * early_weight_root(const ggml_tensor * t) {
         while (t->view_src != nullptr && t->view_offs == 0) {
@@ -4877,6 +4888,7 @@ struct llama_moe_cache::impl {
         }
         return 0;
     }
+    // SPDX-SnippetEnd
 
     bool ensure_early_queue(ggml_backend_t backend) {
         if (!early.queue_tried) {
@@ -4899,6 +4911,10 @@ struct llama_moe_cache::impl {
         return early.queue_ok;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // true if the lookup of slot map dst in this split is the miss lookup of the two-pass early graph (build_lookup names it
     // ffn_moe_slots_miss), false if the graph was built with the stock single-pass lookup (ffn_moe_slots)
     static bool early_lookup_in_graph(ggml_cgraph * graph, const ggml_tensor * dst) {
@@ -5208,6 +5224,7 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
         return true;
     }
+    // SPDX-SnippetEnd
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :

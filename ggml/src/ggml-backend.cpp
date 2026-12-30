@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Note: porting this file to C++ is a work in progress
 
 #ifdef _WIN32
@@ -3033,6 +3035,10 @@ bool ggml_backend_sched_set_copy_wait(ggml_backend_sched_t sched, struct ggml_cg
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool ggml_backend_sched_set_split_offset(ggml_backend_sched_t sched, struct ggml_cgraph * graph, int i) {
     if (!sched || !graph || sched->copy_graph != graph || sched->n_copies != 1 || sched->callback_eval ||
             sched->copy_ready || sched->split_start != 0 || i <= 0 || i > graph->n_nodes) {
@@ -3137,6 +3143,7 @@ static enum ggml_status ggml_backend_sched_run_split_sliced(ggml_backend_sched_t
     }
     return ec;
 }
+// SPDX-SnippetEnd
 
 static enum ggml_status ggml_backend_sched_run_split(ggml_backend_sched_t sched, ggml_backend_t backend, struct ggml_backend_sched_split * split) {
     struct ggml_cgraph * graph = &split->graph;
