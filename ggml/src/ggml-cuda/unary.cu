@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -120,6 +122,10 @@ static __device__ __forceinline__ float op_trunc(float x) {
     return trunc(x);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // unary_op_kernel(_strided) (F32, contiguous dst) that also writes the q8_1 copy of dst in rows of ne10 values padded to ne10q, as
 // quantize_q8_1 lays out the src1 of mul_mat_vec_q: thread i computes column i % ne10q of row i / ne10q (0 in the padding) and
 // quantizes it with the lanes, reductions and expressions of quantize_q8_1, so both outputs are bit-identical to the unary op
@@ -173,6 +179,7 @@ static __global__ void unary_op_q8_1_kernel(const float * x, float * dst, void *
 
     y[ib].ds = make_half2(d, d * sum);
 }
+// SPDX-SnippetEnd
 
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
