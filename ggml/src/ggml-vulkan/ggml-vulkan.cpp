@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 #include <atomic>
 
@@ -17112,6 +17114,10 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Pageable host uploads go through a host-visible ring with async copies, drained only when full, instead of one synchronize per upload.
 // Default on only for AMD UMA on Linux; GGML_VK_UPLOAD_RING_MIB sets the size, 0 turns it off.
 static bool ggml_vk_upload_ring_default_on(uint32_t vendor_id, bool uma) {
@@ -17173,6 +17179,7 @@ static size_t ggml_vk_upload_ring_alloc(ggml_backend_vk_context * ctx, size_t si
     ctx->upload_ring_used = offset + size;
     return offset;
 }
+// SPDX-SnippetEnd
 
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
