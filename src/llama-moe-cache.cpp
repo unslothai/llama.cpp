@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-inkling.h"
 
@@ -2716,6 +2718,10 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the CPU share of a lookup outside the graph (the copy callback, see copy): the promotion (LLAMA_MOE_CPU_POOL_PROMOTE) exists only in
     // the lookup within the graph (build_assign), so with LLAMA_MOE_CPU_MISS's share of 1 a group that the lookup within the graph rejects
     // (e.g. memory-mapped experts) would never copy a miss once the cache is full and the cache would freeze. With the switch's share and a
@@ -2774,6 +2780,7 @@ struct llama_moe_cache::impl {
                 __func__, 100.0*share, (double) promote);
         }
     }
+    // SPDX-SnippetEnd
 
     // the device copies the misses left to the host, the selected experts and the input of the experts to the host memory, then calls serve() for p
     // the result is the number of experts of host_ids, a node that takes it follows the return of serve()
@@ -2795,6 +2802,10 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // HIP with GGML_HIP_CPU_EXPERTS=1: the backend hands out coherent host memory for the calls and serves them on its own thread
     using host_alloc_coherent_t = void * (*)(ggml_backend_dev_t, size_t, void **);
     using host_free_coherent_t  = void (*)(void *);
@@ -2833,6 +2844,7 @@ struct llama_moe_cache::impl {
         }();
         return res;
     }
+    // SPDX-SnippetEnd
 
     // the host memory and the CPU backend of the host part, if the cached layers are on one device that calls serve(): one call at a time
     bool init_host_part(bool no_alloc) {
