@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -7047,6 +7049,10 @@ private:
         preempt_reserved_for = head;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the parking side of LLAMA_SERVER_PASS_PAUSED: one new request at a time may run while older ones are parked and cannot come back yet. As in
     // server_slot_sched::can_pass_paused() its prompt and its reply fit next to the running requests and next to each parked one. It also needs a
     // recurrent state row, and room in --preempt-ram that does not stop the rotation of a running request
@@ -7187,6 +7193,7 @@ private:
             }
         }
     }
+    // SPDX-SnippetEnd
 
     // [TAG_PREEMPT] Whether any request takes a step: neither parked, nor held, nor waiting for another one's prompt. If none does, no cell ever comes
     // free by itself.
