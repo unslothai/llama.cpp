@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -126,6 +128,10 @@ kernel void kernel_flash_attn_ext_rows(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // for the folded matrix kernels: one threadgroup per (chunk, stream). a chunk that is one run of cache rows is read from
 // the cache, only its first row is noted here, else its rows are gathered. negative rows are padding, their mask entries
 // are -INF, so a run may end with them as long as it stays inside the cache
@@ -179,6 +185,7 @@ kernel void kernel_flash_attn_ext_rows_chunk(
         }
     }
 }
+// SPDX-SnippetEnd
 
 typedef decltype(kernel_flash_attn_ext_rows<half>) kernel_flash_attn_ext_rows_t;
 

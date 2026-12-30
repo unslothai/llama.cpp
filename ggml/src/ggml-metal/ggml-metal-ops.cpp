@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-ops.h"
 
 #include "ggml.h"
@@ -3854,6 +3856,10 @@ int ggml_metal_op_add_id(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op);
 
 // GGML_METAL_FA_GQA_MATRIX=0: off, 1: on for every Apple GPU, not set: on for GPUs with matrix units (M5, A19). The limits in
@@ -3899,9 +3905,14 @@ static bool ggml_metal_op_flash_attn_ext_rows_direct_ok(const ggml_tensor * op) 
         k->nb[2] == ggml_row_size(k->type, k->ne[0]) && k->nb[1] == k->nb[2]*k->ne[2] &&
         v->nb[2] == ggml_row_size(v->type, v->ne[0]) && v->nb[1] == v->nb[2]*v->ne[2];
 }
+// SPDX-SnippetEnd
 
 // power-of-two GQA head fold factor F dividing both gqa = ne02 / ne12 and nqptg, or 1 when off / ineligible
 static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int32_t nqptg) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     if (!ggml_metal_fa_gqa_matrix_enabled() || op->op != GGML_OP_FLASH_ATTN_EXT) {
         return 1;
     }
@@ -3963,6 +3974,7 @@ static int32_t ggml_metal_op_flash_attn_ext_gqa_fold(const ggml_tensor * op, int
 
     // measured on M5 Max: the vec kernel is faster on a short cache and where few of the 8 rows of a tile are filled
     const int32_t fold8 = fold_for(OP_FLASH_ATTN_EXT_NQPSG);
+    // SPDX-SnippetEnd
     const bool    ok    = ne11 >= 2048 && (
             ne01 == 1 ? fold8 >= 8 || (fold8 >= 4 && ne11 >= 8192) :
             ne01 == 2 ? gqa >= 8 :
