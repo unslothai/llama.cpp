@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -4252,6 +4254,10 @@ static size_t ggml_cuda_graph_reserve() {
     return reserve;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // memory of the device that no program uses, as the driver counts it, 0 = unknown.
 // tests: GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE=N, always N MiB
 static size_t ggml_cuda_driver_free(int device) {
@@ -4315,6 +4321,7 @@ static bool ggml_cuda_graph_oom_try(int device, size_t size) {
 #endif
     return enabled && ggml_cuda_driver_free(device) >= size + GGML_CUDA_GRAPH_TRY_SPARE;
 }
+// SPDX-SnippetEnd
 
 // tests: GGML_CUDA_GRAPH_OOM_TEST_FREE=N, the device always reports N MiB free, as CUDA does when only destroyed executables free memory
 static bool ggml_cuda_graph_oom_test_free(size_t & free_b) {
