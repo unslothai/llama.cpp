@@ -50,6 +50,10 @@ static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_MMQ_PIPE_TMA=1 (off by default): the 128 x 128 product loads its stages with the tensor memory accelerator, same bits
 // (mmq-pipe.cuh). Only on sm_120 cards (RTX 50), where it was measured; the unit exists from sm_90 on, so an RTX 40 (sm_89) has none.
 // 2: also counts the Q8_0 products by path, see ggml_cuda_mmq_pipe_tma_report
@@ -115,6 +119,8 @@ static bool ggml_cuda_mmq_pipe_tma_try(const mmqp::args & p, const int id, cudaS
     return false;
 #endif
 }
+
+// SPDX-SnippetEnd
 
 static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
     // the kernel writes FP32 only
