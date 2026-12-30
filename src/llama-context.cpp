@@ -10660,10 +10660,16 @@ uint32_t llama_context::kv_lend_step(uint64_t need) const {
     return (uint32_t) std::min<uint64_t>(n, kv_lend.n_logical);
 }
 
+// the device compute buffers that the budget keeps next to a KV of n_cells cells
+size_t llama_context::kv_lend_compute_at(uint32_t n_cells) const {
+    return llama_kv_lend_compute_at(kv_lend.compute_init, kv_lend.compute_max, kv_lend.n_init, kv_lend.n_logical, n_cells,
+        llama_kv_lend_compute_mib(getenv("LLAMA_KV_LEND_COMPUTE_STEPS")));
+}
+
 // what the budget leaves the MoE cache next to a KV of n_cells cells (kv_bytes on the device): the compute buffers were measured at the
-// start and at the logical size, in between they count as at the logical size
+// start and at the logical size, in between they count as at the logical size (LLAMA_KV_LEND_COMPUTE_STEPS: as what they need there)
 size_t llama_context::kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const {
-    const size_t c = n_cells <= kv_lend.n_init ? kv_lend.compute_init : std::max(kv_lend.compute_max, kv_lend_dev_compute());
+    const size_t c = n_cells <= kv_lend.n_init ? kv_lend.compute_init : std::max(kv_lend_compute_at(n_cells), kv_lend_dev_compute());
     return kv_lend.budget > kv_bytes + c ? kv_lend.budget - kv_bytes - c : 0;
 }
 
@@ -10768,13 +10774,21 @@ bool llama_context::kv_lend_grow(uint32_t need, const char * why) {
     } else if (had_cache) {
         cache_new = cache_old;
         if (grown) {
-            const size_t c_keep = std::max(kv_lend.compute_max, kv_lend_dev_compute());
+            const size_t c_keep = std::max(kv_lend_compute_at(n_new), kv_lend_dev_compute());
             cache_new = kv_lend.budget > kv_new + c_keep ? kv_lend.budget - kv_new - c_keep : 0;
             cache_new = std::min(cache_new, cache_old);
         }
     }
-    const bool usable = cache_ok || kv_lend_rebuild(cache_new);
+    bool usable = cache_ok || kv_lend_rebuild(cache_new);
     cache_new = moe_cache ? cparams.moe_cache_size : 0;
+    if (usable && !cache_ok && grown && moe_cache && kv_lend_compute_at(n_new) < kv_lend.compute_max) {
+        // LLAMA_KV_LEND_COMPUTE_STEPS: the buffers are allocated now. If they need more than was kept for them, the cache pays for it
+        const size_t c_now = kv_lend_dev_compute();
+        if (cache_new + kv_new + c_now > kv_lend.budget && kv_lend.budget > kv_new + c_now) {
+            usable    = kv_lend_rebuild(kv_lend.budget - kv_new - c_now);
+            cache_new = moe_cache ? cparams.moe_cache_size : 0;
+        }
+    }
 
     // after the reserve: it makes the group that borrows the compute buffer, which needs the cache still empty
     if (moe_cache && !cache_ok) {
@@ -11244,14 +11258,15 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
     }
     cparams.moe_cache_size = cache_new;
 
-    if (!kv_lend_compute_back(std::max(c_old, n_new <= kv_lend.n_init ? kv_lend.compute_init : kv_lend.compute_max))) {
+    if (!kv_lend_compute_back(std::max(c_old, kv_lend_compute_at(n_new)))) {
         return 1;
     }
     cache_new = cparams.moe_cache_size;
     try {
         // a draft context that allocates in the compute buffers keeps them at the larger size
         const size_t c_now = kv_lend_dev_compute();
-        if (shrink && cache_new + kv_new + c_now > kv_lend.budget + (1u << 20) && kv_lend.budget > kv_new + c_now) {
+        if ((shrink || kv_lend_compute_at(n_new) < kv_lend.compute_max) &&
+                cache_new + kv_new + c_now > kv_lend.budget + (1u << 20) && kv_lend.budget > kv_new + c_now) {
             size_t n = 0;
             const size_t less = kv_lend.budget - kv_new - c_now;
             if (moe_cache->resize(std::min(less, moe_cache->device_size()), n, n)) {
