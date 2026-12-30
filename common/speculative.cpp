@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -2929,6 +2931,10 @@ struct common_speculative {
     uint64_t ext_acc     = 0; // appended rows accepted
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int32_t common_speculative_env_int(const char * name, int32_t def, int32_t lo, int32_t hi) {
     const char * env = getenv(name);
     if (env == nullptr || *env == '\0') {
@@ -3032,6 +3038,7 @@ llama_tokens common_speculative_extend_lookup(const llama_tokens & hist, const l
     }
     return out;
 }
+// SPDX-SnippetEnd
 
 static bool common_speculative_is_model_draft(common_speculative_type type) {
     switch (type) {
