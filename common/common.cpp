@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -62,10 +64,13 @@
 #endif
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <atomic>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 #endif
@@ -94,6 +99,37 @@ common_time_meas::~common_time_meas() {
 //
 // CPU utils
 //
+
+#if defined(__linux__)
+// The mask of the logical CPUs that share a core with this one, empty if unknown.
+static std::string cpu_thread_siblings(const std::string & root, int cpu) {
+    std::ifstream f(root + "/cpu" + std::to_string(cpu) + "/topology/thread_siblings");
+    std::string line;
+    std::getline(f, line);
+    return line;
+}
+
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency) {
+    std::unordered_set<std::string> cores;
+    for (const int cpu : cpus) {
+        const std::string siblings = cpu_thread_siblings(root, cpu);
+        if (siblings.empty()) {
+            return -1;
+        }
+        if (cores.count(siblings)) {
+            continue; // hyperthreading isn't useful for linear algebra
+        }
+        const int efficiency = is_efficiency(cpu);
+        if (efficiency < 0) {
+            return -1;
+        }
+        if (efficiency == 0) { // efficiency cores harm lockstep threading
+            cores.insert(siblings);
+        }
+    }
+    return (int32_t) cores.size();
+}
+#endif
 
 int32_t common_cpu_get_num_physical_cores() {
 #if defined(_AIX)
@@ -199,6 +235,7 @@ static bool is_running_on_efficiency_core(void) {
     return core_type == intel_atom;
 }
 
+// Without a topology in sysfs: takes every performance core for two logical CPUs with numbers next to each other.
 static int cpu_count_math_cpus(int n_cpu) {
     int result = 0;
     for (int cpu = 0; cpu < n_cpu; ++cpu) {
@@ -225,7 +262,23 @@ static int32_t common_cpu_get_num_math_uncapped() {
     if (is_hybrid_cpu()) {
         cpu_set_t affinity;
         if (!pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity)) {
-            int result = cpu_count_math_cpus(n_cpu);
+            // Performance cores without hyper-threading (Core Ultra 200) were counted by halves; LLAMA_CPU_HYBRID_TOPOLOGY=0: as before.
+            const char * env = getenv("LLAMA_CPU_HYBRID_TOPOLOGY");
+            int result = -1;
+            if (env == nullptr || atoi(env) != 0) {
+                std::vector<int> cpus;
+                for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+                    if (CPU_ISSET(cpu, &affinity)) {
+                        cpus.push_back(cpu);
+                    }
+                }
+                result = common_cpu_count_performance_cores("/sys/devices/system/cpu", cpus, [](int cpu) {
+                    return pin_cpu(cpu) ? -1 : (int) is_running_on_efficiency_core();
+                });
+            }
+            if (result < 0) {
+                result = cpu_count_math_cpus(n_cpu);
+            }
             pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
             if (result > 0) {
                 return result;
@@ -2020,7 +2073,7 @@ void common_moe_cache_fit(common_params & params) {
         int64_t size = size_first;
         bool    ok   = false;
         bool    used_cache = true;
-        for (int i = 0; i < 4 && size > 0 && !ok; i++) {
+        for (int i = 0; i < 8 && size > 0 && !ok; i++) {
             params.moe_cache_size = (size_t) size;
             measurement mc;
             if (!measure(mc)) {
@@ -2041,7 +2094,8 @@ void common_moe_cache_fit(common_params & params) {
             used_cache = cache > 0;
             ok         = used_cache && scale == 1.0;
             if (!ok) {
-                size = used_cache ? (int64_t) ((double) size*scale) - MiB : 0;
+                // reduce more on each retry until the cache fits: it has whole slots, only a sufficiently large reduction frees one
+                size = used_cache ? (int64_t) ((double) size*scale) - ((8*MiB) << i) : 0;
             }
         }
         if (!ok) {
@@ -2835,8 +2889,8 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
-// size of the model files, all the splits of a split model, 0 if unknown
-static uint64_t common_model_file_bytes(const std::string & path) {
+// all the splits of a split model
+static std::vector<std::string> common_model_files(const std::string & path) {
     std::vector<std::string> files = { path };
     static const std::regex re_split("-([0-9]{5})-of-([0-9]{5})\\.gguf$");
     std::smatch m;
@@ -2850,8 +2904,13 @@ static uint64_t common_model_file_bytes(const std::string & path) {
             files.push_back(prefix + suffix);
         }
     }
+    return files;
+}
+
+// size of the model files, 0 if unknown
+static uint64_t common_model_file_bytes(const std::string & path) {
     uint64_t res = 0;
-    for (const auto & f : files) {
+    for (const auto & f : common_model_files(path)) {
         std::error_code ec;
         const auto size = std::filesystem::file_size(f, ec);
         if (ec) {
@@ -3230,8 +3289,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    cparams.type_k   = params.cache_type_k;
+    cparams.type_v   = params.cache_type_v;
+    cparams.type_act = params.act_type;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
@@ -3935,7 +3995,8 @@ static constexpr size_t COMMON_STATE_HUGE_ALIGN = size_t(2) << 20;
 // "defer+madvise"; on a host whose RAM is mostly page cache that stalls each new buffer for up to seconds
 static const std::string & common_state_thp_defrag() {
     static const std::string mode = [] {
-        std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
+        const char * env = getenv("LLAMA_STATE_THP_DEFRAG"); // another file instead of it, for tests
+        std::ifstream f(env ? env : "/sys/kernel/mm/transparent_hugepage/defrag");
         std::string line;
         if (!f || !std::getline(f, line)) {
             return std::string();
@@ -3956,6 +4017,20 @@ static bool common_state_thp_defrag_always() {
     return common_state_thp_defrag() == "always";
 }
 
+// LLAMA_STATE_HUGE_STALL=0: huge pages of an unfinished buffer are left to the copy, and one fault over 1 ms is enough to go back to 4 KiB pages, as before
+static bool common_state_stall_rule() {
+    static const bool res = [] {
+        const char * env = getenv("LLAMA_STATE_HUGE_STALL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return res;
+}
+
+// a buffer that did not ask for huge pages waits for them, or may: the setting cannot be read
+static bool common_state_thp_may_wait_unasked() {
+    return common_state_thp_defrag_always() || (common_state_stall_rule() && common_state_thp_defrag().empty());
+}
+
 // LLAMA_STATE_BUDDYINFO: another file instead of it, for tests
 static const char * common_state_buddyinfo_path() {
     const char * env = getenv("LLAMA_STATE_BUDDYINFO");
@@ -3963,13 +4038,12 @@ static const char * common_state_buddyinfo_path() {
 }
 
 // threads that make the pages of a fresh state buffer before the copy (default: up to 4)
-// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones. That is the default where
-// /proc/buddyinfo cannot be read, as containers often have it: with small pages checkpoints of 70 to 80 MiB took 3 to 6 ms longer there.
-// LLAMA_STATE_POPULATE=4 there: huge pages only while much memory is free, so no stall of seconds by a compaction
+// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones, because /proc/buddyinfo cannot be read, as in
+// many containers. One huge page then took up to 3.4 s on a PC with 5 GiB free, small pages never. LLAMA_STATE_HUGE_STALL=0: that is the default there, as before
 static int common_state_populate_threads() {
     static const int n = [] {
         const char * env = getenv("LLAMA_STATE_POPULATE");
-        if (env == nullptr) {
+        if (env == nullptr && !common_state_stall_rule()) {
             std::ifstream f(common_state_buddyinfo_path());
             if (!f || f.peek() == std::ifstream::traits_type::eof()) {
                 return 0;
@@ -3981,14 +4055,15 @@ static int common_state_populate_threads() {
 }
 
 // bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
-// SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
+// Of the memory node that has the least: a thread takes memory from the node of its processor first, and the kernel compacts that node before it asks
+// another one. LLAMA_STATE_HUGE_STALL=0: the sum of all nodes. SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
 static size_t common_state_free_huge_bytes() {
     std::ifstream f(common_state_buddyinfo_path());
     std::string line;
     if (!f || f.peek() == std::ifstream::traits_type::eof()) {
         return SIZE_MAX;
     }
-    size_t total = 0;
+    std::map<int, size_t> nodes;
     while (std::getline(f, line)) {
         // "Node 0, zone   Normal   <count of order 0> <order 1> ..."
         const size_t z = line.find("zone");
@@ -3998,6 +4073,9 @@ static size_t common_state_free_huge_bytes() {
         std::istringstream is(line.substr(z + 4));
         std::string zone;
         is >> zone;
+        int node = 0;
+        sscanf(line.c_str(), "Node %d", &node);
+        size_t & total = nodes[common_state_stall_rule() ? node : 0];
         size_t count = 0;
         for (int order = 0; is >> count; ++order) {
             if (order >= 9) {
@@ -4005,12 +4083,18 @@ static size_t common_state_free_huge_bytes() {
             }
         }
     }
-    return total;
+    size_t res = nodes.empty() ? 0 : SIZE_MAX;
+    for (const auto & [node, total] : nodes) {
+        res = std::min(res, total);
+    }
+    return res;
 }
 
 // a line of /proc/meminfo in bytes, e.g. "MemAvailable:", SIZE_MAX if it cannot be read
+// LLAMA_STATE_MEMINFO: another file instead of it, for tests
 static size_t common_state_meminfo(const std::string & key) {
-    std::ifstream f("/proc/meminfo");
+    const char * env = getenv("LLAMA_STATE_MEMINFO");
+    std::ifstream f(env ? env : "/proc/meminfo");
     std::string line;
     while (f && std::getline(f, line)) {
         if (line.rfind(key, 0) == 0) {
@@ -4022,6 +4106,95 @@ static size_t common_state_meminfo(const std::string & key) {
 
 static int64_t common_state_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// see common_state_set_files
+struct common_state_files {
+    std::mutex mutex;
+    std::vector<std::string> paths;
+    size_t  i_file   = 0;
+    off_t   offset   = 0; // all before it was given back
+    int64_t t_end_us = 0; // when the last file was done
+};
+
+static common_state_files & common_state_get_files() {
+    static common_state_files files;
+    return files;
+}
+
+// a mapped file is still in use: llama.cpp reads the weights from it
+static bool common_state_is_mapped(const struct stat & st) {
+    std::ifstream f("/proc/self/maps");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        unsigned int  dev_major = 0;
+        unsigned int  dev_minor = 0;
+        unsigned long inode     = 0;
+        // the device can differ from st_dev on overlayfs, so the number of the file is enough: at worst the file stays
+        if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %lu", &dev_major, &dev_minor, &inode) == 3 && inode != 0 && inode == (unsigned long) st.st_ino) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Called when the pages of a buffer come slowly, size: what is still missing. With little free RAM the kernel sometimes looks for memory for seconds while the
+// next request waits: it moves programs to swap, compacts, and searches the memory that is pinned for the GPU. The cached model file is given back in a few ms
+// for each GiB instead. Mostly the kernel does the same by itself and fast, and then the file stays in the cache for the next load
+static void common_state_make_room(size_t size) {
+    static const bool is_off = [] {
+        const char * env = getenv("LLAMA_STATE_DROP_CACHE");
+        return env != nullptr && atoi(env) == 0;
+    }();
+    if (is_off) {
+        return;
+    }
+    size_t mem_free = common_state_meminfo("MemFree:");
+    const size_t mem_total = common_state_meminfo("MemTotal:");
+    const size_t want = size + std::min(size_t(4) << 30, mem_total/16);
+    if (mem_free == SIZE_MAX || mem_total == SIZE_MAX || mem_free >= want) {
+        return;
+    }
+    auto & files = common_state_get_files();
+    std::lock_guard<std::mutex> lock(files.mutex);
+    if (files.i_file >= files.paths.size()) {
+        if (files.paths.empty() || common_state_now_us() - files.t_end_us < 60*1000*1000) {
+            return;
+        }
+        files.i_file = 0; // something may have read them again
+        files.offset = 0;
+    }
+    const size_t before = mem_free;
+    while (files.i_file < files.paths.size() && mem_free < want) {
+        const int fd = open(files.paths[files.i_file].c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat st;
+        const bool ok = fd >= 0 && fstat(fd, &st) == 0 && files.offset < st.st_size && !common_state_is_mapped(st);
+        const off_t step = off_t(256) << 20;
+        if (ok) {
+            posix_fadvise(fd, files.offset, step, POSIX_FADV_DONTNEED);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        files.offset += step;
+        if (!ok || files.offset >= st.st_size) {
+            files.offset = 0;
+            if (++files.i_file == files.paths.size()) {
+                files.t_end_us = common_state_now_us();
+            }
+        }
+        mem_free = common_state_meminfo("MemFree:");
+    }
+    if (mem_free > before) {
+        LOG_INF("%s: slow memory, %.0f MiB missing for a saved state, free RAM %.0f -> %.0f MiB: the cached model file made room\n", __func__,
+                size/1024.0/1024.0, before/1024.0/1024.0, mem_free/1024.0/1024.0);
+    }
+}
+
+// LLAMA_STATE_TEST_SLOW: all new memory counts as slow, for tests
+static bool common_state_test_slow() {
+    static const bool res = getenv("LLAMA_STATE_TEST_SLOW") != nullptr;
+    return res;
 }
 
 // after a slow huge page fault, fresh buffers keep 4 KiB pages for a while
@@ -4038,9 +4211,11 @@ static bool common_state_advise_huge(size_t size) {
     }
     const size_t free_huge = common_state_free_huge_bytes();
     if (free_huge == SIZE_MAX) {
-        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), and
-        // stopping after the first slow one is too late then. That happens when the RAM is full of file cache, so ask for huge pages
-        // only while an eighth of it is free; without them a buffer costs about twice the time
+        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), also with 23 % of the
+        // RAM free, and stopping after the first slow one is too late then. Small pages made by several threads take as long as huge pages that are free
+        if (common_state_stall_rule()) {
+            return common_state_populate_threads() == 0;
+        }
         const size_t mem_free  = common_state_meminfo("MemFree:");
         const size_t mem_total = common_state_meminfo("MemTotal:");
         return common_state_populate_threads() == 0 || (mem_free != SIZE_MAX && mem_total != SIZE_MAX && mem_free >= 2*size + mem_total/8);
@@ -4048,16 +4223,52 @@ static bool common_state_advise_huge(size_t size) {
     return free_huge >= 2*size + (size_t(1) << 30);
 }
 
+// LLAMA_STATE_TEST_STALL=n,us: every n-th huge page counts as taking so long and the others as fast, for tests: what the machine really needs does not
+// count then, it can be busy. -1: not set
+static int64_t common_state_test_stall() {
+    static const std::pair<int, int> cfg = [] {
+        const char * env = getenv("LLAMA_STATE_TEST_STALL");
+        const char * sep = env ? strchr(env, ',') : nullptr;
+        return sep ? std::make_pair(atoi(env), atoi(sep + 1)) : std::make_pair(0, 0);
+    }();
+    static std::atomic<int> n{0};
+    if (cfg.first <= 0) {
+        return -1;
+    }
+    return ++n % cfg.first == 0 ? cfg.second : 0;
+}
+
+// the slow faults of one buffer
+struct common_state_stall {
+    int64_t t_us  = 0;
+    int     n_row = 0; // one after the other
+
+    // true: go back to 4 KiB pages. These cost a buffer about 0.2 ms more for each 2 MiB, so a few slow faults of a large buffer are cheaper than that:
+    // the thread was not running, or one page had to be freed. Several in a row or more time than the small pages would take: the kernel is
+    // reclaiming or compacting for each page
+    bool add(int64_t t, size_t cap) {
+        t_us += t;
+        n_row++;
+        const int64_t t_max = std::max<int64_t>(4000, 200 * (int64_t) (cap / COMMON_STATE_HUGE_ALIGN));
+        return !common_state_stall_rule() || n_row >= 3 || t_us > t_max;
+    }
+};
+
 // fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
-// a slower fault means the kernel is reclaiming or compacting inline, so the rest of the buffer and the next fresh
-// buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free (common_state_advise_huge)
-// n: how much of it now, the rest is only told about a slow fault. true: these pages are all there
-static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
+// a slower fault means the kernel is reclaiming or compacting inline. When that costs more than small pages (common_state_stall), the rest of the
+// buffer and the next fresh buffers for 30 s keep 4 KiB pages: the stall is one fault, which is short only where 2 MiB blocks are free
+// (common_state_advise_huge)
+// n: how much of it now, the rest is only told about a slow fault. cap: the whole buffer. true: these pages are all there
+static bool common_state_fault_huge(void * ptr, size_t size, size_t n, size_t cap, common_state_stall & stall) {
     const size_t step = COMMON_STATE_HUGE_ALIGN;
     for (size_t off = 0; off < n; off += step) {
         const int64_t t0 = common_state_now_us();
         static_cast<volatile char *>(ptr)[off] = 0;
-        if (common_state_now_us() - t0 > 1000) {
+        const int64_t t_test = common_state_test_stall();
+        const int64_t t      = t_test >= 0 ? t_test : common_state_now_us() - t0;
+        if (t <= 1000 && !common_state_test_slow()) {
+            stall.n_row = 0;
+        } else if (stall.add(t, cap) || common_state_test_slow()) {
             if (off + step < size) {
                 madvise(static_cast<char *>(ptr) + off + step, size - off - step, MADV_NOHUGEPAGE);
             }
@@ -4066,6 +4277,15 @@ static bool common_state_fault_huge(void * ptr, size_t size, size_t n) {
         }
     }
     return true;
+}
+
+// a buffer that was begun with huge pages gets the rest as small pages, if there are not enough free ones any more
+static bool common_state_still_huge(void * ptr, size_t size) {
+    if (!common_state_stall_rule() || common_state_advise_huge(size)) {
+        return true;
+    }
+    madvise(ptr, size, MADV_NOHUGEPAGE);
+    return false;
 }
 
 // make the pages that are still missing: 4 KiB faults during the copy cost several times the copy. The kernel makes them here in one call per
@@ -4102,11 +4322,133 @@ static void common_state_populate(void * ptr, size_t size) {
     }
 }
 
+// 3 ms for each MiB: small pages take about 0.3 ms, 1 to 3 ms on virtual machines that get their memory from the host first
+static bool common_state_is_slow(int64_t t_us, size_t size) {
+    return common_state_test_slow() || t_us > (int64_t) (3000*(size >> 20));
+}
+
+// Threads make the small pages of a buffer from its begin on, while the copy into it already runs: it waits only where it is faster than they are.
+// Without them the time to make the pages comes on top of the copy. Where the kernel does not know the call (before 5.14) or memory is short, the copy makes them
+struct common_state_fill {
+    char * const ptr;
+    const size_t size;
+    std::atomic<size_t> next{0};
+
+    // the threads are detached, so a saved chat that stays for hours keeps no stacks of finished ones. They begin when all are there: a new thread needs a
+    // stack, and the kernel lets it wait for the pages that the others are making
+    std::mutex              mutex;
+    std::condition_variable cv;
+    bool                    is_go = false;
+    int                     n_run = 0;
+
+    common_state_fill(char * ptr, size_t size) : ptr(ptr), size(size) {}
+
+    void run() {
+#ifndef MADV_POPULATE_WRITE
+        constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+        constexpr size_t step = size_t(4) << 20;
+        int64_t t_sum = 0;
+        size_t  n_sum = 0;
+        for (size_t off = next.fetch_add(step); off < size; off = next.fetch_add(step)) {
+            const size_t  n  = std::min(step, size - off);
+            const int64_t t0 = common_state_now_us();
+            if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
+                next.store(size);
+                return;
+            }
+            // A thread can wait a few ms for its processor, the copy and others need it, too: only a tenth of a second or more tells that the memory is slow
+            t_sum += common_state_now_us() - t0;
+            n_sum += n;
+            if ((t_sum >= 100*1000 || common_state_test_slow()) && common_state_is_slow(t_sum, n_sum)) {
+                common_state_make_room(size - std::min(size, next.load()));
+                t_sum = 0;
+                n_sum = 0;
+            } else if (n_sum >= size_t(32) << 20) {
+                t_sum = 0;
+                n_sum = 0;
+            }
+        }
+    }
+
+    static void start(const std::shared_ptr<common_state_fill> & fill, size_t n_thr) {
+        for (size_t i = 0; i < n_thr; i++) {
+            {
+                std::lock_guard<std::mutex> lock(fill->mutex);
+                fill->n_run++;
+            }
+            try {
+                std::thread([fill] {
+                    {
+                        std::unique_lock<std::mutex> lock(fill->mutex);
+                        fill->cv.wait(lock, [&] { return fill->is_go; });
+                    }
+                    fill->run();
+                    std::lock_guard<std::mutex> lock(fill->mutex);
+                    fill->n_run--;
+                    fill->cv.notify_all();
+                }).detach();
+            } catch (const std::exception &) {
+                std::lock_guard<std::mutex> lock(fill->mutex);
+                fill->n_run--;
+                break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
+            }
+        }
+        std::lock_guard<std::mutex> lock(fill->mutex);
+        fill->is_go = true;
+        fill->cv.notify_all();
+    }
+
+    // what is missing is not needed any more
+    void stop() {
+        next.store(size);
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return n_run == 0; });
+    }
+};
+
+// the same step by step by the caller, for LLAMA_STATE_POPULATE=0
+static void common_state_populate_watched(char * ptr, size_t size) {
+#ifndef MADV_POPULATE_WRITE
+    constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+    const size_t step = size_t(8) << 20;
+    for (size_t off = 0; off < size; off += step) {
+        const size_t  n  = std::min(step, size - off);
+        const int64_t t0 = common_state_now_us();
+        if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
+            for (size_t i = 0; i < n; i += 4096) {
+                static_cast<volatile char *>(ptr)[off + i] = 0;
+            }
+        }
+        if (common_state_is_slow(common_state_now_us() - t0, n)) {
+            common_state_make_room(size - off - n);
+        }
+    }
+}
+
+// the pages of a new buffer that are still missing. A result has threads that go on: common_state_free waits for them
+static std::shared_ptr<common_state_fill> common_state_make_pages(char * ptr, size_t size) {
+    const int n_max = common_state_populate_threads();
+    if (!common_state_stall_rule()) {
+        common_state_populate(ptr, size);
+        return nullptr;
+    }
+    if (n_max == 0) {
+        common_state_populate_watched(ptr, size);
+        return nullptr;
+    }
+    auto fill = std::make_shared<common_state_fill>(ptr, size);
+    common_state_fill::start(fill, std::min<size_t>(n_max, std::max<size_t>(1, size >> 24))); // 16 MiB or more for each
+    return fill;
+}
+
 // freed large state buffers are kept for reuse: a server makes new checkpoints of the same size for every prompt, and a
 // buffer that is already faulted in costs neither page faults nor compaction again
 struct common_state_pool {
     std::mutex mutex;
     std::unordered_map<void *, size_t> capacity; // every live or pooled buffer -> its allocated size
+    std::unordered_map<void *, std::shared_ptr<common_state_fill>> fills; // buffers in use whose pages may still be in the making
     std::vector<std::pair<void *, size_t>> free_list; // oldest first
     size_t free_bytes = 0;
     size_t limit;
@@ -4144,6 +4486,7 @@ struct common_state_pool {
     size_t part_cap  = 0;
     size_t part_done = 0;
     bool   part_huge = false;
+    common_state_stall part_stall;
 
     bool exact = false; // see common_state_set_limit
 
@@ -4327,10 +4670,19 @@ static void * common_state_alloc_impl(size_t size) {
             char * ptr = static_cast<char *>(std::exchange(pool.part_ptr, nullptr));
             const size_t done = pool.part_done;
             const size_t cap  = pool.part_cap;
+            const bool   huge = pool.part_huge;
+            common_state_stall stall = pool.part_stall;
             pool.capacity[ptr] = cap;
             pool.bytes += cap;
             lock.unlock();
-            common_state_populate(ptr + done, cap - done);
+            // the rest needs the same watch as a new buffer: without it each of its huge pages may wait for a compaction during the copy
+            if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_still_huge(ptr + done, cap - done) &&
+                  common_state_fault_huge(ptr + done, cap - done, cap - done, cap, stall))) {
+                if (auto fill = common_state_make_pages(ptr + done, cap - done)) {
+                    lock.lock();
+                    pool.fills[ptr] = std::move(fill);
+                }
+            }
             return ptr;
         }
     }
@@ -4350,18 +4702,27 @@ static void * common_state_alloc_impl(size_t size) {
     }
     bool is_ready = false;
     if (common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0) {
-        is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap);
-    } else if (common_state_thp_defrag_always() && common_state_populate_threads() > 0) {
-        madvise(ptr, cap, MADV_NOHUGEPAGE);
+        common_state_stall stall;
+        is_ready = common_state_thp_defrag_inline() && common_state_fault_huge(ptr, cap, cap, cap, stall);
+    } else if (common_state_thp_may_wait_unasked() && (common_state_stall_rule() || common_state_populate_threads() > 0)) {
+        madvise(ptr, cap, MADV_NOHUGEPAGE); // the kernel would try huge pages all the same, and nobody would see that they are slow
     }
+    std::shared_ptr<common_state_fill> fill;
     if (!is_ready) {
-        common_state_populate(ptr, cap);
+        fill = common_state_make_pages(static_cast<char *>(ptr), cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
     try {
         pool.capacity[ptr] = cap;
+        if (fill) {
+            pool.fills[ptr] = fill;
+        }
         pool.bytes += cap;
     } catch (...) {
+        pool.capacity.erase(ptr);
+        if (fill) {
+            fill->stop();
+        }
         free(ptr);
         throw;
     }
@@ -4378,6 +4739,18 @@ void common_state_free(void * ptr, size_t size) {
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
+    std::shared_ptr<common_state_fill> fill;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        const auto it = pool.fills.find(ptr);
+        if (it != pool.fills.end()) {
+            fill = std::move(it->second);
+            pool.fills.erase(it);
+        }
+    }
+    if (fill) {
+        fill->stop();
+    }
     // keep nothing back when the system is short of memory
     const bool keep = pool.limit > 0 && common_state_meminfo("MemAvailable:") >= (size_t(2) << 30);
     std::vector<void *> release;
@@ -4400,6 +4773,23 @@ void common_state_free(void * ptr, size_t size) {
     }
 #else
     free(ptr);
+#endif
+}
+
+void common_state_set_files(const std::vector<std::string> & paths) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & files = common_state_get_files();
+    std::lock_guard<std::mutex> lock(files.mutex);
+    files.paths.clear();
+    for (const auto & path : paths) {
+        for (const auto & f : common_model_files(path)) {
+            files.paths.push_back(f);
+        }
+    }
+    files.i_file = 0;
+    files.offset = 0;
+#else
+    GGML_UNUSED(paths);
 #endif
 }
 
@@ -4494,23 +4884,29 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
             return false;
         }
         pool.part_huge = common_state_advise_huge(cap) && madvise(ptr, cap, MADV_HUGEPAGE) == 0;
-        if (!pool.part_huge && common_state_thp_defrag_always()) {
+        if (!pool.part_huge && common_state_thp_may_wait_unasked()) {
             madvise(ptr, cap, MADV_NOHUGEPAGE);
         }
         pool.part_ptr  = ptr;
         pool.part_cap  = cap;
         pool.part_done = 0;
+        pool.part_stall = {};
     }
 
     char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
     const size_t left = pool.part_cap - pool.part_done;
     const size_t n    = std::min(left, size_t(8) << 20);
+    const int64_t t0  = common_state_now_us();
     if (pool.part_huge && common_state_thp_defrag_inline()) {
-        common_state_fault_huge(beg, left, n);
+        // false: the rest has small pages now
+        pool.part_huge = common_state_still_huge(beg, left) && common_state_fault_huge(beg, left, n, pool.part_cap, pool.part_stall);
     }
     common_state_populate(beg, n);
     for (size_t off = 0; off < n; off += 4096) {
         static_cast<volatile char *>(beg)[off] = 0; // where the kernel does not know the call above
+    }
+    if (common_state_stall_rule() && common_state_is_slow(common_state_now_us() - t0, n)) {
+        common_state_make_room(left - n);
     }
     pool.part_done += n;
     if (pool.part_done == pool.part_cap) {

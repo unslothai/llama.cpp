@@ -946,6 +946,10 @@ static __device__ __forceinline__ void mul_mat_vec_q_impl(
         vx = fusion.shared_up;
         dst = fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
+    } else if (ncols_dst == 1 && ids) {
+        // Column index is always zero. Bound every row guard, including the
+        // skipped-ID zero fill, by one expert slot instead of the token pitch.
+        stride_col_dst = stride_channel_dst;
     }
 
     uint32_t channel_x;

@@ -15,6 +15,15 @@ static void expect(bool ok, const char * what, unsigned long long at = 0) {
 }
 
 int main() {
+    constexpr size_t mib = 1u << 20, full = 5708*mib;
+    expect(llama_kv_lend_rebuild_first(full, full, 5710*mib) == 4281*mib, "same short cache: ordinary retry");
+    expect(llama_kv_lend_rebuild_first(full, full, full - mib) == 4281*mib, "the reported free memory is clipped");
+    expect(llama_kv_lend_rebuild_first(full, full, full + 128*mib) == full, "room may have come back");
+    expect(llama_kv_lend_rebuild_first(full, 0, full) == full, "off or no refusal");
+    expect(llama_kv_lend_rebuild_first(full, full-1, full) == full, "different cache");
+    expect(llama_kv_lend_rebuild_first(full, full, 0) == full, "missing reading");
+    expect(llama_kv_lend_rebuild_first(full, full, SIZE_MAX) == full, "no device");
+    expect(llama_kv_lend_rebuild_first(64*mib, 64*mib, mib) == 64*mib, "never skip to zero");
     const uint32_t step = 8192, room = step/32;
     expect(llama_kv_lend_reply_room(step, nullptr) == room, "on by default");
     expect(llama_kv_lend_reply_room(step, "1024") == 1024, "as many cells as asked for");

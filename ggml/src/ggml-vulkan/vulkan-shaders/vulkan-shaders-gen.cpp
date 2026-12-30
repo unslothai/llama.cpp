@@ -89,7 +89,9 @@ bool is_k_quant(const std::string& type_name) {
 
 bool has_mmvq_shader(const std::string& type_name) {
     return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
-           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs";
+           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq2_xxs" || type_name == "iq2_xs" ||
+           type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s" || type_name == "iq4_xs" ||
+           type_name == "iq4_nl";
 }
 
 bool is_iq_quant(const std::string& type_name) {
@@ -660,6 +662,7 @@ void process_shaders() {
 
     // Norms
     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+    string_to_spv("norm_clamp_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"CLAMP_VARIANCE", "1"}}));
     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     for (bool use_subgroups : {false, true}) {
         const std::string suffix = use_subgroups ? "_subgroup" : "";

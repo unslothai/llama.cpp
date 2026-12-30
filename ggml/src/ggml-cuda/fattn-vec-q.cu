@@ -12,6 +12,10 @@ void ggml_cuda_fattn_vec_q_case(ggml_backend_cuda_context & ctx, ggml_tensor * d
 // Timed on an RTX 3070 and an RTX 3080 Ti, 1K to 64K cells. RTX 40 and newer always use the new kernel.
 static bool fattn_vec_q_slower(const int device, const ggml_tensor * dst) {
     const auto & dev = ggml_cuda_info().devices[device];
+    // Code for cards before compute capability 6.1 has no 8-bit dot product: 6% slower than the kernels from before on a Tesla P100.
+    if (ggml_cuda_highest_compiled_arch(dev.cc) < GGML_CUDA_CC_DP4A) {
+        return true;
+    }
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const int64_t n_heads    = Q->ne[2];

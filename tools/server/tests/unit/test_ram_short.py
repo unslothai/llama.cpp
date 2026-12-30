@@ -68,6 +68,23 @@ def test_next_turn_starts_at_a_checkpoint(var, arch):
         assert t["cache_n"] >= n_last - 80, (i, t)
 
 
+# with one slot the chat that leaves is copied to the prompt cache, down to the same 512 MiB of free RAM
+@pytest.mark.parametrize("keep", [None, "0"])
+def test_two_chats_in_turn_on_one_slot(keep):
+    if keep is not None:
+        os.environ["LLAMA_SERVER_RAM_KEEP_CKPT"] = keep
+    server.n_slots = 1
+    _start(*MODELS[1])
+    chats = [_tokens(500, 1500), _tokens(600, 1500)]
+    for chat in chats:
+        _complete(chat)
+    for i in range(4):
+        n_last = len(chats[i % 2])
+        chats[i % 2] = chats[i % 2] + _tokens(700 + i, 150)
+        t = _complete(chats[i % 2])
+        assert t["cache_n"] >= n_last - 80 if keep is None else t["cache_n"] == 0, (i, t)
+
+
 # the old behaviour, so that this file tests something
 def test_switch_off():
     os.environ["LLAMA_SERVER_RAM_KEEP_CKPT"] = "0"

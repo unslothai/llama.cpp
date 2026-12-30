@@ -138,9 +138,21 @@ endfunction()
 
 # a draft context in the compute buffers of its target
 llama_build_and_test(test-share-compute.cpp)
+llama_build(test-cpu-shared-cores.cpp)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-0 ARGS 0)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-1 ARGS 1)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-2 ARGS 2)
 llama_build_and_test(test-state-alloc.cpp)
 llama_build_and_test(test-meta-one-device.cpp)
 llama_test(test-state-alloc NAME test-state-alloc-hidden ARGS hidden)
+llama_test(test-state-alloc NAME test-state-alloc-stall ARGS stall)
+llama_test(test-state-alloc NAME test-state-alloc-stall-all ARGS stall-all)
+llama_test(test-state-alloc NAME test-state-alloc-stall-old ARGS stall-old)
+llama_test(test-state-alloc NAME test-state-alloc-node ARGS node)
+llama_test(test-state-alloc NAME test-state-alloc-gone ARGS gone)
+llama_test(test-state-alloc NAME test-state-alloc-rest ARGS rest)
+llama_test(test-state-alloc NAME test-state-alloc-unasked ARGS unasked)
+llama_test(test-state-alloc NAME test-state-alloc-files ARGS files)
 
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
@@ -148,6 +160,12 @@ llama_build(test-kv-lend.cpp)
 # KV lending and shared compute buffers exclude each other
 llama_build_and_test(test-kv-lend-share.cpp)
 llama_build_and_test(test-embd-host.cpp)
+
+# the weight scale of an NVFP4 token embedding (token_embd.scale)
+llama_build_and_test(test-nvfp4-token-embd.cpp)
+
+# an RPC server that is gone when the client ends
+llama_build_and_test(test-rpc-lost-server.cpp)
 
 # KV lending keeps the host experts page-locked while it makes the MoE cache again (on the mock GPU of test-moe-cache-loop-logits)
 # the mock GPU calls the CPU backend directly: not buildable with dynamic loading
@@ -228,9 +246,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-sampler-draw-bsum.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-pair.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
     set_tests_properties(test-grammar-pair PROPERTIES ENVIRONMENT "LLAMA_GRAMMAR_PAIR=1")
-    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
-    llama_build_and_test(test-server-argmax-reattach.cpp  LABEL behavior)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior)
     llama_build_and_test(test-penalty-scan.cpp  LABEL behavior)
+    llama_build_and_test(test-server-argmax-reattach.cpp  LABEL behavior)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
     set_tests_properties(test-reasoning-budget PROPERTIES ENVIRONMENT "LLAMA_REASONING_BUDGET_UTF8=1")
     llama_build_and_test(test-grammar-state.cpp LABEL behavior LINK llama ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-gemma-4.gguf)
@@ -271,6 +289,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-host-ram PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-host-ram PRIVATE server-context)
     llama_test(test-server-host-ram NAME test-server-host-ram-off LABEL behavior ARGS off)
+    llama_test(test-server-host-ram NAME test-server-host-ram-drive LABEL behavior ARGS drive)
     llama_test(test-server-host-ram NAME test-server-host-ram-rocm LABEL behavior ARGS rocm)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
@@ -313,6 +332,8 @@ if (NOT WIN32) # internal symbols of the library
 endif()
 if (NOT WIN32) # fork
     llama_build_and_test(test-ngram-seeded.cpp)
+    llama_build_and_test(test-dflash2-tree-rows.cpp)
+    llama_test(test-dflash2-tree-rows NAME test-dflash2-tree-rows-12 ARGS 12) # a tree smaller than the block
 endif()
 llama_build_and_test(test-q4u.cpp)
 llama_build(test-tree.cpp)
@@ -384,6 +405,13 @@ llama_test(test-llama-archs NAME test-generate-state-seq-cp-models LABEL main
 set_tests_properties(test-generate-state-seq-cp-models PROPERTIES FIXTURES_SETUP state-seq-cp-models)
 llama_build_and_test(test-state-seq-cp.cpp LINK llama ARGS "${STATE_SEQ_CP_MODEL_DIR}")
 set_tests_properties(test-state-seq-cp PROPERTIES FIXTURES_REQUIRED state-seq-cp-models)
+
+# LLAMA_QSA_ALLFIT_MAX_TOKENS: the largest step that takes the all-fit graph of qwen4exp
+llama_build(test-qsa-allfit-limit.cpp LINK llama ggml)
+foreach(ALLFIT_MAX "" 0 32 64)
+    llama_test(test-qsa-allfit-limit NAME "test-qsa-allfit-limit-${ALLFIT_MAX}" ARGS "${STATE_SEQ_CP_MODEL_DIR}")
+    set_tests_properties("test-qsa-allfit-limit-${ALLFIT_MAX}" PROPERTIES FIXTURES_REQUIRED state-seq-cp-models ENVIRONMENT "LLAMA_QSA_ALLFIT_MAX_TOKENS=${ALLFIT_MAX}")
+endforeach()
 if (UNIX AND NOT APPLE AND BUILD_SHARED_LIBS)
     # a failed state size query in the server: the test replaces the function of the shared library with its own
     llama_build_and_test(test-server-state-size-zero.cpp ARGS "${STATE_SEQ_CP_MODEL_DIR}")
@@ -473,6 +501,12 @@ llama_test_cmd(python3
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
 llama_test_cmd(python3
+    NAME test-conversion-nvfp4-mixed
+    LABEL "python behavior"
+    WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+    ARGS -m unittest discover -s tests -p test_conversion_nvfp4_mixed.py -v
+)
+llama_test_cmd(python3
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
@@ -551,6 +585,9 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
     # calls the Metal backend's graph optimizer and fusion table directly
     llama_build_and_test(test-metal-graph-optimize.cpp  LABEL "main behavior backend"  LINK ggml ggml-metal)
     target_include_directories(test-metal-graph-optimize PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
+    # GGML_METAL_MM_F16_ACT predicate (host only, no device needed)
+    llama_build_and_test(test-metal-f16-act.cpp  LABEL "main"  LINK ggml ggml-metal)
+    target_include_directories(test-metal-f16-act PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal)
 endif()
 
 set(LLAMA_TEST_NAME test-backend-ops)
@@ -575,6 +612,9 @@ llama_build(test-qsa-view-device.cpp LINK llama ggml)
 
 # needs a qwen4exp model, see tests/test-qsa-compact-indexer.sh
 llama_build(test-qsa-compact-indexer.cpp)
+
+# needs a discrete AMD card with Vulkan under Linux and fills it, see tests/test-vk-free-wait.cpp
+llama_build(test-vk-free-wait.cpp LINK ggml)
 
 # GGML_CUDA_POOL_CROSS_FLUSH bookkeeping (ggml/src/ggml-cuda/pool-peers.h), header only, no GPU needed
 llama_build_and_test(test-cuda-pool-peers.cpp LABEL "main behavior" LINK Threads::Threads)
@@ -603,6 +643,7 @@ endif()
 llama_build_and_test(test-prompt-pace.cpp)
 llama_build_and_test(test-cuda-experts-at.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_build_and_test(test-cuda-hc-upmix.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
+llama_build_and_test(test-cuda-q8-pipe-tma.cpp LABEL "main behavior" LINK ggml) # does nothing without a CUDA device
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-copy)
 set_tests_properties(test-moe-cache-loop-copy PROPERTIES ENVIRONMENT "LLAMA_MOE_CACHE_LOOP_COPY=1")
 llama_test(test-moe-cache-loop-logits NAME test-moe-cache-loop-no-copy)
@@ -620,6 +661,7 @@ llama_build_and_test(test-moe-prompt-cpu.cpp)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-cpu-limit.cpp LABEL "main behavior")
 llama_build_and_test(test-cpu-new-threads.cpp LABEL "main behavior" LINK ggml)
+llama_build_and_test(test-cpu-hybrid-cores.cpp LABEL "main behavior")
 llama_build_and_test(test-swa-rows-default.cpp LABEL "main behavior")
 llama_build_and_test(test-cuda-keepalive-policy.cpp LABEL behavior LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
@@ -665,6 +707,8 @@ llama_build(test-qsa-kpool-reuse.cpp)
 llama_build(test-qsa-pool-inplace.cpp)
 llama_build_and_test(test-draft-chain-cut.cpp LABEL "main") # LLAMA_DFLASH2_P_CUM
 target_include_directories(test-draft-chain-cut PRIVATE ${PROJECT_SOURCE_DIR}/common)
+llama_build_and_test(test-draft-length.cpp LABEL "main") # --spec-draft-adaptive
+target_include_directories(test-draft-length PRIVATE ${PROJECT_SOURCE_DIR}/common)
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
 llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 # the llama internals (KV cache, graph inputs) are not exported from a Windows DLL
@@ -785,4 +829,5 @@ if (TARGET gguf-model-data)
 endif()
 
 # the shader file and the kernel builder of the Vulkan backend: header only, no GPU and no Vulkan needed
+llama_build_and_test(test-vk-defaults.cpp)
 llama_build_and_test(test-vk-kernels.cpp)

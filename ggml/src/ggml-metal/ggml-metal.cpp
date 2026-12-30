@@ -4,6 +4,7 @@
 #include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
 
+#include "ggml-metal-common.h"
 #include "ggml-metal-device.h"
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-context.h"
@@ -289,6 +290,15 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
 
     // some operations require additional memory for fleeting data:
     switch (tensor->op) {
+        case GGML_OP_MUL_MAT:
+            {
+                if (ggml_metal_mm_f16_act_mode() != 0 || ggml_metal_mm_nax_min_rows() > 0) {
+                    const ggml_metal_device_t ctx_dev = (ggml_metal_device_t) buft->device->context;
+                    const ggml_metal_device_props * props = ggml_metal_device_get_props(ctx_dev);
+
+                    res += ggml_metal_op_mul_mat_extra_f16_act(tensor, props->has_tensor, props->has_nax);
+                }
+            } break;
         case GGML_OP_MUL_MAT_ID:
             {
                 res += ggml_metal_op_mul_mat_id_extra_tpe(tensor);
@@ -1032,6 +1042,42 @@ static int ggml_backend_metal_fusion_stats_get(ggml_backend_fusion_t finfo, cons
     return ggml_metal_fusion_info_stats_get((struct ggml_metal_fusion_info *) finfo, labels, counts, n);
 }
 
+static void * ggml_backend_metal_ext_device(ggml_backend_dev_t device) {
+    if (!device || device->iface.get_name != ggml_backend_metal_device_get_name) {
+        return nullptr;
+    }
+    return ggml_metal_device_get_obj((ggml_metal_device_t) device->context);
+}
+
+static bool ggml_backend_metal_ext_buffer(ggml_backend_buffer_t buffer, size_t offset, size_t size,
+                                         ggml_ext_metal_buffer * result) {
+    if (!buffer || !result || !size || size > INT64_MAX || !ggml_backend_buffer_is_metal(buffer) ||
+        offset > buffer->size || size > buffer->size - offset) {
+        return false;
+    }
+    ggml_tensor tensor = {};
+    tensor.type = GGML_TYPE_I8;
+    tensor.data = (char *) ggml_backend_buffer_get_base(buffer) + offset;
+    tensor.ne[0] = size;
+    tensor.nb[0] = 1;
+    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+        tensor.ne[i] = 1;
+        tensor.nb[i] = size;
+    }
+    const auto binding = ggml_metal_buffer_get_id((ggml_metal_buffer_t) buffer->context, &tensor);
+    result->buffer = binding.metal;
+    result->offset = binding.offs;
+    return result->buffer != nullptr;
+}
+
+static ggml_status ggml_backend_metal_ext_submit(ggml_backend_t backend,
+                                               ggml_ext_metal_encode_fn encode, void * user_data) {
+    if (!backend || !ggml_backend_is_metal(backend)) {
+        return GGML_STATUS_FAILED;
+    }
+    return ggml_metal_ext_submit((ggml_metal_t) backend->context, encode, user_data);
+}
+
 static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, bool enabled) {
     ggml_metal_fusion_info_set_enabled((struct ggml_metal_fusion_info *) finfo, enabled);
 }
@@ -1065,6 +1111,15 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_metal_tuning_fa_vec_baseline_ne") == 0) {
         return (void *)ggml_backend_metal_tuning_fa_vec_baseline_ne;
+    }
+    if (strcmp(name, "ggml_ext_metal_device_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_device;
+    }
+    if (strcmp(name, "ggml_ext_metal_buffer_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_buffer;
+    }
+    if (strcmp(name, "ggml_ext_metal_submit_v1") == 0) {
+        return (void *) ggml_backend_metal_ext_submit;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_device_token") == 0) {
         return (void *)ggml_backend_metal_tuning_device_token;

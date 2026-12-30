@@ -18,7 +18,7 @@ The cache hits run on the device. With `--moe-cache-cpu-share F` the CPU compute
 
 When the model does not fit in RAM, the experts that are not in the page cache are read from the disk when they are uploaded. Through mmap, these reads are page faults: the upload takes them one at a time, far below the speed of the disk, and faults from more threads wait on the page cache lock of the model file.
 
-So when the unpinned mmap'd host experts are more than 1.2 times the available memory (the smaller of the available RAM and the cgroup limit), the MoE cache reads them with direct I/O instead:
+So when the unpinned mmap'd host experts are more than 1.2 times the available memory (the smaller of the available RAM and the cgroup limit), the MoE cache reads them with direct I/O instead. Experts that `--mlock` holds in RAM do not count, they are never read again:
 
 | Platform | Direct I/O | Staging buffer |
 |---|---|---|

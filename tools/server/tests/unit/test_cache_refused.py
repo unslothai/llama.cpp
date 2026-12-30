@@ -144,3 +144,41 @@ def test_two_replies_to_one_prompt(var, arch):
         assert res.status_code == 200
         assert [r["tokens"] for r in res.body] == [alone] * 2
         assert _complete(chat, 32, full=True)["tokens"] == first
+
+
+# An edited last message keeps the start of the chat in its slot. The old version of it is saved to the cache, but not in the place of another chat.
+# LLAMA_SERVER_CACHE_KEEP_CKPT=0: the other chat goes for it, so that this tests something
+@pytest.mark.parametrize("keep", [None, "0"])
+def test_edited_message_does_not_push_out_another_chat(keep):
+    os.environ.pop("LLAMA_SERVER_RAM_MARGIN_MIB")
+    server.model_hf_repo = ServerPreset.tinyllama2().model_hf_repo
+    server.offline = False
+    server.override_kv = "llama.context_length=int:65536"
+    server.n_slots = 1
+    server.kv_unified = False
+    server.n_ctx = 4096
+    server.cache_ram = 1  # MiB, one chat takes about 0.7 of it
+
+    def ask(messages: list):
+        res = server.make_request("POST", "/chat/completions", data={"messages": messages, "max_tokens": 4, "temperature": 0.0, "cache_prompt": True}, timeout=90)
+        assert res.status_code == 200
+        return res.body["timings"]
+
+    def text(seed: int, n: int):
+        rng = random.Random(seed)
+        return " ".join(rng.choice(["one", "day", "a", "girl", "saw", "big", "red", "ball", "and", "dog", "ran", "home"]) for _ in range(n))
+
+    if keep is not None:
+        os.environ["LLAMA_SERVER_CACHE_KEEP_CKPT"] = keep
+    try:
+        server.start()
+        chats = [[{"role": "user", "content": text(i, 500)}, {"role": "assistant", "content": "yes"}, {"role": "user", "content": text(10 + i, 250)}] for i in range(2)]
+        first = [ask(chat) for chat in chats]
+        n_first = first[0]["cache_n"] + first[0]["prompt_n"]
+        edited = chats[1][:2] + [{"role": "user", "content": text(20, 250)}]
+        t = ask(edited)
+        assert t["cache_n"] > t["prompt_n"] > 256, t
+        t = ask(chats[0] + [{"role": "assistant", "content": "yes"}, {"role": "user", "content": "go on"}])
+        assert t["cache_n"] >= n_first - 16 if keep is None else t["cache_n"] < n_first // 2, (n_first, t)
+    finally:
+        os.environ.pop("LLAMA_SERVER_CACHE_KEEP_CKPT", None)

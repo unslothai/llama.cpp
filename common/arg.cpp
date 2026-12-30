@@ -1729,7 +1729,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
         {"-ub", "--ubatch-size"}, "N",
-        string_format("physical maximum batch size (default: %d, MoE models without sliding-window attention with --fit: up to n_batch (max 4096) in free memory)", params.n_ubatch),
+        string_format("physical maximum batch size (default: %d, MoE models without sliding-window attention with --fit: up to n_batch (max 2048) in free memory)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch     = value;
             params.n_ubatch_set = true;
@@ -2643,6 +2643,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--act-type"}, "TYPE",
+        string_format(
+            "activation data type, bf16 is used only where the model and the devices support it, else f32\n"
+            "allowed values: f32, bf16\n"
+            "(default: %s)",
+            ggml_type_name(params.act_type)
+        ),
+        [](common_params & params, const std::string & value) {
+            if (value == "f32") {
+                params.act_type = GGML_TYPE_F32;
+            } else if (value == "bf16") {
+                params.act_type = GGML_TYPE_BF16;
+            } else {
+                throw std::invalid_argument("invalid value: " + value);
+            }
+        }
+    ).set_env("LLAMA_ARG_ACT_TYPE"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
@@ -4618,8 +4636,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
         {"--spec-draft-adaptive"},
-        string_format("DFlash2: choose the draft length per sequence in [2, --spec-draft-n-max] from its recent acceptance, "
-                      "changing it only every few rounds (default: %s; env LLAMA_DFLASH2_ADAPT=0 turns it off)",
+        string_format("DFlash2 and MTP: choose the draft length per sequence in [2, --spec-draft-n-max] from its recent acceptance, "
+                      "changing it only every few rounds (default: %s; env LLAMA_DFLASH2_ADAPT=0 / LLAMA_MTP_ADAPT=0 turns it off)",
                       params.speculative.draft.adaptive ? "enabled" : "disabled"),
         [](common_params & params) {
             params.speculative.draft.adaptive = true;

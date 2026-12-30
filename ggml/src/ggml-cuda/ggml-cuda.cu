@@ -1,6 +1,7 @@
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ext-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common-arch.cuh"
@@ -123,12 +124,38 @@
 #include <unordered_set>
 #include <vector>
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 #include "ggml-backend-dl.h"
 #include <nvml.h>
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static dl_handle_ptr ggml_cuda_nvml_library() {
+#if defined(_WIN32)
+    // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
+    dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+    if (!library) {
+        const DWORD size = GetEnvironmentVariableW(L"ProgramW6432", nullptr, 0);
+        if (size > 0) {
+            std::wstring path(size, L'\0');
+            const DWORD length = GetEnvironmentVariableW(L"ProgramW6432", &path[0], size);
+            if (length > 0 && length < size) {
+                path.resize(length);
+                path += L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+                if (fs::path(path).is_absolute()) {
+                    library.reset(LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+                }
+            }
+        }
+    }
+#else
+    dl_handle_ptr library(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL));
+#endif // defined(_WIN32)
+    return library;
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
 #define GGML_LOG_WARN_ONCE(str) \
     { static std::once_flag warn_flag; std::call_once(warn_flag, []() { GGML_LOG_WARN(str); }); }
@@ -657,36 +684,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("%s: emulating %d virtual device(s) on %d physical device(s) (GGML_CUDA_DEVICES)\n",
                       __func__, info.device_count, info.physical_device_count);
     }
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     CUDA_CHECK(cudaDriverGetVersion(&info.driver_version));
     CUDA_CHECK(cudaRuntimeGetVersion(&info.runtime_version));
     GGML_LOG_INFO("%s: driver %d.%d, runtime %d.%d\n", __func__,
                   info.driver_version / 1000, info.driver_version % 1000 / 10,
                   info.runtime_version / 1000, info.runtime_version % 1000 / 10);
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     total_vram = 0;
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#if defined(_WIN32)
-    // NVML is installed by the driver; its NVSMI directory is not added to PATH on Windows.
-    dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
-    if (!library) {
-        const DWORD size = GetEnvironmentVariableW(L"ProgramW6432", nullptr, 0);
-        if (size > 0) {
-            std::wstring path(size, L'\0');
-            const DWORD length = GetEnvironmentVariableW(L"ProgramW6432", &path[0], size);
-            if (length > 0 && length < size) {
-                path.resize(length);
-                path += L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
-                if (fs::path(path).is_absolute()) {
-                    library.reset(LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
-                }
-            }
-        }
-    }
-#else
-    dl_handle_ptr library(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL));
-#endif // defined(_WIN32)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    dl_handle_ptr library = ggml_cuda_nvml_library();
     const auto get_symbol = [&](const char * name) {
 #if defined(_WIN32)
         return library ? GetProcAddress(library.get(), name) : nullptr;
@@ -722,7 +730,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
         return prefer_fp32_acc;
     };
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
     std::vector<std::pair<int, std::string>> turing_devices_without_mma;
     for (int id = 0; id < info.device_count; ++id) {
@@ -792,6 +800,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
                       device_vram_mib);
+#elif defined(GGML_USE_HGGC)
+        info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
+        info.devices[id].cc = GGML_CUDA_CC_OFFSET_HGGC + prop.major * 0x100;
+        info.devices[id].cc += prop.minor * 0x10;
+        GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
+                      id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
+                      device_vram_mib);
 #else
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = 100*prop.major + 10*prop.minor;
@@ -834,12 +849,12 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
     }
 
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
     if (nvml_initialized) {
         (void) shutdown();
     }
     library.reset();
-#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 
     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
         GGML_LOG_INFO("The following devices will have suboptimal performance due to a lack of tensor cores:\n");
@@ -888,6 +903,27 @@ static ggml_cuda_device_info ggml_cuda_init() {
 const ggml_cuda_device_info & ggml_cuda_info() {
     static ggml_cuda_device_info info = ggml_cuda_init();
     return info;
+}
+
+// GGML_CUDA_POOL_PLAN=0: the convolutions' work memory is not reported and a pool that gets no memory ends the process, as before
+static bool ggml_cuda_pool_plan_enabled() {
+    static const bool enabled = [] {
+        const char * s = getenv("GGML_CUDA_POOL_PLAN");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return enabled;
+}
+
+// Set while a graph of an application with extensions runs (ggml-ext.h), which handles a failed graph: a pool that gets no memory
+// then fails the graph (GGML_STATUS_ALLOC_FAILED) instead of ending the process. Never set in a program without extensions.
+struct ggml_cuda_pool_out_of_memory {};
+static thread_local bool ggml_cuda_pool_failure_recoverable = false;
+
+static void ggml_cuda_pool_alloc_failed(int device, size_t size) {
+    if (ggml_cuda_pool_failure_recoverable) {
+        GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: no %.2f MiB of work memory left on the device\n", device, size/1024.0/1024.0);
+        throw ggml_cuda_pool_out_of_memory();
+    }
 }
 
 // #define DEBUG_CUDA_MALLOC
@@ -1039,6 +1075,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
             if (err == cudaSuccess) {
                 GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: retry succeeded\n", device);
+            } else if (err == cudaErrorMemoryAllocation) {
+                ggml_cuda_pool_alloc_failed(device, look_ahead_size);
             }
         }
         if (err == cudaErrorMemoryAllocation && ggml_cuda_pool_cross_flush_enabled()) {
@@ -1075,6 +1113,15 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         pool_size -= size;
         ggml_cuda_pool_held[ggml_cuda_get_physical_device(device)] -= size;
         invalidate_cuda_graphs();
+    }
+
+    size_t missing(size_t size) const override {
+        for (const ggml_cuda_buffer & b : buffer_pool) {
+            if (b.ptr != nullptr && b.size >= size) {
+                return 0;
+            }
+        }
+        return size + size / 20;
     }
 };
 
@@ -1174,7 +1221,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            const CUresult create_result = cuMemCreate(&handle, reserve_size, &prop, 0);
+            if (create_result == CUDA_ERROR_OUT_OF_MEMORY) {
+                ggml_cuda_pool_alloc_failed(device, reserve_size);
+            }
+            CU_CHECK(create_result);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
@@ -1262,6 +1313,11 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 
         // all deallocations must be in reverse order of the allocations
         GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
+    }
+
+    size_t missing(size_t size) const override {
+        const size_t avail = pool_size - pool_used;
+        return size > avail ? granularity * ((size - avail + granularity - 1) / granularity) : 0;
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -1610,6 +1666,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         GGML_LOG_INFO("%s: %lld joined expert products, %lld of them read the packed activations of the one before\n", __func__,
             (long long) mm_id_joined, (long long) mm_id_reused);
     }
+#ifndef GGML_USE_HIP // mmq.cu has it only for CUDA: a call here leaves the ROCm library without a symbol, and it does not load
+    ggml_cuda_mmq_pipe_tma_report();
+#endif
     mm_id_packed.release();
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -4245,6 +4304,70 @@ static size_t ggml_cuda_graph_reserve() {
     return reserve;
 }
 
+// memory of the device that no program uses, as the driver counts it, 0 = unknown.
+// tests: GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE=N, always N MiB
+static size_t ggml_cuda_driver_free(int device) {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_TEST_DRIVER_FREE");
+    if (env != nullptr && *env != '\0') {
+        return (size_t) std::max(atoi(env), 0) << 20;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    struct nvml_api {
+        dl_handle_ptr library = ggml_cuda_nvml_library();
+        decltype(&nvmlDeviceGetHandleByPciBusId_v2) get_device = nullptr;
+        decltype(&nvmlDeviceGetMemoryInfo)          get_memory = nullptr;
+
+        nvml_api() {
+            const auto get = [&](const char * name) {
+#if defined(_WIN32)
+                return library ? GetProcAddress(library.get(), name) : nullptr;
+#else
+                return library ? dlsym(library.get(), name) : nullptr;
+#endif
+            };
+            const auto init = reinterpret_cast<decltype(&nvmlInit_v2)>(get("nvmlInit_v2"));
+            if (init != nullptr && init() == NVML_SUCCESS) {
+                get_device = reinterpret_cast<decltype(get_device)>(get("nvmlDeviceGetHandleByPciBusId_v2"));
+                get_memory = reinterpret_cast<decltype(get_memory)>(get("nvmlDeviceGetMemoryInfo"));
+            }
+        }
+    };
+    static const nvml_api & api = *new nvml_api(); // kept until the process ends, no call into the driver at exit
+    char          id[32] = {};
+    nvmlDevice_t  dev    = nullptr;
+    nvmlMemory_t  mem    = {};
+    if (api.get_device != nullptr && api.get_memory != nullptr &&
+            cudaDeviceGetPCIBusId(id, sizeof(id), ggml_cuda_get_physical_device(device)) == cudaSuccess &&
+            api.get_device(id, &dev) == NVML_SUCCESS && api.get_memory(dev, &mem) == NVML_SUCCESS) {
+        return mem.free;
+    }
+    (void) cudaGetLastError();
+#endif
+    GGML_UNUSED(device);
+    return 0;
+}
+
+// GGML_CUDA_GRAPH_OOM_TRY (=1 on, =0 off, default on where Windows manages the memory of the card): cudaMemGetInfo reports less than the
+// driver there: an RTX 5090 with 471 free MiB by the driver reported 0, and a decode without captures wrote at 0.64x. So a capture that
+// does not fit by that number is tried when the driver still has GGML_CUDA_GRAPH_TRY_SPARE afterwards. Never below that: Windows
+// would move memory of this or another program to RAM. If CUDA refuses the capture, the graph runs without one
+static constexpr size_t GGML_CUDA_GRAPH_TRY_SPARE = (size_t) 256 << 20;
+
+static bool ggml_cuda_graph_oom_try(int device, size_t size) {
+    const char * env = getenv("GGML_CUDA_GRAPH_OOM_TRY"); // read only where a capture is due and memory is short
+    bool enabled = env != nullptr && atoi(env) != 0;
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (env == nullptr || *env == '\0') {
+        int tcc = 1; // the driver model that leaves the memory to CUDA alone
+        if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, ggml_cuda_get_physical_device(device)) != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+        enabled = tcc == 0;
+    }
+#endif
+    return enabled && ggml_cuda_driver_free(device) >= size + GGML_CUDA_GRAPH_TRY_SPARE;
+}
+
 // tests: GGML_CUDA_GRAPH_OOM_TEST_FREE=N, the device always reports N MiB free, as CUDA does when only destroyed executables free memory
 static bool ggml_cuda_graph_oom_test_free(size_t & free_b) {
     const char * env = getenv("GGML_CUDA_GRAPH_OOM_TEST_FREE");
@@ -4290,12 +4413,12 @@ static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, con
     }
 }
 
-static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, size_t free_b, int n_dropped, bool captured) {
-    static std::atomic<bool> logged[2] = { { false }, { false } };
+static void ggml_cuda_graph_oom_log(const ggml_backend_cuda_context * cuda_ctx, size_t free_b, int n_dropped, bool captured, bool tried = false) {
+    static std::atomic<bool> logged[3] = { { false }, { false }, { false } };
     size_t test_free = 0;
-    if (!logged[captured].exchange(true) || ggml_cuda_graph_oom_test_free(test_free)) {
+    if (!logged[tried ? 2 : captured].exchange(true) || ggml_cuda_graph_oom_test_free(test_free)) {
         GGML_LOG_WARN("%s: device %d has %zu MiB free, too little for another CUDA graph: %d unused graphs destroyed, %s (GGML_CUDA_GRAPH_OOM_FALLBACK=0 off)\n",
-            __func__, cuda_ctx->device, free_b >> 20, n_dropped, captured ? "captured after that" : "this one runs without a capture");
+            __func__, cuda_ctx->device, free_b >> 20, n_dropped, tried ? "tried all the same" : captured ? "captured after that" : "this one runs without a capture");
     }
 }
 
@@ -4319,14 +4442,15 @@ static bool ggml_cuda_graph_capture_fits(ggml_backend_cuda_context * cuda_ctx, g
     // the memory of destroyed executables is not reported as free, but the next ones get it; if another backend took it,
     // the capture fails and the graph runs without it
     const bool   fits   = free_b >= size + low || ggml_cuda_graph_reuse_fits(cuda_ctx, n_nodes);
+    const bool   tried  = !fits && ggml_cuda_graph_oom_try(cuda_ctx->device, 2*size); // up to 8 KiB per node
     if (fits) {
         cuda_ctx->graph_nodes_freed -= std::min(cuda_ctx->graph_nodes_freed, (size_t) n_nodes);
     }
     if (n > 0 || !fits) {
-        ggml_cuda_graph_oom_log(cuda_ctx, free_b, n, fits);
+        ggml_cuda_graph_oom_log(cuda_ctx, free_b, n, fits, tried);
     }
-    graph->oom_time = fits ? 0 : ggml_time_us();
-    return fits;
+    graph->oom_time = fits || tried ? 0 : ggml_time_us();
+    return fits || tried;
 }
 
 // destroys the executables of a graph, the next evaluation starts from the warmup again
@@ -5030,6 +5154,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 #endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
+        // it could not be undone, so a failure ends the process here
+        ggml_cuda_pool_failure_recoverable = false;
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -5056,6 +5182,30 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
     cuda_ctx->q8_1_once.begin(nullptr);
 
     return GGML_STATUS_SUCCESS;
+}
+
+static enum ggml_status ggml_backend_cuda_graph_compute_recoverable(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    if (!ggml_ext_registered() || !ggml_cuda_pool_plan_enabled()) {
+        return ggml_backend_cuda_graph_compute(backend, cgraph);
+    }
+    ggml_cuda_pool_failure_recoverable = true;
+    try {
+        const enum ggml_status status = ggml_backend_cuda_graph_compute(backend, cgraph);
+        ggml_cuda_pool_failure_recoverable = false;
+        return status;
+    } catch (const ggml_cuda_pool_out_of_memory &) {
+        ggml_cuda_pool_failure_recoverable = false;
+    }
+    // the operations before the failed one may still run, on any stream of a concurrent region
+    auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    for (cudaStream_t stream : cuda_ctx->streams[cuda_ctx->device]) {
+        if (stream != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+    }
+    cuda_ctx->curr_stream_no = 0;
+    cuda_ctx->convert_scratch_clear();
+    return GGML_STATUS_ALLOC_FAILED;
 }
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -5992,7 +6142,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .graph_plan_free         = */ NULL,
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ NULL,
-    /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
+    /* .graph_compute           = */ ggml_backend_cuda_graph_compute_recoverable,
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize_mmvq_groups,
@@ -6050,7 +6200,7 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
         return false;
     }
 
-#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
+#if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || defined(GGML_USE_HGGC)
     cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
     if (err != cudaSuccess) {
         // clear the error
@@ -6065,7 +6215,7 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     GGML_UNUSED(buffer);
     GGML_UNUSED(size);
     return false;
-#endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA)
+#endif // CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP) || defined(GGML_USE_HGGC)
 }
 
 // maps host memory into the device address space so kernels read it directly (zero-copy), returns the device pointer or nullptr
@@ -6323,11 +6473,12 @@ static void ggml_backend_cuda_device_get_memory(ggml_backend_dev_t dev, size_t *
 // ref: https://github.com/ggml-org/llama.cpp/pull/17368
 #if defined(__linux__) && !defined(GGML_USE_HIP)
     // Check if this is a UMA (Unified Memory Architecture) system
-    cudaDeviceProp prop;
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, ggml_cuda_get_physical_device(ctx->device)));
+    // the type is read from the driver once: cudaGetDeviceProperties takes 0.8 to 1.1 ms with the CUDA 12 runtime (0.5 microseconds with 13), and
+    // programs with a memory limit ask often
+    const bool integrated = ggml_cuda_info().devices[ctx->device].type == GGML_BACKEND_DEVICE_TYPE_IGPU;
 
     // Check if UMA is explicitly enabled via environment variable
-    bool is_uma = prop.integrated > 0 || ggml_cuda_unified_memory_enabled();
+    bool is_uma = integrated || ggml_cuda_unified_memory_enabled();
 
     if (is_uma) {
         // For UMA systems (like DGX Spark), use system memory info
@@ -6528,6 +6679,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
                 if (prec_src1 == GGML_PREC_BF16 && (op->op == GGML_OP_MUL_MAT_ID || a->type != GGML_TYPE_F32)) {
                     return false;
+                }
+                if (ggml_is_quantized(a->type) && !ggml_cuda_mmq_prec_src1_supported(prec_src1)) {
+                    return false; // the kernels for quantized weights turn src1 into 8 bits
                 }
 #ifdef GGML_USE_MUSA
                 const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
@@ -6983,11 +7137,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
-#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
             return false;
 #else
             return true;
-#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
 
         default:
             return false;
@@ -7096,6 +7250,91 @@ static ggml_backend_dev_t ggml_backend_cuda_reg_get_device(ggml_backend_reg_t re
     ggml_backend_cuda_reg_context * ctx = (ggml_backend_cuda_reg_context *)reg->context;
     GGML_ASSERT(index < ctx->devices.size());
     return ctx->devices[index];
+}
+
+static bool ggml_backend_cuda_ext_context(ggml_backend_t backend, ggml_ext_cuda_context * context) {
+    if (!context || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    context->device = ggml_cuda_info().devices[ctx->device].physical_device;
+    context->stream = (void *) ctx->stream();
+    return true;
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void * ggml_backend_cuda_ext_blas(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return nullptr;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    return (void *) ctx->cublas_handle();
+}
+#endif
+
+static constexpr ggml_ext_gpu_kind ggml_backend_cuda_ext_kind() {
+#if defined(GGML_USE_HIP)
+    return GGML_EXT_GPU_HIP;
+#elif defined(GGML_USE_MUSA)
+    return GGML_EXT_GPU_MUSA;
+#else
+    return GGML_EXT_GPU_CUDA;
+#endif
+}
+
+static bool ggml_backend_cuda_ext_gpu_device(ggml_backend_dev_t device, ggml_ext_gpu_device_info * info) {
+    if (!info || !device || device->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_device_context *>(device->context);
+    const auto & gpu = ggml_cuda_info().devices[ctx->device];
+    *info = {ggml_backend_cuda_ext_kind(), gpu.physical_device, int(gpu.warp_size), size_t(gpu.smpbo),
+             turing_mma_available(gpu.cc) || GGML_CUDA_CC_IS_AMD(gpu.cc)};
+    return true;
+}
+
+static bool ggml_backend_cuda_ext_gpu_context(ggml_backend_t backend, ggml_ext_gpu_context * context) {
+    ggml_ext_cuda_context native;
+    if (!context || !ggml_backend_cuda_ext_context(backend, &native)) {
+        return false;
+    }
+    *context = {ggml_backend_cuda_ext_kind(), native.device, native.stream};
+    return true;
+}
+
+static void * ggml_backend_cuda_ext_gpu_blas(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return nullptr;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    return (void *) ctx->cublas_handle();
+}
+
+static int ggml_backend_cuda_ext_device(ggml_backend_dev_t device) {
+    if (!device || device->iface.get_name != ggml_backend_cuda_device_get_name) {
+        return -1;
+    }
+    auto * ctx = (ggml_backend_cuda_device_context *) device->context;
+    return ggml_cuda_info().devices[ctx->device].physical_device;
+}
+
+// device memory the graph's convolutions take from the pool, outside its compute buffer, beyond what the pool already holds
+static size_t ggml_backend_cuda_graph_scratch_size(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    GGML_ASSERT(ggml_backend_is_cuda(backend));
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    size_t size = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_CONV_2D) {
+            size = std::max(size, ggml_cuda_conv2d_scratch_size(ctx->device, node));
+        } else if (node->op == GGML_OP_CONV_3D) {
+            size = std::max(size, ggml_cuda_conv3d_scratch_size(ctx->device, node));
+        }
+    }
+    return size == 0 ? 0 : ctx->pool().missing(size);
 }
 
 static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t reg) {
@@ -7509,8 +7748,23 @@ static int64_t ggml_backend_cuda_mm_id_reused(ggml_backend_t backend) {
     return ggml_backend_is_cuda(backend) ? ((ggml_backend_cuda_context *) backend->context)->mm_id_reused : -1;
 }
 
+// creates the cuBLAS handle and its workspace now instead of with the first GEMM, so that a caller who asks for the free memory sees them taken
+static bool ggml_backend_cuda_blas_init(ggml_backend_t backend) {
+    return ((ggml_backend_cuda_context *) backend->context)->cublas_preinit();
+}
+
+static size_t ggml_backend_cuda_mul_mat_pool_size(ggml_backend_dev_t dev, const ggml_tensor * dst) {
+    return ggml_cuda_mul_mat_pool_size(((ggml_backend_cuda_device_context *) dev->context)->device, dst);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_blas_init") == 0) {
+        return (void *)ggml_backend_cuda_blas_init;
+    }
+    if (strcmp(name, "ggml_backend_mul_mat_pool_size") == 0) {
+        return (void *)ggml_backend_cuda_mul_mat_pool_size;
+    }
     if (strcmp(name, "ggml_backend_mm_id_join") == 0) {
         return (void *)ggml_backend_cuda_mm_id_join;
     }
@@ -7534,6 +7788,29 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
+    }
+    if (strcmp(name, "ggml_backend_graph_scratch_size") == 0) {
+        return ggml_cuda_pool_plan_enabled() ? (void *) ggml_backend_cuda_graph_scratch_size : nullptr;
+    }
+    if (strcmp(name, "ggml_ext_gpu_device_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_gpu_device;
+    }
+    if (strcmp(name, "ggml_ext_gpu_context_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_gpu_context;
+    }
+    if (strcmp(name, "ggml_ext_gpu_blas_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_gpu_blas;
+    }
+    if (strcmp(name, "ggml_ext_cuda_context_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_context;
+    }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_ext_cuda_blas_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_blas;
+    }
+#endif
+    if (strcmp(name, "ggml_ext_cuda_device_v1") == 0) {
+        return (void *) ggml_backend_cuda_ext_device;
     }
     if (strcmp(name, "ggml_backend_comm_free") == 0) {
         return (void *)ggml_backend_cuda_comm_free;

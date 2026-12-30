@@ -16,11 +16,13 @@
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <random>
+#include <set>
 #include <sstream>
 #include <fstream>
 #include <limits>
@@ -901,6 +903,91 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     }
 
     return max_idx; // all tokens are equal
+}
+
+size_t server_tokens::spelling::moved(size_t idx) const {
+    for (const auto & p : places) { // in their order: idx is already where the places before put it
+        if (idx >= p.pos + p.n_old) {
+            idx = idx + p.n_new - p.n_old;
+        } else {
+            return std::min(idx, p.pos);
+        }
+    }
+    return idx;
+}
+
+server_tokens::spelling server_tokens::match_spelling(const server_tokens & cached, const std::function<std::string(llama_token)> & piece) const {
+    spelling res;
+
+    size_t i = 0; // in cached
+    size_t j = 0; // in these
+    while (i < cached.tokens.size() && j < tokens.size()) {
+        if (cached.tokens[i] == tokens[j]) {
+            size_t n = 1;
+            if (tokens[j] == LLAMA_TOKEN_NULL) {
+                const auto & a = cached.find_chunk(i);
+                const auto & b = find_chunk(j);
+                n = mtmd_input_chunk_get_n_tokens(b.get());
+                if (n == 0 || n != mtmd_input_chunk_get_n_tokens(a.get()) || std::string(mtmd_input_chunk_get_id(a.get())) != mtmd_input_chunk_get_id(b.get())) {
+                    break;
+                }
+            }
+            i += n;
+            j += n;
+            continue;
+        }
+
+        // read on in both until the two texts end at the same place
+        std::string a;
+        std::string b;
+        size_t ia = i;
+        size_t jb = j;
+        bool same = false;
+        while (!same) {
+            const bool   from_a = a.size() <= b.size();
+            const auto & src    = from_a ? cached.tokens : tokens;
+            size_t     & k      = from_a ? ia : jb;
+            const std::string text = k < src.size() && src[k] != LLAMA_TOKEN_NULL ? piece(src[k]) : "";
+            if (text.empty()) {
+                break;
+            }
+            (from_a ? a : b) += text;
+            ++k;
+            const size_t n = std::min(a.size(), b.size());
+            if (a.compare(0, n, b, 0, n) != 0) {
+                break;
+            }
+            same = a.size() == b.size();
+        }
+        if (!same) {
+            break;
+        }
+        res.places.push_back({ i, j, ia - i, jb - j });
+        i = ia;
+        j = jb;
+    }
+
+    res.n_match = j;
+    return res;
+}
+
+void server_tokens::take_spelling(const server_tokens & cached, const spelling & match) {
+    if (match.places.empty()) {
+        return;
+    }
+    const auto & last  = match.places.back();
+    const size_t n_new = last.pos     + last.n_new;
+    const size_t n_old = last.pos_old + last.n_old;
+
+    llama_tokens out(cached.tokens.begin(), cached.tokens.begin() + n_new);
+    out.insert(out.end(), tokens.begin() + n_old, tokens.end());
+
+    std::map<size_t, mtmd::input_chunk_ptr> media;
+    for (auto & [idx, chunk] : map_idx_to_media) {
+        media.emplace(match.moved(idx), std::move(chunk));
+    }
+    map_idx_to_media = std::move(media);
+    tokens           = std::move(out);
 }
 
 server_tokens::prompt_hash server_tokens::get_hash() const {
@@ -1793,6 +1880,134 @@ json oaicompat_chat_params_parse(
     }
 
     return llama_params;
+}
+
+std::vector<size_t> tokens_byte_offsets(const llama_vocab * vocab, const llama_tokens & tokens, const std::string & text) {
+    // end of piece if it is at text[pos], else npos; the tokenizer can lowercase the text
+    auto match = [&](const std::string & piece, size_t pos) -> size_t {
+        if (pos > text.size() || piece.size() > text.size() - pos) {
+            return std::string::npos;
+        }
+        for (size_t i = 0; i < piece.size(); i++) {
+            if (std::tolower((unsigned char) piece[i]) != std::tolower((unsigned char) text[pos + i])) {
+                return std::string::npos;
+            }
+        }
+        return pos + piece.size();
+    };
+
+    std::vector<size_t> res;
+    res.reserve(tokens.size() + 1);
+
+    size_t pos = 0;
+    for (const llama_token tok : tokens) {
+        size_t start = pos;
+        size_t end   = match(common_token_to_piece(vocab, tok, true), pos);
+        if (end == std::string::npos) {
+            // BOS / EOS have an empty piece; the tokenizer can add or drop spaces
+            std::string piece = common_token_to_piece(vocab, tok, false);
+            const size_t n_space = piece.find_first_not_of(' ');
+            piece = n_space == std::string::npos ? "" : piece.substr(n_space);
+            if (!piece.empty()) {
+                start = std::min(text.find_first_not_of(" \t\r\n", pos), text.size());
+            }
+            end = match(piece, start);
+        }
+        if (end == std::string::npos) {
+            throw std::invalid_argument("cannot map byte offsets to the tokens of this model, use token positions instead");
+        }
+        res.push_back(start);
+        pos = end;
+    }
+    res.push_back(text.size());
+
+    return res;
+}
+
+void parse_pool_groups(
+        const json & groups,
+        size_t n_tokens,
+        const std::vector<size_t> * byte_offsets,
+        size_t n_spans_max,
+        std::vector<int32_t> & out_span,
+        std::vector<std::vector<int32_t>> & out_groups) {
+    if (!groups.is_array() || groups.empty()) {
+        throw std::invalid_argument("\"pool_groups\" must be a non-empty array of groups");
+    }
+
+    // [start, end) token ranges of each group
+    std::vector<std::vector<std::pair<size_t, size_t>>> ranges;
+    for (const auto & group : groups) {
+        if (!group.is_array() || group.empty()) {
+            throw std::invalid_argument("each group of \"pool_groups\" must be a non-empty array of [start, end) ranges");
+        }
+        auto & cur = ranges.emplace_back();
+        for (const auto & range : group) {
+            if (!range.is_array() || range.size() != 2 || !range[0].is_number_integer() || !range[1].is_number_integer() ||
+                range[0].get<int64_t>() < 0 || range[1].get<int64_t>() < 0) {
+                throw std::invalid_argument("each range of \"pool_groups\" must be [start, end) with start, end >= 0");
+            }
+            size_t start = range[0].get<int64_t>();
+            size_t end   = range[1].get<int64_t>();
+            const size_t n_max = byte_offsets ? byte_offsets->back() : n_tokens;
+            if (start >= end || end > n_max) {
+                throw std::invalid_argument(string_format("invalid range [%zu, %zu) in \"pool_groups\", it must be inside [0, %zu) and not empty", start, end, n_max));
+            }
+            if (byte_offsets) {
+                // the tokens that overlap the byte range
+                const auto & off = *byte_offsets;
+                size_t t0 = n_tokens;
+                for (size_t i = 0; i < n_tokens; i++) {
+                    if (off[i] < off[i + 1] && off[i] <= start) {
+                        t0 = i;
+                    }
+                }
+                size_t t1 = t0;
+                while (t1 < n_tokens && off[t1] < end) {
+                    t1++;
+                }
+                if (t0 >= t1) {
+                    throw std::invalid_argument(string_format("byte range [%zu, %zu) in \"pool_groups\" has no token", start, end));
+                }
+                start = t0;
+                end   = t1;
+            }
+            cur.emplace_back(start, end);
+        }
+    }
+
+    // cut at every range bound, each piece inside a range is one span
+    std::vector<bool> bound(n_tokens + 1, false);
+    std::vector<bool> used(n_tokens, false);
+    for (const auto & group : ranges) {
+        for (const auto & [start, end] : group) {
+            bound[start] = bound[end] = true;
+            std::fill(used.begin() + start, used.begin() + end, true);
+        }
+    }
+
+    out_span.assign(n_tokens, 0);
+    int32_t n_spans = 0;
+    for (size_t i = 0; i < n_tokens; i++) {
+        if (used[i]) {
+            n_spans += bound[i] || i == 0 || !used[i - 1];
+            out_span[i] = n_spans;
+        }
+    }
+    if ((size_t) n_spans > n_spans_max) {
+        throw std::invalid_argument(string_format("\"pool_groups\" is cut into %d spans, the max is %zu", n_spans, n_spans_max));
+    }
+
+    out_groups.clear();
+    for (const auto & group : ranges) {
+        std::set<int32_t> ids;
+        for (const auto & [start, end] : group) {
+            for (size_t i = start; i < end; i++) {
+                ids.insert(out_span[i]);
+            }
+        }
+        out_groups.emplace_back(ids.begin(), ids.end());
+    }
 }
 
 json format_embeddings_response_oaicompat(

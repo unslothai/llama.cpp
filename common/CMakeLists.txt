@@ -116,6 +116,7 @@ add_library(${TARGET}
     spec-tree.h
     speculative.cpp
     draft-chain-cut.h
+    draft-length.h
     speculative.h
     subproc.cpp
     subproc.h

@@ -1243,6 +1243,13 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
+                    // vllm-d3 has the same projector as Qwen3-VL, only the text model tells them apart
+                    char decision_type[64];
+                    if (text_model && llama_model_meta_val_str(text_model, "qwen35.decision.type", decision_type, sizeof(decision_type)) >= 0
+                            && std::string(decision_type) == "vllm-d3") {
+                        models.v->hparams.video_max_frames       = 32;
+                        models.v->hparams.video_max_frame_tokens = 196; // 200704 pixels
+                    }
                     image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
@@ -1851,10 +1858,15 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
     const size_t size   = parent ? ggml_backend_sched_get_compute_buffer_size(parent, ggml_backend_sched_get_backend(parent, 0)) : 0;
     const size_t free_0 = dev_free();
     size_t n_free = free_0;
+    size_t n_init = 0; // what the backend of the visit itself takes, gone before make_room() asks for the first time
 
     try {
         mtmd_backends visit(*ctx->backends, dev, parent);
         visit.make_room = [&](size_t n_bytes, size_t n_temp) {
+            if (need == 0) {
+                const size_t now = dev_free();
+                n_init = free_0 > now ? free_0 - now : 0;
+            }
             const mtmd_backends & cur = *ctx->backends; // they hold the scheduler of the visit now
             size_t have = ggml_backend_sched_get_compute_buffer_size(cur.sched.get(), cur.backend);
             // some drivers give freed memory back a few ms late
@@ -1898,7 +1910,7 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
         ret = run();
         // what is gone since the start is the pool of the backend and what the buffer grew
         const size_t have = ggml_backend_sched_get_compute_buffer_size(ctx->backends->sched.get(), ctx->backends->backend);
-        used = (size_t) std::max<int64_t>(0, (int64_t) (free_0 + lent + size) - (int64_t) (dev_free() + have));
+        used = (size_t) std::max<int64_t>(0, (int64_t) (free_0 + lent + size) - (int64_t) (dev_free() + have + n_init));
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         ret = 1;
@@ -1920,8 +1932,8 @@ static bool mtmd_visit_encode(mtmd_context * ctx, const std::function<int32_t()>
     stats.n_gpu++;
     stats.n_need = need;
     stats.n_more = more;
-    LOG_INF("%s: encoded on %s in %.1f ms with the weights in host memory: %.2f MiB, %.2f MiB of them from the text model, %.2f MiB lent by idle contexts, %.2f MiB free; pool %.2f MiB, expected %.2f MiB%s\n",
-        __func__, ggml_backend_dev_name(dev), t_ms, need/1048576.0, (need - more)/1048576.0, lent/1048576.0, n_free/1048576.0, used/1048576.0, temp/1048576.0,
+    LOG_INF("%s: encoded on %s in %.1f ms with the weights in host memory: %.2f MiB, %.2f MiB of them from the text model, %.2f MiB lent by idle contexts, %.2f MiB free; pool %.2f MiB, expected %.2f MiB, backend %.2f MiB%s\n",
+        __func__, ggml_backend_dev_name(dev), t_ms, need/1048576.0, (need - more)/1048576.0, lent/1048576.0, n_free/1048576.0, used/1048576.0, temp/1048576.0, n_init/1048576.0,
         shrunk ? ", the buffer of the text model was freed for it" : "");
     return true;
 }
@@ -5387,7 +5399,12 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
     }
 
     int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
-    n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    // a model may sample fewer frames than its processor (e.g. vllm-d3: 32)
+    int32_t max_frames = tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768;
+    if (preproc && preproc->get_video_max_frames() > 0) {
+        max_frames = std::min(max_frames, preproc->get_video_max_frames());
+    }
+    n = std::clamp(n, 4, std::max(4, max_frames));
     n = std::min(n, src_n_frames);
     cfg.n_frames = n;
 

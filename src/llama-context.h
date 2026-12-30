@@ -468,8 +468,8 @@ private:
     bool     kv_lend_fits(uint64_t n) const;
     bool     kv_lend_grow(uint32_t need, const char * why);
     bool     kv_lend_remake(uint32_t n_new, bool compact, bool & copied, size_t & state_bytes);
-    bool     kv_lend_rebuild(size_t cache_size);
-    int      kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new);
+    bool     kv_lend_rebuild(size_t cache_size, size_t rejected = 0);
+    int      kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new, size_t * rejected = nullptr);
     bool     kv_lend_shrink(uint32_t n_new, uint32_t need);
     uint32_t kv_lend_step(uint64_t need) const;
     size_t   kv_lend_cache_size(uint32_t n_cells, size_t kv_bytes) const;
@@ -548,6 +548,12 @@ private:
     // that differs from the layer it belongs to (usually due to missing backend support)
     // returns true if auto flash attention was resolved to disabled
     bool resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    // build the graph of a dummy ubatch of the specified size, without passing it to the scheduler
+    ggml_cgraph * graph_build_reserve(uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx);
+
+    // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
+    void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -734,6 +740,9 @@ private:
     void sched_slots_free();
 
     bool sched_need_reserve = true;
+
+    // the last result of resolve_act_type(), it is logged again only when it changes
+    std::string act_type_msg;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

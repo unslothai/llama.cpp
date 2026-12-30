@@ -177,6 +177,9 @@ LLAMA_API void llama_model_host_fixed_weights(const struct llama_model * model, 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
+// Number of weight layers for device placement, including NextN and excluding extra KV slots.
+LLAMA_API uint32_t llama_model_n_layer_offload(const struct llama_model * model);
+
 // bytes of the host tensors that are read on demand from the mapped file (--lazy-mode), whatever the load mode
 LLAMA_API size_t llama_model_lazy_size(const struct llama_model * model);
 
@@ -255,6 +258,10 @@ struct llama_test_moe_cache_borrow_info {
 
 LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
+// llama_state_seq_set_data_ext with flags 0. need: the cells that the KV cache did not find, 0 on success or when the cause is another one
+LLAMA_API size_t llama_state_seq_set_data_cells(struct llama_context * ctx, const uint8_t * src, size_t size,
+                                               llama_seq_id id, uint32_t & need);
+
 // LLAMA_KV_LEND: the cells the KV holds while it cannot grow to the size of the context for want of device memory, 0 if nothing is wrong
 // llama_decode returns 1 (no memory slot) for the batches that do not fit in them
 LLAMA_API uint32_t llama_kv_lend_stuck_cells(const struct llama_context * ctx);
@@ -303,6 +310,9 @@ LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int
 
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
 LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
+// max number of spans pooled in one batch
+#define LLAMA_MAX_POOL_SPANS 64
 
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers

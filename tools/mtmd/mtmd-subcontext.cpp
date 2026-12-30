@@ -196,17 +196,40 @@ static uint64_t mtmd_graph_signature(ggml_cgraph * gf) {
     return sig;
 }
 
+// LLAMA_MMPROJ_VISIT_EXACT=1 (default 0): what a picture needs next to its compute buffer counts the weights that the backend converts for a matrix
+// product and the memory of its BLAS library too. Off, since with the reserve of 384 MiB it would send pictures to the CPU that fit
+static bool mtmd_visit_exact() {
+    const char * env = getenv("LLAMA_MMPROJ_VISIT_EXACT");
+    return env != nullptr && atoi(env) != 0;
+}
+
 // what ggml-cuda (and HIP) allocates in its pool for the matrix products of half precision weights: both the input and the result as F16
-static size_t mtmd_graph_temp_size(ggml_cgraph * gf) {
+static size_t mtmd_graph_temp_size(ggml_cgraph * gf, ggml_backend_dev_t dev, size_t (*pool_size)(ggml_backend_dev_t, const ggml_tensor *)) {
     size_t mm = 0;
     size_t fa = 0;
+    // what the backend itself says about a product (pool_size), e.g. for BF16 weights that a card before Ampere reads as F32.
+    // The pool keeps what it gives back, and the products of the weights of one type have other sizes than the ones of the next type
+    std::map<ggml_type, size_t> mm_type;
     for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
         const ggml_tensor * t = ggml_graph_node(gf, i);
-        if (t->op == GGML_OP_MUL_MAT && (t->src[0]->type == GGML_TYPE_F16 || t->src[0]->type == GGML_TYPE_BF16)) {
-            mm = std::max(mm, (size_t) (ggml_nelements(t->src[1]) + ggml_nelements(t))*sizeof(ggml_fp16_t));
+        if (t->op == GGML_OP_MUL_MAT) {
+            if (t->src[0]->type == GGML_TYPE_F16 || t->src[0]->type == GGML_TYPE_BF16) {
+                mm = std::max(mm, (size_t) (ggml_nelements(t->src[1]) + ggml_nelements(t))*sizeof(ggml_fp16_t));
+            }
+            if (pool_size != nullptr) {
+                size_t & cur = mm_type[t->src[0]->type];
+                cur = std::max(cur, pool_size(dev, t));
+            }
         } else if (t->op == GGML_OP_FLASH_ATTN_EXT) {
             fa = std::max(fa, (size_t) (ggml_nelements(t->src[0]) + ggml_nelements(t->src[1]) + ggml_nelements(t->src[2]))*sizeof(ggml_fp16_t));
         }
+    }
+    if (pool_size != nullptr) {
+        size_t sum = 20u << 20; // the pool rounds up, and with the first pictures up to 18 MiB more stay with the text model (T4)
+        for (const auto & it : mm_type) {
+            sum += it.second;
+        }
+        mm = std::max(mm, sum);
     }
     return mm + fa;
 }
@@ -259,7 +282,17 @@ ggml_cgraph * mtmd_backends::alloc_graph(const std::function<ggml_cgraph * ()> &
     }
     if (make_room) {
         std::vector<size_t> sizes(ptrs.size());
-        const size_t n_temp = mtmd_graph_temp_size(gf);
+        ggml_backend_dev_t dev = ggml_backend_get_device(ptrs[0]);
+        size_t (*pool_size)(ggml_backend_dev_t, const ggml_tensor *) = nullptr;
+        if (mtmd_visit_exact()) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            pool_size = (decltype(pool_size)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_mul_mat_pool_size");
+            auto * blas_init = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_blas_init");
+            if (blas_init) {
+                blas_init(ptrs[0]); // make_room() reads the free memory after it
+            }
+        }
+        const size_t n_temp = mtmd_graph_temp_size(gf, dev, pool_size);
         ggml_backend_sched_reserve_size(sched.get(), gf, sizes.data());
         no_room = !make_room(sizes[0], n_temp);
         if (no_room) {
@@ -1691,22 +1724,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 // pos-emb bilinear interp via resize_position_embeddings().
 
                 // --- sparse window grouping (pgrid x pgrid windows) ---
-                const int win = pgrid;
-                const int nwin_h = (grid_h + win - 1) / win;
-                const int nwin_w = (grid_w + win - 1) / win;
+                const auto windows = mtmd_graph_muse_glimmer::get_windows(grid_w, grid_h, pgrid);
                 std::vector<int32_t> sp_perm; sp_perm.reserve(n_tok);
-                std::vector<int>     sp_slens;
-                for (int wy = 0; wy < nwin_h; wy++) {
-                    for (int wx = 0; wx < nwin_w; wx++) {
-                        int cnt = 0;
-                        for (int hh = 0; hh < win; hh++) {
-                            for (int ww = 0; ww < win; ww++) {
-                                const int gy = wy * win + hh;
-                                const int gx = wx * win + ww;
-                                if (gy < grid_h && gx < grid_w) { sp_perm.push_back(gy * grid_w + gx); cnt++; }
-                            }
+                for (const auto & w : windows) {
+                    for (int gy = w.y; gy < w.y + w.h; gy++) {
+                        for (int gx = w.x; gx < w.x + w.w; gx++) {
+                            sp_perm.push_back(gy * grid_w + gx);
                         }
-                        if (cnt > 0) sp_slens.push_back(cnt);
                     }
                 }
                 std::vector<int32_t> rpos_w(n_tok), rpos_h(n_tok), inv_perm(n_tok);
@@ -1721,18 +1745,34 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_pos_w",    rpos_w);
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
 
+                // position table at the picture edge, same layout as the interpolation in the graph
+                if (std::max(grid_w, grid_h) > pgrid) {
+                    const bool swap = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+                    const auto edge_w = mtmd_graph_muse_glimmer::get_pos_edge(swap ? grid_h : grid_w, pgrid);
+                    const auto edge_h = mtmd_graph_muse_glimmer::get_pos_edge(swap ? grid_w : grid_h, pgrid);
+                    std::vector<float> edge;
+                    edge.reserve(n_tok);
+                    for (const float h : edge_h) {
+                        for (const float w : edge_w) {
+                            edge.push_back(h * w);
+                        }
+                    }
+                    set_input_f32("muse_glimmer_pos_edge", edge);
+                }
+
                 // block-diagonal window mask (permuted order)
-                std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
-                {
+                if (mtmd_graph_muse_glimmer::use_dense_mask()) {
+                    std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
                     int off = 0;
-                    for (int s : sp_slens) {
-                        for (int a = 0; a < s; a++)
-                            for (int b = 0; b < s; b++)
-                                sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
+                    for (const auto & w : windows) {
+                        const int s = w.w * w.h;
+                        for (int a = 0; a < s; a++) {
+                            std::fill_n(sp_mask.begin() + (size_t) (off + a) * n_tok + off, s, 0.0f);
+                        }
                         off += s;
                     }
+                    set_input_attn_mask(sp_mask);
                 }
-                set_input_attn_mask(sp_mask);
 
                 // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
                 const int pf = imgs.is_video ? hparams.video_pool_factor : 1;

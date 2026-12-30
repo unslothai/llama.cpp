@@ -3,6 +3,7 @@
 // card, in the compute buffers of the idle text context.
 //   A. encodes: the output of a projector on the card, no byte more on the card while the graph fits in the buffers of the text context, else the
 //      difference and only for that time; without room, or when an allocation fails, the CPU does it
+//      The room counts what the backend says about its matrix products
 //   B. a chat with a picture every few batches: its logits stay bit-identical to a chat without pictures, with a MoE cache, a lent KV and a
 //      draft context, also the rows that are read only after the picture. After every decode the whole compute buffer of the text context is
 //      overwritten too, so that nothing that is needed later can live anywhere in it
@@ -37,6 +38,7 @@
 #include <regex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace projectors { // the random projectors of test-mtmd-model
@@ -78,6 +80,31 @@ static ggml_backend_t visit_init_backend(ggml_backend_dev_t dev, const char * pa
     ggml_backend_t b = dev_init_backend(dev, params);
     b->iface.cpy_tensor_async = broken_cpy_tensor_async;
     return b;
+}
+
+// a backend that says what its matrix products take next to the compute buffer, and that makes its BLAS library when it is told to
+static bool   g_says_pool  = false;
+static size_t g_pool_size  = 0;
+static int    g_n_blas     = 0;
+static bool   g_blas_first = true; // before the free memory is read
+static size_t visit_pool_size(ggml_backend_dev_t dev, const ggml_tensor * dst) {
+    GGML_ASSERT(dev == g_mock_dev && dst->op == GGML_OP_MUL_MAT);
+    g_blas_first = g_blas_first && g_n_blas > 0;
+    return g_pool_size;
+}
+static bool visit_blas_init(ggml_backend_t backend) {
+    GGML_ASSERT(ggml_backend_get_device(backend) == g_mock_dev);
+    g_n_blas++;
+    return true;
+}
+static void * visit_get_proc(ggml_backend_reg_t reg, const char * name) {
+    if (g_says_pool && strcmp(name, "ggml_backend_mul_mat_pool_size") == 0) {
+        return (void *) visit_pool_size;
+    }
+    if (g_says_pool && strcmp(name, "ggml_backend_blas_init") == 0) {
+        return (void *) visit_blas_init;
+    }
+    return dev_get_proc(reg, name);
 }
 
 struct projector {
@@ -212,6 +239,36 @@ static void test_encode(const projector & p, const char * name, llama_model * mo
         llama_batch_free(batch);
     }
     expect(n_fit > 0 && n_more > 0, "both ways: in the buffer of the text model, and in a larger one");
+}
+
+// what the backend says counts for the room, LLAMA_MMPROJ_VISIT_EXACT=0 asks it nothing
+static void test_pool(const projector & p, llama_model * model) {
+    g_cap = SIZE_MAX;
+    llama_context_ptr ctx(llama_init_from_model(model, chat_params(8)));
+    mtmd::context_ptr visit = p.load(false, ctx.get(), true);
+    setenv("LLAMA_MMPROJ_VISIT_FREE_MIB", "0", 1);
+    const auto ref = encode(p, visit.get(), 640, 480);
+    const size_t n_more = mtmd_get_visit_stats(visit.get()).n_more;
+    GGML_ASSERT(n_more > 0);
+    g_cap = g_used + n_more + (24u << 20); // 20 MiB are always asked for
+    g_says_pool = true;
+    for (const auto & [size, exact, on_card] : std::vector<std::tuple<size_t, const char *, bool>> { { 0, "1", true }, { 32u << 20, "1", false }, { 32u << 20, "0", true } }) {
+        g_pool_size = size;
+        g_n_blas    = 0;
+        setenv("LLAMA_MMPROJ_VISIT_EXACT", exact, 1);
+        const auto before = mtmd_get_visit_stats(visit.get());
+        const auto out    = encode(p, visit.get(), 640, 480);
+        const auto after  = mtmd_get_visit_stats(visit.get());
+        printf("a backend that asks for %zu MiB, LLAMA_MMPROJ_VISIT_EXACT=%s: on the card %d, on the CPU %d, BLAS made %d times\n", size >> 20, exact,
+            after.n_gpu - before.n_gpu, after.n_cpu - before.n_cpu, g_n_blas);
+        expect((after.n_gpu > before.n_gpu) == on_card && (after.n_cpu > before.n_cpu) != on_card, "the room for the matrix products is not counted");
+        expect((g_n_blas > 0) == (atoi(exact) == 1), "BLAS is made for the wrong switch");
+        expect(projectors::nmse(ref, out) <= 1e-6, "the picture is encoded wrong");
+    }
+    expect(g_blas_first, "BLAS must be there before the room is reckoned");
+    unsetenv("LLAMA_MMPROJ_VISIT_EXACT");
+    g_says_pool = false;
+    g_cap = SIZE_MAX;
 }
 
 static llama_model * g_borrows = nullptr; // the experts of inkling2_loop cannot be split
@@ -432,7 +489,7 @@ int main() {
     g_mock_device_obj.iface.get_memory   = dev_memory;
     g_mock_device_obj.iface.supports_op  = dev_supports_op;
     g_mock_device_obj.iface.init_backend = visit_init_backend;
-    g_mock_reg.iface.get_proc_address    = dev_get_proc;
+    g_mock_reg.iface.get_proc_address    = visit_get_proc;
     g_regions = MOCK_REGIONS_ALL;
     const auto log = [](ggml_log_level level, const char * text, void *) {
         g_log += text;
@@ -467,6 +524,7 @@ int main() {
     test_encode(projector(PROJECTOR_TYPE_GEMMA4V),  "gemma4v",  model.get());
     test_encode(projector(PROJECTOR_TYPE_INTERNVL), "internvl", model.get());
 
+    test_pool(qwen, model.get());
     test_cpu_only(qwen);
     g_borrows = model.get();
     for (const lookup_mode m : { LOOKUP_HOST, LOOKUP_IN_GRAPH, LOOKUP_DEVICE }) {

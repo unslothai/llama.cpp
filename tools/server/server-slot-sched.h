@@ -93,8 +93,9 @@ struct server_ckpt_forks {
     // drops one that would be dropped without forks
     void drop_before(ckpt_list & checkpoints, int64_t n_tokens);
 
-    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else only the newest one of every
-    // min_step span. Then the oldest ones go until there is room for one more in n_max
+    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
+    // than min_step or, far back, a quarter of the way back to n_new. Then, until there is room for one more in n_max, the one goes that costs least to be
+    // without. The newest one stays
     void make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
             const std::function<void(const before & cur, bool full)> & on_drop);
 
@@ -175,6 +176,8 @@ struct server_prompt {
 
     server_ckpt_forks forks;
 
+    int32_t last_user_end = -1;
+
     // the checkpoint at the end of the fixed start is still there
     bool has_fork() const;
 
@@ -189,11 +192,22 @@ struct server_prompt {
         n_system = -1;
         last_user_pos = -1;
         forks = {};
+        last_user_end = -1;
     }
 
     int n_tokens() const {
         return tokens.size();
     }
+
+    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone
+    std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator first_ckpt_to_drop();
+
+    // gives up the oldest checkpoints but the last n_keep, until `need` bytes are free. returns the bytes that came back: none for one that a cached prompt shares
+    size_t drop_old_ckpts(size_t n_keep, size_t need);
+
+    // place for a new checkpoint of this size with SERVER_HOST_RAM_MARGIN_CHAT left, if it must be by giving up an older one
+    // given: bytes that this prompt gave up for it already. false: no place, and every checkpoint is still there
+    bool make_ckpt_place(size_t size, size_t given);
 
     server_prompt clone() const {
         return server_prompt {
@@ -203,6 +217,7 @@ struct server_prompt {
             n_system,
             last_user_pos,
             forks,
+            last_user_end,
         };
     }
 
@@ -382,6 +397,21 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // env: LLAMA_SERVER_CACHE_KEEP_CKPT, 2 by default. When the cache is full, the oldest prompt gives up its older checkpoints but this many before it goes
+    // as a whole, and a new one too if that saves a prompt worth it. Its next message starts from the last two (the last user message and the newest).
+    // Short prompts (at most 1024 tokens and 1/8 of the oldest one) go before it, and the entry that the next task restores stays (`keep`).
+    // 0: whole prompts go and one that is too large with all its checkpoints is not cached, as before
+    size_t ckpt_keep = get_ckpt_keep();
+    static size_t get_ckpt_keep();
+
+    // a prompt of n tokens is not worth much next to a chat of n_chat: reading it again costs little
+    static bool is_short(int n, int n_chat) {
+        return n <= 1024 && n < n_chat/8;
+    }
+
+    // the prompt that alloc() gets can stay in its slot: no other chat goes for it, alloc() refuses it then (`refused`)
+    bool can_stay = false;
+
     // env: LLAMA_SERVER_CACHE_HYBRID_KEEP=1 turns on both switches below; each one also has its own variable.
     // both are default off, and with both off the cache behaves exactly as before.
 
@@ -411,7 +441,12 @@ struct server_prompt_cache {
     const std::vector<common_adapter_lora_info> *  next_lora   = nullptr;
 
     // gives at least n_bytes of RAM back if it can: unused buffers first, then the oldest states but `stay`. returns what it gave back
-    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr);
+    // is_drive: for the log, the drive with the page file is short and not the RAM
+    size_t release_ram(size_t n_bytes, const server_prompt_cache_state * stay = nullptr, bool is_drive = false);
+
+    // the newest state, if SERVER_HOST_RAM_MARGIN_CHAT is left with `need` bytes more: without it, two chats in turn on one slot are read again each time.
+    // nullptr: no such state or room, or LLAMA_SERVER_RAM_KEEP_CKPT=0
+    const server_prompt_cache_state * last_chat(size_t need) const;
 
     // ready: take these buffers for the state instead of new ones
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, server_prompt_data * ready = nullptr,
@@ -445,7 +480,8 @@ struct server_prompt_cache {
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
     // data_spec: set if a state was restored, empty if that one has no drafter state (it came from the disk)
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec = nullptr);
+    // need_cells: the tokens of the saved prompt if it was not restored because the KV cache has no room for them, else 0
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, std::optional<std::vector<uint8_t>> * data_spec = nullptr, int32_t * need_cells = nullptr);
 
     void update();
 
@@ -494,6 +530,10 @@ struct server_slot_plan {
 
     // save the slot state to the prompt cache, then load the best match for the task
     bool update_cache = false;
+
+    // the task goes on with more than half of the slot state and the cache has no better start for it, as after an edit of the last message:
+    // the old state is worth a save, but not the place of another chat
+    bool only_free_room = false;
 };
 
 // a busy slot that has, or will have, the start of the prompt of a new task
@@ -510,6 +550,9 @@ struct server_slot_sched {
 
     // a donor must give at least this many tokens more than the slot of the task already has
     int32_t n_donor_min = 256;
+
+    // another conversation takes the slot: its state is saved only if at least this many tokens would be lost
+    int32_t n_save_min = 256;
 
     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
     bool donor_exact = false;

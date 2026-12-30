@@ -32,6 +32,10 @@ struct ggml_cuda_mm_fusion_args_device {
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// memory of the pool that the MUL_MAT dst takes while it runs, an upper bound
+size_t ggml_cuda_mul_mat_pool_size(int device, const ggml_tensor * dst);
+
 bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, int cc);
 
 // whether the MUL_MAT_ID dst runs with the MMQ kernels that take the experts from a tile list (ggml_cuda_mul_mat_q), when it is not fused
@@ -56,6 +60,9 @@ void ggml_cuda_mul_mat_q(
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
+// GGML_CUDA_MMQ_PIPE_TMA=2: which kernels the Q8_0 products took
+void ggml_cuda_mmq_pipe_tma_report();
 
 // several MUL_MAT_ID with the same experts as one product, see mmq.cu
 bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, int n, int cc);

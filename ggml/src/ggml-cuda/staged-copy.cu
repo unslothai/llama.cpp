@@ -59,7 +59,7 @@ bool ggml_cuda_staged_copy_enabled(const int device, const bool many) {
         return mode == 1;
     }
 #ifdef __linux__
-    if (many) {
+    if (many && !GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[device].cc)) {
         return true;
     }
 #endif

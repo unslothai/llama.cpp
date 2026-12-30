@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <functional>
 #include <map>
 #include <algorithm>
 #include <filesystem>
@@ -89,6 +90,12 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+
+#if defined(__linux__)
+// Cores among these logical CPUs that are no efficiency cores, each core once, whether it has hyper-threading or not.
+// root is /sys/devices/system/cpu; is_efficiency gives 1, 0 or -1 (unknown). -1: the topology is not known.
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency);
+#endif
 
 //
 // Common params
@@ -363,7 +370,7 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
-    bool adaptive = false; // DFlash2: pick the draft length per sequence in [2, n_max] from its recent acceptance
+    bool adaptive = false; // DFlash2 and MTP: pick the draft length per sequence in [2, n_max] from its recent acceptance
 
     common_params_model mparams;
 
@@ -664,6 +671,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     int32_t n_ubatch_stride = 0; // set by common_fit_apply_lm_batch (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): the n_batch before it grew
     int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all
@@ -1462,6 +1470,9 @@ size_t common_state_set_extra(size_t used, size_t more);
 void common_state_no_keep(const void * ptr);
 // the memory that a state of this size takes with an exact limit
 size_t common_state_buffer_size(size_t size);
+// The model files, all splits: where the server has its own copy of the weights, the cached files are of no use any more. When the memory for a new
+// state comes slowly and little is free, so much of them is given back that the state fits. A file that this process has mapped stays. LLAMA_STATE_DROP_CACHE=0: off
+void common_state_set_files(const std::vector<std::string> & paths);
 // Makes buffers of these sizes ready while there is nothing else to do, so that the next states are copied into memory that has its pages.
 // limit: at most this many bytes of kept buffers. One call does a few ms of it; false: all are there, or the limit allows no more.
 bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit);

@@ -134,7 +134,7 @@ static void build_lilicorr_scores(llm_graph_context & g, const llama_model & mod
     }
     feature = ggml_reshape_2d(ctx0, feature, 5, nodes * n_blocks);
 
-    ggml_tensor * embeds = ggml_get_rows(ctx0, tok_embd, ggml_reshape_1d(ctx0, cand_run, nodes * n_blocks));
+    ggml_tensor * embeds = g.build_get_rows_scaled(tok_embd, ggml_reshape_1d(ctx0, cand_run, nodes * n_blocks));
     ggml_tensor * token_states = n_embd == hidden ? embeds : ggml_add(ctx0, g.build_lora_mm(model.lilicorr_token_proj, embeds), model.lilicorr_token_proj_b);
 
     ggml_tensor * pass_blk = ggml_reshape_3d(ctx0, res->t_embd, n_embd, block_size, n_blocks);
