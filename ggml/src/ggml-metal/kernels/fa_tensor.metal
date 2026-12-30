@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -485,6 +487,10 @@ template [[host_name("kernel_flash_attn_ext_tensor_bf16_dk576_dv512")]] kernel f
 // the layout of the cooperative tensors below is that of OS 26.2 and later: the host uses the kernels only if they exist
 #if defined(GGML_METAL_HAS_OS_26_2) || __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ >= 260200
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_METAL_FA_SPARSE_TENSOR: one row of a K or V cache, element by element or four at a time
 template<typename block_t>
 struct fa_sel_row;
@@ -763,6 +769,7 @@ template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk128_h8" )]] kernel
 template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk128_h16")]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 128, 16>;
 template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 8>;
 template [[host_name("kernel_flash_attn_ext_sel_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel_tensor_t kernel_flash_attn_ext_sel_tensor<block_q8_0, 256, 16>;
+// SPDX-SnippetEnd
 
 #endif // OS 26.2
 
