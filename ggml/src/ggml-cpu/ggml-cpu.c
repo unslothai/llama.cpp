@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -1763,6 +1765,10 @@ static bool ggml_cpu_mmid_try_local(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CPU_MMID_LOCAL_WIDE=1 opts in (or "trace" to log dispatches from worker 0).
 // Generalized local-prep barrierless MUL_MAT_ID covering all quant types, F32/BF16 src1/dst,
 // optional src[3] scales (inline), sparse -1 masks (parallel zeroing, dead-slot quantize skip),
@@ -2123,6 +2129,7 @@ static bool ggml_cpu_mmid_try_local_wide(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
