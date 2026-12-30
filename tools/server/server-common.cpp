@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "arg.h"
 #include "common.h"
 #include "download.h"
@@ -2488,6 +2490,10 @@ std::string server_get_model_name(const common_params & params) {
     return std::filesystem::path(params.model.path).filename().string();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 int64_t server_cgroup_headroom(const std::string & proc_cgroup, const std::string & mountinfo, const std::string & root, int64_t & limit_out) {
     limit_out = -1;
     // a controller is bound to one hierarchy only: a v1 line that lists "memory" means v2 has no memory accounting
@@ -2687,6 +2693,7 @@ int32_t server_cache_ram_auto_mib(int64_t avail_bytes, int64_t total_bytes) {
     }
     return (int32_t) std::min<int64_t>(cap_mib, size);
 }
+// SPDX-SnippetEnd
 
 bool server_role::is_managed_by_router() {
     return std::getenv(SERVER_ENV_ROUTER_PORT) != nullptr;

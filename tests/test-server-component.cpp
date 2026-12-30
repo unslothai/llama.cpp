@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -1565,6 +1567,10 @@ static void test_stop_strings(testing & t) {
 // glob_match
 //
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static void test_cache_ram_auto(testing & t) {
     const int64_t mib = 1024 * 1024;
     const int64_t gib = 1024 * mib;
@@ -1664,6 +1670,7 @@ static void test_cache_ram_auto_reload(testing & t) {
     t.assert_true("cache dropped on resize", cache == nullptr);
     t.assert_true("idle slots stay off", !idle);
 }
+// SPDX-SnippetEnd
 
 static void test_glob_match(testing & t) {
     t.test("patterns", [](testing & t) {
