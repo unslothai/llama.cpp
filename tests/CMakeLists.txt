@@ -148,6 +148,11 @@ llama_test(test-state-alloc NAME test-state-alloc-hidden ARGS hidden)
 llama_test(test-state-alloc NAME test-state-alloc-stall ARGS stall)
 llama_test(test-state-alloc NAME test-state-alloc-stall-all ARGS stall-all)
 llama_test(test-state-alloc NAME test-state-alloc-stall-old ARGS stall-old)
+llama_test(test-state-alloc NAME test-state-alloc-node ARGS node)
+llama_test(test-state-alloc NAME test-state-alloc-gone ARGS gone)
+llama_test(test-state-alloc NAME test-state-alloc-rest ARGS rest)
+llama_test(test-state-alloc NAME test-state-alloc-unasked ARGS unasked)
+llama_test(test-state-alloc NAME test-state-alloc-files ARGS files)
 
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)

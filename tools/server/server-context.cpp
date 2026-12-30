@@ -3115,6 +3115,8 @@ private:
             }
         }
 
+        common_state_set_files({ params_base.model.path, params_base.speculative.draft.mparams.path });
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
