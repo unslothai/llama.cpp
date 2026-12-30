@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -18141,6 +18143,10 @@ bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool 
     return false;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Three independent pending-row stores. Only V can have a gap between tokens.
 // Check all three write ranges here, including against leaf sources.
 static bool ggml_vk_pending_kvg(ggml_backend_vk_context * ctx, const ggml_cgraph * graph, int i) {
@@ -18181,6 +18187,7 @@ static bool ggml_vk_pending_kvg(ggml_backend_vk_context * ctx, const ggml_cgraph
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {

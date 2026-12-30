@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4111,6 +4113,10 @@ struct test_l2_norm_batch : public test_case {
 #pragma optimize("", off)
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Vulkan replay stores. Expand the strided value view before the three
 // CPYs, matching the order after graph optimization. Check every output.
 struct test_pending_kvg : public test_case {
@@ -4146,6 +4152,7 @@ struct test_pending_kvg : public test_case {
         return stores.back();
     }
 };
+// SPDX-SnippetEnd
 
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
