@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4106,6 +4108,10 @@ struct test_l2_norm_batch : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // depth mix fusion (Inkling 2 attention residuals): normalize cur, append it to the block stacks, softmax over the scores of nq queries, mix the stack rows; extra_use keeps the intermediates alive outside the chain
 struct test_depth_mix_fuse : public test_case {
     const int64_t ncols;
@@ -4192,6 +4198,7 @@ struct test_depth_mix_fuse : public test_case {
         return out;
     }
 };
+// SPDX-SnippetEnd
 
 #ifdef _MSC_VER
 // Workaround long compile time with msvc
@@ -5070,6 +5077,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // depth mix fusion: decode (1-8 tokens) and prefill rows, odd stacks (second product not MMVF), 1/3/4 queries (4: the first product is not MMVF on Ampere+), row lengths for every rms_norm launch and MMVF block size
     for (int64_t T : { 1, 2, 3, 4, 8 }) {
         for (int64_t n : { 2, 3, 6, 12, 19, 20, 32 }) {
@@ -5148,6 +5159,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_depth_mix_fuse(ncols, 7, 3, 3, true));
         test_cases.emplace_back(new test_depth_mix_fuse(ncols, 20, 3, 8, false));
     }
+    // SPDX-SnippetEnd
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
