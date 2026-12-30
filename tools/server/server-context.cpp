@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -1047,6 +1049,10 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MTP drafts per verify step when --spec-draft-n-max is not given. The generic default of 3 is slower than 2 on the
 // Qwen4-35B-A3B shape (qwen4exp, 256 experts, 2048 wide): its third draft is accepted too rarely to pay for the larger
 // verify batch. Other architectures and shapes keep the generic default. LLAMA_SPEC_MTP_SHAPE_DEFAULT=0 turns this off.
@@ -1077,6 +1083,7 @@ static void server_mtp_default_n_max(common_params & params, const llama_model *
         params.speculative.draft.n_min = std::min(params.speculative.draft.n_min, n_max);
     }
 }
+// SPDX-SnippetEnd
 
 struct server_context_impl {
     friend struct server_context;
