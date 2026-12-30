@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -3700,6 +3702,10 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     static bool map_fit_enabled() {
         const char * env = getenv("LLAMA_MOE_CACHE_MAP_FIT");
         return env != nullptr && atoi(env) != 0;
@@ -3738,6 +3744,7 @@ struct llama_moe_cache::impl {
             __func__, need/1048576.0, avail/1048576.0, margin/1048576.0);
         return false;
     }
+    // SPDX-SnippetEnd
 
     void init_device_lookup(const llama_model & model) {
 
