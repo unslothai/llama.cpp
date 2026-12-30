@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 
 #include "common.h"
@@ -1362,6 +1364,10 @@ uint32_t common_fit_n_ubatch(
     return cparams->n_ubatch;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint32_t common_fit_n_ubatch_moe_cache(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -1479,6 +1485,7 @@ uint32_t common_fit_n_ubatch_moe_cache(
     }
     return n_ubatch_ref;
 }
+// SPDX-SnippetEnd
 
 std::vector<common_memory_breakdown_row> common_memory_breakdown_rows(const struct llama_context * ctx) {
     const auto * model = llama_get_model(ctx);

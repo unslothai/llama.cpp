@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -1301,6 +1303,10 @@ static int64_t common_host_memory_available() {
 #endif
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1): with experts in host memory and a MoE cache that does not hold them all, each prompt
 // ubatch uploads the experts the cache misses, so the ubatch grows (to LLAMA_MOE_CACHE_V2_UB_MAX, 2048) and the cache gives up the
 // growth, at most LLAMA_MOE_CACHE_V2_UB_FRAC (0.15) of it. Single GPU only, not with a draft model or an MTP head.
@@ -1404,6 +1410,7 @@ static uint32_t common_fit_block_draft_n_ubatch(const common_params & params) {
     }
     return (uint32_t) std::max<int64_t>(64, (int64_t) std::max(1, params.n_parallel)*(block + 1));
 }
+// SPDX-SnippetEnd
 
 // a MoE ubatch reads nearly every expert (and uploads the ones in host memory), so each ubatch costs a pass over all experts
 // grow the default ubatch of a MoE model into the memory the fit left, never at the cost of weights or context
