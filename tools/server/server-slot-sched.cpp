@@ -1001,6 +1001,11 @@ int server_prompt_cache::get_idle_save() {
     return res;
 }
 
+size_t server_prompt_cache::get_ckpt_keep() {
+    const char * env = getenv("LLAMA_SERVER_CACHE_KEEP_CKPT");
+    return (size_t) std::max(0, env != nullptr && *env != '\0' ? atoi(env) : 2);
+}
+
 size_t server_prompt_data::size_of(size_t size_main, size_t size_drft, size_t size_spec) {
     if (server_prompt_cache::get_idle_save()) {
         return common_state_buffer_size(size_main) + common_state_buffer_size(size_drft) + size_spec;
@@ -1087,7 +1092,34 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    const size_t state_size_new = state_size + checkpoints_size;
+    size_t state_size_new = state_size + checkpoints_size;
+
+    // LLAMA_SERVER_CACHE_KEEP_CKPT: gives up the older checkpoints of the new copy until it takes at most `size_max`. false: it cannot, and nothing went
+    const auto shrink_new = [&](size_t size_max) {
+        server_prompt copy;
+        copy.checkpoints   = kept_checkpoints;
+        copy.forks         = kept_forks;
+        copy.last_user_pos = prompt.last_user_pos;
+        size_t size = state_size_new;
+        while (size > size_max && copy.checkpoints.size() > ckpt_keep) {
+            copy.drop_old_ckpts(copy.checkpoints.size() - 1, SIZE_MAX);
+            size = state_size;
+            for (const auto & c : copy.forks.get_before(copy.checkpoints)) {
+                size += c.size;
+            }
+        }
+        if (size > size_max) {
+            return false;
+        }
+        SRV_TRC(" - the cached copy keeps %zu of %zu context checkpoints to fit\n", copy.checkpoints.size(), prompt.checkpoints.size());
+        kept_checkpoints = std::move(copy.checkpoints);
+        kept_forks       = std::move(copy.forks);
+        state_size_new   = size;
+        return true;
+    };
+    if (ckpt_keep > 0 && limit_size > 0 && state_size_new > limit_size) {
+        shrink_new(limit_size);
+    }
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -1110,6 +1142,28 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // the same for a cached prompt that would go, or for the new copy in its place. false: no room this way, it has to go
+    const auto spare = [&](server_prompt_cache_state & state) {
+        if (ckpt_keep == 0) {
+            return false;
+        }
+        if (state.prompt.checkpoints.size() > ckpt_keep) {
+            state.prompt.drop_old_ckpts(state.prompt.checkpoints.size() - 1, SIZE_MAX);
+            return true;
+        }
+        // a short one, such as the request for a title, goes before a long chat: it holds two states of a hybrid model too, but reading it again costs little
+        const auto it = std::find_if(states.begin(), states.end(), [&](const auto & cur) {
+            return &cur != keep && cur.prompt.n_tokens() <= 1024 && cur.prompt.n_tokens() < state.prompt.n_tokens()/8;
+        });
+        if (it != states.end()) {
+            SRV_TRC(" - removing a short cached prompt with length %d before a chat with %d\n", it->prompt.n_tokens(), state.prompt.n_tokens());
+            states.erase(it);
+            return true;
+        }
+        const size_t others = size_before();
+        return state.prompt.n_tokens() >= prompt.n_tokens()/4 && others < limit_size && shrink_new(limit_size - others);
+    };
+
     // LLAMA_SERVER_CACHE_KEEP_NEXT: make room without evicting `keep`, the entry the next task restores. the loop
     // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
     // prompt does, so it is never a prefix of the saved prompt.
@@ -1129,6 +1183,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 it = states.begin();
                 keep = nullptr;
             }
+            if (spare(*it)) {
+                continue;
+            }
 
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
@@ -1140,6 +1197,9 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size_before() + state_size_new > limit_size) {
+            if (spare(states.front())) {
+                continue;
+            }
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 

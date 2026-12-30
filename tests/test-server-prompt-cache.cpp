@@ -52,7 +52,100 @@ static server_prompt_cache make_cache(size_t limit_bytes, bool ckpt_trim, bool k
     cache.limit_size = limit_bytes;
     cache.ckpt_trim  = ckpt_trim;
     cache.keep_next  = keep_next;
+    cache.ckpt_keep  = 0; // as before, see test_ckpt_keep
     return cache;
+}
+
+static const server_prompt_cache_state * find(const server_prompt_cache & cache, int first_token) {
+    for (const auto & state : cache.states) {
+        if (state.prompt.tokens[0] == first_token) {
+            return &state;
+        }
+    }
+    return nullptr;
+}
+
+// a full cache gives up the older checkpoints of a prompt before the prompt
+static void test_ckpt_keep(testing & t) {
+    const auto make = [](size_t limit, size_t keep) {
+        auto cache = make_cache(limit, false, false);
+        cache.ckpt_keep = keep;
+        return cache;
+    };
+    const auto a = make_prompt(1000, 100000, { 60, 60, 60, 60 }); // 100 + 240, with two of them 220
+    const auto b = make_prompt(1000, 200000, { 60, 60, 60, 60 });
+    const auto title = make_prompt(80, 300000, { 60 });           // 100 + 60
+    const auto n = [](const server_prompt_cache_state * state) { return state == nullptr ? (size_t) 0 : state->prompt.checkpoints.size(); };
+    {
+        // two chats, room for both with two checkpoints each
+        auto cache = make(440, 2);
+        cache.alloc(a, 100, 0);
+        t.assert_equal("room: nothing goes", (size_t) 4, n(find(cache, 100000)));
+        t.assert_true("second chat is cached", cache.alloc(b, 100, 0) != nullptr);
+        t.assert_equal("first chat: two are left",  (size_t) 2, n(find(cache, 100000)));
+        t.assert_equal("second chat: two are left", (size_t) 2, n(find(cache, 200000)));
+        t.assert_true("in the limit", cache.size() <= cache.limit_size);
+        t.assert_equal("the chat itself keeps all", (size_t) 4, b.checkpoints.size());
+        const auto * first = find(cache, 100000);
+        t.assert_true("the newest stays", first != nullptr && first->prompt.checkpoints.back()->n_tokens == 3);
+
+        auto before = make(440, 0);
+        before.alloc(a, 100, 0);
+        before.alloc(b, 100, 0);
+        t.assert_true("0: the first chat went", find(before, 100000) == nullptr && n(find(before, 200000)) == 4);
+    }
+    {
+        // the oldest gives up no more than needed
+        auto cache = make(640, 2);
+        cache.alloc(a, 100, 0);
+        cache.alloc(b, 100, 0);
+        t.assert_equal("one is enough", (size_t) 3, n(find(cache, 100000)));
+        t.assert_equal("the new one keeps all", (size_t) 4, n(find(cache, 200000)));
+    }
+    {
+        // a chat too large with all its checkpoints
+        auto cache = make(250, 2);
+        t.assert_true("cached", cache.alloc(a, 100, 0) != nullptr);
+        t.assert_equal("two are left", (size_t) 2, n(find(cache, 100000)));
+        t.assert_equal("not refused", false, cache.refused);
+        auto small = make(210, 2);
+        t.assert_true("too large with two", small.alloc(a, 100, 0) == nullptr);
+        t.assert_equal("refused, it stays in its slot", true, small.refused);
+    }
+    {
+        // a title does not cost a chat its checkpoints, a chat can cost the title its place
+        auto cache = make(400, 2);
+        cache.alloc(title, 100, 0);
+        cache.alloc(a, 100, 0);
+        t.assert_true("the title went", find(cache, 300000) == nullptr);
+        t.assert_equal("the chat keeps all", (size_t) 4, n(find(cache, 100000)));
+        cache.alloc(title, 100, 0);
+        t.assert_equal("the chat gives up two for it and stays", (size_t) 2, n(find(cache, 100000)));
+        t.assert_true("title cached", find(cache, 300000) != nullptr);
+    }
+    {
+        // chat, title, chat: the title goes, both chats stay
+        auto cache = make(450, 2);
+        cache.alloc(a, 100, 0);
+        cache.alloc(title, 100, 0);
+        cache.alloc(b, 100, 0);
+        t.assert_true("both chats stay", find(cache, 100000) != nullptr && find(cache, 200000) != nullptr);
+        t.assert_true("the title went", find(cache, 300000) == nullptr);
+        // not a chat of 300 tokens: more than 1/8
+        auto other = make(450, 2);
+        other.alloc(a, 100, 0);
+        other.alloc(make_prompt(300, 400000, { 60 }), 100, 0);
+        other.alloc(b, 100, 0);
+        t.assert_true("the oldest went", find(other, 100000) == nullptr && find(other, 400000) != nullptr && find(other, 200000) != nullptr);
+    }
+    {
+        // still no room: the oldest one goes
+        auto cache = make(300, 2);
+        cache.alloc(a, 100, 0);
+        t.assert_true("cached", cache.alloc(b, 100, 0) != nullptr);
+        t.assert_true("the oldest went", find(cache, 100000) == nullptr && find(cache, 200000) != nullptr);
+        t.assert_true("in the limit", cache.size() <= cache.limit_size);
+    }
 }
 
 static void test_ckpt_trim(testing & t) {
@@ -215,6 +308,7 @@ int main(int argc, char ** argv) {
     }
 
     t.test("ckpt_trim", test_ckpt_trim);
+    t.test("ckpt_keep", test_ckpt_keep);
     t.test("keep_next", test_keep_next);
     t.test("both",      test_both);
     t.test("env",       test_env);
