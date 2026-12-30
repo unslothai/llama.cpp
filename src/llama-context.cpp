@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -224,6 +226,10 @@ static const char * llama_one_pass_env(const char * name, const char * measured)
     return LLAMA_PROMPT_ONE_PASS_MIN != nullptr && (strcmp(LLAMA_PROMPT_ONE_PASS_MIN, "auto") == 0 || atoi(LLAMA_PROMPT_ONE_PASS_MIN) > 0) ? measured : nullptr;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1: the draft computes its logits with the target's output.weight, so that tensor must be
 // the very bytes its own file holds; read both in chunks (the file at its offset, the target from its backend) and compare
 static void llama_check_shared_output(const llama_model & model, const llama_model & tgt) {
@@ -263,6 +269,7 @@ static void llama_check_shared_output(const llama_model & model, const llama_mod
     LLAMA_LOG_INFO("%s: NemoChonk MTP draft reads the target's output.weight (%.2f MiB, same bytes, checked in %.0f ms, LLAMA_NEMOCHONK_MTP_SHARE_OUTPUT=1)\n",
         __func__, model.output_shared_bytes/1024.0/1024.0, (ggml_time_us() - t0)/1000.0);
 }
+// SPDX-SnippetEnd
 
 llama_context::llama_context(
         const llama_model & model,
