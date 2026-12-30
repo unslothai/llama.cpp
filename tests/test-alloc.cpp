@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -2643,6 +2645,10 @@ static void test_plan_in_place_of_a_smaller_source() {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a larger input than the one that had its place in the plan. It is read where the plan had a large source, so its size must be compared at its own place
 static void test_plan_larger_input() {
     for (int n_bufs : { 1, 2 }) {
@@ -2760,6 +2766,7 @@ static void test_plan_of_other_random_graphs() {
     printf("%s: the plan of another graph used %d times, a new plan %d times\n", __func__, n_used, n_new);
     GGML_ASSERT(n_used > 1000 && n_new > 1000);
 }
+// SPDX-SnippetEnd
 
 int main() {
     run("test_max_size_too_many_tensors", test_max_size_too_many_tensors);

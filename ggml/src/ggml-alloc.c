@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -1638,6 +1640,10 @@ static void ggml_gallocr_plan_save(ggml_gallocr_t galloc, struct ggml_cgraph * g
     galloc->plan_loaded = p;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int plan_index(const struct gallocr_plan * p, int ref) {
     return ref > 0 ? ref - 1 : p->n_nodes - ref - 1;
 }
@@ -1697,6 +1703,7 @@ static bool plan_reads(const struct ggml_cgraph * graph, int r, int last) {
     }
     return false;
 }
+// SPDX-SnippetEnd
 
 // can the graph run in the plan p of a graph with as many nodes? The nodes may read other tensors than in p, but none after p gave its memory
 // away. Sizes are not checked here. What is read as in p needs no check
