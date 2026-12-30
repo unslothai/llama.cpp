@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "llama.h"
 #include "llama-cpp.h"
@@ -2065,6 +2067,10 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
     printf("backend multi-output CPU suffix test PASSED\n");
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the chains without a row of the batch need a valid input: a spare row that nobody computes, not a second copy of all rows (a
 // server that verifies long drafts has 4 x 65 of them, 1 MiB each with a 250K vocabulary). LLAMA_LOGITS_ONCE: nullptr = the
 // default, on CUDA only
@@ -2162,6 +2168,7 @@ static void test_multi_output_rows_once(const test_params & params) {
 
     printf("backend multi-output rows once test PASSED\n");
 }
+// SPDX-SnippetEnd
 
 struct backend_test_case {
     std::string name;
