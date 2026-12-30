@@ -49,6 +49,45 @@ static void ggml_cuda_mmq_pipe_launch(const mmqp::args & p, const int id, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+// GGML_CUDA_MMQ_PIPE_TMA=1 (off by default): the 128 x 128 product loads its stages with the tensor memory accelerator, same bits
+// (mmq-pipe.cuh). Only on sm_120 cards (RTX 50), where it was measured; the unit exists from sm_90 on, so an RTX 40 (sm_89) has none.
+static bool ggml_cuda_mmq_pipe_tma_try(const mmqp::args & p, const int id, cudaStream_t stream) {
+#ifdef MMQP_TMA
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_MMQ_PIPE_TMA");
+        return e != nullptr && atoi(e) == 1;
+    }();
+    if (!on) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[id].cc;
+    if (cc < GGML_CUDA_CC_BLACKWELL || cc >= GGML_CUDA_CC_RUBIN || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_BLACKWELL) {
+        return false;
+    }
+    typedef mmqp::cfg_128x128 C;
+    alignas(64) CUtensorMap map;
+    if (!mmqp::tma_describe(p, map)) {
+        return false;
+    }
+    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {false};
+    if (!attr_set[id]) {
+        CUDA_CHECK(cudaFuncSetAttribute(mmqp::mul_mat_q8_0_pipe_tma, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+        attr_set[id] = true;
+    }
+    static bool logged = false;
+    if (!logged) {
+        GGML_LOG_INFO("ggml_cuda: pipelined Q8_0 MMQ product loads by TMA (GGML_CUDA_MMQ_PIPE_TMA=0 disables)\n");
+        logged = true;
+    }
+    mmqp::mul_mat_q8_0_pipe_tma<<<(p.nrows / C::BM) * (p.ncols / C::BN), C::NT, C::SMEM, stream>>>(p, map);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+#else
+    (void) p; (void) id; (void) stream;
+    return false;
+#endif
+}
+
 static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
     // the kernel writes FP32 only
     if (args.type_x != GGML_TYPE_Q8_0 || args.type_dst != GGML_TYPE_F32) {
@@ -109,7 +148,9 @@ static bool ggml_cuda_mmq_pipe_try(const mmq_args & args, cudaStream_t stream) {
         logged = true;
     }
     if (c128x128 <= c128x64 && c128x128 <= c64x64) {
-        ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x128>(p, id, stream);
+        if (!ggml_cuda_mmq_pipe_tma_try(p, id, stream)) {
+            ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x128>(p, id, stream);
+        }
     } else if (c128x64 <= c64x64) {
         ggml_cuda_mmq_pipe_launch<mmqp::cfg_128x64>(p, id, stream);
     } else {
