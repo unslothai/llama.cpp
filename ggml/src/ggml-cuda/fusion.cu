@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -1271,6 +1273,10 @@ static bool ggml_cuda_match_moe_tail(ggml_backend_cuda_context * ctx, const ggml
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_MOE_STEP_TAIL=1 (default off): the end of the expert block of a step in one kernel, same bits:
 //   [ADD(hits, misses) of the two passes of the MoE cache ->] expert reduction -> [gate product ->] SIGMOID -> MUL(shexp) -> ADD
 // Up to 3 tokens the gate product is in the range, as in the fused MoE tail. From 4 tokens on it runs in cuBLAS, whose order of summation the fused kernel
@@ -1384,6 +1390,7 @@ static bool ggml_cuda_match_moe_step_tail(ggml_backend_cuda_context * ctx, const
     m.node_count = last - i + 1;
     return true;
 }
+// SPDX-SnippetEnd
 
 int ggml_cuda_moe_tail_nodes(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
     ggml_cuda_moe_step_tail_match s;
