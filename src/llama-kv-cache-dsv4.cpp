@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-dsv4.h"
 
 #include "ggml-backend.h"
@@ -1938,6 +1940,10 @@ bool llama_kv_cache_dsv4::get_can_shift() const {
     return false;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #ifndef LLAMA_DSV4_NO_PREEMPT_POOL
 // [TAG_PREEMPT_DSV4_POOL] LLAMA_DSV4_PREEMPT_POOL=0 keeps DeepSeek V4 out of KV preemption (read once per process)
 static bool dsv4_preempt_pool_enabled() {
@@ -1976,6 +1982,7 @@ int32_t llama_kv_cache_dsv4::n_cells_used(const llama_seq_id * seq_free, size_t 
     return kv_raw->n_cells_used(seq_free, n_seq_free, n_reclaimable);
 }
 #endif
+// SPDX-SnippetEnd
 
 void llama_kv_cache_dsv4::clear(bool data) {
     kv_raw->clear(data);
