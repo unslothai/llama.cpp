@@ -55,6 +55,7 @@ enum common_layer_fraction_t {
 };
 
 static std::string g_fit_refusal; // why the last fit refused the load, empty if it did not
+static bool g_fit_keeps_user_overrides = false; // the fit works around tensor overrides of the user: what they leave short is a warning, not a refusal
 
 // a measurement that throws ends the fit with an error and leaves the params unfitted; common_fit_refuses_load() then stops the
 // load, which would otherwise put the whole model on the device. A measurement error the fit handles (the draft model fits
@@ -479,12 +480,10 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         devs.push_back(llama_model_get_device(model, i));
     }
 
-    hp_ngl         = llama_model_n_layer_weights(model);
-    if (mparams->load_mtp) {
-        hp_ngl    += llama_model_n_layer_nextn(model);
-    }
     // without MTP the NextN layers hold no weights but the model loader still counts them for n_gpu_layers
     hp_ngl_skip    = mparams->load_mtp ? 0 : llama_model_n_layer_nextn(model);
+    hp_ngl         = llama_model_n_layer_weights(model);
+    hp_ngl        += mparams->load_mtp ? llama_model_n_layer_nextn(model) : 0;
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
@@ -902,6 +901,7 @@ static void common_params_fit_impl(
     }
     constexpr int64_t MiB = 1024*1024;
     common_fit_reset_shortfalls();
+    g_fit_keeps_user_overrides = false;
     g_fit_refusal.clear();
     g_fit_extra_split.clear();
     common_fit_impl_guard impl_guard;
@@ -1078,12 +1078,14 @@ static void common_params_fit_impl(
     };
 
     // largest MoE cache keeping device 0 <= target with all routed experts in host RAM; mem_base = usage without a cache
-    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const size_t min_size) {
+    // host_base: host buffers of the same no-cache measurement, counted against the target on unified memory
+    auto fit_moe_cache_auto = [&](const int64_t target, const int64_t mem_base, const int64_t host_base, const size_t min_size) {
         // a cache with the slots for the experts of only one token thrashes and is slower than no cache
         const int64_t cache_min = 2*int64_t(min_size);
         int64_t cache = target - mem_base;
         cache -= cache % MiB;
-        int64_t cache_tested = cache;
+        int64_t cache_tested = 0;
+        int     n_measured   = 0;
         // host experts and the cache share RAM on an iGPU and on Apple Silicon Metal (which reports a GPU)
         bool unified = ggml_backend_dev_type(devs[0]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -1093,6 +1095,7 @@ static void common_params_fit_impl(
             for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
                 cparams->moe_cache_size = cache;
                 cache_tested = cache;
+                n_measured++;
                 LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
                 dmds_t dmds;
                 try {
@@ -1141,13 +1144,12 @@ static void common_params_fit_impl(
                 }
                 return used - target;
             };
-            int n_tried = 0;
             const int64_t cache_fit = common_fit_moe_cache_search(
-                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_tried);
+                cache, cache_min, common_fit_moe_cache_backoff_enabled(), measure, cache_tested, &n_measured);
             if (cache_fit > 0) {
-                if (n_tried > common_fit_moe_cache_plain_tries()) {
+                if (n_measured > common_fit_moe_cache_plain_tries()) {
                     LOG_INF("%s: moe cache auto: %" PRId64 " MiB did not fit, backed off to %" PRId64 " MiB after %d tries\n",
-                        __func__, cache/MiB, cache_fit/MiB, n_tried);
+                        __func__, cache/MiB, cache_fit/MiB, n_measured);
                 }
                 // the cache caps itself at the host expert size, so this is a budget
                 LOG_INF("%s: moe cache auto: all routed experts in host RAM, cache budget %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
@@ -1156,8 +1158,19 @@ static void common_params_fit_impl(
             }
         }
         cparams->moe_cache_size = 0;
-        LOG_INF("%s: moe cache auto: cache of %" PRId64 " MiB does not fit or is below the minimum of %" PRId64 " MiB, not using a MoE cache\n",
-            __func__, std::max<int64_t>(cache_tested, 0)/MiB, cache_min/MiB);
+        // what the smallest useful cache would need against the budget
+        const int64_t host_used = unified ? host_base : 0;
+        const int64_t need      = mem_base + host_used + cache_min;
+        if (cache_min <= 0) {
+            LOG_INF("%s: moe cache auto: no layer of this placement can use a MoE cache, not using a MoE cache\n", __func__);
+        } else if (need > target) {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, needed %" PRId64 " MiB (%" PRId64 " without a cache%s, minimum cache %" PRId64 "), "
+                "short by %" PRId64 " MiB, not using a MoE cache\n", __func__, target/MiB, need/MiB, (mem_base + host_used)/MiB,
+                host_used > 0 ? " incl. host experts in shared memory" : "", cache_min/MiB, (need - target)/MiB);
+        } else {
+            LOG_INF("%s: moe cache auto: budget %" PRId64 " MiB, a cache of %" PRId64 " MiB still did not fit after %d measurements, not using a MoE cache\n",
+                __func__, target/MiB, cache_tested/MiB, n_measured);
+        }
         return false;
     };
 
@@ -1250,10 +1263,50 @@ static void common_params_fit_impl(
         (fit_moe_cache_env == nullptr || atoi(fit_moe_cache_env) != 0);
 
     // the user overrides come first in every placement written below: the first matching pattern wins
+    // auto starts with no cache, so its accepted --cpu-moe is kept here too, as an explicit size keeps it
     std::vector<llama_model_tensor_buft_override> tbo_user;
-    if (fit_moe_cache && mparams->tensor_buft_overrides) {
+    if ((fit_moe_cache || user_cpu_moe) && mparams->tensor_buft_overrides) {
         for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
             tbo_user.push_back(*tbo);
+        }
+    }
+
+    // without a MoE cache the user overrides (-ot, --cpu-moe, --n-cpu-moe, also with --rpc) are kept as constraints too: an -ot that pins a
+    // tensor used to abort the whole fit, so every layer stayed in device memory; LLAMA_FIT_USER_OVERRIDES=0 restores that abort
+    // --moe-cache-mib auto keeps its own handling (it accepts only a lone --cpu-moe, which is the placement it writes)
+    {
+        const char * env = getenv("LLAMA_FIT_USER_OVERRIDES");
+        const bool keep_user_overrides = nd > 0 && !fit_moe_cache && !moe_cache_auto && (env == nullptr || atoi(env) != 0);
+        if (keep_user_overrides && tbo_user.empty() && mparams->tensor_buft_overrides) {
+            for (const llama_model_tensor_buft_override * tbo = mparams->tensor_buft_overrides; tbo->pattern != nullptr; tbo++) {
+                tbo_user.push_back(*tbo);
+            }
+            if (!tbo_user.empty()) {
+                g_fit_keeps_user_overrides = true;
+                LOG_INF("%s: keeping %zu tensor override(s) set by the user, fitting the rest around them (LLAMA_FIT_USER_OVERRIDES=0 disables)\n",
+                    __func__, tbo_user.size());
+
+                // the fit never moves a tensor the user placed, so weights the user put on a device that cannot hold them are an error here,
+                // not a placement the load would fail on later: measure them with no layers in device memory
+                const int32_t ngl_user = mparams->n_gpu_layers;
+                mparams->n_gpu_layers = 0;
+                const dmds_t dmds_user = common_get_device_memory_data_impl(
+                    paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                mparams->n_gpu_layers = ngl_user;
+                for (size_t id = 0; id < nd; id++) {
+                    const int64_t model_user = int64_t(dmds_user[id].mb.model);
+                    if (model_user > dmds_user[id].free) {
+                        throw common_params_fit_exception("the tensor overrides set by the user put " + std::to_string(model_user/MiB) +
+                            " MiB of weights on " + dev_names[id] + ", more than its " + std::to_string(dmds_user[id].free/MiB) +
+                            " MiB of free memory, abort");
+                    }
+                    if (model_user + margins[id] > dmds_user[id].free) {
+                        LOG_WRN("%s: the tensor overrides set by the user put %" PRId64 " MiB of weights on %s: less than the %" PRId64
+                            " MiB margin of its %" PRId64 " MiB of free memory is left\n",
+                            __func__, model_user/MiB, dev_names[id].c_str(), margins[id]/MiB, dmds_user[id].free/MiB);
+                    }
+                }
+            }
         }
     }
 
@@ -1423,7 +1476,7 @@ static void common_params_fit_impl(
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
                 if (user_cpu_moe) {
-                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), moe_cache_min_size_user);
+                    fit_moe_cache_auto(dmds_full[0].free - margins[0], dmds_full[0].mb.total(), dmds_full.back().mb.total(), moe_cache_min_size_user);
                 }
                 return;
             }
@@ -1508,7 +1561,7 @@ static void common_params_fit_impl(
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
                             if (user_cpu_moe && nd == 1) {
-                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, moe_cache_min_size_user);
+                                fit_moe_cache_auto(dmds_full[0].free - margins[0], sum_projected_used - memory_reduction, dmds_full.back().mb.total(), moe_cache_min_size_user);
                             }
                             return;
                         }
@@ -1558,6 +1611,9 @@ static void common_params_fit_impl(
     }
     if (mparams->tensor_buft_overrides && (mparams->tensor_buft_overrides->pattern || mparams->tensor_buft_overrides->buft) && tbo_user.empty()) {
         throw common_params_fit_exception("model_params::tensor_buft_overrides already set by user, abort");
+    }
+    if (user_cpu_moe) {
+        g_fit_keeps_user_overrides = true; // --moe-cache-mib auto with --cpu-moe aborted the fit above and loaded, so a shortfall stays a warning
     }
 
     // step 3: iteratively fill the back to front with "dense" layers
@@ -1733,6 +1789,7 @@ static void common_params_fit_impl(
     std::vector<float> ts_cpu_moe_vals;
 
     int64_t mem_cpu_moe            = 0; // memory use of device 0 with all MoE tensors in system memory
+    int64_t mem_cpu_moe_host       = 0; // host buffers of that measurement
     int64_t mem_cpu_moe_model      = 0; // model memory of device 0 with all MoE tensors in system memory
     size_t  moe_cache_min_size     = 0;
     if (hp_nex > 0) {
@@ -1758,6 +1815,7 @@ static void common_params_fit_impl(
             paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level, moe_cache_auto ? &moe_cache_min_size : nullptr);
         add_extra_memory(dmds_cpu_moe, mparams);
         mem_cpu_moe       = dmds_cpu_moe[0].mb.total();
+        mem_cpu_moe_host  = dmds_cpu_moe.back().mb.total();
         mem_cpu_moe_model = dmds_cpu_moe[0].mb.model;
 
         if (fit_moe_cache) {
@@ -1878,7 +1936,7 @@ static void common_params_fit_impl(
         tensor_buft_overrides[1] = {nullptr, nullptr};
         mparams->tensor_buft_overrides = tensor_buft_overrides;
 
-        if (fit_moe_cache_auto(target, mem_cpu_moe, moe_cache_min_size)) {
+        if (fit_moe_cache_auto(target, mem_cpu_moe, mem_cpu_moe_host, moe_cache_min_size)) {
             rollback.active = false;
             return;
         }
@@ -2590,6 +2648,13 @@ uint32_t common_fit_n_ubatch(
 
     extra_follows = extra_follows && extra != nullptr;
 
+    // above 2048 the backend pools of a MoE ubatch (not in the measured compute buffers) ran out of memory on a fitted RTX 4090;
+    // the context also caps the ubatch, so a larger one would only print a size that is not used
+    n_ubatch_max = std::min<uint32_t>(n_ubatch_max, 2048);
+    if (cparams->n_ctx > 0) {
+        n_ubatch_max = std::min(n_ubatch_max, cparams->n_ctx);
+    }
+
     // memory of the main model's context (KV cache, recurrent state), summed over devices and host
     auto context_bytes = [](const std::vector<llama_device_memory_data> & dmds) {
         size_t ret = 0;
@@ -2664,10 +2729,10 @@ uint32_t common_fit_n_ubatch(
                 }
             }
 
-            // the host compute buffer (pinned with a GPU) grows with the ubatch; weights count unless the loader will mmap them
-            const bool mapped = common_fit_loads_mapped(mparams, devs);
+            // the host compute buffer (pinned with a GPU) grows with the ubatch; the weights in host memory count even when the loader
+            // mmaps them: experts the CPU reads (or uploads) every ubatch must stay resident, and pinned growth would evict their pages
             const llama_memory_breakdown_data & host = dmds.back().mb;
-            const int64_t host_used = int64_t(host.context + host.compute + (mapped ? 0 : host.model) + cpu_extra.total);
+            const int64_t host_used = int64_t(host.context + host.compute + host.model + cpu_extra.total);
 
             // integrated GPU buffers come from host RAM, and some drivers report heap capacity as free
             int64_t uma_used = 0;
@@ -3210,6 +3275,11 @@ void common_fit_check_shortfall(llama_model_params * mparams, int64_t host_free,
     const char * env = getenv("LLAMA_FIT_ALLOW_SHORTFALL");
     if (env != nullptr && atoi(env) != 0) {
         LOG_WRN("%s: %s (loading anyway: LLAMA_FIT_ALLOW_SHORTFALL is set)\n", __func__, reason.c_str());
+        return;
+    }
+    if (g_fit_keeps_user_overrides && env == nullptr) {
+        // such a launch loaded before the fit kept the overrides, so it still does (LLAMA_FIT_ALLOW_SHORTFALL=0 refuses it)
+        LOG_WRN("%s: %s (loading anyway: the tensor overrides are set by the user)\n", __func__, reason.c_str());
         return;
     }
     LOG_ERR("%s: the model does not fit at this context size: %s\n", __func__, reason.c_str());

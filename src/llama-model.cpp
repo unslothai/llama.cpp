@@ -229,6 +229,7 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_deepseek41(params);
         case LLM_ARCH_XING4_0:
             return new llama_model_xing4_0(params);
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_GLM_DSA:
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
@@ -2037,7 +2038,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     bool use_mlock            = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
     const auto & tensor_split = params.tensor_split;
 
-    const int n_layer_all = hparams.n_layer_all;
+    // Place each set of weights once. Extra KV slots reuse the original layer and device.
+    const int n_layer_all = llama_model_n_layer_offload(this);
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
@@ -2151,7 +2153,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
 
     // assign the repeating layers to the devices according to the splits
-    pimpl->dev_layer.resize(n_layer_all);
+    pimpl->dev_layer.resize(hparams.n_layer_all);
     for (int il = 0; il < n_layer_all; ++il) {
         pimpl->dev_layer[il] = get_layer_buft_list(il);
     }
@@ -2172,7 +2174,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             throw std::runtime_error("model has expert layers but no expert layers are used");
         }
 
-        layers.resize(n_layer_all);
+        layers.resize(hparams.n_layer_all);
 
         // call the per-model loading function
         load_arch_tensors(ml);
@@ -2191,6 +2193,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+        for (size_t i = 0; i < layer_reuse.size(); ++i) {
+            layers[n_layer_all + i] = layers[layer_reuse[i]];
+            pimpl->dev_layer[n_layer_all + i] = pimpl->dev_layer[layer_reuse[i]];
+        }
     }
 
     ml.done_getting_tensors();
@@ -2207,9 +2213,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // populate tensors_by_name
-    for (auto & [_, ctx_ptr] : ml.ctx_map) {
+    bool has_host_exps = false;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        const bool is_host = ggml_backend_buft_is_host(ctx_key.buft);
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
-            tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+            const char * name = ggml_get_name(cur);
+            tensors_by_name.emplace_back(name, cur);
+            if (!has_host_exps && is_host && strstr(name, "exps.weight") != nullptr) {
+                has_host_exps = true;
+            }
         }
     }
 
@@ -2301,7 +2313,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
         size_t free, total;
         ggml_backend_dev_memory(cpu_dev, &free, &total);
-        prefetch = total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total;
+        prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
@@ -3465,7 +3477,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // token tables take a scalar weight scale too, applied after the row lookup (build_get_rows_scaled)
+    const bool is_tok_table = tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_NEXTN_EMBED_TOKENS;
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && !is_tok_table) {
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -3478,6 +3492,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         { "input_scale", &w_scales.input_scale },
     };
     for (const auto & [suffix, map] : scale_suffixes) {
+        if (op == GGML_OP_GET_ROWS && strcmp(suffix, "scale") != 0) {
+            continue;
+        }
         const LLM_TN_IMPL tn_s(tn.arch, tn.tensor, suffix, tn.bid, tn.xid);
         const std::string name = tn_s.str();
         const ggml_tensor * meta = ml.get_tensor_meta(name.c_str());
@@ -3497,6 +3514,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
+            }
+            if (is_tok_table && !ggml_is_scalar(s)) {
+                throw std::runtime_error(format("weight scale tensor %s of a token embedding must be scalar", s->name));
             }
             if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
                     !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
@@ -3548,7 +3568,7 @@ uint32_t llama_model::n_gpu_layers() const {
 
 uint32_t llama_model::n_layer_weights() const {
     uint32_t n = 0;
-    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+    for (uint32_t il = 0; il < llama_model_n_layer_offload(this); ++il) {
         n += layer_weights(il) == (int32_t) il;
     }
     return n;
@@ -3763,7 +3783,7 @@ void llama_model::print_info() const {
         }
 
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
-                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
+                arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_GLM_LOOP ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
                 arch == LLM_ARCH_MISTRAL_LARGE4 || arch == LLM_ARCH_HY_V4 ||
                 arch == LLM_ARCH_HY_V4_FLASH) {
@@ -4202,6 +4222,8 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     std::unique_ptr<llm_graph_context> llm = build_arch_graph(params);
 
+    llm->build_out_f32();
+
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
@@ -4292,6 +4314,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
 
 int32_t llama_model_n_layer_weights(const llama_model * model) {
     return model->n_layer_weights() - model->hparams.n_layer_nextn;
+}
+
+uint32_t llama_model_n_layer_offload(const llama_model * model) {
+    return model->hparams.n_layer_all - model->layer_reuse.size();
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
@@ -4461,6 +4487,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_GLM_LOOP:
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_NANBEIGE:
         case LLM_ARCH_POCKETTTS:
@@ -4980,6 +5007,19 @@ static void llama_tensor_rows_to_f32(const ggml_tensor * tensor, int64_t row0, i
     }
 }
 
+// rows of the token table come back without its per-tensor weight scale, apply it here like build_get_rows_scaled
+static void llama_tok_embd_apply_scale(const llama_model * model, float * out, size_t n) {
+    const ggml_tensor * s = model->w_scales.get(model->tok_embd);
+    if (s == nullptr) {
+        return;
+    }
+    float v;
+    ggml_backend_tensor_get(s, &v, 0, sizeof(v));
+    for (size_t i = 0; i < n; i++) {
+        out[i] *= v;
+    }
+}
+
 uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out) {
     if (model->vocab.n_tokens() == 0 || model->tok_embd == nullptr) {
         return 0;
@@ -4994,6 +5034,7 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
     }
 
     llama_tensor_rows_to_f32(tensor, 0, tensor->ne[1], out);
+    llama_tok_embd_apply_scale(model, out, nelements);
 
     return (uint32_t) nelements;
 }
@@ -5018,6 +5059,7 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
         }
         llama_tensor_rows_to_f32(tensor, tokens[i], 1, out + (size_t) i * tensor->ne[0]);
     }
+    llama_tok_embd_apply_scale(model, out, (size_t) n_tokens * tensor->ne[0]);
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }

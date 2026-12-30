@@ -158,7 +158,7 @@ static void test_save(testing & t, const std::string & model) {
         fail_flags = -1;
 
         const reply got = server.ask(next_a, 24);
-        t.assert_equal(name + "failed queries", fail ? 1 : 0, (int) n_failed);
+        t.assert_true (name + "failed queries", fail == (n_failed > 0)); // the server may ask more than once: first for the room in the cache
         t.assert_equal(name + "status", 200, got.status);
         t.assert_true (name + "chat A gets the reply of a fresh server", got.tokens == want.tokens);
         t.assert_true (name + "chat A is cached only with its own state", fail ? got.n_cached < 80 : got.n_cached >= 80);

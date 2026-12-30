@@ -1001,6 +1001,11 @@ int server_prompt_cache::get_idle_save() {
     return res;
 }
 
+size_t server_prompt_cache::get_ckpt_keep() {
+    const char * env = getenv("LLAMA_SERVER_CACHE_KEEP_CKPT");
+    return (size_t) std::max(0, env != nullptr && *env != '\0' ? atoi(env) : 2);
+}
+
 size_t server_prompt_data::size_of(size_t size_main, size_t size_drft, size_t size_spec) {
     if (server_prompt_cache::get_idle_save()) {
         return common_state_buffer_size(size_main) + common_state_buffer_size(size_drft) + size_spec;
@@ -1087,7 +1092,34 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
-    const size_t state_size_new = state_size + checkpoints_size;
+    size_t state_size_new = state_size + checkpoints_size;
+
+    // LLAMA_SERVER_CACHE_KEEP_CKPT: gives up the older checkpoints of the new copy until it takes at most `size_max`. false: it cannot, and nothing went
+    const auto shrink_new = [&](size_t size_max) {
+        server_prompt copy;
+        copy.checkpoints   = kept_checkpoints;
+        copy.forks         = kept_forks;
+        copy.last_user_pos = prompt.last_user_pos;
+        size_t size = state_size_new;
+        while (size > size_max && copy.checkpoints.size() > ckpt_keep) {
+            copy.drop_old_ckpts(copy.checkpoints.size() - 1, SIZE_MAX);
+            size = state_size;
+            for (const auto & c : copy.forks.get_before(copy.checkpoints)) {
+                size += c.size;
+            }
+        }
+        if (size > size_max) {
+            return false;
+        }
+        SRV_TRC(" - the cached copy keeps %zu of %zu context checkpoints to fit\n", copy.checkpoints.size(), prompt.checkpoints.size());
+        kept_checkpoints = std::move(copy.checkpoints);
+        kept_forks       = std::move(copy.forks);
+        state_size_new   = size;
+        return true;
+    };
+    if (ckpt_keep > 0 && limit_size > 0 && state_size_new > limit_size) {
+        shrink_new(limit_size);
+    }
 
     // skip over-limit entries to avoid disturbing the cache
     if (limit_size > 0 && state_size_new > limit_size) {
@@ -1110,6 +1142,41 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+    // A short prompt or a victim selected around `keep` leaves RAM just like pop_oldest().
+    // Do not save the obsolete prefixes removed above.
+    const auto evict = [&](decltype(states)::iterator it) {
+        static const bool save = [] {
+            const char * env = getenv("LLAMA_SERVER_CACHE_DISK_EVICT");
+            return env == nullptr || *env == '\0' || atoi(env) != 0;
+        }();
+        if (save) {
+            save_to_disk(*it);
+        }
+        states.erase(it);
+    };
+
+    // the same for a cached prompt that would go, or for the new copy in its place. false: no room this way, it has to go
+    const auto spare = [&](server_prompt_cache_state & state) {
+        if (ckpt_keep == 0) {
+            return false;
+        }
+        if (state.prompt.checkpoints.size() > ckpt_keep) {
+            state.prompt.drop_old_ckpts(state.prompt.checkpoints.size() - 1, SIZE_MAX);
+            return true;
+        }
+        // a short one, such as the request for a title, goes before a long chat: it holds two states of a hybrid model too, but reading it again costs little
+        const auto it = std::find_if(states.begin(), states.end(), [&](const auto & cur) {
+            return &cur != keep && is_short(cur.prompt.n_tokens(), state.prompt.n_tokens());
+        });
+        if (it != states.end()) {
+            SRV_TRC(" - removing a short cached prompt with length %d before a chat with %d\n", it->prompt.n_tokens(), state.prompt.n_tokens());
+            evict(it);
+            return true;
+        }
+        const size_t others = size_before();
+        return state.prompt.n_tokens() >= prompt.n_tokens()/4 && others < limit_size && shrink_new(limit_size - others);
+    };
+
     // LLAMA_SERVER_CACHE_KEEP_NEXT: make room without evicting `keep`, the entry the next task restores. the loop
     // above cannot remove it: find_better only picks an entry that shares more with the new task than the saved
     // prompt does, so it is never a prefix of the saved prompt.
@@ -1120,6 +1187,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 ++it;
             }
             if (it == states.end()) {
+                // room for both with fewer checkpoints, but `keep` gives up none for a short prompt
+                if (!is_short(prompt.n_tokens(), keep->prompt.n_tokens()) && spare(states.front())) {
+                    continue;
+                }
                 // only `keep` is left: keep whichever of the two costs more to re-process
                 if (keep->prompt.n_tokens() >= prompt.n_tokens()) {
                     SRV_WRN(" - not caching this prompt (%d tokens, %.3f MiB): it would evict the cached prompt the next task restores (%d tokens)\n",
@@ -1129,17 +1200,28 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
                 it = states.begin();
                 keep = nullptr;
             }
+            if (spare(*it)) {
+                continue;
+            }
 
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     it->size() / (1024.0 * 1024.0));
 
-            states.erase(it);
+            evict(it);
         }
     }
 
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size_before() + state_size_new > limit_size) {
+            if (spare(states.front())) {
+                continue;
+            }
+            if (can_stay && ckpt_keep > 0 && !is_short(states.front().prompt.n_tokens(), prompt.n_tokens())) {
+                SRV_TRC(" - not caching a prompt with length %d in place of a chat with %d\n", prompt.n_tokens(), states.front().prompt.n_tokens());
+                refused = true;
+                return nullptr;
+            }
             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
                     states.front().size() / (1024.0 * 1024.0));
 
@@ -1245,6 +1327,18 @@ size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cach
     return res;
 }
 
+static bool server_ram_keep_chat() {
+    static const bool res = [] {
+        const char * env = getenv("LLAMA_SERVER_RAM_KEEP_CKPT");
+        return env == nullptr || *env == '\0' || atoi(env) > 0;
+    }();
+    return res;
+}
+
+const server_prompt_cache_state * server_prompt_cache::last_chat(size_t need) const {
+    return !states.empty() && server_ram_keep_chat() && server_host_ram_missing(need, SERVER_HOST_RAM_MARGIN_CHAT) <= 0 ? &states.back() : nullptr;
+}
+
 bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t need) {
     const int64_t missing = server_host_ram_missing(need);
     if (missing <= 0) {
@@ -1265,10 +1359,23 @@ bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t nee
         held += &state == stay ? 0 : server_prompt_cache_state_held(state);
     }
 
-    const bool fits = (size_t) missing <= held;
+    bool fits = (size_t) missing <= held;
 
     // without room for the new state, give back only what the system is short of already
-    const size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+    size_t target = fits ? (size_t) missing : (size_t) missing - std::min((size_t) missing, need);
+
+    // a chat that loses its slot only needs SERVER_HOST_RAM_MARGIN_CHAT, like its last checkpoints, next to the room for two of them for the chat that comes
+    if (!fits && !can_stay && server_ram_keep_chat()) {
+        size_t ckpt_max = 0;
+        for (const auto & ckpt : prompt.checkpoints) {
+            ckpt_max = std::max(ckpt_max, ckpt->size());
+        }
+        const int64_t missing_chat = server_host_ram_missing(need + 2*ckpt_max, SERVER_HOST_RAM_MARGIN_CHAT);
+        if (missing_chat <= (int64_t) held) {
+            fits   = true;
+            target = std::max(target, (size_t) missing_chat);
+        }
+    }
     if (target > trimmed) {
         release_ram(target - trimmed, stay);
     }
@@ -1560,7 +1667,20 @@ bool server_slot_sched::can_pass_paused(const std::vector<server_slot_info> & sl
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, uint64_t n_release, int32_t n_ctx) const {
     const server_slot_info * ret = nullptr;
 
-    bool update_cache = false;
+    bool update_cache   = false;
+    bool only_free_room = false;
+
+    // a free slot whose prompt is short next to the one of `chat`: empty, or a request such as the one for a title
+    const auto slot_of_short = [&](const server_slot_info & chat) -> const server_slot_info * {
+        if (prompt_cache != nullptr && prompt_cache->ckpt_keep > 0) {
+            for (const auto * slot : get_free_slot_infos(slots, slots.size(), -1)) {
+                if (server_prompt_cache::is_short(slot->prompt->n_tokens(), chat.prompt->n_tokens())) {
+                    return slot;
+                }
+            }
+        }
+        return nullptr;
+    };
 
     // a new request would take the cells that a paused request needs to resume, so it waits
     for (const auto & slot : slots) {
@@ -1594,6 +1714,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     // find the slot that has at least n% prompt similarity
     if (slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
+        int32_t n_keep = 0;
 
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -1629,34 +1750,54 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // select the current slot if the criteria match
             if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                 f_sim_best = f_sim_cur;
+                n_keep = lcp_len;
 
                 ret = &slot;
             }
         }
 
+        // a title request starts with the system prompt of a chat, but that is no reason to put the whole chat out of its slot
+        if (ret != nullptr && task.id_slot == -1 && server_prompt_cache::is_short(task.tokens.size(), ret->prompt->n_tokens())) {
+            if (const auto * slot = slot_of_short(*ret)) {
+                SLT_TRC(*ret, "a chat with %d tokens stays, the request with %d takes slot %d\n", ret->prompt->n_tokens(), (int) task.tokens.size(), slot->id);
+                ret = slot;
+                n_keep     = (int32_t) ret->prompt->tokens.get_common_prefix(task.tokens);
+                f_sim_best = float(n_keep) / task.tokens.size();
+            }
+        }
+
         if (ret != nullptr) {
             // empty slot: nothing to keep, avoid 0/0
-            const float f_keep = ret->prompt->tokens.size() > 0 ?
-                (f_sim_best*task.tokens.size()) / ret->prompt->tokens.size() : 0.0f;
+            const int32_t n_tokens = ret->prompt->n_tokens();
+            const float f_keep = n_tokens > 0 ? float(n_keep) / n_tokens : 0.0f;
 
             if (task.id_slot == -1) {
                 SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
-                update_cache = true;
+            // without the last user message of the slot, the task belongs to another conversation
+            const bool is_other = n_keep < ret->prompt->last_user_end && n_tokens - n_keep >= n_save_min;
+
+            // if we are about to lose another conversation or a large portion of the existing context - save it in the prompt cache
+            if (is_other || f_keep < 0.5f) {
+                update_cache   = true;
+                only_free_room = f_keep >= 0.5f;
             }
         }
     }
 
     // find an empty slot, or the one that has been least recently used
     if (ret == nullptr) {
-        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        const auto free_slots = get_free_slot_infos(slots, slots.size(), -1);
 
         if (!free_slots.empty()) {
             ret = free_slots[0];
+
+            // a long chat stays if the slot of a short prompt, such as the request for a title, is free as well
+            if (const auto * slot = slot_of_short(*ret)) {
+                ret = slot;
+            }
 
             SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 
@@ -1675,9 +1816,57 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    if (!update_cache || only_free_room) {
+        const bool has_better = prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+        update_cache   = update_cache || has_better;
+        only_free_room = only_free_room && !has_better && prompt_cache->ckpt_keep > 0;
+    }
 
-    return { ret->id, update_cache };
+    return { ret->id, update_cache, only_free_room };
+}
+
+std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator server_prompt::first_ckpt_to_drop() {
+    for (auto it = checkpoints.begin(); it != checkpoints.end(); ++it) {
+        if (forks.is_fork((*it)->n_tokens)) {
+            return it;
+        }
+    }
+    auto it = checkpoints.begin();
+    if (checkpoints.size() > 1 && (*it)->n_tokens == last_user_pos) {
+        ++it;
+    }
+    return it;
+}
+
+size_t server_prompt::drop_old_ckpts(size_t n_keep, size_t need) {
+    size_t res = 0;
+    while (res < need && checkpoints.size() > n_keep) {
+        const auto it = first_ckpt_to_drop();
+        if (!forks.is_fork((*it)->n_tokens)) {
+            forks = {}; // it has fewer than without forks from here on
+        }
+        res += it->use_count() == 1 ? (*it)->size() : 0;
+        checkpoints.erase(it);
+    }
+    return res;
+}
+
+bool server_prompt::make_ckpt_place(size_t size, size_t given) {
+    const int64_t missing = server_host_ram_missing(size, SERVER_HOST_RAM_MARGIN_CHAT);
+    if (missing <= 0 || given >= size) {
+        return true;
+    }
+    if (checkpoints.empty()) {
+        return false;
+    }
+    // asked before it goes: a smaller one, or one that a cached prompt shares, may not give enough
+    const auto   it   = first_ckpt_to_drop();
+    const size_t back = it->use_count() == 1 ? (*it)->size() : 0;
+    if (back < size && (int64_t) back < missing) {
+        return false;
+    }
+    drop_old_ckpts(checkpoints.size() - 1, SIZE_MAX);
+    return true;
 }
 
 int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool exact) const {

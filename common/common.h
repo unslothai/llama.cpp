@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <functional>
 #include <map>
 #include <algorithm>
 #include <filesystem>
@@ -89,6 +90,12 @@ struct common_cpu_params {
 
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
+
+#if defined(__linux__)
+// Cores among these logical CPUs that are no efficiency cores, each core once, whether it has hyper-threading or not.
+// root is /sys/devices/system/cpu; is_efficiency gives 1, 0 or -1 (unknown). -1: the topology is not known.
+int32_t common_cpu_count_performance_cores(const std::string & root, const std::vector<int> & cpus, const std::function<int(int)> & is_efficiency);
+#endif
 
 //
 // Common params
@@ -664,6 +671,7 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    ggml_type act_type     = GGML_TYPE_F32; // activation data type (BF16 only where supported)
 
     int32_t n_ubatch_stride = 0; // set by common_fit_apply_lm_batch (LLAMA_MOE_LAYER_MAJOR_STRIDE=1): the n_batch before it grew
     int32_t kv_resident = 0; // KV cells per sequence of the sparse-attention layers kept in device memory, 0 = all

@@ -128,6 +128,38 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
 
     std::unordered_map<llama_token, int> token_counts;
 
+    // XTC drops A with probability .65, otherwise A has probability .60. An A
+    // sampled as the anchor must not force XTC to drop A in the first verify row.
+    const char * xtc_env = std::getenv("LLAMA_XTC_SEPARATE_SEED");
+    if ((!xtc_env || std::strcmp(xtc_env, "0") != 0) && dist_tgt->size >= 2) {
+        const llama_token a = dist_tgt->data[0].id;
+        const llama_token b = dist_tgt->data[1].id;
+        const float * logits = llama_get_logits_ith(ctx_tgt, -1);
+        auto xtc = sampling;
+        xtc.logit_bias = {{a, 16.0f}, {b, 16.0f + logits[a] - logits[b] - std::log(1.5f)}};
+        xtc.top_k = 2;
+        xtc.xtc_probability = 0.65f;
+        xtc.xtc_threshold = 0.1f;
+        xtc.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_XTC, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        int pairs = 0;
+        for (uint32_t seed = 0; seed < 256; ++seed) {
+            xtc.seed = seed;
+            common_sampler_ptr s(common_sampler_init(model_tgt, xtc));
+            if (common_sampler_sample(s.get(), ctx_tgt, -1) != a) {
+                continue;
+            }
+            common_sampler_accept(s.get(), a, true);
+            const auto ids = common_sampler_sample_and_accept_n_rejection(
+                    s.get(), ctx_tgt, { -1, -1 }, { a }, { { { a, 0.0f, 1.0f } } }, false);
+            pairs += ids.front() == a;
+        }
+        // Expect about 11 pairs. A shared stream on libstdc++ makes this event impossible.
+        if (pairs == 0) {
+            LOG_ERR("XTC excluded every repeated top token after the anchor\n");
+            return 1;
+        }
+    }
+
     std::vector<llama_token_data> q(n_vocab);
     for (int i = 0; i < n_vocab; ++i) {
         q[i].id = i;

@@ -667,6 +667,8 @@ public:
 
     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
+    // as send(), but returns false when the connection to the server is lost: for what also runs while the process ends
+    bool try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size);
 
     // sends the request of `cmd` and waits for the response, if the command has one
     template <rpc_cmd cmd>
@@ -725,6 +727,8 @@ private:
         const void                  * payload      = nullptr;
         size_t                        payload_size = 0;
         std::promise<void>            completion;
+        bool                          tolerant     = false; // a lost connection is reported in `ok`, not aborted on
+        bool                          ok           = true;
     };
     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
     using rpc_msg_queue = message_queue<rpc_msg_ptr>;
@@ -743,7 +747,7 @@ private:
     rpc_dispatcher_flags flags = {};
 
     std::atomic_uint busy_spin_users = 0;
-    std::atomic_bool running;
+    std::atomic_bool running = false;
     std::thread      thread;
 };
 
@@ -764,6 +768,19 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
     GGML_ASSERT(queue.push(msg));
     auto future = msg->completion.get_future();
     future.wait();
+}
+
+bool rpc_dispatcher::try_send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
+    auto msg = std::make_shared<rpc_msg>();
+    msg->cmd = cmd;
+    msg->input = std::move(input);
+    msg->input_size = input_size;
+    msg->output = output;
+    msg->output_size = output_size;
+    msg->tolerant = true;
+    GGML_ASSERT(queue.push(msg));
+    msg->completion.get_future().wait();
+    return msg->ok;
 }
 
 void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
@@ -852,6 +869,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
 
 void rpc_dispatcher::work() {
     auto last_cmd = std::chrono::steady_clock::now();
+    bool lost = false; // the connection broke in a command that tolerates it: nothing more is sent
     while (running) {
         rpc_msg_ptr msg_ptr;
         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
@@ -870,13 +888,15 @@ void rpc_dispatcher::work() {
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
             const bool trace = rpc_log_debug_level() >= 3;
             const auto t0 = std::chrono::steady_clock::now();
-            if (msg_ptr->output) {
-                bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
-                RPC_STATUS_ASSERT(status);
+            if (lost) {
+                msg_ptr->ok = false;
+            } else if (msg_ptr->output) {
+                msg_ptr->ok = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
             } else {
-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
-                RPC_STATUS_ASSERT(status);
+                msg_ptr->ok = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
             }
+            RPC_STATUS_ASSERT(msg_ptr->ok || msg_ptr->tolerant);
+            lost = !msg_ptr->ok;
             if (trace) {
                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
                 LOG_DBG3("[%s] %s done in %.3f ms\n", __func__, rpc_cmd_name(msg_ptr->cmd), elapsed.count());
@@ -1402,7 +1422,11 @@ void rpc_dispatcher::free_buffer(uint64_t remote_ptr) {
     // the server discards all of its cached graphs when a buffer is freed, forget them here too
     std::lock_guard<std::mutex> lock(graph_mutex);
     graph_uids.clear();
-    call<RPC_CMD_FREE_BUFFER>({ remote_ptr });
+    auto request = std::make_shared<rpc_msg_types<RPC_CMD_FREE_BUFFER>::req>();
+    request->remote_ptr = remote_ptr;
+    if (!try_send(RPC_CMD_FREE_BUFFER, request, sizeof(*request), nullptr, 0)) {
+        LOG_ERROR("Failed to free a buffer on the RPC server: the connection is lost\n");
+    }
 }
 
 static enum ggml_status ggml_backend_rpc_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
@@ -1524,7 +1548,16 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
         *total = 0;
         return;
     }
-    const auto response = dispatcher->call<RPC_CMD_GET_DEVICE_MEMORY>({ device });
+    // also asked while the process ends, when the server may be gone: then the memory is 0
+    auto request = std::make_shared<rpc_msg_types<RPC_CMD_GET_DEVICE_MEMORY>::req>();
+    request->device = device;
+    rpc_msg_types<RPC_CMD_GET_DEVICE_MEMORY>::rsp response = {};
+    if (!dispatcher->try_send(RPC_CMD_GET_DEVICE_MEMORY, request, sizeof(*request), &response, sizeof(response))) {
+        LOG_ERROR("Failed to read the memory of %s: the connection is lost\n", endpoint);
+        *free  = 0;
+        *total = 0;
+        return;
+    }
     LOG_DBG2("[%s] device: %u, free: %s, total: %s\n", __func__, device,
              rpc_log_format_size(response.free_mem).c_str(), rpc_log_format_size(response.total_mem).c_str());
     *free = response.free_mem;

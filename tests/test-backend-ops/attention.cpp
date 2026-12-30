@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include "ggml-fa-hot.h"
@@ -581,6 +583,51 @@ struct test_flash_attn_ext_large_sum : public test_flash_attn_ext {
             ggml_quantize_chunk(p->type, row.data(), data.data(), 0, 1, p->ne[0], nullptr);
             for (size_t offset = 0; offset < ggml_nbytes(p); offset += p->nb[1]) {
                 ggml_backend_tensor_set(p, data.data(), offset, data.size());
+            }
+        }
+    }
+};
+
+// Attention without a mask over cells with the same key and value, like the patches of a plain area in a picture encoder,
+// or with a mask that hides nothing, like a long text.
+// The output is the value itself. One FP16 sum over all cells rounds each step in the same direction and is off by a few percent.
+// high_v: K = 0 and values of this size. The weighted sum over all cells is then larger than the largest FP16 number, the output is not.
+struct test_flash_attn_ext_spread : public test_flash_attn_ext {
+    const float high_v;
+
+    test_flash_attn_ext_spread(int64_t hs, int64_t kv, int64_t nb, int64_t gqa = 1, bool mask = false, float high_v = 0.0f)
+        : test_flash_attn_ext(hs, hs, 4, {gqa, 1}, kv, nb, mask, false, 0, 0, GGML_PREC_F32,
+                              GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false), high_v(high_v) {}
+
+    std::string vars() override { return test_flash_attn_ext::vars() + ",spread=1" + (high_v > 0.0f ? ",high_v=" + std::to_string((int) high_v) : ""); }
+
+    // with a mask the values are summed in FP16 for some thousand cells, the total is FP32
+    double max_nmse_err() override { return mask ? 1e-2 : 1e-6; }
+    double max_nmse_err(ggml_backend_t backend) override { GGML_UNUSED(backend); return max_nmse_err(); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        if (ggml_tensor * m = ggml_get_tensor(ctx, "m")) {
+            std::vector<ggml_fp16_t> zero(ggml_nelements(m), ggml_fp32_to_fp16(0.0f));
+            ggml_backend_tensor_set(m, zero.data(), 0, ggml_nbytes(m));
+        }
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (const char * name : { "k", "v" }) {
+            // [n_embd_head, n_head, n_kv]: the same row for all heads and cells
+            ggml_tensor * t = ggml_get_tensor(ctx, name);
+            ggml_tensor * p = t->view_src ? t->view_src : t;
+            std::vector<ggml_fp16_t> row(p->ne[0]);
+            for (ggml_fp16_t & x : row) {
+                x = ggml_fp32_to_fp16(dist(rng));
+            }
+            if (high_v > 0.0f) {
+                for (size_t i = 0; i < row.size(); i++) {
+                    row[i] = ggml_fp32_to_fp16(name[0] == 'k' ? 0.0f : i % 3 == 0 ? high_v : i % 3 == 1 ? -high_v : 1.0f);
+                }
+            }
+            for (size_t offset = 0; offset < ggml_nbytes(p); offset += p->nb[1]) {
+                ggml_backend_tensor_set(p, row.data(), offset, row.size()*sizeof(ggml_fp16_t));
             }
         }
     }
@@ -3023,6 +3070,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     add_fa_hot_cases(test_cases);
 
+    // q8_0 K/V decode at head size 128: a partial 256-key tile, one key past a tile, key splits, 1, 15 and 16 rows per KV head
+    for (int kv : { 1, 257, 4097, 20001, }) {
+        for (int nr2 : { 1, 3, 16, }) {
+            for (bool sinks : { false, true, }) {
+                const int nb = nr2 == 3 ? 5 : 1;
+                test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {nr2, 1}, kv, nb, true, sinks, 0, 0, GGML_PREC_F32,
+                                                                GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+            }
+        }
+    }
+
     // prefill-shaped cases with long KV (nb >= 32, kv >= 1024): covers the
     // XMX/GEMM-accelerated SYCL FA path which only activates for these shapes.
     for (int kv : { 1024, 2048, }) {
@@ -3041,6 +3099,9 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext(512, 512, 2, {8, 1}, 16384, nb, true, false, 0, 0,
                 GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     }
+
+    // A partial prefill batch with long KV fails the scalar attention check on Adreno 830.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {4, 1}, 9216, 55, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
 
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
@@ -3241,6 +3302,38 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
         test_cases.emplace_back(new test_flash_attn_ext_large_sum(128, 3, 512, GGML_TYPE_Q8_0));
     }
+    // picture encoders: no mask, thousands of cells, and tiles with fewer queries than columns
+    for (int64_t hs : { 64, 72, 80, 96, 112, 128, 256 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 4096, 200));
+    }
+    for (int64_t kv : { 740, 2956, 8284 }) {
+        test_cases.emplace_back(new test_flash_attn_ext_spread(64, kv, 128));
+    }
+    // long texts: a mask and one sum per query over 98,304 cells. Only NVIDIA cards have the FP32 total, one FP16 sum does not pass
+    if (ggml_backend_reg_by_name("CUDA")) {
+        for (int64_t hs : { 64, 128, 256, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 98304, 128, 4, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_spread(256, 98304, 128, 1, true));
+        // with fewer queries the cells of a query are split over many CUDA blocks and one FP16 sum is good enough to pass
+        test_cases.emplace_back(new test_flash_attn_ext_spread(96, 98304, 1280, 1, true));
+        test_cases.emplace_back(new test_flash_attn_ext_spread(96, 98304, 384, 4, true));
+        // large values in a long text: the weighted sum does not fit into FP16. With 16 one FP16 sum stops at 32,768
+        test_cases.emplace_back(new test_flash_attn_ext_spread(256, 98304, 128, 4, true, 16.0f));
+        for (int64_t hs : { 96, 128, 512 }) {
+            test_cases.emplace_back(new test_flash_attn_ext_spread(hs, 98304, 128, 4, true, 32.0f));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_spread(64, 98304, 512, 1, false, 32.0f));
+    }
+
+    // F16 decode in the cache layout: 4 to 32 query heads per KV head, sinks, no mask, 2 sequences
+    for (int nr2 : { 4, 12, 16, 32, }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 32 / nr2, {nr2, 1}, 16384, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {5, 1}, 2048, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 8192, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 8192, 1, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 8192, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     for (int hs : {32, 64, 96, 128, 192, 256, 512}) {
         for (ggml_type type_K : {GGML_TYPE_F16, GGML_TYPE_F8_E4M3}) {
@@ -3268,6 +3361,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 2},  1025,   1, true, true,  8, 30, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1},  1025,  64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {16, 1}, 16384,   1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // F16 KV cases: staged single-token decode at G >= 6, dense mask at 2 KV heads, unstaged single token above 16 heads per KV head
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {17, 1}, 1024, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
     // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -3344,6 +3441,8 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows_padding(8, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 257, 3, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 1, 4096, 256, 1, 2, GGML_TYPE_F16, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 8, 4, 4096, 1024, 64, 2, GGML_TYPE_F16, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 8, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 1000, 256, 256, 2, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(64, 2, 1, 1000, 257, 256, 2, GGML_TYPE_BF16));
@@ -4123,6 +4222,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {256, 256, 20, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {64, 64, 20, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {77, 64, 20, 1}, false, false, GGML_TYPE_F32, {1, 1}, 1.0f, 0.0f));
+    // T5 self-attention soft_max: f16 mask (flash-attn on), no ALiBi (rel-pos bias via kq_b), d_kv=64 -> scale 1/sqrt(64)=0.125, n_head=16.
+    // decode n_q=1; prefill n_q=512.
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, { 512,   1, 16, 1}, true, false, GGML_TYPE_F16, {1, 1}, 0.125f, 0.0f));
+    test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, { 512, 512, 16, 1}, true, false, GGML_TYPE_F16, {1, 1}, 0.125f, 0.0f));
     test_cases.emplace_back(new test_soft_max(GGML_TYPE_F32, {16, 65537, 1, 1}));
 
     // Qwen3-VL-8B https://github.com/ggml-org/llama.cpp/issues/17012

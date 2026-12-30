@@ -38,6 +38,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -1289,6 +1290,10 @@ struct server_slot {
         if (!llama_get_memory(ctx_tgt)) {
             return false;
         }
+        // the spans of a batch are lost when the next one is decoded
+        if (!task->pool.span.empty()) {
+            return false;
+        }
         // context can be chunked/split if the pooling type is LAST
         const auto pooling = llama_pooling_type(ctx_tgt);
         if (pooling == LLAMA_POOLING_TYPE_LAST) {
@@ -1306,7 +1311,7 @@ struct server_slot {
     }
 
     // set the span and attn scope of the last entry from prompt token i
-    void set_batch_decision(server_batch & batch, int32_t i) const {
+    void set_batch_span(server_batch & batch, int32_t i) const {
         const auto & decision = task->decision;
         if (!decision.span.empty() && decision.span[i] != 0) {
             batch.set_span(batch.size() - 1, decision.span[i], decision.span_types[decision.span[i] - 1]);
@@ -1314,13 +1319,17 @@ struct server_slot {
         if (!decision.attn_scope.empty()) {
             batch.set_attn_scope(batch.size() - 1, decision.attn_scope[i]);
         }
+        if (!task->pool.span.empty() && task->pool.span[i] != 0) {
+            batch.set_span(batch.size() - 1, task->pool.span[i], LLAMA_POOL_SPAN_TYPE_DEFAULT);
+        }
     }
 
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
 
-        // a joint decision head reads the whole batch
-        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty()) {
+        // span ids are per batch, the spans of two tasks would mix
+        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty() ||
+            !task->pool.span.empty()     || !other_slot.task->pool.span.empty()) {
             return false;
         }
 
@@ -3431,7 +3440,7 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
+    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it, or another chat would have to go) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
     void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true) {
         if (!params_base.cache_idle_slots) {
             return;
@@ -3441,11 +3450,13 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                prompt_cache->refused = false;
+                prompt_cache->refused  = false;
+                prompt_cache->can_stay = !need_cells && ckpt_ram_keep > 0;
                 if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
+                prompt_cache->can_stay = false;
 
                 if (params_base.kv_unified && (need_cells || ckpt_ram_keep == 0 || !prompt_cache->refused)) {
                     // [TAG_IDLE_SLOT_CLEAR]
@@ -3453,6 +3464,13 @@ private:
                 }
             }
         }
+    }
+
+    // whether the prompt cache takes the state of the slot without giving up another chat, and the RAM of the system has room for it
+    bool prompt_cache_has_free_room(const server_slot & slot) {
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        return server_host_ram_missing(size_tgt + size_dft) <= 0 && prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, 0));
     }
 
     // call only when the task is sure to launch on the slot
@@ -3464,7 +3482,7 @@ private:
         // LLAMA_SERVER_CACHE_KEEP_NEXT: the slot's prompt is saved before the task's best cached prompt is restored,
         // and making room for the save evicted the oldest entry first. with --cache-ram near one long state, a short
         // request between two agent turns pushed out the state the next turn was about to restore.
-        if (prompt_cache->keep_next) {
+        if (prompt_cache->keep_next || prompt_cache->ckpt_keep > 0) {
             int lcp = 0;
             float f_keep = -1.0f;
             const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp, f_keep);
@@ -3750,6 +3768,7 @@ private:
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        slot.prompt.last_user_end = task.params.message_spans.last_user_message_end();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;
@@ -4477,6 +4496,45 @@ private:
 
         std::vector<float> embd_res(n_embd_out, 0.0f);
 
+        const auto & pool = slot.task->pool;
+        if (!pool.groups.empty()) {
+            // join the spans of each group: mean weighted by n_tokens, or the first / last span for cls / last
+            const auto pooling = llama_pooling_type(slot.ctx_tgt);
+            std::vector<int32_t> n_span_tokens(LLAMA_MAX_POOL_SPANS + 1, 0);
+            for (const int32_t id : pool.span) {
+                n_span_tokens[id]++;
+            }
+            for (const auto & group : pool.groups) {
+                std::vector<float> sum(n_embd_out, 0.0f);
+                int32_t n_tokens = 0;
+                for (size_t k = 0; k < group.size(); k++) {
+                    const int32_t id = group[k];
+                    const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, id);
+                    if (embd == nullptr) {
+                        send_error(slot, "failed to get the embeddings of a pool group", ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    if (pooling == LLAMA_POOLING_TYPE_MEAN) {
+                        for (int j = 0; j < n_embd_out; j++) {
+                            sum[j] += embd[j] * n_span_tokens[id];
+                        }
+                        n_tokens += n_span_tokens[id];
+                    } else if ((pooling == LLAMA_POOLING_TYPE_CLS && k == 0) || (pooling == LLAMA_POOLING_TYPE_LAST && k + 1 == group.size())) {
+                        std::copy(embd, embd + n_embd_out, sum.begin());
+                    }
+                }
+                if (pooling == LLAMA_POOLING_TYPE_MEAN) {
+                    for (float & v : sum) {
+                        v /= n_tokens;
+                    }
+                }
+                common_embd_normalize(sum.data(), embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
+                res->embedding.push_back(embd_res);
+            }
+            queue_results.send(std::move(res));
+            return;
+        }
+
         for (int i = 0; i < batch.size(); ++i) {
             if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
                 continue;
@@ -4789,7 +4847,7 @@ private:
             return;
         }
         if (const int64_t missing = server_host_ram_missing(need); missing > 0) {
-            prompt_cache->release_ram(missing);
+            prompt_cache->release_ram(missing, prompt_cache->last_chat(need));
         }
     }
 
@@ -4912,30 +4970,8 @@ private:
     }();
     bool ckpt_ram_told = false; // the log line below was written, and there was no room since
 
-    // gives up the oldest checkpoints of a prompt but the last n_keep, until `need` bytes are free. returns the bytes that came back
-    static size_t drop_old_checkpoints(server_prompt & prompt, size_t n_keep, size_t need) {
-        auto & ckpts = prompt.checkpoints;
-        size_t res = 0;
-        const auto drop = [&](auto it) {
-            res += it->use_count() == 1 ? (*it)->size() : 0;
-            return ckpts.erase(it);
-        };
-        for (auto it = ckpts.begin(); it != ckpts.end() && res < need && ckpts.size() > n_keep; ) {
-            it = prompt.forks.is_fork((*it)->n_tokens) ? drop(it) : std::next(it);
-        }
-        while (res < need && ckpts.size() > n_keep) {
-            prompt.forks = {}; // it has fewer than without forks from here on
-            auto it = ckpts.begin();
-            if (ckpts.size() > 1 && (*it)->n_tokens == prompt.last_user_pos) {
-                ++it;
-            }
-            drop(it);
-        }
-        return res;
-    }
-
     // RAM for one more checkpoint. if the system runs short of it, all chats give up their older checkpoints first (ckpt_ram_keep), then the oldest cached prompts go.
-    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one.
+    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one, and the newest cached prompt stays with that much left.
     // false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
     bool make_checkpoint_room(server_slot & slot) {
         const int64_t missing = server_host_ram_missing(ckpt_size_max);
@@ -4950,36 +4986,34 @@ private:
         const size_t n_keep  = ckpt_ram_keep > 0 ? ckpt_ram_keep - 1 : 1; // the new one comes on top
 
         size_t freed = 0;
+        size_t given = 0; // of it from this chat
         const auto left = [&]() { return need - std::min(need, freed); };
         if (ckpt_ram_keep > 0) {
             freed += common_state_trim();
             if (prompt_cache) {
                 for (auto & state : prompt_cache->states) {
-                    freed += drop_old_checkpoints(state.prompt, ckpt_ram_keep, left());
+                    freed += state.prompt.drop_old_ckpts(ckpt_ram_keep, left());
                 }
             }
             for (auto & other : slots) {
-                freed += drop_old_checkpoints(other.prompt, &other == &slot ? n_keep : ckpt_ram_keep, left());
+                const size_t n = other.prompt.drop_old_ckpts(&other == &slot ? n_keep : ckpt_ram_keep, left());
+                freed += n;
+                given += &other == &slot ? n : 0;
             }
             common_state_trim(); // the freed checkpoints are kept for reuse otherwise
         }
         if (freed < need) {
-            freed += prompt_cache ? prompt_cache->release_ram(left()) : common_state_trim();
+            freed += prompt_cache ? prompt_cache->release_ram(left(), prompt_cache->last_chat(ckpt_size_max)) : common_state_trim();
         }
         if (ckpt_ram_keep == 0) {
-            freed += drop_old_checkpoints(slot.prompt, n_keep, left());
+            freed += slot.prompt.drop_old_ckpts(n_keep, left());
             common_state_trim();
         }
 
         bool fits = freed >= need;
         if (!fits && ckpt_ram_keep > 0) {
-            fits = server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
-            if (!fits && !ckpts.empty()) {
-                // in the place of an older one
-                const size_t n = drop_old_checkpoints(slot.prompt, ckpts.size() - 1, SIZE_MAX);
-                common_state_trim();
-                fits = n >= ckpt_size_max || server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
-            }
+            fits = slot.prompt.make_ckpt_place(ckpt_size_max, given);
+            common_state_trim();
         }
         if (!fits && !ckpt_ram_told) {
             SLT_WRN(slot, "the system is short of RAM: no room for a context checkpoint (%.0f MiB), so the next prompts of this chat may be read from the start. "
@@ -5524,7 +5558,7 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.update_cache && prompt_cache && (!plan.only_free_room || prompt_cache_has_free_room(*slot))) {
                         update_prompt_cache(*slot, task);
                     } else {
                         // nothing is saved here, but another program can have taken the RAM since the last request
@@ -8622,6 +8656,14 @@ private:
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME || !writer->can_batch_with(slot)) {
                 continue;
             }
+            // Match batch construction: a held prompt cannot use a step of its own.
+            static const bool skip_held = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_SKIP_HELD");
+                return !v || atoi(v) != 0;
+            }();
+            if (write_share.pct > 0 && skip_held && preempt_held(slot)) {
+                continue;
+            }
             // a slot that has not started yet keeps the prefix its cache shares with the prompt
             const int64_t n_have = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() :
                 slot.task->params.cache_prompt ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
@@ -9875,7 +9917,7 @@ private:
                             /* pos       = */ slot.prompt.tokens.pos_next(),
                             /* output    = */ slot.need_embd(),
                             /* is_prompt = */ true);
-                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                        slot.set_batch_span(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // the prompts part here. This happens once: the batch ends, also with LLAMA_SERVER_CKPT_INCALL=1 (one state less in memory)
@@ -10116,7 +10158,7 @@ private:
                     /* output    = */ slot.need_embd(),
                     /* is_prompt = */ true);
                 GGML_ASSERT(add_ok);
-                slot.set_batch_decision(batch, cur_token_idx);
+                slot.set_batch_span(batch, cur_token_idx);
                 slot.prompt.tokens.push_back(cur_tok);
                 continue;
             }
@@ -11146,6 +11188,10 @@ private:
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
+            // Keep only the requested top probabilities and the emitted token's
+            // probability. The sampler reuses its candidate array for the next row.
+            std::vector<completion_token_output> post_rows;
+
             // verify and try to accept the draft
             {
                 // only a checkpoint restore needs the sampler as it was before the draft
@@ -11159,6 +11205,20 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
                 const bool guard_rows    = server_verify_row_guard();
+
+                static const bool spec_post_probs = [] {
+                    const char * env = getenv("LLAMA_SERVER_SPEC_POST_PROBS");
+                    return env == nullptr || std::strcmp(env, "0") != 0;
+                }();
+                std::optional<common_sampler_accept_scope> observe;
+                if (spec_post_probs && slot.task->params.post_sampling_probs && slot.task->params.sampling.n_probs > 0) {
+                    post_rows.reserve(spec_i_batch.size());
+                    observe.emplace(slot.smpl.get(), [&](llama_token tok) {
+                        auto & row = post_rows.emplace_back();
+                        row.tok = tok;
+                        populate_token_probs(slot, row, true, params_base.special, -1); // reads the candidates, not a batch row
+                    });
+                }
 
                 std::vector<llama_token> accepted;
                 if (!slot.spec_tree.empty()) {
@@ -11182,6 +11242,8 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, guard_rows);
                 }
 
+                observe.reset();
+
                 // A failed row invalidates the entire block, including an already matched prefix.
                 const bool invalid = guard_rows ? accepted.empty()
                         : server_nonfinite_guard_enabled() && common_sampler_sampled_nonfinite(slot.smpl.get());
@@ -11190,6 +11252,7 @@ private:
                     return;
                 }
                 GGML_ASSERT(!accepted.empty());
+                GGML_ASSERT(post_rows.empty() || post_rows.size() == accepted.size());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -11303,8 +11366,10 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (!post_rows.empty()) {
+                    result.prob  = post_rows[i].prob;
+                    result.probs = std::move(post_rows[i].probs);
+                } else if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 
@@ -11657,6 +11722,30 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 // server_routes
 //
 
+// Plain OAI completions can carry a token sequence, a batch of token sequences,
+// or a batch of strings even when a projector is loaded. Do not admit media objects.
+static bool mtmd_completion_array(const json & prompt, const llama_vocab * vocab) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_MTMD_PROMPT_ARRAYS");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (!enabled || !prompt.is_array() || prompt.empty()) {
+        return false;
+    }
+
+    if (prompt.front().is_string()) {
+        return std::all_of(prompt.begin(), prompt.end(), [](const json & p) { return p.is_string(); });
+    }
+    // Check before conversion to llama_token so large JSON integers cannot wrap.
+    const uint64_t n_vocab = llama_vocab_n_tokens(vocab);
+    const auto tokens = [n_vocab](const json & p) {
+        return p.is_array() && !p.empty() && std::all_of(p.begin(), p.end(), [n_vocab](const json & id) {
+            return id.is_number_integer() && id.get<uint64_t>() < n_vocab;
+        });
+    };
+    return tokens(prompt) || std::all_of(prompt.begin(), prompt.end(), tokens);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -11703,6 +11792,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+        } else if (res_type == TASK_RESPONSE_TYPE_OAI_CMPL && ctx_server.mctx != nullptr && files.empty() &&
+                   mtmd_completion_array(prompt, ctx_server.vocab)) {
+            if (prompt.front().is_string()) {
+                // Match scalar MTMD tokenization, including the media marker check.
+                for (const auto & text : prompt) {
+                    inputs.push_back(process_mtmd_prompt(ctx_server.mctx, text.get<std::string>(), files, ctx_server.init_opt));
+                }
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, nullptr, prompt, true, true, ctx_server.init_opt);
+            }
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
@@ -13277,6 +13376,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
+    // one output per group of token ranges, pooled with the pooling type of the server
+    std::vector<int32_t> pool_span;
+    std::vector<std::vector<int32_t>> pool_groups;
+    if (body.contains("pool_groups")) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE) {
+            res->error(format_error_response("\"pool_groups\" is only supported by the /embedding endpoint", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (meta->pooling_type != LLAMA_POOLING_TYPE_MEAN && meta->pooling_type != LLAMA_POOLING_TYPE_CLS && meta->pooling_type != LLAMA_POOLING_TYPE_LAST) {
+            res->error(format_error_response("\"pool_groups\" needs the server to be started with --pooling mean, cls or last", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (tokenized_prompts.size() != 1 || tokenized_prompts[0].has_mtmd) {
+            res->error(format_error_response("\"pool_groups\" needs exactly one text input", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string unit = json_value(body, "pool_unit", std::string("token"));
+        if (unit != "token" && unit != "byte") {
+            res->error(format_error_response("\"pool_unit\" must be \"token\" or \"byte\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (unit == "byte" && !prompt.is_string()) {
+            res->error(format_error_response("\"pool_unit\": \"byte\" needs the input to be a string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        try {
+            const llama_tokens tokens = tokenized_prompts[0].get_text_tokens();
+            std::vector<size_t> byte_offsets;
+            if (unit == "byte") {
+                byte_offsets = tokens_byte_offsets(ctx_server.vocab, tokens, prompt.get<std::string>());
+            }
+            parse_pool_groups(body.at("pool_groups"), tokens.size(), unit == "byte" ? &byte_offsets : nullptr, LLAMA_MAX_POOL_SPANS, pool_span, pool_groups);
+        } catch (const std::invalid_argument & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
+
     int embd_normalize = params.embd_normalize;
     if (body.count("embd_normalize") != 0) {
         embd_normalize = body.at("embd_normalize").get<int>();
@@ -13299,6 +13436,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
             // OAI-compat
             task.params.res_type = res_type;
             task.params.embd_normalize = embd_normalize;
+            task.pool.span   = pool_span;
+            task.pool.groups = pool_groups;
 
             tasks.push_back(std::move(task));
         }

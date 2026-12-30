@@ -376,8 +376,17 @@ struct vk_tile_config {
     uint32_t narrow_n_max = 0;
 };
 
+// Order of the Xe2 int8 coopmat tiles, matmul_id only has the first three
+enum vk_xe2_mmq_tile : uint32_t {
+    XE2_MMQ_TILE_S,
+    XE2_MMQ_TILE_M,
+    XE2_MMQ_TILE_L,
+    XE2_MMQ_TILE_L_HALF_N,       // half the columns of L
+    XE2_MMQ_TILE_L_2X_SUBGROUPS, // same size as L, twice the subgroups
+};
+
 using matmul_tile_selector_t = std::function<uint32_t(
-    uint32_t m, uint32_t n, uint32_t k, uint32_t shader_core_count,
+    ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
     const std::vector<vk_matmul_pipeline_pair>& configs)>;
 
 struct vk_device_struct;
@@ -813,6 +822,18 @@ static constexpr std::array<ggml_type, 9> lightning_indexer_k_types = {
 
 class vk_memory_logger;
 
+// the big frees that the driver may still count as used
+struct vk_freed_memory {
+    std::mutex  mutex;      // not held during a wait
+    int64_t     t_us  = 0;  // the last big free, 0 = nothing to wait for
+    size_t      want  = 0;  // free memory once the driver has everything back
+    size_t      size  = 0;  // of all frees waited for
+    int         vain  = 0;  // waits in vain in a row
+    int         skip  = 0;  // waits still to leave out
+    std::once_flag once;
+    std::string path;       // of the driver's counters, empty = no wait on this device
+};
+
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
@@ -888,6 +909,7 @@ struct vk_device_struct {
     bool subgroup_size_control;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
+    uint32_t max_workgroup_subgroups {};
     bool subgroup_require_full_support;
 
     // floor(log2(maxComputeWorkGroupInvocations))
@@ -1251,6 +1273,7 @@ struct vk_device_struct {
     bool avoid_8bit_vectors;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
+    vk_freed_memory freed;
     bool disable_stream_k;
     bool force_stream_k;
     bool disable_host_visible_vidmem;
@@ -1281,6 +1304,9 @@ inline void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+// frees the memory of a buffer and notes how much the driver has to give back, see ggml_vk_wait_freed
+void ggml_vk_free_memory(vk_device_struct * device, vk::DeviceMemory memory, vk::MemoryPropertyFlags flags, size_t size);
+
 struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
@@ -1299,7 +1325,7 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
+        ggml_vk_free_memory(device.get(), device_memory, memory_property_flags, size);
         device->device.destroyBuffer(buffer);
     }
 };

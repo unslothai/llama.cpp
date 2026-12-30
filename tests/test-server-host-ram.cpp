@@ -298,6 +298,65 @@ static void test_chat_margin(testing & t) {
     t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
 }
 
+// a chat that leaves its slot may use the RAM down to the smaller margin, and other copies go only as far as it needs
+static void test_chat_leaves(testing & t) {
+    const size_t MiB = 1024*1024;
+    server_prompt_cache cache(0, 0);
+    set_world(cache, (int64_t) (600*MiB), (int64_t) (1536*MiB));
+    t.assert_true("the first chat is kept",  cache.alloc(make_prompt(1000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("so is the second one",    cache.alloc(make_prompt(2000, 10), 30*MiB, 0) != nullptr);
+    t.assert_equal("copies", (size_t) (guard_on ? 1 : 2), cache.states.size());
+    const llama_tokens next = { 2000, 2001, 2002 };
+    const server_tokens next_tokens(next, false);
+    const std::vector<common_adapter_lora_info> lora;
+    cache.next_tokens = &next_tokens;
+    cache.next_lora   = &lora;
+    t.assert_true("both, if one comes back", cache.alloc(make_prompt(3000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("the one that comes back stays", has(cache, 2000) && has(cache, 3000));
+    t.assert_true("no room above the smaller margin", (cache.alloc(make_prompt(4000, 10), 80*MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nor for the checkpoints of the next chat", (cache.alloc(make_prompt(6000, 10, { 40*MiB }), 10*MiB, 0) == nullptr) == guard_on);
+    cache.can_stay = true;
+    t.assert_true("a chat that can stay in its slot stays there", (cache.alloc(make_prompt(5000, 10), MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nothing below it", !guard_on || g_world.room() >= SERVER_HOST_RAM_MARGIN_CHAT);
+    cache.states.clear();
+    common_state_trim(); // the next tests count from zero
+}
+
+// the last checkpoint of a chat goes only if the new one fits in its place
+static void test_ckpt_place(testing & t) {
+    const auto run = [&](const char * name, int64_t left, size_t size, size_t given, bool shared, bool want, size_t n_want) {
+        server_prompt_cache cache(0, 0);
+        server_prompt prompt = make_prompt(1000, 10, { 100 });
+        const auto held = shared ? prompt.checkpoints.front() : nullptr;
+        set_world(cache, 100 + left, 1000); // less than SERVER_HOST_RAM_MARGIN_CHAT, so this is the margin
+        g_world.slots = { &prompt };
+        t.assert_equal(name, want || !guard_on, prompt.make_ckpt_place(size, given));
+        t.assert_equal(std::string(name) + ": checkpoints left", guard_on ? n_want : (size_t) 1, prompt.checkpoints.size());
+    };
+    run("room beside it",                       1100, 100,   0, false, true,  1);
+    run("in its place",                         1000, 100,   0, false, true,  0);
+    run("in its place, below the margin",        500, 100,   0, false, true,  0);
+    run("the old one is smaller",               1060, 150,   0, false, true,  0);
+    run("the old one is too small",             1000, 250,   0, false, false, 1);
+    run("a cached prompt shares it",            1000, 100,   0, true,  false, 1);
+    run("this chat gave up another one for it", 1000, 100, 100, false, true,  1);
+    run("this chat gave up a smaller one",       500, 150, 100, false, false, 1);
+
+    // the order: the one at the last user message is kept longest
+    server_prompt prompt = make_prompt(1000, 10, { 100, 100, 100 });
+    int n = 0;
+    for (auto & c : prompt.checkpoints) {
+        auto copy = std::make_shared<common_prompt_checkpoint>(*c);
+        copy->n_tokens = ++n;
+        c = copy;
+    }
+    prompt.last_user_pos = 1;
+    t.assert_equal("one is enough", (size_t) 100, prompt.drop_old_ckpts(1, 50));
+    t.assert_equal("the second goes first", (int64_t) 3, prompt.checkpoints.back()->n_tokens);
+    t.assert_equal("n_keep", (size_t) 100, prompt.drop_old_ckpts(1, SIZE_MAX));
+    t.assert_equal("the last user message stays", (int64_t) 1, prompt.checkpoints.front()->n_tokens);
+}
+
 // a state that the cache does not take is told apart from one that is cached already
 static void test_refused(testing & t) {
     server_prompt_cache cache(0, 0);
@@ -362,6 +421,8 @@ int main(int argc, char ** argv) {
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
     t.test("margin for a chat", test_chat_margin);
+    t.test("a chat that leaves its slot", test_chat_leaves);
+    t.test("place of a checkpoint", test_ckpt_place);
     t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
     t.test("replay",            test_replay);

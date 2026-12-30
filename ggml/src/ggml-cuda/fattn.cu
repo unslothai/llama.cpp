@@ -1973,8 +1973,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     // Before Turing and on AMD no kernel reads a prompt through kv_rows, except with an indexed bias. A list that works for single
-    // tokens only must be refused as well: llama_context asks with one token and would then run every prompt on the CPU.
-    if (dst->src[8] && kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && !(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
+    // tokens only must be refused as well, for every kernel below (hot pool, vec_q): llama_context asks with one token and would then
+    // run every prompt on the CPU.
+    if (kv_rows && !ggml_flash_attn_ext_bias_is_indexed(dst) && !(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
         return BEST_FATTN_KERNEL_NONE;
     }
 

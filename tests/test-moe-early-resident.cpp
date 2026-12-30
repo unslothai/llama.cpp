@@ -1173,6 +1173,26 @@ static int proof_main() {
     GGML_ASSERT(mmap_ulp == 0 && mmap_memcmp_ok);
     GGML_ASSERT(g_metrics.pinned_host_regs > 0);
     GGML_ASSERT(mmap_on.metrics.copy_stream_h2d_calls > 0);
+
+    // LLAMA_MOE_CACHE_PIN_MAX_MIB: nothing or only some of the experts pinned, the same bits; an empty value sets no limit
+    const auto run_pin_max = [&](const char * mib, size_t & n_regs) {
+        setenv("LLAMA_MOE_CACHE_PIN_MAX_MIB", mib, 1);
+        g_metrics.pinned_host_regs = 0;
+        const RunSummary r = run_sequence(mmap_model.get(), gemma_cache_bytes, workload);
+        n_regs = g_metrics.pinned_host_regs;
+        unsetenv("LLAMA_MOE_CACHE_PIN_MAX_MIB");
+        GGML_ASSERT(g_registered_host_ptrs.empty());
+        GGML_ASSERT(r.logits.size() == mmap_off.logits.size() &&
+            memcmp(r.logits.data(), mmap_off.logits.data(), r.logits.size() * sizeof(float)) == 0);
+        return r;
+    };
+    size_t n_regs_all = 0, n_regs_none = 0, n_regs_some = 0, n_regs_large = 0;
+    run_pin_max("",        n_regs_all);
+    run_pin_max("0",       n_regs_none);
+    run_pin_max("1",       n_regs_some);
+    run_pin_max("1000000", n_regs_large);
+    printf("  LLAMA_MOE_CACHE_PIN_MAX_MIB: unset %zu, 0 %zu, 1 %zu, 1000000 %zu tensors pinned\n", n_regs_all, n_regs_none, n_regs_some, n_regs_large);
+    GGML_ASSERT(n_regs_none == 0 && n_regs_some > 0 && n_regs_some < n_regs_all && n_regs_large == n_regs_all);
     mmap_model.reset();
     GGML_ASSERT(g_registered_host_ptrs.empty());
     remove(gguf_path.c_str());

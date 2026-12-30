@@ -1487,7 +1487,13 @@ struct moe_cache_pins {
         }
 #endif
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
-        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        size_t rem            = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        // LLAMA_MOE_CACHE_PIN_MAX_MIB=N: page-lock at most N MiB in this process, for Windows PCs with a small page file, where
+        // locked pages count as commit. The tensors are taken in file order, so the first layers keep the fast uploads
+        if (const char * env = getenv("LLAMA_MOE_CACHE_PIN_MAX_MIB"); env != nullptr && *env != '\0') {
+            const size_t cap = (size_t) std::max(0LL, atoll(env)) << 20;
+            rem = std::min(rem, cap > tab.total_bytes ? cap - tab.total_bytes : 0);
+        }
 
         if (pin_mapped && n_bytes > rem) {
             LLAMA_LOG_WARN("%s: LLAMA_MOE_CACHE_INGRAPH_MAPPED: %.2f MiB of mmap'd experts do not fit in the pin budget of %.2f MiB, not pinned\n", __func__,
