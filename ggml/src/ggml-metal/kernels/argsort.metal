@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_topk_moe_with_norm [[function_constant(FC_TOPK_MOE + 0)]];
@@ -428,6 +430,10 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the top_k (at most 16) largest of a long row in three steps that use the whole GPU, where kernel_top_k_f32_i32 reads the row on
 // one core: the largest key of every 64 columns, the top_k blocks by that key (kernel_top_k_f32_i32), then the top_k columns of
 // those blocks. Ties go to the lower column in both choices, so no column outside the chosen blocks can belong to the result
@@ -502,6 +508,7 @@ kernel void kernel_top_k_blocks_f32_i32(
         }
     }
 }
+// SPDX-SnippetEnd
 
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
