@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "parsers.h"
 
 #include <cstdlib>
@@ -5,6 +7,10 @@
 
 namespace {
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // A raw value can be the string or JSON. The type alone decides that only when the union has no other limits:
 // a value excluded by an enum, a pattern or a bound has to stay the string.
 static bool muse_plain_union(const json & params, const std::string & name) {
@@ -40,6 +46,7 @@ static bool muse_plain_union(const json & params, const std::string & name) {
     }
     return false;
 }
+// SPDX-SnippetEnd
 
 struct muse_dialect final : common_chat_dialect {
     bool is_freeform_reasoning;
