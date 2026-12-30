@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache-dsv4.h"
 
 #include "ggml-backend.h"
@@ -347,6 +349,10 @@ static void dsv4_state_read_tensor_streams(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a sequence's rows of a pooled (unified) compressed cache, in logical order: the same bytes as its stream
 // of the per-sequence layout
 static void dsv4_state_write_tensor_pool(
@@ -403,6 +409,7 @@ static void dsv4_state_read_tensor_pool(
         io.read_tensor(tensor, (size_t) row*row_size, (size_t) std::min(ps, n_rows - r0)*row_size);
     }
 }
+// SPDX-SnippetEnd
 
 // serialized compressed-KV layers: all except per-device mirrors (kv_src[il] != il), refilled from their source on read
 static std::vector<uint32_t> dsv4_k_cache_state_layers(const llama_kv_cache * kv, const std::vector<int32_t> & kv_src) {
@@ -1037,6 +1044,10 @@ static void dsv4_make_k_only(llama_hparams & hparams) {
     hparams.n_embd_head_v_mla_impl = hparams.n_embd_head_k();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // llama_dsv4_row_pool
 //
@@ -1225,6 +1236,7 @@ void llama_dsv4_row_pool::state_read(llama_io_read_i & io) {
         }
     }
 }
+// SPDX-SnippetEnd
 
 //
 // llama_dsv4_comp_state
@@ -2205,6 +2217,10 @@ int32_t llama_kv_cache_dsv4::get_comp_read_layer(int32_t il) const {
     return comp_read[il];
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 const llama_dsv4_row_pool * llama_kv_cache_dsv4::get_csa_pool() const {
     return csa_pool.get();
 }
@@ -2298,6 +2314,7 @@ void llama_kv_cache_dsv4::pool_copy_pages(llama_kv_cache * kv, uint32_t page_siz
         }
     }
 }
+// SPDX-SnippetEnd
 
 uint32_t llama_kv_cache_dsv4::get_n_seq_max() const {
     return n_seq_max;
