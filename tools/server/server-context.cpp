@@ -3701,6 +3701,69 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // A chat sends the reply back as text. The tokens made of it can differ from the ones that the model wrote (" Schiffs" + "bau" or " Schiffsb" + "au"), then the
+    // prompt parts from the cache in the middle of the last reply: the rest of the reply is evaluated again, or the whole chat, if the memory cannot go back
+    // (SWA, recurrent) and there is no checkpoint. The text is the same, so the prompt takes the tokens of the cached chat that it shares most text with.
+    // LLAMA_SERVER_KEEP_REPLY_TOKENS=0: off
+    void take_reply_spelling(server_task & task) const {
+        static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_KEEP_REPLY_TOKENS"); return e == nullptr || atoi(e) != 0; }();
+
+        auto & spans = task.params.message_spans.spans;
+        if (!enabled || !task.params.cache_prompt || task.type != SERVER_TASK_TYPE_COMPLETION || spans.empty() || task.is_parent() || task.is_child()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const auto piece = [&](llama_token id) {
+            return llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN) ?
+                std::string() : common_token_to_piece(vocab, id, false);
+        };
+
+        const server_tokens   * cached = nullptr;
+        server_tokens::spelling best;
+        const auto look = [&](const server_tokens & tokens) {
+            auto cur = task.tokens.match_spelling(tokens, piece);
+            if (cur.n_match > best.n_match) {
+                best   = std::move(cur);
+                cached = &tokens;
+            }
+        };
+        for (const auto & slot : slots) {
+            look(slot.prompt.tokens);
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                look(state.prompt.tokens);
+            }
+            if (prompt_cache->disk) {
+                for (const auto & entry : prompt_cache->disk->get_entries()) {
+                    look(entry.tokens);
+                }
+            }
+        }
+        // a message starts and ends where the template says, no place reaches across: from there on the prompt stays as it is
+        for (size_t i = 0; i < best.places.size(); ++i) {
+            const auto & p = best.places[i];
+            const auto inside = [&](size_t pos) { return pos > p.pos_old && pos < p.pos_old + p.n_old; };
+            if (std::any_of(spans.begin(), spans.end(), [&](const auto & span) { return inside(span.pos) || inside(span.pos + span.len); })) {
+                best.places.resize(i);
+            }
+        }
+        if (best.places.empty()) {
+            return;
+        }
+
+        task.tokens.take_spelling(*cached, best);
+        for (auto & span : spans) {
+            const size_t end = best.moved(span.pos + span.len);
+            span.pos = best.moved(span.pos);
+            span.len = end - span.pos;
+        }
+        SRV_TRC("the prompt of task %d takes the tokens that the model wrote at %zu places, the first at n_tokens = %zu of %d (%.2f ms)\n", task.id, best.places.size(), best.places[0].pos,
+                task.n_tokens(), (ggml_time_us() - t_start) / 1000.0);
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -5515,6 +5578,8 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    take_reply_spelling(task);
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), n_slot_release, std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt)));
 

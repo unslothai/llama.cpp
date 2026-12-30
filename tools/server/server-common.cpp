@@ -905,6 +905,91 @@ size_t server_tokens::get_common_prefix(const server_tokens & b) const {
     return max_idx; // all tokens are equal
 }
 
+size_t server_tokens::spelling::moved(size_t idx) const {
+    for (const auto & p : places) { // in their order: idx is already where the places before put it
+        if (idx >= p.pos + p.n_old) {
+            idx = idx + p.n_new - p.n_old;
+        } else {
+            return std::min(idx, p.pos);
+        }
+    }
+    return idx;
+}
+
+server_tokens::spelling server_tokens::match_spelling(const server_tokens & cached, const std::function<std::string(llama_token)> & piece) const {
+    spelling res;
+
+    size_t i = 0; // in cached
+    size_t j = 0; // in these
+    while (i < cached.tokens.size() && j < tokens.size()) {
+        if (cached.tokens[i] == tokens[j]) {
+            size_t n = 1;
+            if (tokens[j] == LLAMA_TOKEN_NULL) {
+                const auto & a = cached.find_chunk(i);
+                const auto & b = find_chunk(j);
+                n = mtmd_input_chunk_get_n_tokens(b.get());
+                if (n == 0 || n != mtmd_input_chunk_get_n_tokens(a.get()) || std::string(mtmd_input_chunk_get_id(a.get())) != mtmd_input_chunk_get_id(b.get())) {
+                    break;
+                }
+            }
+            i += n;
+            j += n;
+            continue;
+        }
+
+        // read on in both until the two texts end at the same place
+        std::string a;
+        std::string b;
+        size_t ia = i;
+        size_t jb = j;
+        bool same = false;
+        while (!same) {
+            const bool   from_a = a.size() <= b.size();
+            const auto & src    = from_a ? cached.tokens : tokens;
+            size_t     & k      = from_a ? ia : jb;
+            const std::string text = k < src.size() && src[k] != LLAMA_TOKEN_NULL ? piece(src[k]) : "";
+            if (text.empty()) {
+                break;
+            }
+            (from_a ? a : b) += text;
+            ++k;
+            const size_t n = std::min(a.size(), b.size());
+            if (a.compare(0, n, b, 0, n) != 0) {
+                break;
+            }
+            same = a.size() == b.size();
+        }
+        if (!same) {
+            break;
+        }
+        res.places.push_back({ i, j, ia - i, jb - j });
+        i = ia;
+        j = jb;
+    }
+
+    res.n_match = j;
+    return res;
+}
+
+void server_tokens::take_spelling(const server_tokens & cached, const spelling & match) {
+    if (match.places.empty()) {
+        return;
+    }
+    const auto & last  = match.places.back();
+    const size_t n_new = last.pos     + last.n_new;
+    const size_t n_old = last.pos_old + last.n_old;
+
+    llama_tokens out(cached.tokens.begin(), cached.tokens.begin() + n_new);
+    out.insert(out.end(), tokens.begin() + n_old, tokens.end());
+
+    std::map<size_t, mtmd::input_chunk_ptr> media;
+    for (auto & [idx, chunk] : map_idx_to_media) {
+        media.emplace(match.moved(idx), std::move(chunk));
+    }
+    map_idx_to_media = std::move(media);
+    tokens           = std::move(out);
+}
+
 server_tokens::prompt_hash server_tokens::get_hash() const {
     std::string buf;
     const auto append = [&buf](const void * data, size_t len) {

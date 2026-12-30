@@ -94,6 +94,62 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
 }
 
+static void test_server_tokens_take_spelling(testing & t) {
+    // 1 "a", 2 "b", 3 "ab", 4 "c", 5 "bc", 6 "abc", 7 and 8: control tokens
+    const auto piece = [](llama_token id) -> std::string {
+        static const std::vector<std::string> pieces = { "", "a", "b", "ab", "c", "bc", "abc", "", "" };
+        return pieces.at(id);
+    };
+    const auto check = [&](const std::string & name, const llama_tokens & cached, const llama_tokens & prompt, const llama_tokens & expected, size_t n_changed) {
+        server_tokens b(prompt, false);
+        const server_tokens a(cached, false);
+        const auto match = b.match_spelling(a, piece);
+        b.take_spelling(a, match);
+        t.assert_true(name, b.get_tokens() == expected);
+        t.assert_equal(name + ": places", n_changed, match.places.size());
+    };
+    check("same",                     { 7, 1, 2, 8 },    { 7, 1, 2, 8, 4 },    { 7, 1, 2, 8, 4 },    0);
+    check("split in the cache",       { 7, 1, 2, 8 },    { 7, 3, 8, 4 },       { 7, 1, 2, 8, 4 },    1);
+    check("joined in the cache",      { 7, 3, 8 },       { 7, 1, 2, 8, 4 },    { 7, 3, 8, 4 },       1);
+    check("other border",             { 7, 3, 4, 8 },    { 7, 1, 5, 8, 7 },    { 7, 3, 4, 8, 7 },    1);
+    check("two places",               { 1, 2, 4, 1, 2 }, { 3, 4, 3, 8 },       { 1, 2, 4, 1, 2, 8 }, 2);
+    check("the reply was cut there",  { 7, 1, 2 },       { 7, 6, 8 },          { 7, 6, 8 },          0);
+    check("other text",               { 7, 1, 2, 8 },    { 7, 5, 8 },          { 7, 5, 8 },          0);
+    check("same, then other text",    { 7, 1, 2, 4, 8 }, { 7, 3, 1, 8 },       { 7, 1, 2, 1, 8 },    1);
+    check("a control token stays",    { 7, 8, 1 },       { 7, 7, 1 },          { 7, 7, 1 },          0);
+    check("empty cache",              {},                { 1, 2 },             { 1, 2 },             0);
+
+    const server_tokens b(llama_tokens{ 7, 3, 4, 3, 8, 4 }, false);
+    const auto match = b.match_spelling(server_tokens(llama_tokens{ 7, 1, 2, 4, 1, 2 }, false), piece);
+    const std::vector<size_t> to = { 0, 1, 3, 4, 6, 7 };
+    bool moved = true;
+    for (size_t i = 0; i < to.size(); ++i) {
+        moved = moved && match.moved(i) == to[i];
+    }
+    t.assert_true("where the tokens go", moved);
+    t.assert_equal("tokens with the same text", (size_t) 4, match.n_match);
+
+    // a chat of 200,000 tokens, other tokens for the same text at every 100th place
+    llama_tokens cached;
+    llama_tokens prompt;
+    for (int i = 0; prompt.size() < 200000; ++i) {
+        const bool other = i % 100 == 50;
+        cached.insert(cached.end(), { 7, 1, 4 });
+        prompt.insert(prompt.end(), { 7, 1, 4 });
+        cached.insert(cached.end(), other ? std::initializer_list<llama_token>{ 1, 2 } : std::initializer_list<llama_token>{ 3 });
+        prompt.push_back(3);
+    }
+    const server_tokens a(cached, false);
+    server_tokens c(prompt, false);
+    const int64_t t_start = ggml_time_us();
+    const auto large = c.match_spelling(a, piece);
+    c.take_spelling(a, large);
+    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+    printf("take_spelling: %zu places in %zu tokens, %.2f ms\n", large.places.size(), prompt.size(), t_ms);
+    t.assert_true("a long chat", c.get_tokens() == cached && large.places.size() == 500);
+    t.assert_true("fast", t_ms < 100);
+}
+
 static void test_server_tokens_serialize(testing & t) {
     // same packing as slot save/restore in server-context.cpp
     auto pack = [](const std::vector<char> & data) {
@@ -569,6 +625,7 @@ static void test_server_tokens(testing & t) {
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
+    t.test("take_spelling", test_server_tokens_take_spelling);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
