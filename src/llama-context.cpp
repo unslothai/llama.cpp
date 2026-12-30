@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -3970,6 +3972,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             std::copy(node->src, node->src + GGML_MAX_SRC, arr.begin());
             srcs.emplace_back(node, arr);
         }
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         lm_union_ids.clear();
         if (lm_sync_mode && lm_union_ok) {
             // merged order: piece s of every member runs before piece s+1 of any, so the ids of each member are computed before the
@@ -4021,6 +4027,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
                 }
             }
         }
+        // SPDX-SnippetEnd
         lm_merged_active = true;
         ggml_backend_sched_set_alloc_limit(sched.get(), true, lm_grow_max);
         if (lm_guarded) {
