@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -1225,6 +1227,10 @@ static inline uint nax_sub_bits(device const block_q6_K * x, short n, short i) {
     return ((r > 1 ? l >> 4 : l) & 0x0F0F0F0F) | (((h >> (2*r)) & 0x03030303) << 4);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // weights il*4 to il*4 + 3 of the 32 weights of sub-block n, for one row of the weights
 template<typename block_q>
 static inline void nax_sub_load(device const block_q * xb, int kb, short n, short q, thread half4 (& v)[2]) {
@@ -1281,6 +1287,7 @@ static inline short nax_sub_count(device const block_nvfp4 *, int ne00, int kb) 
 static inline short nax_sub_count(device const block_mxfp4 *, int ne00, int kb) {
     return (short) min(8, ne00/32 - kb*8);
 }
+// SPDX-SnippetEnd
 
 // GGML_METAL_MM_ID_NAX: the products of kernel_mul_mm_id_tensor_sub without threadgroup memory. Each simdgroup takes 32 rows of the
 // weights and up to 16*TM entries of the expert, unpacks into registers and multiplies there, so no thread waits for another one
