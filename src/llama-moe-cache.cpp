@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-cache-lend.h"
@@ -2148,6 +2150,10 @@ struct llama_moe_cache::impl {
         return bytes;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the experts the end of a one-pass prompt used, by layer, and the slots its loan gave back empty (an evicted expert that the seed cached
     // in another slot leaves its own free; on a cache that was not full they were never filled). See idle_fill()
     std::vector<std::vector<int32_t>> lend_counts;
@@ -2210,6 +2216,7 @@ struct llama_moe_cache::impl {
         return bytes;
     }
     size_t lend_filled = 0;
+    // SPDX-SnippetEnd
 
     // map every lent window again and restore its experts; a window whose memory the device cannot give back stays lent (its slots
     // stay out of the lists, the device lookups stay off for its group) and is retried at the next call. Returns true when none is lent.
