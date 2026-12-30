@@ -93,8 +93,9 @@ struct server_ckpt_forks {
     // drops one that would be dropped without forks
     void drop_before(ckpt_list & checkpoints, int64_t n_tokens);
 
-    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else only the newest one of every
-    // min_step span. Then the oldest ones go until there is room for one more in n_max
+    // before a checkpoint at n_new: the ones of the current task, of the last min_step tokens and the oldest one are kept, else as few as leave no gap wider
+    // than min_step or, far back, a quarter of the way back to n_new. Then, until there is room for one more in n_max, the one goes that costs least to be
+    // without. The newest one stays
     void make_room(ckpt_list & checkpoints, int64_t n_new, int id_task, int64_t n_kept, int64_t min_step, int32_t n_max,
             const std::function<void(const before & cur, bool full)> & on_drop);
 
