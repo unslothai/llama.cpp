@@ -138,6 +138,10 @@ endfunction()
 
 # a draft context in the compute buffers of its target
 llama_build_and_test(test-share-compute.cpp)
+llama_build(test-cpu-shared-cores.cpp)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-0 ARGS 0)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-1 ARGS 1)
+llama_test(test-cpu-shared-cores NAME test-cpu-shared-cores-2 ARGS 2)
 llama_build_and_test(test-state-alloc.cpp)
 llama_build_and_test(test-meta-one-device.cpp)
 llama_test(test-state-alloc NAME test-state-alloc-hidden ARGS hidden)

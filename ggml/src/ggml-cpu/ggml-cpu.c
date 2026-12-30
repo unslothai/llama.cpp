@@ -43,6 +43,15 @@
 #include <omp.h>
 #endif
 
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#if defined(SYS_futex) && defined(RUSAGE_THREAD)
+#define GGML_CPU_SHARED_CORES // see ggml_barrier_wait
+#endif
+#endif
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
 #undef GGML_USE_LLAMAFILE
 #endif
@@ -539,6 +548,8 @@ struct ggml_threadpool {
     atomic_int n_graph;       // updated when there is work to be done (i.e each graph) holds graph and active thread counts.
     atomic_int GGML_CACHE_ALIGN n_barrier;
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
+    atomic_int GGML_CACHE_ALIGN n_asleep; // threads that sleep in the barrier
+    atomic_int late;                      // so long a thread waits in the barrier, us, from a millisecond on
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
     // these are atomic as an annotation for thread-sanitizer
@@ -624,15 +635,135 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
-void ggml_barrier(struct ggml_threadpool * tp) {
+#if defined(GGML_CPU_SHARED_CORES)
+// GGML_CPU_SHARED_CORES=1: threads that wait for each other sleep while other programs use the cores. 2: as if they always did (for tests)
+// off by default: beside a program that works in short bursts, writing gets 4 to 9 % slower
+static int ggml_cpu_shared_mode = 0;
+
+#define GGML_CPU_SHARED_SPIN_US   20     // other programs use the cores: sleep after waiting for so long
+#define GGML_CPU_SHARED_MAX_US    4000   // sleep after this in any case
+#define GGML_CPU_SHARED_LOST_US   1000   // a thread was without a core for so long, although it had work: it counts
+#define GGML_CPU_SHARED_SUM_US    10000  // so much of it ...
+#define GGML_CPU_SHARED_WINDOW_US 50000  // ... within this time, in three parts or more: other programs use the cores
+#define GGML_CPU_SHARED_HOLD_US   250000 // for so long, then look again. Up to 8 times as long when they still do
+
+static _Atomic int64_t ggml_cpu_shared_until = 0; // other programs use the cores, us
+static _Atomic int64_t ggml_cpu_shared_hold  = 0;
+static _Atomic int64_t ggml_cpu_shared_begin = 0; // of the window
+static atomic_int      ggml_cpu_shared_lost  = 0; // time without a core in it, us
+
+static inline int64_t ggml_cpu_shared_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec*1000000 + ts.tv_nsec/1000;
+}
+
+static inline bool ggml_cpu_shared_is(int64_t now) {
+    return ggml_cpu_shared_mode == 2 || now < atomic_load_explicit(&ggml_cpu_shared_until, memory_order_relaxed);
+}
+
+// did the kernel take the core from this thread, although it had work, since the last call?
+static bool ggml_cpu_shared_switched(void) {
+    static __thread long last = -1;
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) != 0) {
+        return false;
+    }
+    const bool res = last >= 0 && ru.ru_nivcsw != last;
+    last = ru.ru_nivcsw;
+    return res;
+}
+
+// this thread was without a core for so long
+static void ggml_cpu_shared_note(int64_t now, int64_t us) {
+    if (now - atomic_load_explicit(&ggml_cpu_shared_begin, memory_order_relaxed) > GGML_CPU_SHARED_WINDOW_US) {
+        atomic_store_explicit(&ggml_cpu_shared_begin, now, memory_order_relaxed);
+        atomic_store_explicit(&ggml_cpu_shared_lost, 0, memory_order_relaxed);
+    }
+    const int part = (int) MIN(us, GGML_CPU_SHARED_SUM_US/3 + 1);
+    const int lost = atomic_fetch_add_explicit(&ggml_cpu_shared_lost, part, memory_order_relaxed);
+    if (lost < GGML_CPU_SHARED_SUM_US && lost + part >= GGML_CPU_SHARED_SUM_US) {
+        const int64_t until = atomic_load_explicit(&ggml_cpu_shared_until, memory_order_relaxed);
+        int64_t hold = GGML_CPU_SHARED_HOLD_US;
+        if (until != 0 && now - until < 4*GGML_CPU_SHARED_WINDOW_US) {
+            hold = MIN(8*hold, 2*atomic_load_explicit(&ggml_cpu_shared_hold, memory_order_relaxed));
+        }
+        atomic_store_explicit(&ggml_cpu_shared_hold,  hold, memory_order_relaxed);
+        atomic_store_explicit(&ggml_cpu_shared_begin, 0, memory_order_relaxed);
+        atomic_store_explicit(&ggml_cpu_shared_until, now + hold, memory_order_relaxed);
+    }
+}
+
+// Waits until the last thread has entered the barrier. On a free machine this takes microseconds and the thread keeps its core, sleeping and waking up
+// would cost more. When other programs use the cores, a thread that is waited for may have none, and the threads that wait take it from it: each barrier
+// lasts for a time slice then. So a thread notes when it was without a core for a millisecond, which is rare on a free machine. When that adds up to a
+// fifth of a core, the threads that wait go to sleep for a while. Then they look again: threads that sleep and wake up take the cores from each other,
+// that would look the same
+static void ggml_barrier_wait(struct ggml_threadpool * tp, int n_passed) {
+    int64_t t_begin = 0;
+    int64_t t_last  = 0;
+    int64_t t_look  = 50;
+    for (uint32_t i = 1; atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed; i++) {
+        ggml_thread_cpu_relax();
+        if (i % 64 != 0) {
+            continue;
+        }
+        const int64_t now = ggml_cpu_shared_now();
+        if (t_begin == 0) {
+            t_begin = now;
+            t_last  = now;
+            continue;
+        }
+        const int64_t t = now - t_begin;
+        const bool shared = ggml_cpu_shared_is(now);
+        if (!shared) {
+            const bool hole = now - t_last >= GGML_CPU_SHARED_LOST_US;
+            if (hole || t >= t_look) {
+                t_look *= 4;
+                if (ggml_cpu_shared_switched() && hole) {
+                    ggml_cpu_shared_note(now, now - t_last);
+                }
+            }
+            if (t >= GGML_CPU_SHARED_LOST_US) {
+                atomic_store_explicit(&tp->late, (int) MIN(t, INT_MAX), memory_order_relaxed);
+            }
+        }
+        t_last = now;
+        if (t >= (shared ? GGML_CPU_SHARED_SPIN_US : GGML_CPU_SHARED_MAX_US)) {
+            // the last thread changes n_barrier_passed first and looks at n_asleep then, the kernel compares n_barrier_passed again
+            atomic_fetch_add_explicit(&tp->n_asleep, 1, memory_order_seq_cst);
+            while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_seq_cst) == n_passed) {
+                syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAIT_PRIVATE, n_passed, NULL, NULL, 0);
+            }
+            atomic_fetch_sub_explicit(&tp->n_asleep, 1, memory_order_relaxed);
+            return;
+        }
+    }
+}
+#endif
+
+// is_end: the end of a graph. With OpenMP only thread 0 has to wait there, the others wait for the next graph
+static void ggml_barrier_impl(struct ggml_threadpool * tp, bool is_end) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
         return;
     }
 
 #ifdef GGML_USE_OPENMP
-    #pragma omp barrier
+#if defined(GGML_CPU_SHARED_CORES)
+    const bool use_omp = ggml_cpu_shared_mode == 0;
 #else
+    const bool use_omp = true;
+#endif
+    if (use_omp) {
+        #pragma omp barrier
+        return;
+    }
+    is_end = is_end && omp_get_thread_num() != 0;
+#else
+    is_end = false;
+#endif
+
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
     // enter barrier (full seq-cst fence)
@@ -644,10 +775,36 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 
         // exit barrier (full seq-cst fence)
         atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+#if defined(GGML_CPU_SHARED_CORES)
+        if (ggml_cpu_shared_mode == 0) {
+            return;
+        }
+        if (atomic_load_explicit(&tp->n_asleep, memory_order_seq_cst) > 0) {
+            syscall(SYS_futex, &tp->n_barrier_passed, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        }
+        const int late = atomic_load_explicit(&tp->late, memory_order_relaxed);
+        if (late > 0) {
+            atomic_store_explicit(&tp->late, 0, memory_order_relaxed);
+            // the others waited for this thread for so long
+            const int64_t now = ggml_cpu_shared_now();
+            if (ggml_cpu_shared_switched() && !ggml_cpu_shared_is(now)) {
+                ggml_cpu_shared_note(now, late);
+            }
+        }
+#endif
+        return;
+    }
+
+    if (is_end) {
         return;
     }
 
     // wait for other threads
+#if defined(GGML_CPU_SHARED_CORES)
+    if (ggml_cpu_shared_mode != 0) {
+        ggml_barrier_wait(tp, n_passed);
+    }
+#endif
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
         ggml_thread_cpu_relax();
     }
@@ -659,7 +816,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
-#endif
+}
+
+void ggml_barrier(struct ggml_threadpool * tp) {
+    ggml_barrier_impl(tp, false);
 }
 
 void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
@@ -4382,7 +4542,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
-    ggml_barrier(state->threadpool);
+    ggml_barrier_impl(state->threadpool, true);
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -4433,6 +4593,11 @@ static inline bool ggml_graph_compute_poll_for_work(struct ggml_compute_state * 
     for (uint64_t i=0; !ggml_graph_compute_thread_ready(state) && i < n_rounds; i++) {
         // No new work. Keep polling.
         ggml_thread_cpu_relax();
+#if defined(GGML_CPU_SHARED_CORES)
+        if (i % 1024 == 1023 && ggml_cpu_shared_mode != 0 && ggml_cpu_shared_is(ggml_cpu_shared_now())) {
+            break;
+        }
+#endif
     }
 
     return state->pending;
@@ -4573,6 +4738,8 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
+        threadpool->n_asleep         = 0;
+        threadpool->late             = 0;
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
@@ -4683,6 +4850,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
         {
+#if defined(GGML_CPU_SHARED_CORES)
+            if (ggml_cpu_shared_mode != 0) {
+                // each thread writes the same number, nobody has to wait for the others here
+                atomic_store_explicit(&threadpool->n_graph, omp_get_num_threads(), memory_order_relaxed);
+            } else
+#endif
             #pragma omp single
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
@@ -5229,6 +5402,12 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_WIDTH_GENERATIONS");
             ggml_cpu_width_generations = !env || strcmp(env, "0") != 0;
+        }
+#endif
+#if defined(GGML_CPU_SHARED_CORES)
+        {
+            const char * env = getenv("GGML_CPU_SHARED_CORES");
+            ggml_cpu_shared_mode = env == NULL ? 0 : MAX(0, MIN(2, atoi(env)));
         }
 #endif
         {
