@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define _CRT_SECURE_NO_DEPRECATE // Disables "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
@@ -1746,6 +1748,10 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(__AVX2__) || defined(__ARM_NEON)
 // ggml_compute_forward_mul_mat_id_one_chunk with the GGML_CPU_FP4_ROWS4 4-row dot (body from ggml_cpu_fp4_rows4_mode)
 static void ggml_compute_forward_mul_mat_id_one_chunk_fp4_rows4(
@@ -1811,6 +1817,7 @@ static void ggml_compute_forward_mul_mat_id_one_chunk_fp4_rows4(
     }
 }
 #endif
+// SPDX-SnippetEnd
 
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
 

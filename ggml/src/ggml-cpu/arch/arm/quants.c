@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_C
 #include "ggml-common.h"
 #include "ggml-quants.h"
@@ -922,6 +924,10 @@ void ggml_vec_dot_nvfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     *s = sumf;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(__ARM_NEON)
 void ggml_vec_dot_mxfp4_q8_0_rows4(
         int n,
@@ -1105,6 +1111,7 @@ void ggml_vec_dot_nvfp4_q8_0_rows4(
 #endif
 }
 #endif
+// SPDX-SnippetEnd
 
 #if defined(__ARM_FEATURE_SVE)
 static inline svbool_t load_as_svbool(const uint8_t * p, uint64_t vector_length) {
