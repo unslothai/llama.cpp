@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -245,6 +247,10 @@ static int32_t common_cpu_get_num_math_uncapped() {
     return common_cpu_get_num_physical_cores();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(__linux__)
 #include <sched.h>
 #include <cstdlib>
@@ -361,6 +367,7 @@ int32_t common_cpu_get_num_math() {
 #endif
     return n;
 }
+// SPDX-SnippetEnd
 
 // Helper for setting process priority
 
