@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "batch-copy.cuh"
 #include "common-context.cuh"
 #include "common-math.cuh"
@@ -169,6 +171,10 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Reads in the order of their CPU memory, large ones cut where a piece ends.
     const size_t pin_bytes = ggml_cuda_batch_copy_pin_bytes();
     std::vector<size_t> order;
@@ -221,8 +227,13 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         }
         return std::make_pair(first, last);
     };
+    // SPDX-SnippetEnd
     // Keep descriptor storage alive until the final stream synchronization.
     constexpr size_t max_batch_descriptors = 128 * 1024;
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     size_t bytes = 0;
     ggml_backend_buffer_ptr descriptors;
     ggml_backend_buffer_ptr host_descriptors;
@@ -291,6 +302,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         // Wait for transfers before releasing the CPU mapping and refilling the descriptor buffers.
         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
     }
+    // SPDX-SnippetEnd
     return true;
 #endif
 }

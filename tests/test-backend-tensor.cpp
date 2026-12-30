@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -93,6 +95,10 @@ static bool run_tensor_n_case(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // counts the refused pins of the CUDA backend
 static size_t n_refused = 0;
 static void log_refused(ggml_log_level level, const char * text, void * /*user_data*/) {
@@ -199,6 +205,7 @@ static bool test_tensor_n_pieces(ggml_backend_dev_t dev) {
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 // verify batched tensor set/get on a single buffer type
 static bool test_tensor_n(ggml_backend_buffer_type_t buft) {
