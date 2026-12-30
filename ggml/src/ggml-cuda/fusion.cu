@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2382,6 +2384,10 @@ static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, gg
     return m.n_nodes - 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_MOE_SCALE_REDUCE (default off; 1 on, 2 verify): a MUL_MAT_ID whose per-expert weight scale is not folded
 // into its kernel (Gemma 4 ffn_down_exps_s on K-quants) gets a separate in-place scale pass over the whole
 // [n_embd, n_expert_used, n_tokens] output, which the expert reduction then reads again. When the reduction follows the
@@ -2575,6 +2581,7 @@ static int ggml_cuda_try_fuse_moe_scale_reduce(ggml_backend_cuda_context * cuda_
     }
     return m.red.node_count;
 }
+// SPDX-SnippetEnd
 
 // Gemma 4 FFN tail: two branch post-norms, their join, the final norm with the residual and the layer scalar
 //   RMS_NORM(xa) -> MUL(wa), RMS_NORM(xb) -> MUL(wb) -> ADD, RMS_NORM -> MUL(wc) -> ADD(res) [-> MUL(scalar)]

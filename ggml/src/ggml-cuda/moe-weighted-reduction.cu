@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "moe-scale-reduce.cuh"
@@ -45,6 +47,10 @@ static void launch_moe_weighted_reduction(const T *     experts,
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_MOE_SCALE_REDUCE: same grid and launch as moe_weighted_reduction_f32, the weight scale read per (token, expert)
 static __global__ void moe_weighted_reduction_id_scale_f32(const float *   experts,
                                                            const char *    scale,
@@ -121,6 +127,7 @@ int64_t ggml_cuda_moe_scale_reduce_count_diff(ggml_backend_cuda_context & ctx, c
     CUDA_CHECK(cudaStreamSynchronize(stream));
     return (int64_t) host;
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
                                          const ggml_tensor *         experts,

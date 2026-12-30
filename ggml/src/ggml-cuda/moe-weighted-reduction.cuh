@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 
 // GGML_CUDA_MOE_SCALE_REDUCE (default off, see moe-scale-reduce.cuh): the expert reduction of a MUL_MAT_ID output whose

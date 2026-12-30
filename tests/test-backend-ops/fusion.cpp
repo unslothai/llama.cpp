@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4105,6 +4107,10 @@ struct test_l2_norm_batch : public test_case {
         return out;
     }
 };
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MUL_MAT_ID with a weight scale (src[3]) followed by the weighted expert reduction, as the Gemma 4 down projection
 // (ffn_down_exps_s). GGML_CUDA_MOE_SCALE_REDUCE=1 applies the scale inside the CUDA expert reduction instead of a
 // separate pass (=2 also counts bit differences against the two-pass path).
@@ -4180,6 +4186,7 @@ struct test_moe_scale_reduce : public test_case {
         init_mul_mat_id_tensors(ctx, n_mats);
     }
 };
+// SPDX-SnippetEnd
 
 
 // GGML_OP_RMS_NORM x3 + MUL + ADD: two branch post-norms, their join, the final norm with a residual, optional scalar scale
