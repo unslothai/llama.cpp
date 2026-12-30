@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // KV cache state cases
 //
 #include "test-case.h"
@@ -1067,6 +1069,10 @@ private:
     const bool full;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // one sequence whose chat has wrapped the ring of the sliding window: a step of a few tokens lists the cells inside the window. The logits
 // must be the ones of the whole ring with a mask (LLAMA_SWA_KV_MAX=0)
 struct case_swa_window_rows : ctx_test {
@@ -1133,6 +1139,7 @@ struct case_swa_window_rows : ctx_test {
         return case_result::pass();
     }
 };
+// SPDX-SnippetEnd
 
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
