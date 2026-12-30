@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "argsort.cuh"
@@ -298,6 +300,10 @@ static void top_k_radix_cuda(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 // one block per row: the same histograms, threshold and kept ties as top_k_radix_cuda, so the same index set
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 template<int BLOCK_SIZE, int IPT>
 static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_one_block(
         const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
@@ -454,9 +460,14 @@ static __global__ void __launch_bounds__(BLOCK_SIZE, 1) top_k_radix_one_block(
         __syncthreads();
     }
 }
+// SPDX-SnippetEnd
 
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rows a one-block launch takes instead of the multi-kernel radix select: one wave of rows of at most max_ncols columns
 static bool top_k_use_one_block(const int ncols, const int64_t nrows, const int device) {
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -484,6 +495,7 @@ static void top_k_radix_or_one_block_cuda(
 #endif
     top_k_radix_cuda(pool, src, dst, ncols, nrows, k, stream);
 }
+// SPDX-SnippetEnd
 
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
