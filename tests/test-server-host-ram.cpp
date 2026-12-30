@@ -3,7 +3,8 @@
 // The prompt cache against the RAM that is left (server-host-ram.h): what goes, what stays, and that nothing changes while there is room.
 // The RAM is a model: what it has less what the cache and the slots really hold. No llama model required.
 // test-server-host-ram off: the same with LLAMA_SERVER_RAM_GUARD=0, the cache then takes the RAM until nothing is left (it must)
-// test-server-host-ram rocm: the same with a ROCm device and without the variable, the check must be on only on Linux
+// test-server-host-ram drive: LLAMA_SERVER_PAGEFILE_DRIVES is set, the saved chats leave free space on the drive with the page file. Else no drive is looked at
+// test-server-host-ram rocm: the same with a ROCm device and without the variable, the check must be on
 
 #include "testing.h"
 
@@ -298,6 +299,65 @@ static void test_chat_margin(testing & t) {
     t.assert_equal("a smaller margin stays", (int64_t) 0, server_host_ram_missing(900, SERVER_HOST_RAM_MARGIN_CHAT));
 }
 
+// a chat that leaves its slot may use the RAM down to the smaller margin, and other copies go only as far as it needs
+static void test_chat_leaves(testing & t) {
+    const size_t MiB = 1024*1024;
+    server_prompt_cache cache(0, 0);
+    set_world(cache, (int64_t) (600*MiB), (int64_t) (1536*MiB));
+    t.assert_true("the first chat is kept",  cache.alloc(make_prompt(1000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("so is the second one",    cache.alloc(make_prompt(2000, 10), 30*MiB, 0) != nullptr);
+    t.assert_equal("copies", (size_t) (guard_on ? 1 : 2), cache.states.size());
+    const llama_tokens next = { 2000, 2001, 2002 };
+    const server_tokens next_tokens(next, false);
+    const std::vector<common_adapter_lora_info> lora;
+    cache.next_tokens = &next_tokens;
+    cache.next_lora   = &lora;
+    t.assert_true("both, if one comes back", cache.alloc(make_prompt(3000, 10), 30*MiB, 0) != nullptr);
+    t.assert_true("the one that comes back stays", has(cache, 2000) && has(cache, 3000));
+    t.assert_true("no room above the smaller margin", (cache.alloc(make_prompt(4000, 10), 80*MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nor for the checkpoints of the next chat", (cache.alloc(make_prompt(6000, 10, { 40*MiB }), 10*MiB, 0) == nullptr) == guard_on);
+    cache.can_stay = true;
+    t.assert_true("a chat that can stay in its slot stays there", (cache.alloc(make_prompt(5000, 10), MiB, 0) == nullptr) == guard_on);
+    t.assert_true("nothing below it", !guard_on || g_world.room() >= SERVER_HOST_RAM_MARGIN_CHAT);
+    cache.states.clear();
+    common_state_trim(); // the next tests count from zero
+}
+
+// the last checkpoint of a chat goes only if the new one fits in its place
+static void test_ckpt_place(testing & t) {
+    const auto run = [&](const char * name, int64_t left, size_t size, size_t given, bool shared, bool want, size_t n_want) {
+        server_prompt_cache cache(0, 0);
+        server_prompt prompt = make_prompt(1000, 10, { 100 });
+        const auto held = shared ? prompt.checkpoints.front() : nullptr;
+        set_world(cache, 100 + left, 1000); // less than SERVER_HOST_RAM_MARGIN_CHAT, so this is the margin
+        g_world.slots = { &prompt };
+        t.assert_equal(name, want || !guard_on, prompt.make_ckpt_place(size, given));
+        t.assert_equal(std::string(name) + ": checkpoints left", guard_on ? n_want : (size_t) 1, prompt.checkpoints.size());
+    };
+    run("room beside it",                       1100, 100,   0, false, true,  1);
+    run("in its place",                         1000, 100,   0, false, true,  0);
+    run("in its place, below the margin",        500, 100,   0, false, true,  0);
+    run("the old one is smaller",               1060, 150,   0, false, true,  0);
+    run("the old one is too small",             1000, 250,   0, false, false, 1);
+    run("a cached prompt shares it",            1000, 100,   0, true,  false, 1);
+    run("this chat gave up another one for it", 1000, 100, 100, false, true,  1);
+    run("this chat gave up a smaller one",       500, 150, 100, false, false, 1);
+
+    // the order: the one at the last user message is kept longest
+    server_prompt prompt = make_prompt(1000, 10, { 100, 100, 100 });
+    int n = 0;
+    for (auto & c : prompt.checkpoints) {
+        auto copy = std::make_shared<common_prompt_checkpoint>(*c);
+        copy->n_tokens = ++n;
+        c = copy;
+    }
+    prompt.last_user_pos = 1;
+    t.assert_equal("one is enough", (size_t) 100, prompt.drop_old_ckpts(1, 50));
+    t.assert_equal("the second goes first", (int64_t) 3, prompt.checkpoints.back()->n_tokens);
+    t.assert_equal("n_keep", (size_t) 100, prompt.drop_old_ckpts(1, SIZE_MAX));
+    t.assert_equal("the last user message stays", (int64_t) 1, prompt.checkpoints.front()->n_tokens);
+}
+
 // a state that the cache does not take is told apart from one that is cached already
 static void test_refused(testing & t) {
     server_prompt_cache cache(0, 0);
@@ -311,6 +371,99 @@ static void test_refused(testing & t) {
     server_prompt_cache small(1, 0);
     t.assert_true("too large", small.alloc(make_prompt(1000, 10), 2*1024*1024, 0) == nullptr);
     t.assert_equal("too large is refused", true, small.refused);
+}
+
+// a page file that Windows makes larger when less than 1 GiB of commit is left, and the drive that holds it
+struct drive_world {
+    int64_t limit    = 0; // RAM and page file
+    int64_t room     = 0; // what the drive can give above the space that stays free, negative: below it already
+    int64_t grown    = 0;
+    int     n_commit = 0;
+    int     n_drive  = 0;
+
+    int64_t left() const {
+        return limit + grown - (INT64_MAX/2 - g_world.room());
+    }
+
+    void grow() {
+        grown += std::max<int64_t>(0, INT64_C(1024)*1024*1024 - left());
+    }
+};
+
+static drive_world g_drive;
+static bool        drive_on = false;
+
+static int64_t world_commit() {
+    g_drive.n_commit++;
+    return g_drive.limit == 0 ? -1 : std::max<int64_t>(0, g_drive.left()); // the other tests know no limit
+}
+
+static int64_t world_drive(const char *) {
+    g_drive.n_drive++;
+    return std::max<int64_t>(0, g_drive.room - g_drive.grown);
+}
+
+// the page file grows for saved chats only down to the space that stays free, then the oldest chats go. A chat never costs more than its own size
+static void test_drive(testing & t) {
+    const int64_t MiB = 1024*1024;
+    const auto run = [&](const char * name, int64_t left, int64_t room, size_t n_want, int64_t grown_want, int want_reads) {
+        server_prompt_cache cache(0, 0);
+        set_world(cache, INT64_MAX/2, 0);
+        g_drive       = {};
+        g_drive.limit = left;
+        g_drive.room  = room;
+        g_drive.grow();
+        const int64_t before = g_drive.grown;
+        for (int i = 0; i < 6; ++i) {
+            cache.alloc(make_prompt(1000*(i + 1), 10), 8*MiB, 2*MiB);
+            g_drive.grow();
+        }
+        t.assert_equal(std::string(name) + ": chats", drive_on ? n_want : (size_t) 6, cache.states.size());
+        if (drive_on) {
+            t.assert_equal(std::string(name) + ": growth", grown_want, g_drive.grown - before);
+            t.assert_equal(std::string(name) + ": the drive is read only for a page file that would grow", want_reads, g_drive.n_drive);
+            t.assert_equal(std::string(name) + ": newest", n_want > 0, has(cache, 6000));
+        } else {
+            t.assert_equal(std::string(name) + ": nothing is read", 0, g_drive.n_drive + g_drive.n_commit);
+        }
+        cache.states.clear();
+        common_state_trim();
+    };
+    run("commit for all",       1024*MiB + 60*MiB,      0, 6,      0, 0);
+    run("a drive with room",    1024*MiB,       1000*MiB, 6, 60*MiB, 6);
+    run("room for three",       1024*MiB,         30*MiB, 3, 30*MiB, 6);
+    run("commit for four",      1024*MiB + 40*MiB,      0, 4,      0, 2);
+    run("two and two",          1024*MiB + 20*MiB, 20*MiB, 4, 20*MiB, 4);
+    run("a full drive",         1024*MiB,               0, 0,      0, 6);
+    run("below it already",      100*MiB,        -500*MiB, 0,      0, 6);
+
+    // other programs filled the drive: a chat that is cached already stays, the next one takes its place
+    server_prompt_cache cache(0, 0);
+    set_world(cache, INT64_MAX/2, 0);
+    g_drive       = {};
+    g_drive.limit = 1024*MiB + 20*MiB;
+    cache.alloc(make_prompt(1000, 10), 10*MiB, 0);
+    cache.alloc(make_prompt(2000, 10), 10*MiB, 0);
+    g_drive.limit -= 500*MiB;
+    t.assert_equal("nothing goes without a save", (size_t) 2, cache.states.size());
+    t.assert_true("saved", cache.alloc(make_prompt(3000, 10), 10*MiB, 0) != nullptr);
+    t.assert_equal("one for one", (size_t) (drive_on ? 2 : 3), cache.states.size());
+    t.assert_true("the oldest", has(cache, 1000) != drive_on && has(cache, 2000) && has(cache, 3000));
+    cache.states.clear();
+    common_state_trim();
+    g_drive = {};
+
+    // the free space of a real drive
+    const int64_t all = server_host_drive_room(".=0");
+    t.assert_true("free space", all > 0);
+    const int64_t less = server_host_drive_room(".=1");
+    t.assert_true("1 MiB stays free", all - less > -64*MiB && all - less < 64*MiB);
+    t.assert_equal("more than there is", (int64_t) 0, server_host_drive_room(".=99999999999"));
+    t.assert_true("two drives", server_host_drive_room(".=0;.=0;") > all);
+    t.assert_equal("no such drive", (int64_t) 0, server_host_drive_room("no-such-folder/x=0"));
+    for (const char * bad : { "C", "=5", "C:\\=", "C:\\=5x", "C:\\=-5", ".=0;D", ".=999999999999" }) {
+        t.assert_equal(bad, (int64_t) -1, server_host_drive_room(bad));
+    }
 }
 
 static void register_rocm() {
@@ -328,11 +481,11 @@ static void register_rocm() {
 
 int main(int argc, char ** argv) {
     const bool rocm = argc > 1 && strcmp(argv[1], "rocm") == 0;
-#ifdef __linux__
+    drive_on = argc > 1 && strcmp(argv[1], "drive") == 0;
+    if (drive_on) {
+        argc = 1;
+    }
     guard_on = argc < 2 || rocm;
-#else
-    guard_on = argc < 2;
-#endif
 #ifdef _WIN32
     _putenv_s("LLAMA_SERVER_RAM_GUARD", rocm ? "" : guard_on ? "1" : "0");
 #else
@@ -341,6 +494,13 @@ int main(int argc, char ** argv) {
     } else {
         setenv("LLAMA_SERVER_RAM_GUARD", guard_on ? "1" : "0", 1);
     }
+#endif
+#ifdef _WIN32
+    _putenv_s("LLAMA_SERVER_PAGEFILE_AHEAD_MIB", "1024");
+    _putenv_s("LLAMA_SERVER_PAGEFILE_DRIVES", drive_on ? "C:\\=20480" : "");
+#else
+    setenv("LLAMA_SERVER_PAGEFILE_AHEAD_MIB", "1024", 1);
+    drive_on ? setenv("LLAMA_SERVER_PAGEFILE_DRIVES", "C:\\=20480", 1) : unsetenv("LLAMA_SERVER_PAGEFILE_DRIVES");
 #endif
     if (rocm) {
         register_rocm();
@@ -354,6 +514,8 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "one reading takes %.1f us\n", (ggml_time_us() - t0)/200.0);
 
     server_host_ram_room_fn = world_room;
+    server_host_commit_left_fn = world_commit;
+    server_host_drive_room_fn  = world_drive;
 
     testing t(std::cerr);
     t.test("room",              test_room);
@@ -362,8 +524,11 @@ int main(int argc, char ** argv) {
     t.test("no room",           test_no_room);
     t.test("shared checkpoint", test_shared_checkpoint);
     t.test("margin for a chat", test_chat_margin);
+    t.test("a chat that leaves its slot", test_chat_leaves);
+    t.test("place of a checkpoint", test_ckpt_place);
     t.test("refused for RAM", test_refused);
     t.test("pool",              test_pool);
+    t.test("drive with the page file", test_drive);
     t.test("replay",            test_replay);
     t.test("replay healthy",    test_replay_healthy);
     return t.summary();

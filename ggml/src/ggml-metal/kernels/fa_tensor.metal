@@ -1032,6 +1032,362 @@ template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk128_h16")]] kerne
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 8>;
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 16>;
 
+// The same product as kernel_flash_attn_ext_sel4_tensor with twice the simdgroups and cells per step and about a quarter of the threadgroup
+// memory, so that more threadgroups run at a time. The lists (kernel_flash_attn_ext_sel_runs) name runs of 4 neighbouring cells
+// with one bit per cell and query row, the mask itself is read again only if it holds values other than 0 and -INF.
+// Every lane keeps its scores in registers. The weights of a row are relative to a score M that stays until a score exceeds it
+// by more than 8, so a step needs no exchange between the simdgroups.
+// Simdgroup s scores 16 of the C cells of a step over all dimensions, then sums the dimensions 32*s to 32*s + 31 of V.
+// QDEV: the queries lie behind the result in the buffer of the op as half, else in the threadgroup memory
+template<typename block_t, short DK, short HG, bool QDEV>
+kernel void kernel_flash_attn_ext_sel8_tensor(
+        constant ggml_metal_kargs_flash_attn_ext_vec & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * mask,
+        device const uint * idx,
+        device       char * dst,
+        device       half * qh,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NSG = DK/32;
+    constexpr short NT  = NW*NSG;
+    constexpr short H   = 32;     // rows of the products
+    constexpr short GT  = H/HG;   // query rows
+    constexpr short CS  = 16;     // cells per simdgroup and step
+    constexpr short C   = CS*NSG;
+    constexpr short R   = C/4;    // runs per step
+    constexpr short NE  = H*CS/NW; // scores per lane
+    constexpr short NP  = NE/4;
+
+    static_assert(DK % 128 == 0, "a simdgroup sums 32 dimensions of V, a step has whole products of 32 cells");
+
+    const short tiitg = sgitg*NW + tiisg;
+
+    threadgroup half        * sp = (threadgroup half        *) shmem;       // [H, C]          weights, relative to exp(M)
+    threadgroup float       * sx = (threadgroup float       *) shmem;       // [H, NSG, CS/4]  in the same place: largest scores, at the end the sums
+    threadgroup uint        * se = (threadgroup uint        *) (sp + H*C);  // [2, R]          runs of this and of the next step
+    threadgroup float       * sm = (threadgroup float       *) (se + 2*R);  // [H]             M
+    threadgroup float       * sr = (threadgroup float       *) (sm + H);    // [H]             scale of O per row
+    threadgroup atomic_uint * sf = (threadgroup atomic_uint *) (sr + H);    // [1]             a score exceeds its M by more than 8
+    threadgroup half        * sq = (threadgroup half        *) (sf + 4);    // [H, DK]         queries, not with QDEV
+
+    const int iq1 = tgpig[0]*GT;
+    const int ikv = tgpig[1];
+    const int iq3 = tgpig[2];
+
+    const int nh   = args.ne02/args.ne_12_2; // heads per K/V head
+    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+    const int ng   = (args.ne31 + GT - 1)/GT;
+
+    q += iq1*args.nb01 + (ikv*nh)*args.nb02 + iq3*args.nb03;
+    k += ikv*args.nb12 + ikv3*args.nb13;
+    v += ikv*args.nb22 + ikv3*args.nb23;
+
+    mask += iq1*args.nb31 + (iq3%args.ne33)*args.nb33;
+
+    idx += ((int64_t) (iq3%args.ne33)*ng + tgpig[0])*(GT*args.n_kv_max_padded + 1);
+    qh  += (((int64_t) iq3*args.ne_12_2 + ikv)*ng + tgpig[0])*(H*DK);
+
+    const bool soft = idx[0] & 1;       // the mask holds other values than 0 and -INF
+    const int  nrun = (int) (idx[0] >> 1);
+
+    device const uint * pidx = idx + 1;
+
+    // the queries, with the scale folded in. rows that do not exist are zero and not stored
+    for (int i = tiitg; i < H*DK/4; i += NT) {
+        const int j  = i/(DK/4);
+        const int it = j/HG;
+        const int ih = j%HG;
+
+        float4 q4 = 0.0f;
+        if (ih < nh && iq1 + it < args.ne01) {
+            q4 = ((device const float4 *) (q + it*args.nb01 + ih*args.nb02))[i%(DK/4)];
+        }
+
+        if (QDEV) {
+            ((device half4 *) qh)[i] = half4(q4*args.scale);
+        } else {
+            ((threadgroup half4 *) sq)[i] = half4(q4*args.scale);
+        }
+    }
+
+    if (tiitg < H) {
+        sm[tiitg] = -FLT_MAX/2;
+    }
+
+    if (tiitg < R) {
+        se[tiitg] = tiitg < nrun ? pidx[tiitg] : 0;
+    }
+
+    if (tiitg == 0) {
+        atomic_store_explicit(sf, 0u, memory_order_relaxed);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+
+    constexpr auto dqk = matmul2d_descriptor(H, CS, 32, false, true,  false, matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto dpv = matmul2d_descriptor(H, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+
+    matmul2d<dqk, execution_simdgroup> mm_qk;
+    matmul2d<dpv, execution_simdgroup> mm_pv;
+
+    auto tp = tensor(sp, dextents<int32_t, 2>(C, H));
+
+    auto rk = mm_qk.template get_right_input_cooperative_tensor<half, half, float>(); // [CS, 32] cells, dimensions
+    auto rv = mm_pv.template get_right_input_cooperative_tensor<half, half, float>(); // [32, 32] cells, dimensions
+
+    auto cs = mm_qk.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tp)>, remove_addrspace_t<decltype(rk)>, float>();
+    auto co = mm_pv.template get_destination_cooperative_tensor<remove_addrspace_t<decltype(tp)>, remove_addrspace_t<decltype(rv)>, float>();
+
+    FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+        if (co.is_valid_element(i)) {
+            co[i] = 0.0f;
+        }
+    }
+
+    // sums of the weights: 4 neighbouring scores of a lane belong to one row
+    float S[NP];
+
+    FOR_UNROLL (short i = 0; i < NP; ++i) {
+        S[i] = 0.0f;
+    }
+
+    bool raise = true;
+
+    short is = 0; // which half of se holds this step
+
+    for (int ir = 0; ir < nrun; ir += R) {
+        threadgroup const uint * sc = se + is*R + sgitg*(CS/4);
+
+        // Q*K^T of this simdgroup's cells
+        FOR_UNROLL (uint16_t i = 0; i < cs.get_capacity(); ++i) {
+            if (cs.is_valid_element(i)) {
+                cs[i] = 0.0f;
+            }
+        }
+
+        #pragma clang loop unroll(disable)
+        for (short d = 0; d < DK; d += 32) {
+            // M5: a thread holds runs of 4 consecutive dimensions of one cell
+            FOR_UNROLL (uint16_t i = 0; i < rk.get_capacity(); i += 4) {
+                const auto ix = rk.get_multidimensional_index(i);
+                const uint e = sc[ix[1]/4];
+
+                half4 x = half4(0.0h);
+                if (e & (0x1111u << (ix[1]%4))) {
+                    x = fa_sel_row<block_t>::at4(k + (uint64_t) ((e >> 16)*4 + ix[1]%4)*args.nb11, d + ix[0]);
+                }
+
+                rk[i] = x.x; rk[i + 1] = x.y; rk[i + 2] = x.z; rk[i + 3] = x.w;
+            }
+
+            if (QDEV) {
+                auto tqd = tensor(qh + d, dextents<int32_t, 2>(32, H), array<int, 2>({1, DK}));
+
+                mm_qk.run(tqd, rk, cs);
+            } else {
+                auto tqd = tensor(sq + d, dextents<int32_t, 2>(32, H), array<int, 2>({1, DK}));
+
+                mm_qk.run(tqd, rk, cs);
+            }
+        }
+
+        // -INF for cells that the row does not see
+        float s[NE];
+
+        FOR_UNROLL (short i = 0; i < NE; ++i) {
+            const auto ix = cs.get_multidimensional_index(i);
+            const short it = ix[1]/HG;
+            const short c  = ix[0]%4;
+            const uint  e  = sc[ix[0]/4];
+
+            const bool seen = ix[1]%HG < nh && ((e >> (it*4 + c)) & 1u);
+
+            s[i] = seen ? (float) cs[i] : -INFINITY;
+
+            if (soft && seen) {
+                s[i] += (float) ((device const half *) (mask + it*args.nb31))[(e >> 16)*4 + c];
+            }
+        }
+
+        // the first step and those with a score far above M
+        while (true) {
+            if (raise) {
+                FOR_UNROLL (short i = 0; i < NP; ++i) {
+                    const auto ix = cs.get_multidimensional_index(i*4);
+
+                    sx[(ix[1]*NSG + sgitg)*(CS/4) + ix[0]/4] = max(max(s[i*4], s[i*4 + 1]), max(s[i*4 + 2], s[i*4 + 3]));
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tiitg < H) {
+                    float m = -INFINITY;
+                    FOR_UNROLL (short i = 0; i < R; ++i) {
+                        m = max(m, sx[tiitg*R + i]);
+                    }
+
+                    float ms = 1.0f;
+                    if (m > sm[tiitg] + 8.0f) {
+                        ms = exp(sm[tiitg] - m);
+                        sm[tiitg] = m;
+                    }
+
+                    sr[tiitg] = ms;
+                }
+
+                if (tiitg == 0) {
+                    atomic_store_explicit(sf, 0u, memory_order_relaxed);
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // O = diag(ms)*O
+                FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+                    if (co.is_valid_element(i)) {
+                        co[i] *= sr[co.get_multidimensional_index(i)[1]];
+                    }
+                }
+
+                FOR_UNROLL (short i = 0; i < NP; ++i) {
+                    S[i] *= sr[cs.get_multidimensional_index(i*4)[1]];
+                }
+            }
+
+            float add[NP];
+            bool  over = false;
+
+            FOR_UNROLL (short i = 0; i < NP; ++i) {
+                const auto ix = cs.get_multidimensional_index(i*4);
+                const float M = sm[ix[1]];
+
+                const float4 x = float4(s[i*4], s[i*4 + 1], s[i*4 + 2], s[i*4 + 3]) - M;
+                const float4 p = float4(half4(exp(x)));
+
+                over   = over || max(max(x.x, x.y), max(x.z, x.w)) > 8.0f;
+                add[i] = p.x + p.y + p.z + p.w;
+
+                ((threadgroup half4 *) (sp + ix[1]*C + sgitg*CS))[ix[0]/4] = half4(p);
+            }
+
+            if (over && !raise) {
+                atomic_store_explicit(sf, 1u, memory_order_relaxed);
+            }
+
+            // the runs of the next step
+            if (tiitg < R) {
+                se[(1 - is)*R + tiitg] = ir + R + tiitg < nrun ? pidx[ir + R + tiitg] : 0;
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (!raise && atomic_load_explicit(sf, memory_order_relaxed) != 0) {
+                raise = true;
+
+                // no lane writes the shared memory before all have read the flag
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+
+            FOR_UNROLL (short i = 0; i < NP; ++i) {
+                S[i] += add[i];
+            }
+
+            raise = false;
+            break;
+        }
+
+        // O += P*V
+        #pragma clang loop unroll(disable)
+        for (short c = 0; c < C; c += 32) {
+            if (ir + c/4 >= nrun) {
+                break;
+            }
+
+            // M5: a thread holds runs of 4 consecutive dimensions of one cell
+            FOR_UNROLL (uint16_t i = 0; i < rv.get_capacity(); i += 4) {
+                const auto ix = rv.get_multidimensional_index(i);
+                const uint e = se[is*R + (c + ix[1])/4];
+
+                half4 x = half4(0.0h);
+                if (e & (0x1111u << (ix[1]%4))) {
+                    x = fa_sel_row<block_t>::at4(v + (uint64_t) ((e >> 16)*4 + ix[1]%4)*args.nb21, sgitg*32 + ix[0]);
+                }
+
+                rv[i] = x.x; rv[i + 1] = x.y; rv[i + 2] = x.z; rv[i + 3] = x.w;
+            }
+
+            auto tpc = tensor(sp + c, dextents<int32_t, 2>(32, H), array<int, 2>({1, C}));
+
+            mm_pv.run(tpc, rv, co);
+        }
+
+        // the next step overwrites the weights and the runs
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        is = 1 - is;
+    }
+
+    FOR_UNROLL (short i = 0; i < NP; ++i) {
+        const auto ix = cs.get_multidimensional_index(i*4);
+
+        sx[(ix[1]*NSG + sgitg)*(CS/4) + ix[0]/4] = S[i];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg < H) {
+        float sum = 0.0f;
+        FOR_UNROLL (short i = 0; i < R; ++i) {
+            sum += sx[tiitg*R + i];
+        }
+
+        sr[tiitg] = sum == 0.0f ? 0.0f : 1.0f/sum;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float * pd = (device float *) dst + ((uint64_t) iq3*args.ne2*args.ne1 + (uint64_t) iq1*args.ne1 + ikv*nh)*DK + sgitg*32;
+
+    FOR_UNROLL (uint16_t i = 0; i < co.get_capacity(); ++i) {
+        if (co.is_valid_element(i)) {
+            const auto ix = co.get_multidimensional_index(i);
+            const int it = ix[1]/HG;
+            const int ih = ix[1]%HG;
+
+            if (ih < nh && iq1 + it < args.ne01) {
+                pd[((uint64_t) it*args.ne1 + ih)*DK + ix[0]] = co[i]*sr[ix[1]];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_sel8_tensor<half, 256, 8, true>) flash_attn_ext_sel8_tensor_t;
+
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_f16_dk128_h8")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 128, 8, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_f16_dk128_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 128, 16, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_f16_dk256_h8")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 256, 8, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_f16_dk256_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 256, 16, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_q8_0_dk128_h8")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 128, 8, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_q8_0_dk128_h16")]]          kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 128, 16, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_q8_0_dk256_h8")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 8, true>;
+template [[host_name("kernel_flash_attn_ext_sel8q_tensor_q8_0_dk256_h16")]]          kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 16, true>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_f16_dk128_h8")]]             kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 128, 8, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_f16_dk128_h16")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 128, 16, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_f16_dk256_h8")]]             kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 256, 8, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_f16_dk256_h16")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<half, 256, 16, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk128_h8")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 128, 8, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk128_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 128, 16, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk256_h8")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 8, false>;
+template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk256_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 16, false>;
+
 #endif // OS 26.2
 
 #endif // GGML_METAL_HAS_TENSOR

@@ -720,6 +720,28 @@ struct test_set_rows : public test_case {
     }
 };
 
+// Exercise direct TOP_K, not ARGMAX: only the fallback sort shader compared signed integers.
+struct test_top_k_one_negative : public test_top_k {
+    explicit test_top_k_one_negative(int64_t n) : test_top_k(GGML_TYPE_F32, {n, 3, 1, 1}, 1) {}
+
+    // k = 1 has exactly one valid ID per row, not just one set for the entire tensor.
+    double err(const float * a, const float * b, size_t n) override {
+        return std::equal(a, a + n, b) ? 0.0 : INFINITY;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_top_k::initialize_tensors(ctx);
+        std::vector<float> row(ne[0]);
+        for (int64_t r = 0; r < ne[1]; ++r) {
+            for (int64_t i = 0; i < ne[0]; ++i) {
+                row[i] = -2.0f - float(i);
+            }
+            row[r == 0 ? 1 : r == 1 ? ne[0]/2 : ne[0] - 1] = -1.0f;
+            ggml_backend_tensor_set(input, row.data(), r * input->nb[1], row.size() * sizeof(float));
+        }
+    }
+};
+
 // GGML_OP_ARGMAX
 struct test_argmax : public test_case {
     // lives in other.cpp, its fused cases too
@@ -774,7 +796,7 @@ struct test_argmax : public test_case {
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<float> data(t->ne[0]);
                     for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
+                        data[i] = r % 2 == 0 ? -1 - i : i;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
@@ -799,6 +821,46 @@ struct test_argmax : public test_case {
 
     double max_nmse_err() override {
         return 0.0;
+    }
+};
+
+// Ties both inside a workgroup and between workgroups. These maxima all belong
+// to lane zero in the original Vulkan reduction; it must retain the first ID.
+struct test_argmax_lane_ties : public test_argmax {
+    test_argmax_lane_ties() : test_argmax(GGML_TYPE_F32, {200058, 3, 1, 1}) {}
+
+    std::string vars() override { return test_argmax::vars() + ",lane_ties=1"; }
+    bool run_whole_graph() override { return true; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_get_tensor(ctx, "a");
+        for (int r = 0; r < 3; ++r) {
+            const int stride = 128 << r;
+            std::vector<float> row(ne[0], -3.0f);
+            row[stride] = row[2*stride] = row[3*stride] = -1.0f;
+            ggml_backend_tensor_set(a, row.data(), r * a->nb[1], row.size() * sizeof(float));
+        }
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        GGML_ASSERT(n == 3);
+        bool first = true;
+        for (size_t r = 0; r < n; ++r) {
+            const float stride = float(128 << r);
+            for (float id : {a[r], b[r]}) {
+                if (id != stride && id != 2*stride && id != 3*stride) {
+                    return INFINITY;
+                }
+            }
+            first = first && a[r] == stride;
+        }
+        return first ? 0.0 : 1.0;
+    }
+
+    // CPU and other backends may legitimately return a different maximum.
+    double max_err(ggml_backend_t backend) override {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0 ? 0.0 : 1.0;
     }
 };
 
@@ -4482,6 +4544,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_count_equal(GGML_TYPE_F32, {4, 5000, 1, 1}, same_src));
     }
 
+    test_cases.emplace_back(new test_top_k_one_negative(257));
+    test_cases.emplace_back(new test_top_k_one_negative(200058));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,    1, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}));
@@ -4494,6 +4558,15 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax_lane_ties());
+    // A few long rows that Vulkan can run as a TOP_K(k=1) tournament.
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {24577,  1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {129023, 3, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 8, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200058, 8, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {24577,  1, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 2, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200058, 2, 1, 1}, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -5512,6 +5585,11 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200000, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200000, 8, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200058, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {200058, 4, 1, 1}));
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));

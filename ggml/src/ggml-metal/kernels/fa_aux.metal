@@ -568,6 +568,135 @@ typedef decltype(kernel_flash_attn_ext_sel_idx<4>) flash_attn_ext_sel_idx_t;
 template [[host_name("kernel_flash_attn_ext_sel_idx_2")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<2>;
 template [[host_name("kernel_flash_attn_ext_sel_idx_4")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<4>;
 
+// the bits of 4 neighbouring cells that a mask row sees. soft: one of them has another finite value than 0
+static inline uint fa_sel_run(device const half * pm, int i, int n, thread bool & soft) {
+    uint res = 0;
+    for (short c = 0; c < 4 && i*4 + c < n; ++c) {
+        const float x = pm[i*4 + c];
+        if (isfinite(x)) {
+            res |= 1u << c;
+            soft = soft || x != 0.0f;
+        }
+    }
+    return res;
+}
+
+// the lists of kernel_flash_attn_ext_sel8_tensor: the runs of 4 neighbouring cells that one of GT mask rows sees, in order.
+// First value: 2*number of runs + 1 if the mask holds other values than 0 and -INF. Then one value per run: number of the run in the
+// high 16 bits, bit 4*row + cell set if the row sees the cell
+template<short GT>
+kernel void kernel_flash_attn_ext_sel_runs(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const half * mask,
+        device       uint * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NLOCAL = 32; // max runs kept in registers per thread
+
+    const int i1 = tgpig[0];
+    const int i3 = tgpig[2];
+
+    device const char * pm = (device const char *) mask + i1*GT*args.nb31 + i3*args.nb33;
+    device uint * pidx = idx + ((int64_t) i3*((args.ne31 + GT - 1)/GT) + i1)*(GT*args.n_kv_max_padded + 1);
+
+    const int n_max = GT*args.n_kv_max_padded;
+    const short nr  = min((int) GT, args.ne31 - i1*GT);
+
+    const int n = (args.ne30 + 3)/4;
+    const int q = n/ntg.x;
+    const int r = n%ntg.x;
+
+    // each thread handles a contiguous slice of the mask rows
+    const int r0 = q*tiitg + min((int) tiitg, r);
+    const int r1 = r0 + q + (tiitg < r ? 1 : 0);
+
+    bool soft = false;
+    int  cnt  = 0;
+    uint local[NLOCAL];
+    for (int i = r0; i < r1; ++i) {
+        uint e = 0;
+        for (short g = 0; g < nr; ++g) {
+            e |= fa_sel_run((device const half *) (pm + g*args.nb31), i, args.ne30, soft) << (4*g);
+        }
+        if (e) {
+            if (cnt < NLOCAL) {
+                local[cnt] = ((uint) i << 16) | e;
+            }
+            cnt++;
+        }
+    }
+
+    const short sgitg = tiitg/NW;
+    const short tiisg = tiitg%NW;
+
+    threadgroup int tcount[8];
+
+    // simd_sum is a collective: all lanes must evaluate it. Twice the number of runs, the low bit collects soft
+    const int sg_sum  = simd_sum(cnt);
+    const int sg_soft = simd_sum((int) soft);
+    if (tiisg == 0) {
+        tcount[sgitg] = 2*sg_sum + (sg_soft > 0 ? 1 : 0);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int total = 0;
+    int any   = 0;
+    int base  = 0; // of this thread's slice in the list
+    for (short s = 0; s < ntg.x/NW; ++s) {
+        if (s < sgitg) {
+            base += tcount[s]/2;
+        }
+        total += tcount[s]/2;
+        any   |= tcount[s] & 1;
+    }
+
+    // exclusive prefix scan of the counts within the simdgroup
+    int incl = cnt;
+    for (int d = 1; d < NW; d <<= 1) {
+        const int v = simd_shuffle_up(incl, d);
+        if (tiisg >= d) {
+            incl += v;
+        }
+    }
+    base += incl - cnt;
+
+    if (tiitg == 0) {
+        pidx[0] = (uint) min(total, n_max)*2 + any;
+    }
+
+    pidx += 1;
+
+    const int nloc = min(cnt, (int) NLOCAL);
+    for (int j = 0; j < nloc && base + j < n_max; ++j) {
+        pidx[base + j] = local[j];
+    }
+
+    // more runs than the registers hold: read the mask again for the rest
+    if (cnt > nloc) {
+        int j = 0;
+        for (int i = r0; i < r1 && base + j < n_max; ++i) {
+            uint e = 0;
+            for (short g = 0; g < nr; ++g) {
+                e |= fa_sel_run((device const half *) (pm + g*args.nb31), i, args.ne30, soft) << (4*g);
+            }
+            if (e) {
+                if (j >= nloc) {
+                    pidx[base + j] = ((uint) i << 16) | e;
+                }
+                j++;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_sel_runs<4>) flash_attn_ext_sel_runs_t;
+
+template [[host_name("kernel_flash_attn_ext_sel_runs_2")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<2>;
+template [[host_name("kernel_flash_attn_ext_sel_runs_4")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<4>;
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 

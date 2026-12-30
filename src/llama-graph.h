@@ -7,6 +7,7 @@
 #include "llama-batch.h"
 #include "llama-hparams.h"
 #include "llama-adapter.h"
+#include "llama-ext.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -303,8 +304,9 @@ public:
     const int64_t n_expert;
 };
 
-// max number of spans pooled in one ubatch
-#define LLAMA_MAX_POOL_SPANS 64
+// true if the device of the buffer does not use it in place: a CPU buffer, or a host buffer that the GPU does not accept
+// the ops that read the buffer run on the CPU, or on a GPU after a copy
+bool llm_graph_buffer_cpu_only(ggml_backend_buffer_t buf);
 
 // max number of spans (questions and options) read by a decision head in one ubatch
 // the head is sized for this many spans, its compute buffer grows with n_tokens * n_spans
@@ -884,6 +886,9 @@ public:
     // [base, swa] device copies, made once per graph
     ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
 
+    // Global mask views of this graph only, keyed by first query row and row count.
+    std::map<std::pair<int64_t, int64_t>, ggml_tensor *> mask_chunks;
+
     // [base, swa] K/V cells of the banded attention, 0 = dense
     uint32_t n_kv_banded[2] = { 0, 0 };
     bool     banded         = false;
@@ -1182,6 +1187,9 @@ public:
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
+    // F32 copies of BF16 activations, see llm_graph_context::build_f32_input()
+    std::map<const ggml_tensor *, ggml_tensor *> f32_inputs;
+
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
@@ -1327,6 +1335,9 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // GET_ROWS of an embedding table, times the table's per-tensor weight scale if it has one
+    ggml_tensor * build_get_rows_scaled(ggml_tensor * w, ggml_tensor * ids) const;
+
     // MTP draft logits from the restricted draft head (llama_model::get_draft_head), nullptr if it does not apply
     ggml_tensor * build_draft_head(
               ggml_tensor * w,
@@ -1349,6 +1360,14 @@ struct llm_graph_context {
               const std::vector<std::pair<int64_t, int64_t>> & runs,
               ggml_tensor * extra_w,
               ggml_tensor * extra_ids) const;
+
+    // F32 copy of a BF16 activation, shared by the matmuls that read it with float weights
+    ggml_tensor * build_f32_input(ggml_tensor * cur) const;
+
+    // a + b and a * b, with a BF16 operand first if the other one is F32: the result takes the type of the first operand
+    // the operands are swapped only if they have the same shape, so that the broadcast does not change
+    ggml_tensor * build_add_act(ggml_tensor * a, ggml_tensor * b) const;
+    ggml_tensor * build_mul_act(ggml_tensor * a, ggml_tensor * b) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
@@ -1747,6 +1766,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
                 int64_t   i_row = 0) const; // first mask row of q_cur and bias_table
+
+    // make the outputs F32 with BF16 activations, and build the rest of the graph in F32
+    void build_out_f32() const;
 
     //
     // pooling

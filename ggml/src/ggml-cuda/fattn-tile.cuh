@@ -707,6 +707,7 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
         KQ_max_new[0] = KQ_max_new_shared[(threadIdx.y & ~(np-1)) + threadIdx.x % np];
         KQ_max_new[0] = warp_reduce_max<np>(KQ_max_new[0]);
     }
+    (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 
 #ifdef GGML_USE_HIP
     constexpr bool fp32_sum = std::is_same_v<T_acc, float2>;
@@ -1243,15 +1244,6 @@ static __global__ void flash_attn_tile(
         }
     }
 
-#ifdef GGML_USE_HIP
-    if constexpr (fp32_sum) {
-#pragma unroll
-        for (int i = 0; i < cpw * ((DVp/2)/warp_size); ++i) {
-            VKQ[i] = make_half2(VKQ_f2[i].x, VKQ_f2[i].y);
-        }
-    }
-#endif // GGML_USE_HIP
-
 #pragma unroll
     for (int jc0 = 0; jc0 < cpw; ++jc0) {
         KQ_sum[jc0] = warp_reduce_sum<warp_size>(KQ_sum[jc0]);
@@ -1270,6 +1262,16 @@ static __global__ void flash_attn_tile(
 
         if (threadIdx.y % np != 0) {
 #ifdef FAST_FP16_AVAILABLE
+#ifdef GGML_USE_HIP
+            if constexpr (fp32_sum) {
+                // FP16 ends at 65,504 and the total of a long text can be larger: the quotient total/(sum of the weights) is not larger than the values
+                const float KQ_sum_inv = KQ_sum[0] == 0.0f ? 0.0f : 1.0f/KQ_sum[0];
+#pragma unroll
+                for (int i = 0; i < (DVp/2)/warp_size; ++i) {
+                    VKQ[i] = make_half2(VKQ_f2[i].x*KQ_sum_inv, VKQ_f2[i].y*KQ_sum_inv);
+                }
+            }
+#endif // GGML_USE_HIP
             constexpr int cpy_ne_D = cpy_ne < (DVp/2)/warp_size ? cpy_ne : (DVp/2)/warp_size;
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size*cpy_ne_D) {
@@ -1303,6 +1305,14 @@ static __global__ void flash_attn_tile(
                 ggml_cuda_memcpy_1<cpy_ne_D*4>(tmp, &VKQ_combine[(threadIdx.y + ip)*(DVp/2) + i0 + threadIdx.x*cpy_ne_D]);
 #pragma unroll
                 for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
+#ifdef GGML_USE_HIP
+                    if constexpr (fp32_sum) {
+                        const float2 val = __half22float2(tmp[i1]);
+                        VKQ_f2[i0/warp_size + i1].x += val.x*KQ_sum_combine[threadIdx.y + ip];
+                        VKQ_f2[i0/warp_size + i1].y += val.y*KQ_sum_combine[threadIdx.y + ip];
+                        continue;
+                    }
+#endif // GGML_USE_HIP
                     VKQ[i0/warp_size + i1] += tmp[i1];
                 }
             }
@@ -1341,6 +1351,13 @@ static __global__ void flash_attn_tile(
             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
 #pragma unroll
             for (int i0 = 0; i0 < DVp/2; i0 += warp_size) {
+#ifdef GGML_USE_HIP
+                if constexpr (fp32_sum) {
+                    VKQ_f2[jc0*((DVp/2)/warp_size) + i0/warp_size].x *= KQ_max_scale;
+                    VKQ_f2[jc0*((DVp/2)/warp_size) + i0/warp_size].y *= KQ_max_scale;
+                    continue;
+                }
+#endif // GGML_USE_HIP
                 VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size] *= KQ_max_scale_h2;
             }
 #else
@@ -1390,12 +1407,18 @@ static __global__ void flash_attn_tile(
 #endif // GGML_USE_HIP
 #pragma unroll
             for (int i1 = 0; i1 < cpy_ne_D; ++i1) {
-                tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
 #ifdef GGML_USE_HIP
+                if constexpr (fp32_sum) {
+                    tmp[i1] = VKQ_f2[jc0*((DVp/2)/warp_size) + i0/warp_size + i1];
+                } else {
+                    tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
+                }
                 if constexpr (dst_sum) {
                     tmp[i1].x += sum[i1].x;
                     tmp[i1].y += sum[i1].y;
                 }
+#else
+                tmp[i1] = __half22float2(VKQ[jc0*((DVp/2)/warp_size) + i0/warp_size + i1]);
 #endif // GGML_USE_HIP
                 tmp[i1].x = fattn_normalize(tmp[i1].x, rowsum);
                 tmp[i1].y = fattn_normalize(tmp[i1].y, rowsum);

@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -576,6 +577,10 @@ llama_context::llama_context(
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+
+    // resolved for each reserve, see resolve_act_type()
+    cparams.act_type_req = params.type_act;
+    cparams.act_type     = GGML_TYPE_F32;
 
     // the Hy4 flash pools gather their members from a single KV stream
     if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
@@ -1454,6 +1459,148 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     return fa_auto_disabled;
 }
 
+void llama_context::resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs) {
+    cparams.act_type = GGML_TYPE_F32;
+
+    if (cparams.act_type_req == GGML_TYPE_F32) {
+        return;
+    }
+
+    const ggml_type act_type = cparams.act_type_req;
+
+    std::string reason;
+    std::set<ggml_backend_dev_t> devs;
+
+    if (!llm_arch_supports_act_bf16(model.arch)) {
+        reason = "the model architecture is not supported";
+    } else if (loras && !loras->empty()) {
+        reason = "LoRA adapters are not supported";
+    } else if (cparams.cb_eval) {
+        // eval callbacks (imatrix, cvector-generator) read the activations as F32
+        reason = "eval callbacks are not supported";
+    } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        reason = "the tensor split mode is not supported";
+    } else if (!cparams.offload_kqv) {
+        reason = "the KV cache must be offloaded";
+    } else if (cparams.moe_cache_size > 0) {
+        reason = "the MoE cache is not supported";
+    } else {
+        // the CPU backend accepts most ops with any type in supports_op, so the check below cannot test the layers on the CPU
+        for (int il = 0; il <= (int) model.hparams.n_layer_all; ++il) {
+            ggml_backend_dev_t dev = il < (int) model.hparams.n_layer_all ? model.dev_layer(il) : model.dev_output();
+            if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                reason = il < (int) model.hparams.n_layer_all ? "layer " + std::to_string(il) + " is on the CPU" : "the output layer is on the CPU";
+                break;
+            }
+            devs.insert(dev);
+        }
+    }
+
+    // every op of the prompt and token graphs that reads or writes the activation type must be supported by the device that runs it
+    // the graphs are checked before they reach the scheduler, which aborts on an op that no backend supports
+    if (reason.empty()) {
+        // the device of a weight or KV tensor that a GPU uses in place, else nullptr
+        auto buffer_dev = [](const ggml_tensor * t) -> ggml_backend_dev_t {
+            t = t->view_src ? t->view_src : t;
+            if (t->buffer == nullptr || llm_graph_buffer_cpu_only(t->buffer)) {
+                return nullptr;
+            }
+            return ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+        };
+
+        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+        // the prompt graph with all sequences and with one, and the token graph
+        std::vector<std::pair<uint32_t, uint32_t>> shapes = { { n_tokens, n_seqs }, { n_seqs, n_seqs } };
+        if (n_seqs > 1) {
+            shapes.push_back({ n_tokens, 1 });
+        }
+
+        cparams.act_type = act_type;
+
+        // the backends check the result type of a matmul, but not always the types of the other ops
+        // so at least one matmul must write the activation type
+        bool mm_writes_act = false;
+
+        for (const auto & [n_tokens_probe, n_seqs_probe] : shapes) {
+            ggml_cgraph * gf = graph_build_reserve(n_tokens_probe, n_seqs_probe, std::min(n_tokens_probe, cparams.n_outputs_max), mctx);
+            if (!gf) {
+                throw std::runtime_error("failed to build graph for the activation type check");
+            }
+
+            for (int i = 0; i < ggml_graph_n_nodes(gf) && reason.empty(); ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+
+                bool uses_act_type = node->type == act_type;
+                ggml_backend_dev_t dev_node = nullptr;
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] == nullptr) {
+                        continue;
+                    }
+                    uses_act_type = uses_act_type || node->src[j]->type == act_type;
+                    dev_node = dev_node ? dev_node : buffer_dev(node->src[j]);
+                }
+                if (!uses_act_type) {
+                    continue;
+                }
+
+                // a matmul with weights in host memory must read and write F32, see llm_graph_f32_act()
+                // build_lora_mm() and build_lora_mm_id() do this, this check catches the other matmuls
+                const bool is_mm = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
+                const ggml_tensor * w = is_mm ? (node->src[0]->view_src ? node->src[0]->view_src : node->src[0]) : nullptr;
+                if (w && w->buffer != nullptr && buffer_dev(w) == nullptr && (node->type == act_type || node->src[1]->type == act_type)) {
+                    reason = format("the weights of %s (%s) are in host memory", ggml_op_desc(node), node->name);
+                    break;
+                }
+
+                // a node with a weight or KV source runs on the device of that source, the others can run on any layer device
+                ggml_backend_dev_t dev_bad = nullptr;
+                if (dev_node) {
+                    dev_bad = ggml_backend_dev_supports_op(dev_node, node) ? nullptr : dev_node;
+                } else {
+                    for (ggml_backend_dev_t dev : devs) {
+                        if (!ggml_backend_dev_supports_op(dev, node)) {
+                            dev_bad = dev;
+                            break;
+                        }
+                    }
+                }
+                if (dev_bad) {
+                    reason = format("%s (%s) is not supported on %s", ggml_op_desc(node), node->name, ggml_backend_dev_name(dev_bad));
+                }
+                mm_writes_act = mm_writes_act || (is_mm && node->type == act_type);
+            }
+
+            if (!reason.empty()) {
+                break;
+            }
+        }
+
+        if (reason.empty() && !mm_writes_act) {
+            reason = format("no matmul writes a %s result", ggml_type_name(act_type));
+        }
+
+        cparams.act_type = GGML_TYPE_F32;
+    }
+
+    if (reason.empty()) {
+        cparams.act_type = act_type;
+    }
+
+    // sched_reserve() runs again after setting changes, log only a new result
+    const std::string msg = reason.empty() ?
+        format("act_type = %s", ggml_type_name(act_type)) :
+        format("act_type = %s is not used, %s - using f32", ggml_type_name(act_type), reason.c_str());
+    if (msg != act_type_msg) {
+        act_type_msg = msg;
+        if (reason.empty()) {
+            LLAMA_LOG_INFO("%s: %s\n", __func__, msg.c_str());
+        } else {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, msg.c_str());
+        }
+    }
+}
+
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> users;
     for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
@@ -1919,6 +2066,10 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: worst-case: n_tokens = %d, n_seqs = %d, n_outputs = %d\n", __func__, n_tokens, n_seqs, n_outputs);
 
+    // the fused-op probes use F32 activations, the activation type is resolved after them
+    // a fused op without a BF16 version on its device makes the whole context use F32, the op is not unfused
+    cparams.act_type = GGML_TYPE_F32;
+
     // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
     const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
 
@@ -1940,6 +2091,8 @@ void llama_context::sched_reserve() {
 
     // only the recreate above uses the memory parameters
     params_mem.mem_other = nullptr;
+
+    resolve_act_type(mctx.get(), n_seqs);
 
     // the MoE cache borrows the part of the compute buffer that only the large ubatches use
     // only the main decoder uses the borrowed layers
@@ -5096,6 +5249,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // Device embeddings can replace the worst-case graph reservation used for text prefill.
+    if (batch_inp.has_device_embd()) {
+        sched_need_reserve = true;
+    }
+
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
 
@@ -5374,10 +5532,13 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     const size_t lm_one_pass_floor = lm_floor_env != nullptr && this->lm_prompt_lend && (lm_window == 0 || lm_share != nullptr || lm_grow_floor <= lm_pool_reserve) ?
         (size_t) std::max(0, atoi(lm_floor_env)) << 20 : 0;
     // LLAMA_MOE_PROMPT_LEND_SHORT=1 (default off): a windowed prompt whose group does not fit borrows the measured difference once instead of
-    // splitting the group. Not measured yet
-    static const bool lm_lend_short = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr && atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0;
+    // splitting the group. On by itself with LLAMA_SERVER_PROMPT_GROUP_SHARED: split groups read a prompt at 0.76x there
+    static const bool lm_group_shared = getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED") != nullptr && atoi(getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED")) > 0;
+    static const bool lm_lend_short   = getenv("LLAMA_MOE_PROMPT_LEND_SHORT") != nullptr ? atoi(getenv("LLAMA_MOE_PROMPT_LEND_SHORT")) != 0 : lm_group_shared;
     const bool lm_lend_topup = lm_prompt_lend || (this->lm_prompt_lend && lm_lend_short);
     int        lm_ub_max      = this->lm_ub_max;
+    // LLAMA_MOE_PROMPT_JOIN was measured with large groups only, so a windowed group does not join
+    const int lm_n_join = lm_window == 0 || lm_share != nullptr ? lm_join() : 0;
     // LLAMA_MOE_LAYER_MAJOR_SMALL=<n> (default 0 = off): up to n short ubatches of a prompt (more than llama_moe_cache::n_small_max
     // tokens, fewer than the prefetch takes) join the group and read its expert copies. Such a piece ends at a checkpoint cut when the
     // prompt length leaves a small remainder: on its own it is a sweep over all layers and ends the group, so the ubatches after it
@@ -5726,6 +5887,12 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         if (lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
             lm_grow_headroom = llama_lm_grow_headroom_capped(lm_grow_headroom, need(ub_max, !lm_sync_mode) - lm_pool_reserve, lm_pool_reserve,
                 lm_floor_adaptive, lm_headroom_cap);
+        }
+        // a shortened group (LLAMA_SERVER_PROMPT_GROUP_SHARED) keeps free what the pools need, as with a small --batch-size: a loan for more
+        // takes about 90 ms of each group (RTX 4060 Ti behind PCIe 3.0). It does not join products, so without the memory for that
+        if (lm_window > 0 && lm_share == nullptr && lm_group_shared) {
+            const size_t pool = lm_pool_reserve - (lm_join() > 0 ? std::min(lm_pool_reserve, (size_t) 64 << 20) : 0);
+            lm_grow_headroom = std::min(lm_grow_headroom, std::max(pool, (size_t) 256 << 20));
         }
         if (lm_verbose && lm_floor_adaptive && lm_grow_floor > lm_pool_reserve) {
             LLAMA_LOG_INFO("%s: grow floor adaptive: %.2f MiB kept free while the group grows (" LLAMA_LM_RESERVE_AUTO_MARKER ")\n", __func__,
@@ -6200,10 +6367,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         // LLAMA_MOE_PROMPT_JOIN: the products of the members with one expert tensor directly after each other, then what follows each of them.
         // The down products have large outputs (8 rows of n_embd per token), so only a few members at a time
         auto join_width = [&](size_t s) -> size_t {
-            if (lm_join() == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
+            if (lm_n_join == 0 || by_member || early_mix || b - a < 2 || order[s] == nullptr || strstr(order[s]->name, "_exps") == nullptr) {
                 return 1;
             }
-            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_join() : b - a;
+            return strstr(order[s]->name, "ffn_down_exps") != nullptr ? (size_t) lm_n_join : b - a;
         };
         for (size_t s = 0, s_end; s < n_pieces; s = s_end) {
             s_end = s + 1;
@@ -6678,7 +6845,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         ggml_backend_sched_set_prefetch_hold(sched.get(), by_member);
-        lm_join_set(b - a);
+        lm_join_set(lm_n_join > 0 ? b - a : 0);
         ggml_status st = run(g);
         lm_join_set(0);
         ggml_backend_sched_set_prefetch_hold(sched.get(), false);
@@ -7850,27 +8017,12 @@ static void ubatch_prepare_reserve(
     }
 }
 
-ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
-    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
-
+ggml_cgraph * llama_context::graph_build_reserve(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx) {
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
-
-    sched_slots_free();
-
-    ggml_backend_sched_reset(sched.get());
-    moe_cache_ids.clear();
-
-    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    gf_res_prev_active = nullptr;
-    gf_small_epoch++;
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -7893,6 +8045,30 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * gf = model.build_graph(gparams);
 
+    this->n_outputs = save_n_outputs;
+
+    return gf;
+}
+
+ggml_cgraph * llama_context::graph_reserve(
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+    LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
+    GGML_ASSERT(n_outputs >= 1);
+
+    sched_slots_free();
+
+    ggml_backend_sched_reset(sched.get());
+    moe_cache_ids.clear();
+
+    // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_small_epoch++;
+
+    auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx);
+
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
         llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
@@ -7900,7 +8076,6 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
-    this->n_outputs = save_n_outputs;
 
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
     for (auto & backend : backends) {
@@ -7913,7 +8088,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // initialize scheduler with the specified graph
-    prefetch_n_tokens = n_tokens;
+    prefetch_n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // as graph_build_reserve rounds it
     if (split_only) {
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
@@ -10105,7 +10280,12 @@ size_t llama_context::kv_lend_dev_free() const {
             res = std::min(res, fr);
         }
     }
-    return res;
+    // for tests: a card that is full, without filling it
+    static const size_t hide = [] {
+        const char * e = getenv("LLAMA_KV_LEND_TEST_HIDE_MIB");
+        return e != nullptr ? (size_t) std::max(0, atoi(e)) << 20 : (size_t) 0;
+    }();
+    return res == SIZE_MAX ? res : res - std::min(res, hide);
 }
 
 uint32_t llama_context::kv_lend_extent() const {
@@ -10856,6 +11036,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
         d->kv_lend_release_compute();
     }
 
+    size_t rejected = 0;
     int res = 0;
     llama_moe_cache_carry carry; // both as in kv_lend_grow
     const std::shared_ptr<void> host_locks = llama_kv_lend_hold_locks(moe_cache.get());
@@ -10875,7 +11056,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
             kv_lend_release_compute();
         }
     } else {
-        res = kv_lend_grow_keep(n_new, kv_old, std::max(cache_old, kv_lend.cache_want), copied, cache_new);
+        res = kv_lend_grow_keep(n_new, kv_old, std::max(cache_old, kv_lend.cache_want), copied, cache_new, &rejected);
     }
     if (res == 3) {
         kv_lend.t_retry_us = kv_lend.cache_want != 0 ? ggml_time_us() : kv_lend.t_retry_us;
@@ -10896,7 +11077,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
         // the cache next to the smaller KV has to be made again
         cache_new = kv_lend_cache_size(kv_lend.n_phys, kv_lend_dev_bytes(memory.get()));
         moe_cache.reset();
-        if (kv_lend_rebuild(cache_new) && moe_cache) {
+        if (kv_lend_rebuild(cache_new, rejected) && moe_cache) {
             moe_cache->warm();
             if (!carry.groups.empty()) {
                 size_t n_carried = 0;
@@ -10926,7 +11107,7 @@ bool llama_context::kv_lend_shrink(uint32_t n_new, uint32_t need) {
 // returns 4: no memory, the KV has its old size, the cache has to be made again; 3: no memory, the KV has its old size, the cache may be
 // smaller; 2: done; 1: the KV has its new size, the cache has to be made again; 0: nothing has changed, the caller grows by making the cache
 // again (a device without chunk-mapped memory, a cache that would get too few slots)
-int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new) {
+int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache_old, bool & copied, size_t & cache_new, size_t * rejected) {
     if (!moe_cache->resizable() || kv_lend.broken || kv_lend.cache_want > kv_lend.cache_made) {
         static bool logged = false;
         if (!logged) {
@@ -11087,6 +11268,20 @@ int llama_context::kv_lend_grow_keep(uint32_t n_new, size_t kv_old, size_t cache
     }
     const size_t free1 = kv_lend_dev_free();
     if (free1 < kv_lend.free_keep) {
+        // On a full Windows CUDA card the next rebuild can map the same banks
+        // again, see zero free again, then tear them all down a second time.
+        static const bool skip = [] {
+            const char * e = getenv("LLAMA_KV_LEND_SKIP_REFUSED");
+            return e && strcmp(e, "1") == 0;
+        }();
+        if (skip && rejected && shrink && free1 == 0 && kv_lend.free_keep == (256u << 20) &&
+                !lm_prompt_lend && model.n_devices() == 1 && model.devices[0].dev &&
+                cache_new == cache_full && cache_new == kv_lend.cache_made) {
+            const auto reg = ggml_backend_dev_backend_reg(model.devices[0].dev);
+            if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && moe_cache->device_size() + (32u << 20) >= cache_new) {
+                *rejected = cache_new;
+            }
+        }
         LLAMA_LOG_WARN("%s: KV lend: the kept MoE cache leaves only %.2f MiB of device memory free, %.2f MiB are kept: it is made again\n", __func__,
             free1/1048576.0, kv_lend.free_keep/1048576.0);
         return 1;
@@ -11228,7 +11423,7 @@ bool llama_context::kv_lend_remake(uint32_t n_new, bool compact, bool & copied, 
 
 // the MoE cache and the compute buffers for the memory as it is now; with too little free device memory the cache gets smaller until both fit
 // false if nothing fits: then decode() refuses to run, and the next growth or decode tries again
-bool llama_context::kv_lend_rebuild(size_t cache_size) {
+bool llama_context::kv_lend_rebuild(size_t cache_size, size_t rejected) {
     const bool required = llama_moe_cache::required(model);
 
     kv_lend.broken     = false;
@@ -11250,7 +11445,12 @@ bool llama_context::kv_lend_rebuild(size_t cache_size) {
         lm_enabled = lm;
     }
 
-    for (size_t size = cache_size; ; ) {
+    const size_t first = rejected ? llama_kv_lend_rebuild_first(cache_size, rejected, kv_lend_dev_free()) : cache_size;
+    if (first < cache_size) {
+        LLAMA_LOG_INFO("%s: KV lend: skipped duplicate %.2f MiB cache, retrying at %.2f MiB (LLAMA_KV_LEND_SKIP_REFUSED)\n",
+                __func__, cache_size/1048576.0, first/1048576.0);
+    }
+    for (size_t size = first; ; ) {
         moe_cache.reset();
         const char * what = "the MoE cache";
         try {
@@ -11422,6 +11622,12 @@ void llama_context::opt_init(struct llama_model * model, struct llama_opt_params
     if (cparams.flash_attn) {
         LLAMA_LOG_INFO("%s: disabling flash attention, FLASH_ATTN_EXT has no backward pass\n", __func__);
         cparams.flash_attn = false;
+    }
+
+    // training keeps F32 activations, set before the reserve below
+    if (cparams.act_type_req != GGML_TYPE_F32) {
+        LLAMA_LOG_WARN("%s: act_type = %s is not used, training is not supported - using f32\n", __func__, ggml_type_name(cparams.act_type_req));
+        cparams.act_type_req = GGML_TYPE_F32;
     }
 
     // gradients cannot flow through the KV cache, so the attention reads the K and V of the current ubatch directly
@@ -11670,6 +11876,7 @@ llama_context_params llama_context_default_params() {
         /*.cb_eval_user_data           =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
+        /*.type_act                    =*/ GGML_TYPE_F32,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.n_ubatch_stride             =*/ 0,
@@ -11752,6 +11959,7 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_DEEPSEEK4 ||
             model->arch == LLM_ARCH_DEEPSEEK41 ||
             model->arch == LLM_ARCH_GLM_DSA ||
+            model->arch == LLM_ARCH_GLM_LOOP ||
             model->arch == LLM_ARCH_GLM5_NEXT ||
             model->arch == LLM_ARCH_DOTS3NOTE ||
             model->arch == LLM_ARCH_MISTRAL_LARGE4 ||
@@ -11815,6 +12023,11 @@ llama_context * llama_init_from_model(
                 return nullptr;
             }
         }
+    }
+
+    if (params.type_act != GGML_TYPE_F32 && params.type_act != GGML_TYPE_BF16) {
+        LLAMA_LOG_ERROR("%s: activation type %d is not supported, use f32 or bf16\n", __func__, (int) params.type_act);
+        return nullptr;
     }
 
     if (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED &&
@@ -12786,6 +12999,13 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+size_t llama_state_seq_set_data_cells(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id id, uint32_t & need) {
+    llama_kv_cache_restore_need = 0; // a failure before the KV cache is read must not report the last one
+    const size_t n = llama_state_seq_set_data_ext(ctx, src, size, id, 0);
+    need = n == 0 ? llama_kv_cache_restore_need : 0;
+    return n;
 }
 
 uint32_t llama_kv_lend_stuck_cells(const llama_context * ctx) {

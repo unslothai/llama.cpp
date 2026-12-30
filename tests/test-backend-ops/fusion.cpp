@@ -1437,6 +1437,7 @@ struct test_situ : public test_case {
     const std::array<int64_t, 3> ne; // n_ff, n_expert_used, n_tokens
     const float beta;
     const float lb;
+    const ggml_type type;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1446,13 +1447,19 @@ struct test_situ : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(ne, beta, lb);
+        return VARS_TO_STR4(type, ne, beta, lb);
     }
 
-    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f) : ne(ne), beta(beta), lb(lb) {}
+    // the unfused BF16 chain rounds after each of its 9 ops, the fused kernel once: NMSE ~9e-6
+    double max_nmse_err() override {
+        return type == GGML_TYPE_F32 ? test_case::max_nmse_err() : 5e-5;
+    }
+
+    test_situ(std::array<int64_t, 3> ne = {1152, 8, 1}, float beta = 4.0f, float lb = 25.0f, ggml_type type = GGML_TYPE_F32)
+        : ne(ne), beta(beta), lb(lb), type(type) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2]);
+        ggml_tensor * gu = ggml_new_tensor_3d(ctx, type, 2*ne[0], ne[1], ne[2]);
         ggml_set_name(gu, "gate_up");
         gu = ggml_scale(ctx, gu, 1.0f);
 
@@ -1680,11 +1687,15 @@ struct test_short_conv : public test_case {
 
 // the depth mix of Inkling 2 as mix() builds it: states = [stack; rms_norm(cur)], softmax of the scores against Q queries,
 // the weighted sum as [n, Q, T]; shared_norm: the norm of cur also has another use, so it is computed before the mix
+// mm: the weighted sum is a mul_mat over a transposed copy of the states, as for BF16 states, else an OUT_PROD
 struct test_depth_mix : public test_case {
     const int64_t n, B, Q, T;
     const bool    shared_norm;
     const int64_t cur_pad;
     const int64_t cur_off;
+    const ggml_type type_in;  // stack and cur
+    const ggml_type type_out; // the result
+    const bool      mm;
 
     std::vector<ggml_tensor *> verify;
 
@@ -1697,12 +1708,15 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR7(n, B, Q, T, shared_norm, cur_pad, cur_off);
+        return VARS_TO_STR10(type_in, type_out, mm, n, B, Q, T, shared_norm, cur_pad, cur_off);
     }
 
     test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
-                    int64_t cur_off = 0)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off) {}
+                    int64_t cur_off = 0, ggml_type type_in = GGML_TYPE_F32, ggml_type type_out = GGML_TYPE_F32, bool mm = false)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), type_in(type_in), type_out(type_out), mm(mm) {
+        // OUT_PROD reads and writes F32
+        GGML_ASSERT(mm || (type_in == GGML_TYPE_F32 && type_out == GGML_TYPE_F32));
+    }
 
     double max_nmse_err() override {
         return 5e-4;
@@ -1710,15 +1724,15 @@ struct test_depth_mix : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         verify.clear();
-        ggml_tensor * stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, B, T);
-        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n + cur_pad, T);
+        ggml_tensor * stack = ggml_new_tensor_3d(ctx, type_in, n, B, T);
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, type_in, n + cur_pad, T);
         ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, Q);
         ggml_set_name(stack, "stack");
         ggml_set_name(cur, "cur");
 
         // the rows of cur are cur_pad elements apart and start cur_off elements into the row (cur_off <= cur_pad)
         ggml_tensor * cur_rows = cur_pad == 0 ? ggml_reshape_3d(ctx, cur, n, 1, T) :
-            ggml_view_3d(ctx, cur, n, 1, T, cur->nb[1], cur->nb[1], cur_off * sizeof(float));
+            ggml_view_3d(ctx, cur, n, 1, T, cur->nb[1], cur->nb[1], cur_off * ggml_type_size(type_in));
 
         ggml_tensor * norm = ggml_rms_norm(ctx, cur_rows, 1e-6f);
         if (shared_norm) {
@@ -1732,7 +1746,15 @@ struct test_depth_mix : public test_case {
         ggml_tensor * states  = ggml_concat(ctx, stack, norm, 1);
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
-        ggml_tensor * out     = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        ggml_tensor * out     = nullptr;
+        if (mm) {
+            const ggml_type prev = ggml_get_compute_type(ctx);
+            ggml_set_compute_type(ctx, type_out);
+            out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            ggml_set_compute_type(ctx, prev);
+        } else {
+            out = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
+        }
         ggml_set_name(out, "out");
         verify.push_back(out);
         return out;
@@ -2021,11 +2043,12 @@ struct test_hc_prompt_fuse : public test_case {
     const int64_t n_embd;
     const int64_t n_lo;
     const int64_t n_tokens;
+    const int     sig; // test_qwen4exp_sig: some fusions of Metal are only for qwen4exp graphs
     ggml_tensor * hp    = nullptr;
     ggml_tensor * mixed = nullptr;
 
-    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64)
-        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens) {}
+    test_hc_prompt_fuse(int64_t n_embd = 256, int64_t n_lo = 320, int64_t n_tokens = 64, int sig = SIG_NONE)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), sig(sig) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -2033,7 +2056,7 @@ struct test_hc_prompt_fuse : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR3(n_embd, n_lo, n_tokens);
+        return VARS_TO_STR4(n_embd, n_lo, n_tokens, sig);
     }
 
     bool run_whole_graph() override { return true; }
@@ -2041,11 +2064,17 @@ struct test_hc_prompt_fuse : public test_case {
     double max_nmse_err() override { return 5e-4; }
     // Vulkan has no such fusion: its separate kernels sum the 4*n_embd long Q8_0 products in 16-bit floats, a larger distance to the CPU
     double max_nmse_err(ggml_backend_t backend) override {
+        // the CPU rounds the F32 rows to 8 bits, Metal does not: up to 7.5e-4 apart, with and without a fusion
+        if (strncmp(ggml_backend_name(backend), "MTL", 3) == 0) {
+            return 1e-3;
+        }
         return strncmp(ggml_backend_name(backend), "Vulkan", 6) == 0 ? 5e-3 : max_nmse_err();
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         constexpr int64_t hc = 4;
+
+        add_qwen4exp_signature(ctx, sig);
 
         ggml_tensor * blk    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_tokens);
         ggml_tensor * res    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, hc, n_tokens);
@@ -3796,6 +3825,7 @@ struct test_topk_moe : public test_case {
     ggml_tensor * exp_probs_b {};
     const bool norm_bias;
     const int64_t router_k; // > 0: the logits come from a F32 router MUL_MAT [router_k, n_expert] x [router_k, 1]
+    const bool nan_rows; // every second row of the logits is NaN: only the ids are checked, all experts are used
     ggml_tensor * router_w {};
     ggml_tensor * router_x {};
     ggml_tensor * weights {};
@@ -3809,7 +3839,8 @@ struct test_topk_moe : public test_case {
                   float                  scale_w         = 0.0f,
                   int                    n_expert_groups = 1,
                   bool                   norm_bias       = false,
-                  int64_t                router_k        = 0) :
+                  int64_t                router_k        = 0,
+                  bool                   nan_rows        = false) :
         ne(ne),
         n_expert_used(n_expert_used),
         with_norm(with_norm),
@@ -3818,7 +3849,9 @@ struct test_topk_moe : public test_case {
         scale_w(scale_w),
         n_expert_groups(n_expert_groups),
         norm_bias(norm_bias),
-        router_k(router_k) {
+        router_k(router_k),
+        nan_rows(nan_rows) {
+        GGML_ASSERT(!nan_rows || (n_expert_used == ne[0] && router_k == 0));
         GGML_ASSERT(n_expert_used <= ne[0]);
         GGML_ASSERT(router_k == 0 || (ne[1] == 1 && ne[2] == 1 && ne[3] == 1 && router_k % 2 == 0));
         GGML_ASSERT(ne[0] % n_expert_groups == 0);
@@ -3830,6 +3863,9 @@ struct test_topk_moe : public test_case {
         std::string v = VARS_TO_STR8(ne, n_expert_used, with_norm, norm_bias, bias_probs, gating_func, scale_w, n_expert_groups);
         if (router_k > 0) {
             v += "," + VAR_TO_STR(router_k);
+        }
+        if (nan_rows) {
+            v += "," + VAR_TO_STR(nan_rows);
         }
         return v;
     }
@@ -3921,6 +3957,9 @@ struct test_topk_moe : public test_case {
                          gating_func == GATING_FUNC_SIGMOID       ? std::log(p / (1.0 - p)) :
                          gating_func == GATING_FUNC_SQRT_SOFTPLUS ? std::log(std::expm1(p*p)) :
                                                                     p;
+            }
+            if (nan_rows && r % 2 == 1) {
+                std::fill(row, row + n_expert, NAN);
             }
         }
         if (router_k > 0) {
@@ -4036,7 +4075,12 @@ struct test_topk_moe : public test_case {
         return weights;
     }
     // Verify two outputs
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { selected_experts, weights }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (nan_rows) {
+            return { selected_experts };
+        }
+        return { selected_experts, weights };
+    }
 
     // allow output in arbitrary order
     double err(const float * a, const float * b, size_t n) override {
@@ -7307,6 +7351,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_hc_prompt_fuse(256, 320, n_tokens));
     }
     test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, 512)); // Qwen4-35B-A3B
+    for (int64_t n_tokens : {64, 256, 512, 513}) {
+        test_cases.emplace_back(new test_hc_prompt_fuse(256,  320, n_tokens, SIG_QWEN4EXP));
+        test_cases.emplace_back(new test_hc_prompt_fuse(2048, 320, n_tokens, SIG_QWEN4EXP));
+    }
     // steps: decode and spec-decode verify (GGML_CUDA_HC_STEP_FUSE), 9 tokens leave the mat-vecs, 1024 low rows do not fit next to the inject rows
     for (int64_t n_tokens : {1, 2, 3, 4, 5, 8, 9}) {
         test_cases.emplace_back(new test_hc_prompt_fuse(2048, 256, n_tokens));
@@ -7462,6 +7510,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_situ({1152, 8, 33}, 2.0f, 10.0f));
         test_cases.emplace_back(new test_situ({1152, 8, 65}, 2.0f, 10.0f));
     }
+    test_cases.emplace_back(new test_situ({1152, 8, 32}, 4.0f, 25.0f, GGML_TYPE_BF16));
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
@@ -7533,6 +7582,17 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // rows of cur that are 16 byte apart but start 4 bytes off a 16 byte boundary: the scalar fallback on the base address
     test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 1));
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
+    // the weighted sum as a mul_mat: F32 states and one token, without the REPEAT
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 1, false, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+    // BF16 stack and cur: a BF16 and an F32 result, Q = 1 and 3, n % 4 != 0
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_depth_mix(1001, 4, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(1001, 4, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_F32, true));
+    // BF16 rows of cur that start 4 bytes (scalar path) and 8 bytes (vector path) off a 16 byte boundary
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 2, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 1, 3, false, 4, 4, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
     for (int64_t T : { 1, 4, 8 }) {
         test_cases.emplace_back(new test_loop_ctrl(2304, 64, T));
     }
@@ -8271,6 +8331,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_moe_router_prec_f32(128, 64, n_tok, 8));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q4_0, 128, 256, n_tok));
         test_cases.emplace_back(new test_ffn_residual_fusion(GGML_TYPE_Q8_0, 128, 256, n_tok));
+    }
+
+    // NaN scores must not select an expert that does not exist
+    for (auto gate : {GATING_FUNC_SIGMOID, GATING_FUNC_SQRT_SOFTPLUS}) {
+        for (bool bias_probs : {false, true}) {
+            for (int64_t n_expert : {2, 8, 16, 32, 64}) {
+                test_cases.emplace_back(new test_topk_moe({n_expert, 22, 1, 1}, (int) n_expert, true, bias_probs, gate, 0.0f, 1, false, 0, true));
+            }
+        }
     }
 
     for (auto gate : {GATING_FUNC_SOFTMAX, GATING_FUNC_SIGMOID, GATING_FUNC_SOFTMAX_WEIGHT, GATING_FUNC_SQRT_SOFTPLUS}) {

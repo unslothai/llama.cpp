@@ -1,6 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-fa-hot.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ext.h"
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
@@ -736,6 +737,23 @@ static ggml_backend_dev_t ggml_backend_cpu_reg_get_device(ggml_backend_reg_t reg
 
 // This is intended to replace the the ggml_cpu_has_* functions when loading the CPU backend dynamically,
 // and additionally to allow other backends to expose their own list of features that applications can query using the same API
+static enum ggml_status ggml_backend_cpu_ext_parallel(ggml_backend_t backend, ggml_tensor * output,
+                                                      ggml_custom_op_t callback, void * user_data) {
+    if (!ggml_backend_is_cpu(backend) || !output || !callback) {
+        return GGML_STATUS_FAILED;
+    }
+    ggml_tensor node = *output;
+    ggml_custom_op_params params = { callback, GGML_N_TASKS_MAX, user_data };
+    node.op = GGML_OP_CUSTOM;
+    node.flags |= GGML_TENSOR_FLAG_COMPUTE;
+    memcpy(node.op_params, &params, sizeof(params));
+    ggml_tensor * nodes[] = { &node };
+    ggml_cgraph graph = {};
+    graph.n_nodes = 1;
+    graph.nodes = nodes;
+    return ggml_backend_cpu_graph_compute(backend, &graph);
+}
+
 static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t reg) {
     static std::vector<ggml_backend_feature> features = []() {
         ggml_cpu_init();
@@ -875,6 +893,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
         return (void *)ggml_numa_init;
+    }
+    if (strcmp(name, "ggml_ext_cpu_parallel_v1") == 0) {
+        return (void *) ggml_backend_cpu_ext_parallel;
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;

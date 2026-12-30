@@ -1,10 +1,50 @@
 #include "models.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
 ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
     ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
     ggml_prec_set_acc(cur, GGML_PREC_BF16);
     return cur;
 }
+
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+std::vector<mtmd_graph_muse_glimmer::window> mtmd_graph_muse_glimmer::get_windows(int grid_w, int grid_h, int win) {
+    std::vector<window> res;
+    const int full_w = grid_w / win * win;
+    const int full_h = grid_h / win * win;
+    // full windows, then the ones cut at the right, at the bottom and in the corner
+    for (int part = 0; part < 4; part++) {
+        const bool cut_w = part & 1;
+        const bool cut_h = part & 2;
+        for (int y = cut_h ? full_h : 0; y < (cut_h ? grid_h : full_h); y += win) {
+            for (int x = cut_w ? full_w : 0; x < (cut_w ? grid_w : full_w); x += win) {
+                res.push_back({ x, y, std::min(win, grid_w - x), std::min(win, grid_h - y) });
+            }
+        }
+    }
+    return res;
+}
+
+std::vector<float> mtmd_graph_muse_glimmer::get_pos_edge(int n_out, int n_table) {
+    std::vector<float> res(n_out);
+    for (int i = 0; i < n_out; i++) {
+        const float src = (i + 0.5f) * n_table / n_out - 0.5f;
+        res[i] = 1.0f - std::max({ 0.0f, -src, src - (n_table - 1) });
+    }
+    return res;
+}
+
+bool mtmd_graph_muse_glimmer::use_dense_mask() {
+    const char * env = std::getenv("MTMD_MUSE_DENSE_MASK");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+// SPDX-SnippetEnd
 
 // MuseGlimmer vision encoder: 50-layer ViT with 2D RoPE, sparse block-diagonal
 // window attention (every 4th + last layer global), pixel-shuffle downsample, then
@@ -16,7 +56,9 @@ ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x
 //   muse_glimmer_sp_perm  [n_tok] i32         : window grouping permutation (applied after ln_pre)
 //   muse_glimmer_inv_perm [n_tok] i32         : inverse of sp_perm (applied after blocks)
 //   muse_glimmer_ds_perm  [n_tok] i32         : pixel-shuffle gather (original order)
-//   attn_mask             [n_tok, n_tok] f32 (f16 with flash attn) : block-diagonal window mask (sparse layers)
+//   muse_glimmer_pos_edge [w, h] f32          : weight of the resized position table, below 1 at the picture edge
+//   attn_mask             [n_tok, n_tok] f32 (f16 with flash attn) : block-diagonal window mask, only with MTMD_MUSE_DENSE_MASK=1
+// The sparse layers attend per window without a mask: over all patches it takes n_tok^2 values, 1 GiB on the host for 4096 tokens.
 ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     GGML_ASSERT(n_batch == 1 || n_batch == 2);
 
@@ -45,7 +87,8 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
     ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
 
-    ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
+    const bool dense_mask = use_dense_mask();
+    ggml_tensor * sp_mask = dense_mask ? build_inp_attn_mask(n_tok, n_tok) : nullptr;
 
     // patchify + bilinear-resized learned pos-emb
     const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
@@ -55,6 +98,14 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
     pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
     pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
+    if (pos_w_out > n_per_side || pos_h_out > n_per_side) {
+        // the reference reads zeros outside the table, ggml_interpolate repeats the edge: both taps of an edge patch
+        // read the same entry, so a weight per column and row gives the reference value
+        ggml_tensor * edge = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, pos_w_out, pos_h_out);
+        ggml_set_name(edge, "muse_glimmer_pos_edge");
+        ggml_set_input(edge);
+        pos_embd = ggml_mul(ctx0, pos_embd, edge);
+    }
     pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
     pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
 
@@ -85,20 +136,27 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
     x = ggml_get_rows(ctx0, x, sp_perm);
     cb(x, "after_sp_perm", -1);
 
-    // per-layer mask: sparse layers get sp_mask, global layers (every sf-th and last) get none
-    std::vector<ggml_tensor *> attn_mask_layers(n_layer);
+    // sparse layers attend inside their window, global layers (every sf-th and last) over all patches
+    build_vit_opts opts;
+    opts.attn_mask_layers.resize(n_layer, nullptr);
+    opts.attn_windows_layers.resize(n_layer, false);
     for (int il = 0; il < n_layer; ++il) {
         const bool is_global = (il == n_layer - 1) || ((il + 1) % sf == 0);
-        attn_mask_layers[il] = is_global ? nullptr : sp_mask;
+        opts.attn_mask_layers[il]    = is_global ? nullptr : sp_mask;
+        opts.attn_windows_layers[il] = !is_global && !dense_mask;
+    }
+    for (const auto & w : get_windows(n_patches_x, n_patches_y, n_per_side)) {
+        const int64_t n = (int64_t) w.w * w.h;
+        if (opts.attn_windows.empty() || opts.attn_windows.back().first != n) {
+            opts.attn_windows.push_back({ n, 0 });
+        }
+        opts.attn_windows.back().second++;
     }
 
     // 2D RoPE: first half of head_dim uses width pos, second half uses height pos
     auto add_pos = [&](ggml_tensor * cur, const mtmd_layer &) {
         return build_rope_2d(ctx0, cur, pos_w, pos_h, rope_base, false);
     };
-
-    build_vit_opts opts;
-    opts.attn_mask_layers = std::move(attn_mask_layers);
 
     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
     x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);

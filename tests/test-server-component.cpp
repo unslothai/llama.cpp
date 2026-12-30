@@ -94,6 +94,62 @@ static void test_server_tokens_common_prefix(testing & t) {
     t.assert_equal("a is prefix",  (size_t) 4, a.get_common_prefix(server_tokens(llama_tokens{1, 2, 3, 4, 5, 6}, false)));
 }
 
+static void test_server_tokens_take_spelling(testing & t) {
+    // 1 "a", 2 "b", 3 "ab", 4 "c", 5 "bc", 6 "abc", 7 and 8: control tokens
+    const auto piece = [](llama_token id) -> std::string {
+        static const std::vector<std::string> pieces = { "", "a", "b", "ab", "c", "bc", "abc", "", "" };
+        return pieces.at(id);
+    };
+    const auto check = [&](const std::string & name, const llama_tokens & cached, const llama_tokens & prompt, const llama_tokens & expected, size_t n_changed) {
+        server_tokens b(prompt, false);
+        const server_tokens a(cached, false);
+        const auto match = b.match_spelling(a, piece);
+        b.take_spelling(a, match);
+        t.assert_true(name, b.get_tokens() == expected);
+        t.assert_equal(name + ": places", n_changed, match.places.size());
+    };
+    check("same",                     { 7, 1, 2, 8 },    { 7, 1, 2, 8, 4 },    { 7, 1, 2, 8, 4 },    0);
+    check("split in the cache",       { 7, 1, 2, 8 },    { 7, 3, 8, 4 },       { 7, 1, 2, 8, 4 },    1);
+    check("joined in the cache",      { 7, 3, 8 },       { 7, 1, 2, 8, 4 },    { 7, 3, 8, 4 },       1);
+    check("other border",             { 7, 3, 4, 8 },    { 7, 1, 5, 8, 7 },    { 7, 3, 4, 8, 7 },    1);
+    check("two places",               { 1, 2, 4, 1, 2 }, { 3, 4, 3, 8 },       { 1, 2, 4, 1, 2, 8 }, 2);
+    check("the reply was cut there",  { 7, 1, 2 },       { 7, 6, 8 },          { 7, 6, 8 },          0);
+    check("other text",               { 7, 1, 2, 8 },    { 7, 5, 8 },          { 7, 5, 8 },          0);
+    check("same, then other text",    { 7, 1, 2, 4, 8 }, { 7, 3, 1, 8 },       { 7, 1, 2, 1, 8 },    1);
+    check("a control token stays",    { 7, 8, 1 },       { 7, 7, 1 },          { 7, 7, 1 },          0);
+    check("empty cache",              {},                { 1, 2 },             { 1, 2 },             0);
+
+    const server_tokens b(llama_tokens{ 7, 3, 4, 3, 8, 4 }, false);
+    const auto match = b.match_spelling(server_tokens(llama_tokens{ 7, 1, 2, 4, 1, 2 }, false), piece);
+    const std::vector<size_t> to = { 0, 1, 3, 4, 6, 7 };
+    bool moved = true;
+    for (size_t i = 0; i < to.size(); ++i) {
+        moved = moved && match.moved(i) == to[i];
+    }
+    t.assert_true("where the tokens go", moved);
+    t.assert_equal("tokens with the same text", (size_t) 4, match.n_match);
+
+    // a chat of 200,000 tokens, other tokens for the same text at every 100th place
+    llama_tokens cached;
+    llama_tokens prompt;
+    for (int i = 0; prompt.size() < 200000; ++i) {
+        const bool other = i % 100 == 50;
+        cached.insert(cached.end(), { 7, 1, 4 });
+        prompt.insert(prompt.end(), { 7, 1, 4 });
+        cached.insert(cached.end(), other ? std::initializer_list<llama_token>{ 1, 2 } : std::initializer_list<llama_token>{ 3 });
+        prompt.push_back(3);
+    }
+    const server_tokens a(cached, false);
+    server_tokens c(prompt, false);
+    const int64_t t_start = ggml_time_us();
+    const auto large = c.match_spelling(a, piece);
+    c.take_spelling(a, large);
+    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+    printf("take_spelling: %zu places in %zu tokens, %.2f ms\n", large.places.size(), prompt.size(), t_ms);
+    t.assert_true("a long chat", c.get_tokens() == cached && large.places.size() == 500);
+    t.assert_true("fast", t_ms < 100);
+}
+
 static void test_server_tokens_serialize(testing & t) {
     // same packing as slot save/restore in server-context.cpp
     auto pack = [](const std::vector<char> & data) {
@@ -569,6 +625,7 @@ static void test_server_tokens(testing & t) {
     t.test("pos",           test_server_tokens_pos);
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
+    t.test("take_spelling", test_server_tokens_take_spelling);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("get_hash", test_server_tokens_get_hash);
@@ -709,6 +766,60 @@ static void test_server_ckpt_forks(testing & t) {
     t.assert_true("some tokens further back", loss_max > 0);
 }
 
+// A long chat in small steps: wherever a prompt parts from it, a checkpoint is near. "near" is the way back to the end of the chat, and the spacing.
+static void test_server_ckpt_spread(testing & t) {
+    std::mt19937 rng(7);
+    const auto rnd = [&](int a, int b) { return (int64_t) std::uniform_int_distribution<int>(a, b)(rng); };
+
+    // the checkpoints of a chat of n_total tokens
+    const auto chat = [&](int64_t n_total, int32_t n_max, int64_t min_step, int step_max) {
+        server_ckpt_forks::ckpt_list ckpts;
+        server_ckpt_forks forks;
+        int64_t n = 0;
+        for (int task = 0; n < n_total; ++task) {
+            n += rnd(step_max / 10, step_max);
+            forks.make_room(ckpts, n, task, -1, min_step, n_max, [](const auto &, bool) {});
+            auto c = std::make_shared<common_prompt_checkpoint>();
+            c->n_tokens = n;
+            c->id_task  = task;
+            ckpts.push_back(c);
+        }
+        return ckpts;
+    };
+    // tokens evaluated again before n
+    const auto loss = [](const server_ckpt_forks::ckpt_list & ckpts, int64_t n) {
+        int64_t res = n;
+        for (const auto & c : ckpts) {
+            res = c->n_tokens <= n ? std::min(res, n - c->n_tokens) : res;
+        }
+        return res;
+    };
+
+    bool room = true, spread = true, few = true, few_last = true, step = true;
+    for (int run = 0; run < 50; ++run) {
+        const auto all = chat(250000, 32, 8192, 3000);
+        const int64_t n_end = all.back()->n_tokens;
+        for (int64_t n_back = 0; n_back < n_end - 3000; n_back += 500) {
+            spread = spread && loss(all, n_end - n_back) <= std::max<int64_t>(8192, n_back / 3) + 3000; // a quarter of the way from the older side of the gap
+        }
+        for (const int32_t n_max : { 1, 2, 3, 5, 10 }) {
+            const auto part = chat(100000, n_max, 8192, 3000);
+            const int64_t n_last = part.back()->n_tokens;
+            room = room && (int32_t) part.size() <= n_max;
+            // the last two requests, whatever else goes
+            few_last = few_last && (n_max < 2 || n_last - (*std::next(part.rbegin()))->n_tokens <= 3000);
+            few      = few      && (n_max < 5 || loss(part, n_last - 10000) < 50000);
+        }
+        // no minimum: the last n_max of a short chat are all there
+        step = step && chat(20000, 1000, 0, 100).size() > 100;
+    }
+    t.assert_true("never more than the maximum", room);
+    t.assert_true("one is near wherever a prompt parts", spread);
+    t.assert_true("full: the last two stay", few_last);
+    t.assert_true("full: one is left between the start and the end", few);
+    t.assert_true("no minimum spacing", step);
+}
+
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
 
@@ -836,8 +947,70 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_save(testing & t) {
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = i < n_same ? (llama_token) i : (llama_token) (seed + i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+    sched.n_save_min = 64;
+
+    server_prompt_cache cache(0, 0);
+
+    // system prompt [0, 600), last user message [600, 800), generated [800, 1000)
+    server_prompt prompt;
+    prompt.tokens        = make_tokens(1000, 1000, 0);
+    prompt.n_system      = 600;
+    prompt.last_user_pos = 600;
+    prompt.last_user_end = 800;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto is_saved = [&](size_t n_same, size_t n) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, n, 5000);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    t.assert_true("other conversation, same system prompt", is_saved(600, 900));
+    t.assert_true("other conversation, same start of the user message", is_saved(603, 900));
+    t.assert_true("less than half is kept", is_saved(400, 900));
+
+    // more than half goes on in the slot: the save does not take the place of another chat
+    auto only_free_room = [&](size_t n_same) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = make_tokens(n_same, 900, 5000);
+        return sched.select({ slot }, task, {}, &cache).only_free_room;
+    };
+    t.assert_true("more than half is kept: only in free room", only_free_room(600));
+    t.assert_true("less than half is kept: like every save", !only_free_room(400));
+    cache.ckpt_keep = 0;
+    t.assert_true("LLAMA_SERVER_CACHE_KEEP_CKPT=0: like every save", !only_free_room(600));
+    cache.ckpt_keep = 2;
+    t.assert_true("next turn", !is_saved(1000, 1200));
+    t.assert_true("next turn, the generated tokens are not sent back", !is_saved(800, 1200));
+
+    prompt.tokens = make_tokens(660, 660, 0);
+    t.assert_true("too few tokens are lost", !is_saved(600, 900));
+    prompt.tokens = make_tokens(700, 700, 0);
+    t.assert_true("the user message was partly processed", is_saved(600, 900));
+    t.assert_true("the same user message goes on", !is_saved(700, 900));
+
+    prompt.tokens = make_tokens(1000, 1000, 0);
+    prompt.last_user_end = -1;
+    t.assert_true("no message spans", !is_saved(600, 900));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //
@@ -2205,6 +2378,7 @@ int main(int argc, char ** argv) {
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_ckpt_forks",               test_server_ckpt_forks);
+    t.test("server_ckpt_spread",              test_server_ckpt_spread);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
     t.test("server_pipe",                     test_server_pipe);

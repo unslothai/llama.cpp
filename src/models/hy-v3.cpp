@@ -248,7 +248,7 @@ llama_model_hy_v3::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * tok_embd_w = layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd;
 
     ggml_tensor * h_input  = inp->h;
-    ggml_tensor * tok_embd = ubatch.token ? ggml_get_rows(ctx0, tok_embd_w, inp->tokens) : inp->embd;
+    ggml_tensor * tok_embd = ubatch.token ? build_get_rows_scaled(tok_embd_w, inp->tokens) : inp->embd;
     cb(tok_embd, "mtp_tok_embd", il);
 
     res->add_input(std::move(inp));

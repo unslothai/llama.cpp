@@ -268,6 +268,8 @@ public:
 
     uint32_t get_n_stream() const;
     uint32_t get_n_swa()    const { return n_swa; }
+    // the masked attention can replace the K/V row lists: no k-pool selection, no sliding window layers
+    bool     rows_optional() const { return hparams.indexer_kpool == 0 && hparams.swa_type == LLAMA_SWA_TYPE_NONE; }
 
     bool get_has_shift() const;
 

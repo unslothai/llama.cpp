@@ -1047,6 +1047,9 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
+    // Trailing KV slots share the weights and device of these layers.
+    std::vector<uint32_t> layer_reuse;
+
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models
@@ -1070,6 +1073,9 @@ struct llama_model {
         size_t       size;
     };
     std::vector<mapping> get_mappings() const;
+
+    // true if --mlock holds the data of this memory mapped tensor in RAM
+    bool is_mlocked(const ggml_tensor * t) const;
 
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;

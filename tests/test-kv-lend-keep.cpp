@@ -843,7 +843,7 @@ static void expect(bool ok, const char * what) {
 #endif
 
 static int g_n_again = 0; // runs in which the way back made the cache again
-static size_t g_n_own = 0; // LLAMA_KV_LEND_DRAFT: how often a draft context gave its compute buffers back
+[[maybe_unused]] static size_t g_n_own = 0; // LLAMA_KV_LEND_DRAFT: how often a draft context gave its compute buffers back
 
 static void test_back(llama_model * model, const llama_context_params & cp, size_t cache, llama_model * assistant) {
     const back ref  = run_back(model, cp, 0,     false, 0, 0);

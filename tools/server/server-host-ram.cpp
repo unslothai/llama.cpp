@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
 
 #if defined(_WIN32)
 #   define WIN32_LEAN_AND_MEAN
@@ -73,6 +76,83 @@ static int64_t server_host_commit_left() {
     return -1;
 }
 
+int64_t (*server_host_commit_left_fn)() = server_host_commit_left;
+int64_t (*server_host_drive_room_fn)(const char * drives) = server_host_drive_room;
+
+int64_t server_host_drive_room(const char * drives) {
+    int64_t res = 0;
+    const std::string all = drives;
+    for (size_t beg = 0; beg < all.size(); ) {
+        const size_t end   = std::min(all.find(';', beg), all.size());
+        const auto   entry = all.substr(beg, end - beg);
+        beg = end + 1;
+        if (entry.empty()) {
+            continue;
+        }
+        const size_t eq = entry.rfind('=');
+        if (eq == 0 || eq == std::string::npos || eq + 1 == entry.size() || eq + 12 < entry.size() ||
+                entry.find_first_not_of("0123456789", eq + 1) != std::string::npos) {
+            return -1;
+        }
+        std::error_code ec;
+        const auto space = std::filesystem::space(std::filesystem::u8path(entry.substr(0, eq)), ec);
+        if (!ec && space.available <= (uintmax_t) INT64_MAX) {
+            res += std::max<int64_t>(0, (int64_t) space.available - atoll(entry.c_str() + eq + 1)*1024*1024);
+        }
+    }
+    return res;
+}
+
+// commit that is still left when Windows makes the page file larger: a tenth of the limit before Windows 11 24H2 (measured on Server 2022,
+// https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/introduction-to-the-page-file), about 256 MiB since (Server 2025)
+static int64_t server_host_pagefile_ahead() {
+    static const int64_t set = [] {
+        const char * env = getenv("LLAMA_SERVER_PAGEFILE_AHEAD_MIB");
+        return env == nullptr || *env == '\0' ? (int64_t) -1 : std::max<int64_t>(0, atoll(env))*1024*1024;
+    }();
+    if (set >= 0) {
+        return set;
+    }
+    int64_t limit = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        limit = (int64_t) status.ullTotalPageFile; // the limit of the commit charge, not the page file
+    }
+#endif
+    return std::max<int64_t>(INT64_C(1024)*1024*1024, limit/10);
+}
+
+int64_t server_host_drive_missing(size_t need) {
+    static const std::string drives = [] {
+        const char * env   = getenv("LLAMA_SERVER_PAGEFILE_DRIVES");
+        const char * guard = getenv("LLAMA_SERVER_RAM_GUARD");
+        return env == nullptr || (guard != nullptr && atoi(guard) == 0) ? std::string() : std::string(env);
+    }();
+    if (drives.empty() || need == 0) {
+        return 0;
+    }
+    const int64_t commit = server_host_commit_left_fn();
+    if (commit < 0) {
+        return 0;
+    }
+    const int64_t grow = (int64_t) need + server_host_pagefile_ahead() - commit;
+    if (grow <= 0) {
+        return 0;
+    }
+    const int64_t room = server_host_drive_room_fn(drives.c_str());
+    if (room < 0) {
+        static const bool told = [] {
+            SRV_WRN("LLAMA_SERVER_PAGEFILE_DRIVES is not in the form C:\\=20480;D:\\=10240: %s\n", "no drive is looked at");
+            return true;
+        }();
+        (void) told;
+        return 0;
+    }
+    return std::min<int64_t>(need, std::max<int64_t>(0, grow - room));
+}
+
 int64_t (*server_host_ram_room_fn)() = server_host_ram_room;
 int64_t server_host_ram_margin = -1;
 
@@ -87,15 +167,8 @@ static int64_t server_host_ram_default_margin() {
 
 int64_t server_host_ram_missing(size_t need, int64_t margin_max) {
     static const bool enabled = [] {
-        if (const char * env = getenv("LLAMA_SERVER_RAM_GUARD"); env != nullptr) {
-            return atoi(env) != 0;
-        }
-#if defined(__linux__)
-        return true;
-#else
-        ggml_backend_reg_t rocm = ggml_backend_reg_by_name("ROCm");
-        return rocm == nullptr || ggml_backend_reg_dev_count(rocm) == 0;
-#endif
+        const char * env = getenv("LLAMA_SERVER_RAM_GUARD");
+        return env == nullptr || atoi(env) != 0;
     }();
     if (!enabled) {
         return 0;

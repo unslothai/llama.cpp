@@ -69,6 +69,32 @@ static void test_share() {
         const auto s0 = sim_share(0, 500, 2048, 512, 10000, 170.0, async), s1 = sim_share(20, 500, 2048, 512, 10000, 170.0, async);
         assert(s0.n_write == s1.n_write && s0.t_prompt == s1.t_prompt);
     }
+    // four prompts that end after one prompt step (or in a mixed step), then a longer one: only its own time counts
+    for (int tail : { 0, 512 }) {
+        server_write_share share;
+        share.pct = 5;
+        int64_t now = 1000000;
+        auto step = [&](int writers, int pending, int elapsed) {
+            const auto kind = share.next(now, writers, pending, 512);
+            now += elapsed;
+            return kind;
+        };
+        for (int i = 0; i < 4; ++i) {
+            assert(step(1, 0, 10000) == SERVER_STEP_MIXED);
+            assert(step(1, 2048 + tail, 190000) == SERVER_STEP_PROMPT);
+            assert(step(1, tail, 10000) == SERVER_STEP_MIXED);
+            assert(step(0, 0, 50000) == SERVER_STEP_MIXED); // nobody writes
+        }
+        assert(step(1, 0, 10000) == SERVER_STEP_MIXED);
+        assert(step(1, 4096, 190000) == SERVER_STEP_PROMPT);
+        int writes = 0;
+        while (step(1, 2048, 10000) == SERVER_STEP_WRITE) {
+            ++writes;
+        }
+        const char * v = getenv("LLAMA_SERVER_WRITE_ISOLATE");
+        assert(writes == (v && atoi(v) == 0 ? 5 : 1));
+    }
+
     // no writing chat: never anything but the usual step
     server_write_share ws;
     ws.pct = 20;
@@ -118,6 +144,32 @@ static void test_depth() {
     assert(sim_depth(4, 2, 10.0, 1.0, 10.0, 0.60, &g) == 1 && g > 1.05); // a step past 8 rows is dear: 4 chats draft 1
     assert(sim_depth(4, 7, 5.0, 3.0, 0.0, 0.35, &g) == 0 && g > 1.3);    // rows cost nearly a pass: no drafts
     assert(sim_depth(4, 7, 20.0, 0.6, 0.0, 0.75, &g) >= 3 && g > 0.97);
+    // Two writers. Only the first position usually pays; in the middle both copy.
+    // A slow capture on the first two steps of each shape must not distort the choice.
+    {
+        server_depth_load load;
+        load.init("1", 2);
+        const int us[] = { 4030, 5380, 6620 };
+        int prev = -1, skip = 0;
+        for (int i = 0; i < 480; ++i) {
+            const int d = load.pick(2);
+            assert(d >= 0 && d <= 2);
+            if (d != prev) {
+                prev = d;
+                skip = 2;
+            }
+            for (int j = 0; j < 2; ++j) {
+                const int k = (2*i + j) % 5;
+                const int hits = i >= 300 && i < 380 ? 2 : (k == 0) + (k < 3);
+                load.accept(d, std::min(d, hits));
+            }
+            load.step(2, d, skip > 0 ? 100000 : us[d]);
+            skip = std::max(0, skip - 1);
+            if (i >= 100 && i < 300) { assert(d == 1); }
+            if (i >= 320 && i < 380) { assert(d == 2); }
+            if (i >= 410)            { assert(d == 1); }
+        }
+    }
     // fixed lengths
     server_depth_load dl;
     dl.init("2:2,3:1,5:0", 3);
@@ -282,11 +334,44 @@ static void test_prompts() {
     assert(wait_max <= 6 && lead_max < 1.5);
 }
 
+static void test_group() {
+    assert(server_prompt_group::parse(nullptr, 512) == 0 && server_prompt_group::parse("0", 512) == 0 && server_prompt_group::parse("-5", 512) == 0);
+    assert(server_prompt_group::parse("4096", 512) == 4096 && server_prompt_group::parse("100", 512) == 512 && server_prompt_group::parse("3000", 1024) == 2048);
+
+    // off: always the whole batch
+    server_prompt_group g;
+    assert(!g.next(8192, 3, true) && g.size(8192) == 8192 && g.n_max == 0);
+
+    // alone, then another chat writes, then alone again
+    g.n_shared = 4096;
+    assert(!g.next(8192, 0, true) && g.size(8192) == 8192);
+    g.count(8192);
+    assert(g.next(8192, 1, true) && g.size(8192) == 4096 && g.size(2048) == 2048);
+    g.count(4095);
+    assert(!g.next(8192, 2, true) && g.size(8192) == 4096);
+    g.count(300);
+    assert(g.next(8192, 0, true) && g.size(8192) == 8192);
+    assert(g.n_groups[0] == 1 && g.n_largest[0] == 8192 && g.n_groups[1] == 2 && g.n_largest[1] == 4095);
+
+    // a prompt that has to be in one batch, and a batch that is not larger
+    assert(!g.next(8192, 1, false) && g.size(8192) == 8192);
+    assert(!g.next(4096, 1, true) && g.size(4096) == 4096 && g.n_max == 0);
+
+    // with LLAMA_SERVER_WRITE_SHARE: the prompt steps are shorter, the writing chat keeps its part of the time
+    for (const bool async : { false, true }) {
+        const auto big   = sim_share(5, 65536, 12288, 1024, 20000, 170.0, async);
+        const auto small = sim_share(5, 65536,  4096, 1024, 20000, 170.0, async);
+        printf("group: longest gap %d us with 12288 tokens, %d us with 4096\n", big.max_gap_us, small.max_gap_us);
+        assert(small.max_gap_us*2 < big.max_gap_us && small.t_prompt < 1.05*big.t_prompt);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_share();
     test_depth();
     test_prompts();
+    test_group();
     printf("OK\n");
     return 0;
 }

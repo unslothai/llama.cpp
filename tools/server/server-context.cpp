@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -38,6 +40,7 @@
 #include <exception>
 #include <memory>
 #include <filesystem>
+#include <optional>
 #include <random>
 #include <utility>
 #include <fstream>
@@ -738,9 +741,9 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, int32_t * need_cells = nullptr) {
         std::optional<std::vector<uint8_t>> data_spec;
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &data_spec);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, &data_spec, need_cells);
         if (data_spec && server_cache_spec_state()) {
             // what the drafter still has is of the chat that was in this slot before
             if (data_spec->empty()) {
@@ -787,6 +790,9 @@ struct server_slot {
 
     // [TAG_PREEMPT] The prompt cache may hold a chat this request goes on with, but there was no room for it yet: it is loaded when the request starts.
     bool                 prompt_load_later = false;
+    // LLAMA_SERVER_CACHE_WAIT: until when this request waits for the task cache_wait_task, in us. 0 = not yet, -1 = has waited
+    int64_t              cache_wait_until  = 0;
+    int                  cache_wait_task   = -1;
 
     // [TAG_PREEMPT] What a swap park saved, checked on restore: the task it belongs to and the end of its positions.
     int32_t              preempt_task_id   = -1;
@@ -1219,6 +1225,8 @@ struct server_slot {
         wait_notified        = false;
         preempt_ckpt_restored = false;
         prompt_load_later    = false;
+        cache_wait_until     = 0;
+        cache_wait_task      = -1;
         preempt_rank         = -1;
         preempt_refused_n    = -1;
         preempt_task_id      = -1;
@@ -1289,6 +1297,10 @@ struct server_slot {
         if (!llama_get_memory(ctx_tgt)) {
             return false;
         }
+        // the spans of a batch are lost when the next one is decoded
+        if (!task->pool.span.empty()) {
+            return false;
+        }
         // context can be chunked/split if the pooling type is LAST
         const auto pooling = llama_pooling_type(ctx_tgt);
         if (pooling == LLAMA_POOLING_TYPE_LAST) {
@@ -1306,7 +1318,7 @@ struct server_slot {
     }
 
     // set the span and attn scope of the last entry from prompt token i
-    void set_batch_decision(server_batch & batch, int32_t i) const {
+    void set_batch_span(server_batch & batch, int32_t i) const {
         const auto & decision = task->decision;
         if (!decision.span.empty() && decision.span[i] != 0) {
             batch.set_span(batch.size() - 1, decision.span[i], decision.span_types[decision.span[i] - 1]);
@@ -1314,13 +1326,17 @@ struct server_slot {
         if (!decision.attn_scope.empty()) {
             batch.set_attn_scope(batch.size() - 1, decision.attn_scope[i]);
         }
+        if (!task->pool.span.empty() && task->pool.span[i] != 0) {
+            batch.set_span(batch.size() - 1, task->pool.span[i], LLAMA_POOL_SPAN_TYPE_DEFAULT);
+        }
     }
 
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
 
-        // a joint decision head reads the whole batch
-        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty()) {
+        // span ids are per batch, the spans of two tasks would mix
+        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty() ||
+            !task->pool.span.empty()     || !other_slot.task->pool.span.empty()) {
             return false;
         }
 
@@ -2186,10 +2202,12 @@ private:
     size_t                       ckpt_incall_done = 0;  // cuts handled after a decode
 
     // several chats at once, see server-step-plan.h
-    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off), LLAMA_SERVER_PROMPT_SHARE (percent, default 0 = off)
+    // env: LLAMA_SERVER_WRITE_SHARE (percent, default 0 = off), LLAMA_SPEC_DEPTH_LOAD (default off), LLAMA_SERVER_PROMPT_SHARE (percent, default 0 = off),
+    // LLAMA_SERVER_PROMPT_GROUP_SHARED (tokens, default 0 = off)
     server_write_share  write_share;
     server_depth_load   depth_load;
     server_prompt_share prompt_share;
+    server_prompt_group prompt_group;
     int32_t plan_n_writers  = 0;  // chats that write in the current step
     int32_t plan_n_draft    = -1; // tokens each of them drafted, -1: not all the same, or the batch also holds a prompt
     int64_t plan_t_start    = 0;
@@ -3015,6 +3033,15 @@ private:
                 if (prompt_share.pct > 0) {
                     SRV_WRN("LLAMA_SERVER_PROMPT_SHARE = %d: a short prompt goes ahead of a long one, a longer one that waits gets %d%% of the steps\n", prompt_share.pct, prompt_share.pct);
                 }
+                prompt_group.n_shared = server_prompt_group::parse(getenv("LLAMA_SERVER_PROMPT_GROUP_SHARED"), llama_n_ubatch(ctx_tgt));
+                if (prompt_group.n_shared > 0) {
+                    SRV_WRN("LLAMA_SERVER_PROMPT_GROUP_SHARED = %d: prompts are read in batches of at most %d tokens while another chat writes, else %d\n",
+                            prompt_group.n_shared, std::min(prompt_group.n_shared, (int32_t) llama_n_batch(ctx_tgt)), (int32_t) llama_n_batch(ctx_tgt));
+                    if (one_pass_min == 0 && prompt_group.n_shared < (int32_t) llama_n_batch(ctx_tgt)) {
+                        // as above: the h_nextn rows that stay allocated cover the smaller batches
+                        llama_set_prompt_window(ctx_tgt, prompt_group.n_shared);
+                    }
+                }
             }
             if (slots.size() > 1 && spec) {
                 const bool model_draft = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), common_speculative_is_model_draft);
@@ -3433,7 +3460,7 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
+    // need_cells = false: a chat that the cache does not take (--cache-ram or the RAM of the system is too small for it, or another chat would have to go) stays in its slot, its cells are taken when a prompt needs them (try_clear_idle_slots)
     void cache_idle_slots(int32_t id_slot_keep = -1, bool need_cells = true) {
         if (!params_base.cache_idle_slots) {
             return;
@@ -3443,11 +3470,13 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                prompt_cache->refused = false;
+                prompt_cache->refused  = false;
+                prompt_cache->can_stay = !need_cells && ckpt_ram_keep > 0;
                 if (save_prompt(slot)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
                 }
+                prompt_cache->can_stay = false;
 
                 if (params_base.kv_unified && (need_cells || ckpt_ram_keep == 0 || !prompt_cache->refused)) {
                     // [TAG_IDLE_SLOT_CLEAR]
@@ -3456,6 +3485,52 @@ private:
             }
         }
     }
+
+    // whether the prompt cache takes the state of the slot without giving up another chat, and the RAM of the system has room for it
+    bool prompt_cache_has_free_room(const server_slot & slot) {
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        return server_host_ram_missing(size_tgt + size_dft) <= 0 && prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, 0));
+    }
+
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // The idle slots are saved and cleared when a task starts. A saved prompt that the task continues was restored before that, so its cells came after
+    // those of the idle chats. These went a moment later, and every step of the new chat read the empty cells before it. So the idle slots go first, if
+    // all of them fit into the prompt cache next to what is in it: no saved chat is lost for it.
+    // LLAMA_SERVER_CACHE_IDLE_FIRST=0: after the restore, as before
+    void cache_idle_slots_first(const server_slot & slot, const server_task & task, const std::vector<common_adapter_lora_info> & lora) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_SERVER_CACHE_IDLE_FIRST");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (!enabled || !params_base.kv_unified || !params_base.cache_idle_slots ||
+                !prompt_cache->has_better(slot.prompt, task.tokens, lora, slot.n_ctx)) {
+            return;
+        }
+
+        size_t size     = 0;
+        size_t n_tokens = 0;
+        for (const auto & other : slots) {
+            if (other.id != slot.id && !other.is_processing() && other.prompt.n_tokens() > 0) {
+                size     += other.preempt_state_required();
+                n_tokens += other.prompt.n_tokens();
+                for (const auto & ckpt : other.prompt.checkpoints) {
+                    size += ckpt->size();
+                }
+            }
+        }
+        if (n_tokens == 0 || (prompt_cache->limit_size > 0 ?
+                prompt_cache->size() + size > prompt_cache->limit_size :
+                prompt_cache->limit_tokens > 0 && prompt_cache->n_tokens() + n_tokens > prompt_cache->limit_tokens)) {
+            return;
+        }
+
+        cache_idle_slots(slot.id, /*need_cells =*/ false);
+    }
+    // SPDX-SnippetEnd
 
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
@@ -3466,7 +3541,7 @@ private:
         // LLAMA_SERVER_CACHE_KEEP_NEXT: the slot's prompt is saved before the task's best cached prompt is restored,
         // and making room for the save evicted the oldest entry first. with --cache-ram near one long state, a short
         // request between two agent turns pushed out the state the next turn was about to restore.
-        if (prompt_cache->keep_next) {
+        if (prompt_cache->keep_next || prompt_cache->ckpt_keep > 0) {
             int lcp = 0;
             float f_keep = -1.0f;
             const auto it_next = prompt_cache->find_better(slot.prompt, task.tokens, get_task_lora(task), lcp, f_keep);
@@ -3485,6 +3560,8 @@ private:
         prompt_cache->keep = nullptr;
 
         const auto lora = get_task_lora(task);
+
+        cache_idle_slots_first(slot, task, lora);
 
         slot.prompt_load_later = false;
 
@@ -3685,6 +3762,69 @@ private:
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
+    // A chat sends the reply back as text. The tokens made of it can differ from the ones that the model wrote (" Schiffs" + "bau" or " Schiffsb" + "au"), then the
+    // prompt parts from the cache in the middle of the last reply: the rest of the reply is evaluated again, or the whole chat, if the memory cannot go back
+    // (SWA, recurrent) and there is no checkpoint. The text is the same, so the prompt takes the tokens of the cached chat that it shares most text with.
+    // LLAMA_SERVER_KEEP_REPLY_TOKENS=0: off
+    void take_reply_spelling(server_task & task) const {
+        static const bool enabled = [] { const char * e = getenv("LLAMA_SERVER_KEEP_REPLY_TOKENS"); return e == nullptr || atoi(e) != 0; }();
+
+        auto & spans = task.params.message_spans.spans;
+        if (!enabled || !task.params.cache_prompt || task.type != SERVER_TASK_TYPE_COMPLETION || spans.empty() || task.is_parent() || task.is_child()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const auto piece = [&](llama_token id) {
+            return llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN) ?
+                std::string() : common_token_to_piece(vocab, id, false);
+        };
+
+        const server_tokens   * cached = nullptr;
+        server_tokens::spelling best;
+        const auto look = [&](const server_tokens & tokens) {
+            auto cur = task.tokens.match_spelling(tokens, piece);
+            if (cur.n_match > best.n_match) {
+                best   = std::move(cur);
+                cached = &tokens;
+            }
+        };
+        for (const auto & slot : slots) {
+            look(slot.prompt.tokens);
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                look(state.prompt.tokens);
+            }
+            if (prompt_cache->disk) {
+                for (const auto & entry : prompt_cache->disk->get_entries()) {
+                    look(entry.tokens);
+                }
+            }
+        }
+        // a message starts and ends where the template says, no place reaches across: from there on the prompt stays as it is
+        for (size_t i = 0; i < best.places.size(); ++i) {
+            const auto & p = best.places[i];
+            const auto inside = [&](size_t pos) { return pos > p.pos_old && pos < p.pos_old + p.n_old; };
+            if (std::any_of(spans.begin(), spans.end(), [&](const auto & span) { return inside(span.pos) || inside(span.pos + span.len); })) {
+                best.places.resize(i);
+            }
+        }
+        if (best.places.empty()) {
+            return;
+        }
+
+        task.tokens.take_spelling(*cached, best);
+        for (auto & span : spans) {
+            const size_t end = best.moved(span.pos + span.len);
+            span.pos = best.moved(span.pos);
+            span.len = end - span.pos;
+        }
+        SRV_TRC("the prompt of task %d takes the tokens that the model wrote at %zu places, the first at n_tokens = %zu of %d (%.2f ms)\n", task.id, best.places.size(), best.places[0].pos,
+                task.n_tokens(), (ggml_time_us() - t_start) / 1000.0);
+    }
+
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         auto task_loras = get_task_lora(task);
 
@@ -3752,6 +3892,7 @@ private:
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        slot.prompt.last_user_end = task.params.message_spans.last_user_message_end();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;
@@ -4313,7 +4454,9 @@ private:
             slot.t_wait_us = t_now;
         } else if (t_now - slot.t_wait_us >= t_min_us) {
             slot.wait_notified = true;
-            SLT_INF(slot, "%s", "prompt waits: the prompts of other slots fill the batch\n");
+            if (slot.cache_wait_until <= 0) {
+                SLT_INF(slot, "%s", "prompt waits: the prompts of other slots fill the batch\n");
+            }
             send_preempt_notice(slot, true);
         }
     }
@@ -4478,6 +4621,45 @@ private:
         const int n_embd_out = llama_model_n_embd_out(model_tgt);
 
         std::vector<float> embd_res(n_embd_out, 0.0f);
+
+        const auto & pool = slot.task->pool;
+        if (!pool.groups.empty()) {
+            // join the spans of each group: mean weighted by n_tokens, or the first / last span for cls / last
+            const auto pooling = llama_pooling_type(slot.ctx_tgt);
+            std::vector<int32_t> n_span_tokens(LLAMA_MAX_POOL_SPANS + 1, 0);
+            for (const int32_t id : pool.span) {
+                n_span_tokens[id]++;
+            }
+            for (const auto & group : pool.groups) {
+                std::vector<float> sum(n_embd_out, 0.0f);
+                int32_t n_tokens = 0;
+                for (size_t k = 0; k < group.size(); k++) {
+                    const int32_t id = group[k];
+                    const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, id);
+                    if (embd == nullptr) {
+                        send_error(slot, "failed to get the embeddings of a pool group", ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    if (pooling == LLAMA_POOLING_TYPE_MEAN) {
+                        for (int j = 0; j < n_embd_out; j++) {
+                            sum[j] += embd[j] * n_span_tokens[id];
+                        }
+                        n_tokens += n_span_tokens[id];
+                    } else if ((pooling == LLAMA_POOLING_TYPE_CLS && k == 0) || (pooling == LLAMA_POOLING_TYPE_LAST && k + 1 == group.size())) {
+                        std::copy(embd, embd + n_embd_out, sum.begin());
+                    }
+                }
+                if (pooling == LLAMA_POOLING_TYPE_MEAN) {
+                    for (float & v : sum) {
+                        v /= n_tokens;
+                    }
+                }
+                common_embd_normalize(sum.data(), embd_res.data(), n_embd_out, slot.task->params.embd_normalize);
+                res->embedding.push_back(embd_res);
+            }
+            queue_results.send(std::move(res));
+            return;
+        }
 
         for (int i = 0; i < batch.size(); ++i) {
             if (!batch.tokens[i].output || batch.tokens[i].seq_id != slot.id) {
@@ -4791,7 +4973,7 @@ private:
             return;
         }
         if (const int64_t missing = server_host_ram_missing(need); missing > 0) {
-            prompt_cache->release_ram(missing);
+            prompt_cache->release_ram(missing, prompt_cache->last_chat(need));
         }
     }
 
@@ -4819,6 +5001,7 @@ private:
                 staged = {};
                 std::vector<uint8_t> data_spec;
                 if (size_tgt == 0 || (ctx_dft && size_dft == 0) || server_host_ram_missing(size_tgt + size_dft) > 0 ||
+                        server_host_drive_missing(size_tgt + size_dft) > 0 ||
                         !slot.prompt_save_spec(data_spec) ||
                         !prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, data_spec.size()))) {
                     slot.t_idle_saved = slot.t_last_used;
@@ -4914,30 +5097,8 @@ private:
     }();
     bool ckpt_ram_told = false; // the log line below was written, and there was no room since
 
-    // gives up the oldest checkpoints of a prompt but the last n_keep, until `need` bytes are free. returns the bytes that came back
-    static size_t drop_old_checkpoints(server_prompt & prompt, size_t n_keep, size_t need) {
-        auto & ckpts = prompt.checkpoints;
-        size_t res = 0;
-        const auto drop = [&](auto it) {
-            res += it->use_count() == 1 ? (*it)->size() : 0;
-            return ckpts.erase(it);
-        };
-        for (auto it = ckpts.begin(); it != ckpts.end() && res < need && ckpts.size() > n_keep; ) {
-            it = prompt.forks.is_fork((*it)->n_tokens) ? drop(it) : std::next(it);
-        }
-        while (res < need && ckpts.size() > n_keep) {
-            prompt.forks = {}; // it has fewer than without forks from here on
-            auto it = ckpts.begin();
-            if (ckpts.size() > 1 && (*it)->n_tokens == prompt.last_user_pos) {
-                ++it;
-            }
-            drop(it);
-        }
-        return res;
-    }
-
     // RAM for one more checkpoint. if the system runs short of it, all chats give up their older checkpoints first (ckpt_ram_keep), then the oldest cached prompts go.
-    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one.
+    // the last checkpoints of this chat only need SERVER_HOST_RAM_MARGIN_CHAT, or the place of an older one, and the newest cached prompt stays with that much left.
     // false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
     bool make_checkpoint_room(server_slot & slot) {
         const int64_t missing = server_host_ram_missing(ckpt_size_max);
@@ -4952,36 +5113,34 @@ private:
         const size_t n_keep  = ckpt_ram_keep > 0 ? ckpt_ram_keep - 1 : 1; // the new one comes on top
 
         size_t freed = 0;
+        size_t given = 0; // of it from this chat
         const auto left = [&]() { return need - std::min(need, freed); };
         if (ckpt_ram_keep > 0) {
             freed += common_state_trim();
             if (prompt_cache) {
                 for (auto & state : prompt_cache->states) {
-                    freed += drop_old_checkpoints(state.prompt, ckpt_ram_keep, left());
+                    freed += state.prompt.drop_old_ckpts(ckpt_ram_keep, left());
                 }
             }
             for (auto & other : slots) {
-                freed += drop_old_checkpoints(other.prompt, &other == &slot ? n_keep : ckpt_ram_keep, left());
+                const size_t n = other.prompt.drop_old_ckpts(&other == &slot ? n_keep : ckpt_ram_keep, left());
+                freed += n;
+                given += &other == &slot ? n : 0;
             }
             common_state_trim(); // the freed checkpoints are kept for reuse otherwise
         }
         if (freed < need) {
-            freed += prompt_cache ? prompt_cache->release_ram(left()) : common_state_trim();
+            freed += prompt_cache ? prompt_cache->release_ram(left(), prompt_cache->last_chat(ckpt_size_max)) : common_state_trim();
         }
         if (ckpt_ram_keep == 0) {
-            freed += drop_old_checkpoints(slot.prompt, n_keep, left());
+            freed += slot.prompt.drop_old_ckpts(n_keep, left());
             common_state_trim();
         }
 
         bool fits = freed >= need;
         if (!fits && ckpt_ram_keep > 0) {
-            fits = server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
-            if (!fits && !ckpts.empty()) {
-                // in the place of an older one
-                const size_t n = drop_old_checkpoints(slot.prompt, ckpts.size() - 1, SIZE_MAX);
-                common_state_trim();
-                fits = n >= ckpt_size_max || server_host_ram_missing(ckpt_size_max, SERVER_HOST_RAM_MARGIN_CHAT) <= 0;
-            }
+            fits = slot.prompt.make_ckpt_place(ckpt_size_max, given);
+            common_state_trim();
         }
         if (!fits && !ckpt_ram_told) {
             SLT_WRN(slot, "the system is short of RAM: no room for a context checkpoint (%.0f MiB), so the next prompts of this chat may be read from the start. "
@@ -5101,6 +5260,47 @@ private:
         return res;
     }
 
+    // the most checkpoints that this slot may hold with the new one. LLAMA_SERVER_CKPT_TOTAL=N: all slots together hold at most N, so that a single chat can use
+    // what idle slots do not. The one idle for the longest time gives up its checkpoints first, each slot keeps 2. 0 (default): --ctx-checkpoints for each slot
+    int32_t ckpt_share(const server_slot & slot) {
+        static const int32_t n_total = [] { const char * e = getenv("LLAMA_SERVER_CKPT_TOTAL"); return e == nullptr ? 0 : std::max(atoi(e), 0); }();
+        constexpr int32_t n_min = 2;
+
+        const int32_t n_max = params_base.n_ctx_checkpoints;
+        if (n_total == 0 || n_max <= n_min) {
+            return n_max;
+        }
+
+        const auto count = [](const server_slot & s) { return (int32_t) s.prompt.forks.get_before(s.prompt.checkpoints).size(); };
+
+        const int32_t n_want = std::min(n_max, count(slot) + 1);
+        while (true) {
+            int32_t       n_others = 0;
+            server_slot * from     = nullptr;
+            for (auto & other : slots) {
+                if (other.id == slot.id) {
+                    continue;
+                }
+                const int32_t n = count(other);
+                n_others += n;
+                if (n > n_min && (from == nullptr || std::make_pair(other.is_processing(), other.t_last_used) < std::make_pair(from->is_processing(), from->t_last_used))) {
+                    from = &other;
+                }
+            }
+            if (n_others + n_want <= n_total || from == nullptr) {
+                return std::clamp(n_total - n_others, std::min(n_min, n_max), n_max);
+            }
+            auto & prompt = from->prompt;
+            const int32_t n_from = count(*from);
+            prompt.forks.make_room(prompt.checkpoints, prompt.n_tokens(), -1, from->n_ckpt_kept, params_base.checkpoint_min_step, n_from, [&](const server_ckpt_forks::before & cur, bool) {
+                SLT_TRC(*from, "gives a context checkpoint to slot %d (n_tokens = %" PRId64 ", size = %.3f MiB)\n", slot.id, cur.n_tokens, (float) cur.size / 1024 / 1024);
+            });
+            if (count(*from) >= n_from) {
+                return std::clamp(n_total - n_others, std::min(n_min, n_max), n_max); // not expected
+            }
+        }
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     // data_tgt: the target state saved at an in-call cut (LLAMA_SERVER_CKPT_INCALL), else it is read from ctx_tgt now
     // extra: it is only made because the prompts part here
@@ -5134,7 +5334,7 @@ private:
         }
 
         if (!extra) {
-            forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, params_base.n_ctx_checkpoints, [&](const server_ckpt_forks::before & cur, bool full) {
+            forks.make_room(slot.prompt.checkpoints, n_tokens_new, id_task, slot.n_ckpt_kept, params_base.checkpoint_min_step, ckpt_share(slot), [&](const server_ckpt_forks::before & cur, bool full) {
                 SLT_TRC(slot, "%s (n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         full ? "erasing old context checkpoint" : "erasing context checkpoint too close to a later one", cur.n_tokens, (float) cur.size / 1024 / 1024);
             });
@@ -5484,6 +5684,8 @@ private:
 
                     const int id_task = task.id;
 
+                    take_reply_spelling(task);
+
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get(), n_slot_release, std::min(kv_cells_now(), (int32_t) llama_n_ctx(ctx_tgt)));
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
@@ -5526,7 +5728,7 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (plan.update_cache && prompt_cache && (!plan.only_free_room || prompt_cache_has_free_room(*slot))) {
                         update_prompt_cache(*slot, task);
                     } else {
                         // nothing is saved here, but another program can have taken the RAM since the last request
@@ -6473,7 +6675,7 @@ private:
             const int32_t n_left = slot.preempt_n_input() - res;
 
             // a prompt held in full needs no further cell: a non-causal one may be exactly n_ctx long, as admission allows
-            res += n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left));
+            res += n_mtmd > 0 ? n_mtmd : std::max(0, std::min(prompt_group.size(llama_n_batch(ctx_tgt)), n_left));
         }
 
         return res;
@@ -6640,7 +6842,7 @@ private:
     }
 
     int32_t preempt_kv_reserve() const {
-        const int32_t n_batch = llama_n_batch(ctx_tgt);
+        const int32_t n_batch = prompt_group.size(llama_n_batch(ctx_tgt));
 
         int32_t res     = 0;
         int32_t res_pmt = 0;
@@ -6893,7 +7095,7 @@ private:
             if (n_mtmd == 0 && slot.preempt_reprefill) {
                 res += (std::max(0, n_left) + 1 + preempt_n_spec(slot));  // as preempt_kv_reserve() charges it
             } else {
-                res += (n_mtmd > 0 ? n_mtmd : std::max(0, std::min((int32_t) llama_n_batch(ctx_tgt), n_left)));
+                res += (n_mtmd > 0 ? n_mtmd : std::max(0, std::min(prompt_group.size(llama_n_batch(ctx_tgt)), n_left)));
             }
         }
 
@@ -6980,10 +7182,122 @@ private:
         slot.preempt_ckpt_restored = false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // LLAMA_SERVER_CACHE_WAIT: a saved chat that fits into the KV cache alone, but not beside the one chat that writes, waits once for
+    // that chat. Without it the whole prompt is read again, and the other chat writes at the speed of the prompt's batches meanwhile.
+    // 0 (default) = off, 1 = on with the limits below, larger = wait at most that many ms.
+    static int64_t cache_wait_ms() {
+        static const int64_t ms = [] {
+            const char * v = getenv("LLAMA_SERVER_CACHE_WAIT");
+            return v ? std::max<int64_t>(0, atoll(v)) : 0;
+        }();
+        return ms;
+    }
+
+    // the only chat in flight, if it writes: not a prompt that is read, a parked chat, or one that may never end. Others that have not started do not count
+    const server_slot * cache_wait_writer() const {
+        const server_slot * writer = nullptr;
+        for (const auto & other : slots) {
+            if (!other.is_processing() || (other.state == SLOT_STATE_STARTED && other.prompt.n_tokens() == 0 && other.n_preempt == 0)) {
+                continue;
+            }
+            if (writer || other.state != SLOT_STATE_GENERATING || !other.task || other.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                    preempt_is_family(other) || other.preempt_passes || preempt_endless(other)) {
+                return nullptr;
+            }
+            writer = &other;
+        }
+        return writer;
+    }
+
+    // how long to wait at most, in us
+    int64_t cache_wait_limit(const server_slot & writer, int32_t need) const {
+        if (cache_wait_ms() > 1) {
+            return cache_wait_ms()*1000;
+        }
+
+        // the time to read the prefix again, only known once the server has read that many tokens
+        const auto & read = metrics.prompt;
+        if (read.count < (uint64_t) need) {
+            return 0;
+        }
+        const double t_read = (double) read.time/read.count*need;
+
+        // nobody knows when a reply ends, and a wait for nothing comes on top of the reading: a tenth of it at most
+        double res = std::min(15e6, 0.1*t_read);
+
+        // the token limit of the reply is the latest end: when it comes in less than half of that time, waiting is shorter in any case
+        if (writer.n_remaining() >= 0 && writer.stats.n_gen >= 8) {
+            const double t_end = 1.1*writer.n_remaining()*writer.stats.t_gen_us()/writer.stats.n_gen;
+            if (t_end < 0.5*t_read) {
+                res = std::max(res, t_end);
+            }
+        }
+        return (int64_t) res;
+    }
+
+    // the saved prefix of `need` tokens did not fit: wait for the chat that writes, if its cells are the reason. Once per request
+    void cache_wait_start(server_slot & slot, int32_t need) {
+        if (need <= 0 || slot.cache_wait_until != 0 || slot.n_preempt || slot.preempt_reprefill || slot.preempt_passes ||
+                slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->tokens.n_media() > 0 || preempt_is_family(slot) ||
+                slot.alora_invocation_start > 0 || slot.task->n_tokens_shared > 0 ||
+                slot.task->n_tokens() > kv_cells_now() || llama_kv_lend_stuck_cells(ctx_tgt)) {
+            return;
+        }
+
+        const auto * writer = cache_wait_writer();
+        std::string msg;
+        error_type type = ERROR_TYPE_SERVER;
+        if (!writer || slot_prompt_rejected(slot, msg, type)) {
+            return;
+        }
+
+        // the writer has all cells that are in use, and they are too many
+        int32_t owned = 0;
+        const llama_seq_id seq = writer->id;
+        const int32_t used = llama_memory_n_cells_used(preempt_kv_mem(), &seq, 1, &owned);
+        if (used <= n_ctx - need || owned != used) {
+            return;
+        }
+
+        const int64_t limit = cache_wait_limit(*writer, need);
+        if (limit <= 0) {
+            return;
+        }
+        slot.cache_wait_until = ggml_time_us() + limit;
+        slot.cache_wait_task  = writer->task->id;
+        SLT_INF(slot, "its saved chat of %d tokens does not fit beside task %d that writes: waits for it, at most %.1f s (LLAMA_SERVER_CACHE_WAIT)\n",
+                need, slot.cache_wait_task, limit/1e6);
+    }
+
+    // whether the slot still waits. The end is only decided here, before the restore is tried again, so that a batch in between does not start the prompt.
+    bool cache_wait_goes_on(server_slot & slot) {
+        if (slot.cache_wait_until <= 0) {
+            return false;
+        }
+        const auto * writer = cache_wait_writer();
+        const bool   writes = writer && writer->task->id == slot.cache_wait_task;
+        if (writes && ggml_time_us() < slot.cache_wait_until) {
+            notice_wait(slot);
+            return true;
+        }
+        slot.cache_wait_until = -1;
+        SLT_INF(slot, "%s\n", writes ? "the other chat still writes: no longer waits for it" : "the other chat has ended or another prompt has started: tries its saved chat again");
+        return false;
+    }
+    // SPDX-SnippetEnd
+
     // [TAG_PREEMPT] A request that starts now gets its saved chat back from the prompt cache, if there was no room for it at its launch. Else the whole
     // chat was read again: with three chats on two recurrent state rows that was nearly every turn.
     void preempt_load_waiting() {
         for (auto & slot : slots) {
+            if (cache_wait_goes_on(slot)) {
+                continue;
+            }
+
             if (!slot.prompt_load_later || slot.state != SLOT_STATE_STARTED || !slot.task || slot.prompt.n_tokens() > 0 || preempt_held(slot)) {
                 continue;
             }
@@ -7000,14 +7314,30 @@ private:
             while (is_better && !preempt_rs_free(slot) && try_clear_idle_slots()) {
             }
 
-            bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
-            while (!loaded && try_clear_idle_slots()) {
-                loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora);
+            // the chat it has waited for is saved now, and that copy must not push out the one it has waited with
+            if (slot.cache_wait_until != 0) {
+                int   lcp    = 0;
+                float f_keep = -1.0f;
+                const auto it = prompt_cache->find_better(slot.prompt, slot.task->tokens, lora, lcp, f_keep);
+                // the save of a chat removes the saved prompts that it starts with
+                const bool stays = it != prompt_cache->states.cend() && std::none_of(slots.begin(), slots.end(), [&](const server_slot & other) {
+                    return !other.is_processing() && other.prompt.tokens.get_common_prefix(it->prompt.tokens) == it->prompt.tokens.size();
+                });
+                prompt_cache->keep = stays ? &*it : nullptr;
             }
+
+            int32_t   need   = 0; // the cells that were missing
+            int32_t * p_need = cache_wait_ms() > 0 ? &need : nullptr;
+            bool loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora, p_need);
+            while (!loaded && try_clear_idle_slots()) {
+                loaded = slot.prompt_load(*prompt_cache, slot.task->tokens, lora, p_need);
+            }
+            prompt_cache->keep = nullptr;
 
             // no room yet: it starts without, or is parked before its first token and tries again when it comes back
             if (!loaded) {
                 slot.prompt_clear();
+                cache_wait_start(slot, need);
                 continue;
             }
 
@@ -7358,7 +7688,7 @@ private:
 
     // [TAG_PREEMPT] A never-resident prompt waits while the head's reservation stands. Re-prefills, resumed prompts, and empty or rejected prompts go on.
     bool preempt_held(const server_slot & slot) const {
-        if (preempt_concurrency_held(slot)) {
+        if (slot.cache_wait_until > 0 || preempt_concurrency_held(slot)) {
             return true;
         }
 
@@ -7408,7 +7738,7 @@ private:
     }
 
     void preempt_log_held(server_slot & slot) {
-        if (slot.preempt_hold_logged) {
+        if (slot.cache_wait_until > 0 || slot.preempt_hold_logged) {
             return;
         }
 
@@ -8256,6 +8586,14 @@ private:
                             write_share.n_steps[SERVER_STEP_PROMPT], write_share.n_steps[SERVER_STEP_WRITE], write_share.t_write/1000.0);
                     write_share.n_steps[SERVER_STEP_PROMPT] = write_share.n_steps[SERVER_STEP_WRITE] = 0;
                 }
+                if (prompt_group.n_groups[1] > 0) {
+                    SRV_INF("LLAMA_SERVER_PROMPT_GROUP_SHARED: %" PRId64 " prompt batches beside writing chats, the largest %d tokens; %" PRId64 " others, the largest %d\n",
+                            prompt_group.n_groups[1], prompt_group.n_largest[1], prompt_group.n_groups[0], prompt_group.n_largest[0]);
+                }
+                for (int i = 0; i < 2; ++i) {
+                    prompt_group.n_groups[i]  = 0;
+                    prompt_group.n_largest[i] = 0;
+                }
                 if (prompt_share.n_short + prompt_share.n_long > 0) {
                     SRV_INF("LLAMA_SERVER_PROMPT_SHARE: %" PRId64 " steps for short prompts and %" PRId64 " for longer ones while an earlier prompt was read\n",
                             prompt_share.n_short, prompt_share.n_long);
@@ -8284,6 +8622,8 @@ private:
         }
 
         try {
+            plan_prompt_group();
+
             // [TAG_PREEMPT] Fit the pool to the next step, after any context shift; inside the guard since a shift or park can throw.
             pre_decode_shift();
 
@@ -8302,6 +8642,11 @@ private:
             preempt_apply_shift();
 
             update_preemption();
+
+            // a parked chat can go on writing now. The cells were counted for the larger batch: never the other way round here
+            if (prompt_group.n_max == 0) {
+                plan_prompt_group();
+            }
 
             scoped_timer t(t_pre_decode, n_pre_decode);
             pre_decode();
@@ -8624,6 +8969,14 @@ private:
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME || !writer->can_batch_with(slot)) {
                 continue;
             }
+            // Match batch construction: a held prompt cannot use a step of its own.
+            static const bool skip_held = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_SKIP_HELD");
+                return !v || atoi(v) != 0;
+            }();
+            if (write_share.pct > 0 && skip_held && preempt_held(slot)) {
+                continue;
+            }
             // a slot that has not started yet keeps the prefix its cache shares with the prompt
             const int64_t n_have = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() :
                 slot.task->params.cache_prompt ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;
@@ -8640,6 +8993,38 @@ private:
 
         return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
     }
+
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
+    // LLAMA_SERVER_PROMPT_GROUP_SHARED (server-step-plan.h): how many tokens the batch of this step can hold. Set once per step, so that the
+    // cells kept free for it and the batch agree
+    void plan_prompt_group() {
+        if (prompt_group.n_shared <= 0) {
+            return;
+        }
+        int32_t n_writers = 0;
+        int32_t n_prompts = 0;
+        bool    can_cut   = !use_mixed_batch(); // without a causal mask the whole prompt is one batch
+        for (const auto & slot : slots) {
+            if (!slot.is_processing() || slot.preempt_is_out() || !slot.task) {
+                continue;
+            }
+            if (slot.state == SLOT_STATE_GENERATING) {
+                n_writers += slot.audio_wait ? 0 : 1;
+            } else if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                n_prompts++;
+                // embeddings and the outputs of a decision are read from one batch
+                can_cut = can_cut && (slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL);
+            }
+        }
+        const int32_t n_batch = llama_n_batch(ctx_tgt);
+        if (prompt_group.next(n_batch, n_prompts > 0 ? n_writers : 0, can_cut)) {
+            SRV_INF("LLAMA_SERVER_PROMPT_GROUP_SHARED: batches of at most %d tokens (%d chats write, %d prompts)\n", prompt_group.size(n_batch), n_writers, n_prompts);
+        }
+    }
+    // SPDX-SnippetEnd
 
     // LLAMA_SERVER_PROMPT_SHARE (server-step-plan.h): all slots in the order in which the next step adds their prompts. The first n_first
     // have the step, the others get a part only if those add nothing. Empty: slot order, as without the switch
@@ -8663,7 +9048,7 @@ private:
         }
 
         // LLAMA_PROMPT_ONE_PASS_MIN: a shorter prompt gets no part of a batch that is larger than this
-        const int32_t n_batch = one_pass_min > 0 ? std::min((int32_t) llama_n_batch(ctx_tgt), n_batch_default) : llama_n_batch(ctx_tgt);
+        const int32_t n_batch = prompt_group.size(one_pass_min > 0 ? std::min((int32_t) llama_n_batch(ctx_tgt), n_batch_default) : llama_n_batch(ctx_tgt));
 
         // the cells of idle slots are freed when they are needed. Without a unified KV cache each slot has its own cells
         const int64_t n_free = !params_base.kv_unified || prompts.size() < 2 ? INT64_MAX : (int64_t) kv_cells_now() - preempt_kv_used() + preempt_n_idle_cells();
@@ -9037,7 +9422,7 @@ private:
         const int32_t n_rows_writing = batch.size();
 
         // process in chunks of params.n_batch
-        int32_t n_batch  = llama_n_batch(ctx_tgt);
+        int32_t n_batch  = prompt_group.size(llama_n_batch(ctx_tgt));
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
         const int32_t n_lookahead_max = llama_model_lookahead_n_tokens(model_tgt);
 
@@ -9696,7 +10081,8 @@ private:
                     if (one_pass_min > 0 && slot.prompt.n_tokens() <= (int32_t) slot.stats.n_prompt_cached) {
                         slot.one_pass = n_input_tokens - slot.prompt.n_tokens() >= one_pass_min;
                     }
-                    const bool    one_pass    = one_pass_min == 0 || slot.one_pass;
+                    // a batch cut for a writing chat is one of the default size
+                    const bool    one_pass    = one_pass_min == 0 || (slot.one_pass && prompt_group.n_max == 0);
                     const int32_t n_batch     = one_pass ? n_batch_full : std::min(n_batch_full, n_batch_default);
                     const bool    ckpt_incall = this->ckpt_incall && one_pass;
                     batch_one_pass |= one_pass;
@@ -9877,7 +10263,7 @@ private:
                             /* pos       = */ slot.prompt.tokens.pos_next(),
                             /* output    = */ slot.need_embd(),
                             /* is_prompt = */ true);
-                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
+                        slot.set_batch_span(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // the prompts part here. This happens once: the batch ends, also with LLAMA_SERVER_CKPT_INCALL=1 (one state less in memory)
@@ -10089,6 +10475,10 @@ private:
             }
         }
 
+        if (prompt_group.n_shared > 0 && batch.size() > n_rows_writing) {
+            prompt_group.count(batch.size() - n_rows_writing);
+        }
+
         if (batch.size() != n_rows_writing) {
             plan_n_draft = -1; // prompt tokens beside the drafts: not the time of a writing step
         }
@@ -10118,7 +10508,7 @@ private:
                     /* output    = */ slot.need_embd(),
                     /* is_prompt = */ true);
                 GGML_ASSERT(add_ok);
-                slot.set_batch_decision(batch, cur_token_idx);
+                slot.set_batch_span(batch, cur_token_idx);
                 slot.prompt.tokens.push_back(cur_tok);
                 continue;
             }
@@ -10663,8 +11053,10 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         // the speculative context processes the batch in the same yield; its outputs are read at the end of
         // post_decode(), so the draft decode overlaps with the sampling of the target outputs
-        if (one_pass_min > 0) {
-            llama_set_prompt_window(ctx_tgt, batch_one_pass ? 0 : n_batch_default);
+        if (one_pass_min > 0 || prompt_group.n_shared > 0) {
+            // LLAMA_SERVER_PROMPT_GROUP_SHARED: a batch cut for a writing chat borrows no more memory than with that --batch-size
+            const int32_t n_window = one_pass_min > 0 && !batch_one_pass ? n_batch_default : 0;
+            llama_set_prompt_window(ctx_tgt, prompt_group.n_max > 0 ? prompt_group.size(n_window > 0 ? n_window : prompt_group.n_max) : n_window);
         }
         // LLAMA_SERVER_CKPT_INCALL=1: the cuts inside this view (a retry with a smaller n_batch may end a view at one)
         std::vector<int32_t> incall_cuts;
@@ -11148,6 +11540,10 @@ private:
                 ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                 (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
+            // Keep only the requested top probabilities and the emitted token's
+            // probability. The sampler reuses its candidate array for the next row.
+            std::vector<completion_token_output> post_rows;
+
             // verify and try to accept the draft
             {
                 // only a checkpoint restore needs the sampler as it was before the draft
@@ -11161,6 +11557,20 @@ private:
                 // drafters that fill no distribution fall back here
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
                 const bool guard_rows    = server_verify_row_guard();
+
+                static const bool spec_post_probs = [] {
+                    const char * env = getenv("LLAMA_SERVER_SPEC_POST_PROBS");
+                    return env == nullptr || std::strcmp(env, "0") != 0;
+                }();
+                std::optional<common_sampler_accept_scope> observe;
+                if (spec_post_probs && slot.task->params.post_sampling_probs && slot.task->params.sampling.n_probs > 0) {
+                    post_rows.reserve(spec_i_batch.size());
+                    observe.emplace(slot.smpl.get(), [&](llama_token tok) {
+                        auto & row = post_rows.emplace_back();
+                        row.tok = tok;
+                        populate_token_probs(slot, row, true, params_base.special, -1); // reads the candidates, not a batch row
+                    });
+                }
 
                 std::vector<llama_token> accepted;
                 if (!slot.spec_tree.empty()) {
@@ -11184,6 +11594,8 @@ private:
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, false, guard_rows);
                 }
 
+                observe.reset();
+
                 // A failed row invalidates the entire block, including an already matched prefix.
                 const bool invalid = guard_rows ? accepted.empty()
                         : server_nonfinite_guard_enabled() && common_sampler_sampled_nonfinite(slot.smpl.get());
@@ -11192,6 +11604,7 @@ private:
                     return;
                 }
                 GGML_ASSERT(!accepted.empty());
+                GGML_ASSERT(post_rows.empty() || post_rows.size() == accepted.size());
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
@@ -11305,8 +11718,10 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f; // set later
 
-                // post_sampling_probs is not supported with speculative decoding
-                if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                if (!post_rows.empty()) {
+                    result.prob  = post_rows[i].prob;
+                    result.probs = std::move(post_rows[i].probs);
+                } else if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
                     populate_token_probs(slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 
@@ -11659,6 +12074,30 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 // server_routes
 //
 
+// Plain OAI completions can carry a token sequence, a batch of token sequences,
+// or a batch of strings even when a projector is loaded. Do not admit media objects.
+static bool mtmd_completion_array(const json & prompt, const llama_vocab * vocab) {
+    static const bool enabled = [] {
+        const char * env = getenv("LLAMA_SERVER_MTMD_PROMPT_ARRAYS");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    if (!enabled || !prompt.is_array() || prompt.empty()) {
+        return false;
+    }
+
+    if (prompt.front().is_string()) {
+        return std::all_of(prompt.begin(), prompt.end(), [](const json & p) { return p.is_string(); });
+    }
+    // Check before conversion to llama_token so large JSON integers cannot wrap.
+    const uint64_t n_vocab = llama_vocab_n_tokens(vocab);
+    const auto tokens = [n_vocab](const json & p) {
+        return p.is_array() && !p.empty() && std::all_of(p.begin(), p.end(), [n_vocab](const json & id) {
+            return id.is_number_integer() && id.get<uint64_t>() < n_vocab;
+        });
+    };
+    return tokens(prompt) || std::all_of(prompt.begin(), prompt.end(), tokens);
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -11705,6 +12144,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
             inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+        } else if (res_type == TASK_RESPONSE_TYPE_OAI_CMPL && ctx_server.mctx != nullptr && files.empty() &&
+                   mtmd_completion_array(prompt, ctx_server.vocab)) {
+            if (prompt.front().is_string()) {
+                // Match scalar MTMD tokenization, including the media marker check.
+                for (const auto & text : prompt) {
+                    inputs.push_back(process_mtmd_prompt(ctx_server.mctx, text.get<std::string>(), files, ctx_server.init_opt));
+                }
+            } else {
+                inputs = tokenize_input_prompts(ctx_server.vocab, nullptr, prompt, true, true, ctx_server.init_opt);
+            }
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
@@ -13279,6 +13728,44 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
         }
     }
 
+    // one output per group of token ranges, pooled with the pooling type of the server
+    std::vector<int32_t> pool_span;
+    std::vector<std::vector<int32_t>> pool_groups;
+    if (body.contains("pool_groups")) {
+        if (res_type != TASK_RESPONSE_TYPE_NONE) {
+            res->error(format_error_response("\"pool_groups\" is only supported by the /embedding endpoint", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (meta->pooling_type != LLAMA_POOLING_TYPE_MEAN && meta->pooling_type != LLAMA_POOLING_TYPE_CLS && meta->pooling_type != LLAMA_POOLING_TYPE_LAST) {
+            res->error(format_error_response("\"pool_groups\" needs the server to be started with --pooling mean, cls or last", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (tokenized_prompts.size() != 1 || tokenized_prompts[0].has_mtmd) {
+            res->error(format_error_response("\"pool_groups\" needs exactly one text input", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string unit = json_value(body, "pool_unit", std::string("token"));
+        if (unit != "token" && unit != "byte") {
+            res->error(format_error_response("\"pool_unit\" must be \"token\" or \"byte\"", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (unit == "byte" && !prompt.is_string()) {
+            res->error(format_error_response("\"pool_unit\": \"byte\" needs the input to be a string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        try {
+            const llama_tokens tokens = tokenized_prompts[0].get_text_tokens();
+            std::vector<size_t> byte_offsets;
+            if (unit == "byte") {
+                byte_offsets = tokens_byte_offsets(ctx_server.vocab, tokens, prompt.get<std::string>());
+            }
+            parse_pool_groups(body.at("pool_groups"), tokens.size(), unit == "byte" ? &byte_offsets : nullptr, LLAMA_MAX_POOL_SPANS, pool_span, pool_groups);
+        } catch (const std::invalid_argument & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+    }
+
     int embd_normalize = params.embd_normalize;
     if (body.count("embd_normalize") != 0) {
         embd_normalize = body.at("embd_normalize").get<int>();
@@ -13301,6 +13788,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
             // OAI-compat
             task.params.res_type = res_type;
             task.params.embd_normalize = embd_normalize;
+            task.pool.span   = pool_span;
+            task.pool.groups = pool_groups;
 
             tasks.push_back(std::move(task));
         }

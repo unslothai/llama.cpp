@@ -1051,11 +1051,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_met
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_metal_library_t lib, const ggml_tensor * op) {
+    return ggml_metal_library_get_pipeline_mul_mm_t1(lib, op, op->src[1]->type);
+}
+
+// converts the f32 activations of a tensor mul_mm to contiguous f16 rows (GGML_METAL_MM_F16_ACT)
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_cvt(ggml_metal_library_t lib) {
+    const char * name = "kernel_mul_mm_cvt_f32_f16";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+// tsrc1 is the type the kernel reads src1 as: F16 when the activations were converted beforehand
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_t1(ggml_metal_library_t lib, const ggml_tensor * op, ggml_type tsrc1) {
     char base[256];
     char name[256];
 
     const ggml_type tsrc0 = op->src[0]->type;
-    const ggml_type tsrc1 = op->src[1]->type;
 
     const bool bc_inp = op->src[0]->ne[0] % 32 != 0 ||
         !ggml_metal_mul_mm_is_aligned(op->src[0]) ||
@@ -1067,7 +1083,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
     const bool has_tensor = props_dev->has_tensor;
 
-    const int nrb_small = has_tensor ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
+    // converted activations: the narrow tile exists for the whole sub-block kernels only
+    const bool cvt = tsrc1 != op->src[1]->type;
+
+    const int nrb_small = has_tensor && (!cvt || ggml_metal_op_mul_mat_tensor_sub_nrb(op) > 0) ? ggml_metal_op_mul_mat_tensor_nrb(op) : 0;
     const int NRB       = nrb_small > 0 ? nrb_small : SZ_SIMDGROUP * N_MM_BLOCK_X * N_MM_SIMD_GROUP_X;
 
     const bool prec_bf16 = props_dev->has_bfloat &&
@@ -1100,7 +1119,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     // src1 rows per tile of the kernels that unpack whole sub-blocks, 0 = the generic one
     const int nrb_sub = use_tensor ? ggml_metal_op_mul_mat_tensor_sub_nrb(op) : 0;
     if (nrb_sub > 0) {
-        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d", ggml_type_name(tsrc0), nrb_sub);
+        snprintf(base, 256, "kernel_mul_mm_tensor_sub_%s_nr%d%s", ggml_type_name(tsrc0), nrb_sub, cvt ? "_f16" : "");
     }
 
     snprintf(name, 256, "%s_bci=%d_bco=%d_ne12=%d_ne13=%d_r2=%d_r3=%d",
@@ -1661,6 +1680,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
         !ggml_metal_mul_mm_is_aligned(op->src[1]);
 
     const bool use_tensor = props_dev->has_tensor && !prec_f32;
+
+    const int nax_nr1 = use_tensor && !bc_inp && props_dev->has_nax ? ggml_metal_op_mul_mat_id_nax(op) : 0;
+
+    if (nax_nr1 > 0) {
+        snprintf(base, 256, "kernel_mul_mm_id_nax_%s_nr%d", ggml_type_name(tsrc0), nax_nr1);
+
+        ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
+        if (!res.pipeline) {
+            res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
+        }
+
+        res.nr0  = 32*OP_MUL_MM_ID_NAX_SG; // the grid is rows of the weights x tiles
+        res.nr1  = nax_nr1;
+        res.smem = 0;
+
+        return res;
+    }
 
     if (use_tensor && !bc_inp && ggml_metal_op_mul_mat_id_tensor_sub(op)) {
         snprintf(base, 256, "kernel_mul_mm_id_tensor_sub_%s", ggml_type_name(tsrc0));
@@ -2536,6 +2572,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_s
         if (!ggml_metal_library_has_function(lib, name)) {
             return res;
         }
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel8_tensor(ggml_metal_library_t lib, const ggml_tensor * op, int32_t nh, bool qdev) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_sel8%s_tensor_%s_dk%d_h%d", qdev ? "q" : "", ggml_type_name(op->src[1]->type), (int) op->src[1]->ne[0], nh);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        // an older OS does not have the kernel
+        if (!ggml_metal_library_has_function(lib, name)) {
+            return res;
+        }
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sel_runs(ggml_metal_library_t lib, int32_t gt) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_sel_runs_%d", gt);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 

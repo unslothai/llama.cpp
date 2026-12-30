@@ -13,7 +13,7 @@
 // set once a backend created a stream on the device: only then can the device have ggml work in flight
 extern std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES];
 
-#if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA)
+#if CUDART_VERSION >= 12000 || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
     static const char * cublas_get_error_str(const cublasStatus_t err) {
         return cublasGetStatusString(err);
     }
@@ -32,7 +32,7 @@ extern std::atomic<bool> ggml_cuda_device_has_stream[GGML_CUDA_MAX_DEVICES];
             default: return "unknown error";
         }
     }
-#endif // CUDART_VERSION >= 12000
+#endif // CUDART_VERSION >= 12000 || defined(GGML_USE_HGGC)
 
 #define CUBLAS_CHECK(err) CUDA_CHECK_GEN(err, CUBLAS_STATUS_SUCCESS, cublas_get_error_str)
 
@@ -98,6 +98,9 @@ bool ggml_cuda_pool_debug_enabled();
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
+
+    // device memory the pool would have to allocate for size more bytes
+    virtual size_t missing(size_t size) const { return size; }
 
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;

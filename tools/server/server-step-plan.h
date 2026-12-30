@@ -10,6 +10,7 @@
 // LLAMA_SPEC_DEPTH_LOAD=1: with two or more writing chats the length of the model drafts follows the measured time of a step:
 //   the server times the step for a few lengths once per number of chats, keeps the acceptance per draft position, and uses the
 //   length with the most tokens per millisecond. All chats of a step draft the same length, so their rows stay one micro batch.
+//   A run of fully accepted drafts lets a shorter length try the hidden positions again without waiting for the next timing probe.
 //   One chat alone and n-gram drafts keep their length. LLAMA_SPEC_DEPTH_LOAD=2:1,4:0 = fixed lengths from that many chats on.
 //
 // LLAMA_SERVER_PROMPT_SHARE=P (percent, 1..50): which prompts does the next step read when the prompts of several chats do not fit into
@@ -23,6 +24,10 @@
 //   one chat.
 //   Counted in steps and not in time, so the order depends on the requests only. One prompt alone, prompts that all fit into one batch
 //   and prompts of at most one micro batch each are read as before.
+//
+// LLAMA_SERVER_PROMPT_GROUP_SHARED=N (tokens): a large n_batch reads a long prompt faster where the experts come from the host, but a chat
+//   that writes waits for a whole batch. With it a batch holds at most N tokens (whole micro batches, at least one) while another chat
+//   writes, and n_batch when none does. Decided before each batch: one that already runs is not cut short.
 #pragma once
 
 #include <algorithm>
@@ -61,7 +66,13 @@ struct server_write_share {
             return last;
         }
         if (last == SERVER_STEP_PROMPT) {
-            t_prompt += dt;
+            // Only the writing steps right after this prompt step pay for it. A prompt can also end here or in a mixed step:
+            // its time must not go to the writing chats of a later request. LLAMA_SERVER_WRITE_ISOLATE=0: as before, it adds up.
+            static const bool isolate = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_ISOLATE");
+                return v == nullptr || atoi(v) != 0;
+            }();
+            t_prompt = isolate ? dt : t_prompt + dt;
         } else if (last == SERVER_STEP_WRITE && first) {
             const int64_t t_w = t_write > 0 ? std::min(t_write, dt) : dt/2;
             owed     = std::max<int64_t>(0, t_prompt + dt - t_w)*pct/(100 - pct) - t_w;
@@ -109,6 +120,38 @@ private:
     int64_t owed     = 0;     // us the writing chats still get before the next prompt step
 };
 
+struct server_prompt_group {
+    int32_t n_shared = 0; // 0: off
+    int32_t n_max    = 0; // tokens the batch of this step can hold, 0: n_batch
+
+    static int32_t parse(const char * s, int32_t n_ubatch) {
+        const int32_t v = s ? atoi(s) : 0;
+        return v <= 0 ? 0 : std::max(v - v % n_ubatch, n_ubatch);
+    }
+
+    // n_writers: chats that write. can_cut: no waiting prompt has to be read in one batch. true: the size changed
+    bool next(int32_t n_batch, int32_t n_writers, bool can_cut) {
+        const int32_t n_prev = n_max;
+        n_max = n_shared > 0 && n_shared < n_batch && n_writers > 0 && can_cut ? n_shared : 0;
+        return n_max != n_prev;
+    }
+
+    int32_t size(int32_t n_batch) const {
+        return n_max > 0 ? std::min(n_max, n_batch) : n_batch;
+    }
+
+    // the prompt tokens of a batch
+    void count(int32_t n_tokens) {
+        const int i = n_max > 0 ? 1 : 0;
+        n_groups[i]++;
+        n_largest[i] = std::max(n_largest[i], n_tokens);
+    }
+
+    // [0]: with n_batch, [1]: while another chat writes
+    int64_t n_groups [2] = { 0, 0 };
+    int32_t n_largest[2] = { 0, 0 };
+};
+
 struct server_depth_load {
     bool    on    = false;
     int32_t n_max = 0; // length of the model drafts without this switch
@@ -137,12 +180,15 @@ struct server_depth_load {
                 p = *end == ',' ? end + 1 : nullptr;
             }
         }
+        state.clear();
+        writers = 0;
         num.assign(n_max, 0.0f);
         den.assign(n_max, 0.0f);
     }
 
     // the length for a step of n_chats writing chats, -1: no limit
     int32_t pick(int32_t n_chats) {
+        writers = n_chats;
         if (!on || n_chats < 2) {
             return -1;
         }
@@ -175,6 +221,20 @@ struct server_depth_load {
             }
             choose(st, n_chats);
             st.n_next = st.n_picks + n_refresh;
+        } else if (st.saved && !st.credit) {
+            // Restore the ordinary length. Space out failed trials (first position easy, next one hard).
+            st.delay = st.n_picks - st.start < n_review ? std::min(512, 2*st.delay) : 8;
+            st.retry = st.n_picks + st.delay;
+            changed  = changed || st.cur != st.saved;
+            st.cur   = st.saved;
+            st.saved = 0;
+        } else if (!st.saved && st.credit == n_full && st.cur > 0 && st.n_picks >= st.retry &&
+                   score(st, n_chats, st.cur) > 0.0f) {
+            // A short draft hides every later position. Price the timed lengths once at full acceptance.
+            st.saved  = st.cur;
+            st.start  = st.n_picks;
+            st.n_next = std::max(st.n_next, st.start + n_review + 1);
+            choose(st, n_chats);
         } else if (st.n_picks >= st.n_next) {
             // the costs follow the length of the chats and the experts on the device: time the current length and a neighbour again
             // (a neighbour that was more than 15% behind only now and then)
@@ -188,6 +248,10 @@ struct server_depth_load {
                 st.cost[d].n     = 0;
                 return d;
             }
+        } else if (st.saved ? st.n_picks == st.start + n_review
+                            : n_max > 1 && st.cur != 1 && st.n_picks % n_review == 0) {
+            // Check the trial once. Otherwise reconsider long or paused drafts, not a stale tail at length one.
+            choose(st, n_chats, true);
         }
         return st.cur;
     }
@@ -229,6 +293,17 @@ struct server_depth_load {
         if (!on || n_draft <= 0 || n_draft > n_max) {
             return;
         }
+        if (writers >= 2 && n_max > 1 && fixed.empty()) {
+            auto & st = state.at(writers);
+            if (st.todo.empty()) {
+                // Count whole drafts across the writers. A missing last position costs six hits.
+                const bool hit = n_draft == st.cur && n_accepted == n_draft;
+                st.credit = std::max(0, std::min(n_full, st.credit + (hit ? 1 : -6)));
+            }
+            if (st.saved) {
+                return; // do not teach the ordinary estimator that everything is a copy
+            }
+        }
         for (int32_t i = 0; i < n_draft && i <= n_accepted; ++i) {
             num[i] = num[i]*0.99f + (i < n_accepted ? 1.0f : 0.0f);
             den[i] = den[i]*0.99f + 1.0f;
@@ -265,12 +340,18 @@ struct server_depth_load {
                 s += buf;
             }
         }
+        const auto it = state.find(n_chats);
+        if (it != state.end() && it->second.saved) {
+            s += " | copy trial: scoring full drafts";
+        }
         return s;
     }
 
     bool changed = false; // pick() chose another length, for the log
 
 private:
+    static constexpr int32_t n_full    = 24;
+    static constexpr int32_t n_review  = 16;
     static constexpr int32_t n_probe   = 5;
     static constexpr int64_t n_refresh = 512;
 
@@ -289,21 +370,36 @@ private:
         int64_t n_picks = 0;
         int64_t n_next  = 0;
         bool    up      = false;
+        int32_t credit  = 0;
+        int32_t saved   = 0; // ordinary length during a copy trial
+        int32_t delay   = 8;
+        int64_t start   = 0;
+        int64_t retry   = 0;
     };
 
     // tokens per ms
     float score(const state_t & st, int32_t n_chats, int32_t d) const {
-        return st.cost[d].n > 0 && st.cost[d].ms > 0.0f ? n_chats*expected(d)/st.cost[d].ms : 0.0f;
+        const auto & c = st.cost[d];
+        return c.n > 0 && c.ms > 0.0f ? n_chats*(st.saved ? d + 1.0f : expected(d))/c.ms : 0.0f;
     }
 
-    void choose(state_t & st, int32_t n_chats) {
+    void choose(state_t & st, int32_t n_chats, bool quick = false) {
         int32_t best = st.cur;
-        for (int32_t d = 0; d <= n_max; ++d) {
+        for (int32_t d = (st.saved || quick) ? 1 : 0; d <= n_max; ++d) {
             if (score(st, n_chats, d) > score(st, n_chats, best)) {
                 best = d;
             }
         }
-        if (best != st.cur && score(st, n_chats, st.cur) > 0.0f && score(st, n_chats, best) > 1.03f*score(st, n_chats, st.cur)) {
+        // Zero loses all feedback. Do not take it on a near tie with one in the first, short calibration.
+        if (n_max > 1 && best == 0 && st.n_next == 0 && score(st, n_chats, 0) < 1.10f*score(st, n_chats, 1)) {
+            best = 1;
+        }
+        const bool trial = st.saved && st.n_picks == st.start;
+        const float margin = trial ? 0.90f : 1.03f;
+        if (trial && score(st, n_chats, n_max) > margin*score(st, n_chats, best)) {
+            best = n_max; // within timing noise, test the hidden positions
+        }
+        if (best != st.cur && score(st, n_chats, st.cur) > 0.0f && score(st, n_chats, best) > margin*score(st, n_chats, st.cur)) {
             st.cur  = best;
             changed = true;
         }
@@ -312,6 +408,7 @@ private:
     std::map<int32_t, int32_t> fixed;
     std::map<int32_t, state_t> state;
     std::vector<float> num, den;
+    int32_t writers = 0;
     int32_t seen_chats = 0, seen_draft = -1, n_skip = 0;
 };
 
