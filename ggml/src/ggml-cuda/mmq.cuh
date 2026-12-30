@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-arch.cuh"
@@ -832,6 +834,10 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_MMQ_FIXUP_FAST=1: opt-in stream-K fixup with the same FP32 summation order as mul_mat_q_stream_k_fixup.
 // Differences: out-of-range rows/columns exit before tmp_last_tile is read, one block per tile when there are fewer
 // tiles than stream-K blocks, J split into chunks over blockIdx.z (fewer registers, more blocks), PDL launch.
@@ -1040,6 +1046,7 @@ static __global__ void mul_mat_q_stream_k_fixup_fast(
         dst[ids_dst_shared[jj]*stride_col_dst + i] += sum[jj0/nwarps];
     }
 }
+// SPDX-SnippetEnd
 
 // GGML_CUDA_MMQ_EXACT_CVT=0 disables it. Only cc 8.0: on sm 12.x the integer adds share the FP32 lanes and it measured 1-5% slower.
 static bool ggml_cuda_mmq_exact_cvt_on(const int cc) {
