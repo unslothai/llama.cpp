@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -1657,6 +1659,10 @@ public:
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // DFlash2 restricted draft head (LLAMA_DFLASH2_HEAD_VIEW=1): per sequence, switch the drafter back to the full
 // head when the prompt (>= 16 tokens, >= 1/4 outside the subset) or the generated text (>= 16 tokens, >= 1/8 outside)
 // leaves the subset. Inert when the view is off: llama_model_dflash2_head_n_outside() then returns -1.
@@ -1717,6 +1723,7 @@ struct common_dflash2_head_fallback {
         return any_full;
     }
 };
+// SPDX-SnippetEnd
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
