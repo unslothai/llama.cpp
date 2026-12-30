@@ -4255,6 +4255,96 @@ static bool ggml_cuda_graph_oom_test_free(size_t & free_b) {
     return true;
 }
 
+// The Windows driver (WDDM, also below WSL2) keeps memory back from CUDA: an RTX 5090 with 463 MiB free reported 106 MiB, other cards 0, and
+// graphs that fit ran without a capture (unslothai/unsloth#23585). NVML counts what is free. 0: CUDA's number holds, or there is no NVML
+static size_t ggml_cuda_graph_driver_free(int physical_device) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    struct nvml_state {
+        decltype(&nvmlDeviceGetMemoryInfo) get_memory = nullptr;
+        std::array<nvmlDevice_t, GGML_CUDA_MAX_DEVICES> devices = {};
+    };
+    static const nvml_state nvml = [] {
+        nvml_state res;
+        const char * env = getenv("GGML_CUDA_GRAPH_DRIVER_FREE"); // =0: only CUDA's number, as before
+        if (env != nullptr && *env != '\0' && atoi(env) == 0) {
+            return res;
+        }
+#if defined(_WIN32)
+        dl_handle_ptr library(LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32));
+        wchar_t programs[MAX_PATH];
+        const DWORD length = library ? 0 : GetEnvironmentVariableW(L"ProgramW6432", programs, MAX_PATH);
+        if (length > 0 && length < MAX_PATH) { // older drivers, as in ggml_cuda_init
+            library.reset(LoadLibraryExW((std::wstring(programs) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str(), nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+        }
+        const auto symbol = [&](const char * name) { return GetProcAddress(library.get(), name); };
+#else
+        std::error_code ec;
+        if (!fs::exists("/dev/dxg", ec)) {
+            return res; // not WSL2
+        }
+        dl_handle_ptr library(dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL));
+        const auto symbol = [&](const char * name) { return dlsym(library.get(), name); };
+#endif // defined(_WIN32)
+        if (!library) {
+            return res;
+        }
+        const auto init       = reinterpret_cast<decltype(&nvmlInit_v2)>(symbol("nvmlInit_v2"));
+        const auto get_device = reinterpret_cast<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>(symbol("nvmlDeviceGetHandleByPciBusId_v2"));
+        const auto get_memory = reinterpret_cast<decltype(&nvmlDeviceGetMemoryInfo)>(symbol("nvmlDeviceGetMemoryInfo"));
+        if (!init || !get_device || !get_memory || init() != NVML_SUCCESS) {
+            return res;
+        }
+        for (int id = 0; id < ggml_cuda_info().physical_device_count; ++id) {
+            cudaDeviceProp prop;
+            char pci_bus_id[32];
+            if (cudaGetDeviceProperties(&prop, id) != cudaSuccess || cudaDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), id) != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else if (!prop.tccDriver && get_device(pci_bus_id, &res.devices[id]) != NVML_SUCCESS) {
+                res.devices[id] = nullptr;
+            }
+        }
+        res.get_memory = get_memory;
+        (void) library.release(); // in use until the process exits
+        return res;
+    }();
+    nvmlMemory_t memory = {};
+    if (nvml.devices[physical_device] != nullptr && nvml.get_memory(nvml.devices[physical_device], &memory) == NVML_SUCCESS) {
+        return memory.free;
+    }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    (void) physical_device;
+    return 0;
+}
+
+// free device memory for executables; the driver is asked only when CUDA reports less than `need`
+static size_t ggml_cuda_graph_free_memory(const ggml_backend_cuda_context * cuda_ctx, size_t need) {
+    size_t free_b = 0, total = 0;
+    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        free_b = SIZE_MAX; // unknown
+    }
+    const bool test = ggml_cuda_graph_oom_test_free(free_b);
+    if (free_b >= need || need == SIZE_MAX) {
+        return free_b;
+    }
+    // tests: GGML_CUDA_GRAPH_OOM_TEST_FREE_DRIVER=N, the driver counts N MiB
+    const char * env      = test ? getenv("GGML_CUDA_GRAPH_OOM_TEST_FREE_DRIVER") : nullptr;
+    size_t       driver_b = test ? (size_t) std::max(env != nullptr ? atoi(env) : 0, 0) << 20 :
+                                   ggml_cuda_graph_driver_free(ggml_cuda_get_physical_device(cuda_ctx->device));
+    // Windows moves the memory of a full card to RAM: here the graphs in use leave the whole reserve too
+    driver_b -= std::min(driver_b, ggml_cuda_graph_reserve() - GGML_CUDA_GRAPH_RESERVE_MIN);
+    if (driver_b <= free_b) {
+        return free_b;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) {
+        GGML_LOG_INFO("%s: device %d: CUDA reports %zu MiB free, the driver has %zu MiB more for CUDA graphs (GGML_CUDA_GRAPH_DRIVER_FREE=0 off)\n",
+            __func__, cuda_ctx->device, free_b >> 20, (driver_b - free_b) >> 20);
+    }
+    return driver_b;
+}
+
 // the memory of destroyed executables takes a graph of n_nodes nodes: up to 1/8 more nodes than they had, a try that fails costs one capture
 static bool ggml_cuda_graph_reuse_fits(const ggml_backend_cuda_context * cuda_ctx, size_t n_nodes) {
     return cuda_ctx->graph_nodes_freed + cuda_ctx->graph_nodes_freed/8 >= n_nodes;
@@ -4264,13 +4354,8 @@ static bool ggml_cuda_graph_reuse_fits(const ggml_backend_cuda_context * cuda_ct
 // executables of `n_nodes` nodes are destroyed; returns the number of graphs, free_b: the free device memory afterwards
 static int ggml_cuda_graph_drop_unused(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep, size_t need, size_t n_nodes, size_t & free_b) {
     const int64_t now = ggml_time_us();
-    size_t total = 0;
     for (int n = 0; ; ++n) {
-        if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
-            (void) cudaGetLastError();
-            free_b = SIZE_MAX; // unknown
-        }
-        ggml_cuda_graph_oom_test_free(free_b);
+        free_b = ggml_cuda_graph_free_memory(cuda_ctx, need);
         if (free_b >= need || ggml_cuda_graph_reuse_fits(cuda_ctx, n_nodes)) {
             return n;
         }
