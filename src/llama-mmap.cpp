@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-mmap.h"
 
 #include "llama-impl.h"
@@ -715,6 +717,10 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 size_t llama_mmap::populate(const ranges & rs) { return pimpl->populate(rs); }
 
 llama_mmap::ranges llama_mmap::page_runs(ranges rs, size_t limit, size_t page_size) {
@@ -856,6 +862,7 @@ size_t llama_mmap::cgroup_budget(size_t budget, const char * self, const char * 
 #endif
     return budget;
 }
+// SPDX-SnippetEnd
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
