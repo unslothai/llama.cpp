@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -3494,6 +3496,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     // written by up to 4 threads.
     if constexpr (causal && !swa && !alibi) {
         if (kq_mask_fast_mode() > 0 && !general && !args.block_uniform && n_stream == 1 && n_tps >= 32 && n_kv > 0 && ubatch->n_seqs_unq == 1) {
+            // SPDX-SnippetBegin
+            // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+            // SPDX-License-Identifier: AGPL-3.0-only
+            // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
             const llama_seq_id seq_id = ubatch->seq_id[0][0];
             bool ok = true;
             for (int64_t i = 0; i < n_tps && ok; ++i) {
@@ -3537,6 +3543,7 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
             }
+            // SPDX-SnippetEnd
             if (ok) {
                 auto fill = [&](int64_t i0, int64_t i1) {
                     for (int64_t i = i0; i < i1; ++i) {

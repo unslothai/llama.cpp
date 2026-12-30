@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -3555,6 +3557,10 @@ void llama_context::compute_bufs_claim(bool self) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_ROWS_AHEAD: the tokens of the batch, for the rows of its later ubatches
 void llama_context::rows_ahead_batch() {
     const llama_batch & b = balloc->get_batch();
@@ -3586,6 +3592,7 @@ void llama_context::rows_ahead_batch() {
     }
     next_tokens_pos = -1;
 }
+// SPDX-SnippetEnd
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     compute_bufs_claim(false);
