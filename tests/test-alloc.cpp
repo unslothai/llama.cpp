@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-cpp.h"
@@ -1817,6 +1819,10 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // after a release, ggml_gallocr_alloc_released brings the buffer back at a given size (e.g. the first reserve) in one allocation,
 // and a later graph that fits in it is planned without allocating again
 static void test_alloc_released() {
@@ -1872,6 +1878,7 @@ static void test_alloc_released() {
     ggml_gallocr_release(galloc2.get());
     GGML_ASSERT(!ggml_gallocr_alloc_released(galloc2.get(), 0, first));
 }
+// SPDX-SnippetEnd
 
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);

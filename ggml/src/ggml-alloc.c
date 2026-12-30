@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-alloc.h"
 #include "ggml-backend-impl.h"
 #include "ggml.h"
@@ -1377,6 +1379,10 @@ void ggml_gallocr_release(ggml_gallocr_t galloc) {
     galloc->n_leafs = 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t size) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
     if (size == 0 || galloc->buffers[buffer_id] != NULL || galloc->buf_tallocs[buffer_id]->n_chunks > 1) {
@@ -1407,6 +1413,7 @@ bool ggml_gallocr_alloc_released(ggml_gallocr_t galloc, int buffer_id, size_t si
     galloc->n_leafs = 0;
     return true;
 }
+// SPDX-SnippetEnd
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
