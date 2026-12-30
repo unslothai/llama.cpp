@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-lm-batch-cap.h"
 #include "llama-lm-lend-size.h"
@@ -5132,6 +5134,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     };
     ggml_cgraph * gm = aligned && group.size() > 1 ? build_merged(0, group.size()) : nullptr;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // a snapshot is copied after the last write of its member: a later member must not write its bytes before that in the
     // merged order (the pieces of one layer run member by member, so it does not when the graphs cut alike)
     if (gm != nullptr && !cut_armed.empty()) {
@@ -5179,6 +5185,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             gm = nullptr;
         }
     }
+    // SPDX-SnippetEnd
 
     // the last large ubatch seeds the MoE cache as in the ubatch-by-ubatch order; its routing exists only mid-graph, so lm_eval_cb seeds
     lm_ask.clear();
@@ -7954,6 +7961,10 @@ void llama_context::cut_record(cut_snap & cs) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool llama_context::cut_arm(size_t si, ggml_cgraph * gf) {
     auto & cs = cut_snaps[si];
     if (cs.data.empty()) {
@@ -8020,6 +8031,7 @@ bool llama_context::cut_eval_cb(ggml_tensor * t, bool ask, void * user_data) {
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 bool llama_context::state_load_file_once(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
@@ -10049,6 +10061,10 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
     return llama_state_seq_set_data_ext(ctx, src, size, seq_id, 0);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool llama_set_batch_cuts(llama_context * ctx, const int32_t * cuts, int32_t n_cuts, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->cut_req.clear();
     if (n_cuts <= 0) {
@@ -10099,6 +10115,7 @@ bool llama_get_batch_cut_state(llama_context * ctx, int32_t i, const uint8_t ** 
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
     return ctx->state_seq_get_size(seq_id, flags);

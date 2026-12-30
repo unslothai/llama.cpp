@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -7608,6 +7610,10 @@ private:
         return true;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // LLAMA_SERVER_CKPT_INCALL=1: the speculative decoding processes the view [off, off + n) in the segments between its cuts
     // (view indices), as it processed the separate calls, and the draft state is saved at each cut that gets a checkpoint
     bool incall_spec_segments(int32_t off, int32_t n, const std::vector<int32_t> & cuts) {
@@ -7684,6 +7690,7 @@ private:
                 in_call && cut.have_dft ? &cut.data_dft : nullptr, in_call && cut.have_dft ? &cut.data_spec : nullptr);
         }
     }
+    // SPDX-SnippetEnd
 
     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
