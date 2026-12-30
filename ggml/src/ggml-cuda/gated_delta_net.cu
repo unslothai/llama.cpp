@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "gated_delta_net.cuh"
 #include "gated-delta-net-mma.cuh"
 #include "ggml-cuda/common-context.cuh"
@@ -10,6 +12,10 @@
 #include <cstdint>
 #include <cstdlib>
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11000
 #include <atomic>
 #include <cuda_pipeline.h>
@@ -105,6 +111,7 @@ static bool gdn_prefill_24_enabled() {
     return enabled;
 }
 #endif
+// SPDX-SnippetEnd
 
 // largest ubatch that still takes the prologue variant: it wins up to 8-16 tokens and ties at 16
 // (RDNA3.5/4, T4, A100), and loses from 32 tokens on
