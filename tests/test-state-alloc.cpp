@@ -13,8 +13,10 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #ifndef TEST_SET_EXACT_LIMIT // for a tree without it
@@ -138,7 +140,70 @@ static int test_left_to_the_copy(const std::string & mode) {
     return 0;
 }
 
+// hardly any RAM is free: the cached model files make room for a new buffer, all splits, but not a file that is mapped, and not when enough is free
+static int test_files() {
+#if defined(__linux__)
+    const size_t size = size_t(64) << 20;
+    const std::vector<std::string> names = { "test-state-alloc-files-00001-of-00002.gguf", "test-state-alloc-files-00002-of-00002.gguf" };
+    std::vector<int>    fds;
+    for (const auto & name : names) {
+        std::ofstream(name, std::ios::binary) << std::string(size, 'x');
+        fds.push_back(open(name.c_str(), O_RDWR));
+        assert(fds.back() >= 0 && fsync(fds.back()) == 0);
+    }
+    const auto n_cached = [&](int fd) {
+        void * ptr = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        assert(ptr != MAP_FAILED);
+        std::vector<unsigned char> here(size / 4096);
+        const int err = mincore(ptr, size, here.data());
+        assert(err == 0);
+        munmap(ptr, size);
+        size_t n = 0;
+        for (unsigned char c : here) {
+            n += c & 1;
+        }
+        return n;
+    };
+    const auto save = [&](const char * mem_free) {
+        std::ofstream("test-state-alloc-files.txt") << "MemTotal: 16000000 kB\nMemFree: " << mem_free << " kB\nMemAvailable: 9000000 kB\n";
+        common_state_free(common_state_alloc(size), size);
+        common_state_trim();
+    };
+    setenv("LLAMA_STATE_MEMINFO", "test-state-alloc-files.txt", 1);
+    posix_fadvise(fds[0], 0, 0, POSIX_FADV_DONTNEED);
+    const bool can_drop = n_cached(fds[0]) == 0; // not on a tmpfs
+    { std::ifstream f(names[0], std::ios::binary); std::string all(size, 0); f.read(&all[0], size); }
+    const size_t n0 = n_cached(fds[0]);
+    const size_t n1 = n_cached(fds[1]);
+    printf("files: %zu + %zu pages cached, the system can give them back: %d\n", n0, n1, can_drop);
+    if (can_drop && n0 > 0 && n1 > 0) {
+        common_state_set_files({ names[0] });
+        save("4000000"); // enough is free
+        assert(n_cached(fds[0]) == n0 && n_cached(fds[1]) == n1);
+        volatile char * used = static_cast<volatile char *>(mmap(nullptr, size, PROT_READ, MAP_SHARED, fds[1], 0)); // the weights are read from it
+        assert(used != MAP_FAILED && used[0] == 'x');
+        save("100000");
+        printf("files: %zu + %zu pages left, the second file is mapped\n", n_cached(fds[0]), n_cached(fds[1]));
+        assert(n_cached(fds[0]) == 0 && n_cached(fds[1]) == n1);
+        munmap(const_cast<char *>(used), size);
+        common_state_set_files({ names[0] });
+        save("100000");
+        printf("files: %zu + %zu pages left\n", n_cached(fds[0]), n_cached(fds[1]));
+        assert(n_cached(fds[1]) == 0);
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+        close(fds[i]);
+        std::remove(names[i].c_str());
+    }
+    std::remove("test-state-alloc-files.txt");
+#endif
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]) == "files") {
+        return test_files();
+    }
     if (argc > 1 && (std::string(argv[1]) == "rest" || std::string(argv[1]) == "unasked")) {
         return test_left_to_the_copy(argv[1]);
     }

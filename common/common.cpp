@@ -62,8 +62,10 @@
 #endif
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -2835,8 +2837,8 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
-// size of the model files, all the splits of a split model, 0 if unknown
-static uint64_t common_model_file_bytes(const std::string & path) {
+// all the splits of a split model
+static std::vector<std::string> common_model_files(const std::string & path) {
     std::vector<std::string> files = { path };
     static const std::regex re_split("-([0-9]{5})-of-([0-9]{5})\\.gguf$");
     std::smatch m;
@@ -2850,8 +2852,13 @@ static uint64_t common_model_file_bytes(const std::string & path) {
             files.push_back(prefix + suffix);
         }
     }
+    return files;
+}
+
+// size of the model files, 0 if unknown
+static uint64_t common_model_file_bytes(const std::string & path) {
     uint64_t res = 0;
-    for (const auto & f : files) {
+    for (const auto & f : common_model_files(path)) {
         std::error_code ec;
         const auto size = std::filesystem::file_size(f, ec);
         if (ec) {
@@ -4024,8 +4031,10 @@ static size_t common_state_free_huge_bytes() {
 }
 
 // a line of /proc/meminfo in bytes, e.g. "MemAvailable:", SIZE_MAX if it cannot be read
+// LLAMA_STATE_MEMINFO: another file instead of it, for tests
 static size_t common_state_meminfo(const std::string & key) {
-    std::ifstream f("/proc/meminfo");
+    const char * env = getenv("LLAMA_STATE_MEMINFO");
+    std::ifstream f(env ? env : "/proc/meminfo");
     std::string line;
     while (f && std::getline(f, line)) {
         if (line.rfind(key, 0) == 0) {
@@ -4037,6 +4046,87 @@ static size_t common_state_meminfo(const std::string & key) {
 
 static int64_t common_state_now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// see common_state_set_files
+struct common_state_files {
+    std::mutex mutex;
+    std::vector<std::string> paths;
+    size_t  i_file   = 0;
+    off_t   offset   = 0; // all before it was given back
+    int64_t t_end_us = 0; // when the last file was done
+};
+
+static common_state_files & common_state_get_files() {
+    static common_state_files files;
+    return files;
+}
+
+// a mapped file is still in use: llama.cpp reads the weights from it
+static bool common_state_is_mapped(const struct stat & st) {
+    std::ifstream f("/proc/self/maps");
+    std::string line;
+    while (f && std::getline(f, line)) {
+        unsigned int  dev_major = 0;
+        unsigned int  dev_minor = 0;
+        unsigned long inode     = 0;
+        // the device can differ from st_dev on overlayfs, so the number of the file is enough: at worst the file stays
+        if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %lu", &dev_major, &dev_minor, &inode) == 3 && inode != 0 && inode == (unsigned long) st.st_ino) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Without free RAM the kernel looks for memory while the next request waits: it moves programs to swap, compacts, and searches the memory that is pinned
+// for the GPU, for up to minutes. The cached model file is given back in a few ms for each GiB instead
+static void common_state_make_room(size_t size) {
+    static const bool is_off = [] {
+        const char * env = getenv("LLAMA_STATE_DROP_CACHE");
+        return env != nullptr && atoi(env) == 0;
+    }();
+    if (is_off) {
+        return;
+    }
+    const size_t gib  = size_t(1) << 30;
+    size_t mem_free = common_state_meminfo("MemFree:");
+    if (mem_free == SIZE_MAX || mem_free >= size + gib) {
+        return;
+    }
+    auto & files = common_state_get_files();
+    std::lock_guard<std::mutex> lock(files.mutex);
+    if (files.i_file >= files.paths.size()) {
+        if (files.paths.empty() || common_state_now_us() - files.t_end_us < 60*1000*1000) {
+            return;
+        }
+        files.i_file = 0; // something may have read them again
+        files.offset = 0;
+    }
+    const size_t before = mem_free;
+    while (files.i_file < files.paths.size() && mem_free < size + 2*gib) {
+        const int fd = open(files.paths[files.i_file].c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat st;
+        const bool ok = fd >= 0 && fstat(fd, &st) == 0 && files.offset < st.st_size && !common_state_is_mapped(st);
+        const off_t step = off_t(256) << 20;
+        if (ok) {
+            posix_fadvise(fd, files.offset, step, POSIX_FADV_DONTNEED);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        files.offset += step;
+        if (!ok || files.offset >= st.st_size) {
+            files.offset = 0;
+            if (++files.i_file == files.paths.size()) {
+                files.t_end_us = common_state_now_us();
+            }
+        }
+        mem_free = common_state_meminfo("MemFree:");
+    }
+    if (mem_free > before) {
+        LOG_INF("%s: %.0f MiB for a saved state, free RAM %.0f -> %.0f MiB: the cached model file made room\n", __func__,
+                size/1024.0/1024.0, before/1024.0/1024.0, mem_free/1024.0/1024.0);
+    }
 }
 
 // after a slow huge page fault, fresh buffers keep 4 KiB pages for a while
@@ -4363,6 +4453,7 @@ static void * common_state_alloc_impl(size_t size) {
     for (void * p : release) {
         free(p);
     }
+    common_state_make_room(cap);
     void * ptr = nullptr;
     if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
         throw std::bad_alloc();
@@ -4419,6 +4510,23 @@ void common_state_free(void * ptr, size_t size) {
     }
 #else
     free(ptr);
+#endif
+}
+
+void common_state_set_files(const std::vector<std::string> & paths) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    auto & files = common_state_get_files();
+    std::lock_guard<std::mutex> lock(files.mutex);
+    files.paths.clear();
+    for (const auto & path : paths) {
+        for (const auto & f : common_model_files(path)) {
+            files.paths.push_back(f);
+        }
+    }
+    files.i_file = 0;
+    files.offset = 0;
+#else
+    GGML_UNUSED(paths);
 #endif
 }
 
@@ -4508,6 +4616,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
         for (const auto & buf : release) {
             free(buf.first);
         }
+        common_state_make_room(cap);
         void * ptr = nullptr;
         if (posix_memalign(&ptr, COMMON_STATE_HUGE_ALIGN, cap) != 0) {
             return false;
