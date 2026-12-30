@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -316,6 +318,10 @@ def test_draft_token_probs():
     assert any(tok["logprob"] < -1e-4 for tok in probs_draft)
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("sampling", [{"temperature": 0.0}, {"temperature": 1.0, "top_k": 20, "top_p": 0.95}])
 def test_draft_post_sampling_probs(stream, sampling):
@@ -378,6 +384,7 @@ def test_draft_post_sampling_probs_match_a_single_draw():
         for p in row["top_probs"]:
             if p["id"] in want:
                 assert abs(p["prob"] - want[p["id"]]) < 0.02
+# SPDX-SnippetEnd
 
 
 def test_mtp_draft_matches_target():
