@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -1339,6 +1341,10 @@ public:
         store_pending_context_features();
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the rows go with the cells: a sequence that gets the cells of another one (an answer of the same request, a chat from the prompt
     // cache) reads no token before its first draft, and has no row for it, or that of an older chat at the same position
     // data: the positions of all rows, then the rows
@@ -1381,6 +1387,7 @@ public:
         // LiliCorr reads the row without a look at its position
         std::fill_n(ring.embd->begin() + (size_t) seq_id * ring.rows * (size_t) n_embd_dec, ring.rows * (size_t) n_embd_dec, 0.0f);
     }
+    // SPDX-SnippetEnd
 
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;

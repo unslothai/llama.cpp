@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -351,6 +353,10 @@ def test_mtp_repeated_request_is_identical():
     assert res_b.body["timings"]["draft_n_accepted"] == res_a.body["timings"]["draft_n_accepted"]
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @pytest.mark.parametrize("idle_save", [0, 1, 2])
 def test_mtp_state_comes_back_with_a_cached_prompt(monkeypatch, idle_save):
     # Compare a continuation with the same one after an unrelated chat used the slot.
@@ -392,6 +398,7 @@ def test_mtp_state_comes_back_with_a_cached_prompt(monkeypatch, idle_save):
     straight, resumed = chats(False), chats(True)
     assert [r[0] for r in resumed] == [r[0] for r in straight]
     assert resumed == straight
+# SPDX-SnippetEnd
 
 
 def test_mtp_cached_prompt_from_disk_drafts_alike_after_any_chat(tmp_path, monkeypatch):
