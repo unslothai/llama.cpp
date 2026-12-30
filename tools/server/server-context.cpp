@@ -8600,6 +8600,14 @@ private:
                     slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME || !writer->can_batch_with(slot)) {
                 continue;
             }
+            // Match batch construction: a held prompt cannot use a step of its own.
+            static const bool skip_held = [] {
+                const char * v = getenv("LLAMA_SERVER_WRITE_SKIP_HELD");
+                return !v || atoi(v) != 0;
+            }();
+            if (write_share.pct > 0 && skip_held && preempt_held(slot)) {
+                continue;
+            }
             // a slot that has not started yet keeps the prefix its cache shares with the prompt
             const int64_t n_have = slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() :
                 slot.task->params.cache_prompt ? (int64_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens) : 0;

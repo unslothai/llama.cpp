@@ -196,6 +196,47 @@ def test_a_parked_request_without_a_real_limit_comes_back_when_it_fits():
     assert texts[0] == texts[1]
 
 
+# A writes while B reads. Later B is parked while writing, or both keep writing
+# but the swap budget admits no more requests. Only runnable prompts get a turn.
+@pytest.mark.parametrize("share", [0, 5, 25])
+@pytest.mark.parametrize("slots,ram", [(2, 64), (3, 64), (4, 64), (4, 2)])
+def test_write_share_skips_held_prompts(monkeypatch, slots, ram, share):
+    park = ram != 2
+    server.n_ctx = 1024 if park else 3072  # with 3072 cells, 2 MiB holds one full swap
+    server.n_slots = slots
+    server.n_ubatch = 128
+    monkeypatch.setenv("LLAMA_ARG_PREEMPT_RAM", str(ram))
+    monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "0")
+    monkeypatch.setenv("LLAMA_SERVER_WRITE_SHARE", str(share))
+    server.start()
+
+    def writing(i):
+        s = _slots()[i]
+        return s["is_processing"] and s["next_token"][0]["n_decoded"] > 0
+
+    a = _Bg(_toks(1, 20), 850, 0)
+    _wait(lambda: a.res is not None or writing(0), "no writer")
+    b = _Bg(_toks(2, 512), 480, 1)
+    _wait(lambda: a.res is not None or b.res is not None or (_slots()[1]["is_preempted"] if park else writing(1)), "no second writer")
+    waiting = [_Bg(_toks(3 + i, 256), 8, i) for i in range(2, slots)]
+    a.ok(850)
+    b.ok(480)
+    for c in waiting:
+        c.ok(8)
+    log = _log()
+    if log.split("stop processing:", 1)[0].count("processing task, is_child") < min(slots, 3):
+        pytest.skip("the host was too busy to line up the requests")
+    assert ("resumed after" in log) == park
+    if waiting:
+        assert ("prompt held: slot 1" if park else "request waits: 2 requests in flight") in log
+    # Every prompt-only turn must read at least one prompt. Even counting the
+    # prompts read in mixed steps, the old planner took more turns than this.
+    planned = sum(map(int, re.findall(r"LLAMA_SERVER_WRITE_SHARE: (\d+) prompt steps", log)))
+    assert (planned > 0) == (share > 0)
+    actual = log.count("cached n_tokens =")
+    assert planned <= actual
+
+
 def _slots():
     return server.make_request("GET", "/slots").body
 
