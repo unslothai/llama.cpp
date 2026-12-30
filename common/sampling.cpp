@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "sampling.h"
 
 #include "common.h"
@@ -110,6 +112,10 @@ struct ring_buffer {
     std::vector<T> data;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // top-k scan: when the first sampler that changes anything is top_k(k), the full vocabulary path writes one
 // llama_token_data per token (n_vocab x 12 bytes) and partial-sorts it, only to keep k entries. Reading the k best logits
 // straight from the logits row gives the same array, as long as that array is unambiguous: the k + 1 best values must be
@@ -257,6 +263,7 @@ static int32_t common_sampler_topk_scan_k(const common_params_sampling & p) {
     }
     return 0;
 }
+// SPDX-SnippetEnd
 
 struct common_sampler {
     common_params_sampling params;
