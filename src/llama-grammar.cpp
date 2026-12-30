@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-grammar.h"
 
 #include "llama-impl.h"
@@ -1774,6 +1776,10 @@ struct llama_grammar * llama_grammar_init_impl(
     };
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Full grammar masks can dominate a structured decode step. Share disjoint
 // slices with one helper. The matcher reads the grammar and vocabulary and
 // changes only its own logits. The caller still owns all sampler state.
@@ -1810,6 +1816,7 @@ static bool llama_grammar_apply_pair(const llama_grammar & grammar, llama_token_
     helper.get(); // also propagates worker exceptions before the sampler continues
     return true;
 }
+// SPDX-SnippetEnd
 
 void llama_grammar_free_impl(struct llama_grammar * grammar) {
     if (grammar == nullptr) {
