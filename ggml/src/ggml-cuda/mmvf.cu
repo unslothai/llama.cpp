@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -50,6 +52,10 @@ static __global__ void mmvf_hc_up_gfx1201(const nv_bfloat16 * x, const float * y
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // One step of a reduce-scatter over the lanes of a wave: 2*n values per lane become n, the other half goes to lane ^ off.
 template <int off, int n>
 static __device__ __forceinline__ void mmvf_scatter_step(float (&v)[32], const int lane) {
@@ -134,6 +140,7 @@ static __global__ void __launch_bounds__(256, 1) mul_mat_vec_f32_rows_hip(const 
     NO_DEVICE_CODE;
 #endif // defined(RDNA3) || defined(RDNA4)
 }
+// SPDX-SnippetEnd
 #endif // defined(GGML_USE_HIP)
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {

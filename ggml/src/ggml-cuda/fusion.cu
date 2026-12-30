@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -2935,6 +2937,10 @@ static bool ggml_cuda_match_hc_prompt(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(GGML_USE_HIP)
 // GGML_HIP_STEP_FUSE: the match with a DSV4_HC_POST for up to 5 tokens in the two kernels of ggml_cuda_try_fuse_hc_mix2
 static int ggml_hip_try_fuse_hc_post_mix2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i, const ggml_cuda_hc_prompt_match & m) {
@@ -2992,6 +2998,7 @@ static int ggml_hip_try_fuse_hc_post_mix2(ggml_backend_cuda_context * cuda_ctx, 
     return m.n_nodes - 1;
 }
 #endif // defined(GGML_USE_HIP)
+// SPDX-SnippetEnd
 
 static int ggml_cuda_try_fuse_hc_prompt(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     const int device = cuda_ctx->device;
