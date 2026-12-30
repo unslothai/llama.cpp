@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -2112,6 +2114,10 @@ struct test_hc_readers : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // row gathers over the same rows that follow each other (GGML_CUDA_GET_ROWS_JOIN: one kernel), as the pending inputs of the delta-net layers
 struct test_get_rows_join : public test_case {
     enum kind { PLAIN, CHAIN, SPLIT };
@@ -2177,6 +2183,7 @@ struct test_get_rows_join : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;

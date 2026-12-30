@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "models.h"
 
 #include "llama-impl.h"
@@ -200,6 +202,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     return conv_input;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void llm_build_delta_net_base::build_rs_pending_first(llm_graph_input_rs * inp, ggml_tensor * cur) {
     const char * env = std::getenv("LLAMA_RS_PENDING_FIRST");
     if (env == nullptr || std::atoi(env) == 0 || inp == nullptr || !cparams.rs_replay) {
@@ -233,6 +239,7 @@ void llm_build_delta_net_base::build_rs_pending_first(llm_graph_input_rs * inp, 
         LLAMA_LOG_INFO("%s: the pending inputs of %zu delta-net layers are gathered before the first layer\n", __func__, rows.size()/3);
     }
 }
+// SPDX-SnippetEnd
 
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         llm_graph_input_rs * inp,

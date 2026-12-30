@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-fastdiv.cuh"
@@ -691,6 +693,10 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // int4 vectors that one block of k_get_rows_join copies
 #define GET_ROWS_JOIN_CHUNK 512
 
@@ -781,6 +787,7 @@ void ggml_cuda_op_get_rows_join(ggml_backend_cuda_context & ctx, ggml_tensor * c
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{dim3(n_blocks, 1, 1), dim3(128, 1, 1), 0, ctx.stream()};
     ggml_cuda_kernel_launch(k_get_rows_join, launch_params, args);
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0]; // gradients of forward pass output

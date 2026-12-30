@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // recurrent state cases
 
 #include "test-case.h"
@@ -719,6 +721,10 @@ struct case_rollback_beside_prompts : ctx_test {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_RS_PENDING_FIRST only moves the gathers of the pending inputs (rs_replay) in front of the first layer: the same bits
 struct case_pending_first : ctx_test {
     test_group group() const override { return TEST_GROUP_RS; }
@@ -817,6 +823,7 @@ struct case_pending_first : ctx_test {
         return case_result::pass();
     }
 };
+// SPDX-SnippetEnd
 
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;

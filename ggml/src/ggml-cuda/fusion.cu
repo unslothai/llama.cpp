@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "mmvq-wide.h"
 #include "common-arch.cuh"
 #include "common-context.cuh"
@@ -3507,6 +3509,10 @@ static int ggml_cuda_try_fuse_moe_ffn_wmma(ggml_backend_cuda_context * cuda_ctx,
     return j + red.node_count - 1 - i;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CUDA_GET_ROWS_JOIN=1: F32 row gathers over the same rows that follow each other run as one kernel. A copy, so the same bits.
 // The recurrent models gather the pending inputs of all their layers this way (LLAMA_RS_PENDING_FIRST=1).
 static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3578,6 +3584,7 @@ static int ggml_cuda_try_join_get_rows(ggml_backend_cuda_context * cuda_ctx, ggm
     }
     return last - i;
 }
+// SPDX-SnippetEnd
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_moe_ffn_wmma(cuda_ctx, cgraph, i)) {
