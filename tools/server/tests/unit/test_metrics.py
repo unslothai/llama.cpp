@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import pytest
 from utils import *
 
@@ -197,6 +199,10 @@ def test_metrics_timings_on_prompt_progress():
     assert prompt_ms > 0
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 def read_progress(prompts: list, n_predict: int = 1) -> dict:
     """stream several prompts at once: the reported counts of each, and its tokens"""
     counts = [[] for _ in prompts]
@@ -247,6 +253,7 @@ def test_prompt_progress_behind_a_long_prompt():
     # the last prompt takes the first slot once that is free and fills whole batches, in which the others have no rows
     prompts = [[10 + i] * n for i, n in enumerate((40, 600, 170, 130, 900))]
     assert_progress(prompts, read_progress(prompts)["counts"])
+# SPDX-SnippetEnd
 
 
 def test_metrics_slots_idle_after_completion():
