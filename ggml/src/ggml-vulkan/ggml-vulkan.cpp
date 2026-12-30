@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <numeric>
@@ -18213,6 +18215,10 @@ static bool ggml_vk_pending_kvg(ggml_backend_vk_context * ctx, const ggml_cgraph
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_vk_hc_post_norm(const ggml_backend_vk_context * ctx, const ggml_cgraph * g, int i, bool scheduling) {
     if (!ctx->device->pipeline_hc_post_norm || i + 4 >= g->n_nodes || g->nodes[i]->op != GGML_OP_UNARY ||
             !ggml_can_fuse_subgraph(g, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST,
@@ -18258,6 +18264,7 @@ static bool ggml_vk_hc_post_norm(const ggml_backend_vk_context * ctx, const ggml
     }
     return true;
 }
+// SPDX-SnippetEnd
 
 bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {

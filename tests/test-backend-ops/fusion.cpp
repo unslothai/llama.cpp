@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -746,6 +748,10 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Check both consumers of the Qwen4 down projection. The final column count
 // and the nonzero view offset exercise the unfused fallback.
 struct test_hc_down_silu : public test_case {
@@ -804,6 +810,7 @@ struct test_gdn_beta : public test_case {
         return ggml_concat(ctx, gate, beta, 1);
     }
 };
+// SPDX-SnippetEnd
 
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
