@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2958,6 +2960,10 @@ int32_t llama_model_draft_head_n_outside(const llama_model * model, const llama_
     return model->draft_head_n_outside(tokens, n_tokens);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the head the draft graphs use, once built (a head built on a borrowed tensor has no draft_head_source())
 static const llama_model::llama_draft_head * llama_draft_head_built(const llama_model::llama_draft_head & dh, bool done) {
     return done && dh.w != nullptr ? &dh : nullptr;
@@ -3004,6 +3010,7 @@ int32_t llama_model_draft_head_n_extra(const llama_model * model) {
 int32_t llama_model_draft_head_add(const llama_model * model, const llama_token * tokens, int32_t n_tokens) {
     return model->draft_head_add(tokens, n_tokens);
 }
+// SPDX-SnippetEnd
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -2304,6 +2306,10 @@ ggml_tensor * llm_graph_context::build_draft_head_view(
     return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_MTP_DRAFT_HEAD_EXTRA: build_draft_head_view plus the extra rows, scattered before the subset
 ggml_tensor * llm_graph_context::build_draft_head_view_extra(
           ggml_tensor * w,
@@ -2349,6 +2355,7 @@ ggml_tensor * llm_graph_context::build_draft_head_view_extra(
             ggml_reshape_3d(ctx0, d2t, n_sub, 1,     1));
     return ggml_reshape_2d(ctx0, full, n_vocab, n_outputs);
 }
+// SPDX-SnippetEnd
 
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
