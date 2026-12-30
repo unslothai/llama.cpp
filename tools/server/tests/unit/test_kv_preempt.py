@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only AND MIT
+# Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 import threading
 import time
 import pytest
@@ -273,6 +275,10 @@ def test_kv_preempt_tells_a_streaming_client():
                 assert after == ": resumed"
 
 
+# SPDX-SnippetBegin
+# Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 @pytest.mark.parametrize("passes", [False, True])
 def test_a_short_request_may_pass_a_paused_one(monkeypatch, passes):
     global server
@@ -308,6 +314,7 @@ def test_a_short_request_may_pass_a_paused_one(monkeypatch, passes):
 
 
 # a client that sends the whole context as the limit may pass too. When its reply gets long, the older requests still come first
+# SPDX-SnippetEnd
 def test_a_request_without_a_real_limit_passes_but_ends_last(monkeypatch):
     global server
     monkeypatch.setenv("LLAMA_SERVER_PASS_PAUSED", "32")

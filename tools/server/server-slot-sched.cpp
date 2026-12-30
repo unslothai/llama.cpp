@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-slot-sched.h"
 
 #include "common.h"
@@ -1189,6 +1191,10 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool server_slot_sched::is_pass_task(const server_task & task) {
     return task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_parent() && !task.is_child() && task.tokens.n_media() == 0;
 }
@@ -1229,6 +1235,7 @@ bool server_slot_sched::can_pass_paused(const std::vector<server_slot_info> & sl
         return slot.is_processing && !slot.is_paused && slot.task->id > id_oldest;
     });
 }
+// SPDX-SnippetEnd
 
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache, uint64_t n_release, int32_t n_ctx) const {
     const server_slot_info * ret = nullptr;
