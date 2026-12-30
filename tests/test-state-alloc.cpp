@@ -78,7 +78,62 @@ static int test_hidden_buddyinfo() {
     return 0;
 }
 
+// a page that takes longer now and then must not send the buffers after it to small pages for 30 s, a kernel that is slow for every page must.
+// An own process for each, the switches are read once
+static int test_stall(const std::string & mode) {
+#if defined(__linux__)
+    const bool all = mode == "stall-all";
+    const bool old = mode == "stall-old";
+    setenv("LLAMA_STATE_BUDDYINFO",  "/nonexistent/buddyinfo", 1); // ask for huge pages whatever is free
+    setenv("LLAMA_STATE_TEST_STALL", all ? "1,2000" : "20,2000", 1);
+    setenv("LLAMA_STATE_HUGE_STALL", old ? "0" : "1", 1);
+    for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
+        unsetenv(name);
+    }
+    std::string thp;
+    std::string defrag;
+    std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), thp);
+    std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/defrag"), defrag);
+    if (thp.empty() || thp.find("[never]") != std::string::npos || defrag.find("[defer]") != std::string::npos || defrag.find("[never]") != std::string::npos) {
+        printf("%s: no huge pages to wait for here\n", mode.c_str());
+        return 0;
+    }
+    const size_t size = size_t(200) << 20;
+    uint8_t * a = static_cast<uint8_t *>(common_state_alloc(size)); // 5 slow pages of 100, or all of them
+    uint8_t * b = static_cast<uint8_t *>(common_state_alloc(size));
+    memset(a, 1, size);
+    memset(b, 2, size);
+    std::ifstream f("/proc/self/smaps");
+    std::string line;
+    bool is_here = false;
+    bool is_huge = false;
+    while (std::getline(f, line)) {
+        unsigned long long beg = 0;
+        unsigned long long end = 0;
+        if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
+            is_here = beg <= (uintptr_t) b + size / 2 && (uintptr_t) b + size / 2 < end;
+        } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
+            is_huge = (line + " ").find(" hg ") != std::string::npos;
+        }
+    }
+    printf("%s: the next buffer asks for %s pages\n", mode.c_str(), is_huge ? "huge" : "small");
+    assert(is_huge == (!all && !old));
+    for (size_t i = 0; i < size; i += 4093) {
+        assert(a[i] == 1 && b[i] == 2);
+    }
+    common_state_free(a, size);
+    common_state_free(b, size);
+    common_state_trim();
+#else
+    (void) mode;
+#endif
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]).rfind("stall", 0) == 0) {
+        return test_stall(argv[1]);
+    }
     if (argc > 1 && std::string(argv[1]) == "hidden") {
         return test_hidden_buddyinfo();
     }

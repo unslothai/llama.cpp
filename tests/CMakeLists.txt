@@ -141,6 +141,9 @@ llama_build_and_test(test-share-compute.cpp)
 llama_build_and_test(test-state-alloc.cpp)
 llama_build_and_test(test-meta-one-device.cpp)
 llama_test(test-state-alloc NAME test-state-alloc-hidden ARGS hidden)
+llama_test(test-state-alloc NAME test-state-alloc-stall ARGS stall)
+llama_test(test-state-alloc NAME test-state-alloc-stall-all ARGS stall-all)
+llama_test(test-state-alloc NAME test-state-alloc-stall-old ARGS stall-old)
 
 # build test-tokenizer-0 target once and add many tests
 llama_build(test-tokenizer-0.cpp)
