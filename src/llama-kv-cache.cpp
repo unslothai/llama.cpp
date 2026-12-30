@@ -5815,6 +5815,15 @@ void llama_kv_cache_context::note_kv_rows(const ggml_tensor * rows) const {
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
+    // LLAMA_KV_ROWS_SHORTER=1 (default off): with one chat the lists name nearly every cell in use, and reading through them is only slower than
+    // the masked attention (Qwen3.8-27B with q8_0 K/V on an RTX 4090, 100K tokens: 0.98x). Then no lists; with no ubatches (the graph
+    // reservation) as before, and for batches of several chats. The k-pool selection and a cache with hot cells need the lists, and models with
+    // sliding window layers keep them
+    static const bool shorter = [] { const char * e = getenv("LLAMA_KV_ROWS_SHORTER"); return e != nullptr && atoi(e) != 0; }();
+    if (shorter && !ubatches.empty() && ubatches[i_cur].n_seqs_unq == 1 && !kv->get_hot() && kv->rows_optional() &&
+            16*(int64_t) n_kv_rows >= 15*(int64_t) n_kv) {
+        return 0;
+    }
     return n_kv_rows;
 }
 
