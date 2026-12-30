@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
@@ -1366,6 +1368,10 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a state in memory leaves out the rows of pending tokens when there are none, a file always holds them:
 // both restore the same logits, and a state with kept drafts still travels with them. Returns "" or what is wrong
 static std::string check_state_pending(llama_model * model, const std::vector<llama_token> & tokens, const std::string & path, bool smaller) {
@@ -1463,6 +1469,7 @@ static std::string check_state_pending(llama_model * model, const std::vector<ll
     }
     return "";
 }
+// SPDX-SnippetEnd
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
