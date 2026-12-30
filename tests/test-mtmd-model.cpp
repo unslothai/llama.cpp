@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -5046,6 +5048,10 @@ static bool run_model(const std::string & fname, llama_model * text_model, const
     return rc.ok;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // LLAMA_SHARE_ENCODER_BUFFERS=1: the encoder computes in the compute buffers of the text context
 //
@@ -5298,6 +5304,7 @@ static int check_share() {
     }
     return n_fail;
 }
+// SPDX-SnippetEnd
 
 static void usage(char ** argv) {
     printf("usage: %s [-p <projector regex>] [-v] [-s <seed>] [-t] [-d <dir>] [-c <dir>]\n", argv[0]);

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-kv-cache-hot.h"
 #include "llama-logits-bsum.h"
@@ -1699,6 +1701,10 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 bool llama_context::sched_encoder_shareable() const {
     {
         const char * env = getenv("LLAMA_SHARE_ENCODER_BUFFERS");
@@ -1742,6 +1748,7 @@ void llama_context::sched_encoder_claim() {
     // a kept graph stays usable: its addresses change only with the buffers, and all its inputs are set again for each ubatch,
     // as between a context and its draft context
 }
+// SPDX-SnippetEnd
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "fit.h"
 #include "fit-moe-cache.h"
 #include "fit-loop.h"
@@ -838,6 +840,10 @@ int64_t common_fit_backend_overhead(ggml_backend_dev_t dev) {
     return overhead;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static std::vector<std::pair<ggml_backend_dev_t, int64_t>> g_fit_encoders; // per device: compute buffer of the projector, counted in the target
 
 bool common_fit_encoder_worth_sharing(int64_t bytes) {
@@ -878,6 +884,7 @@ static void common_fit_share_encoder(const std::vector<ggml_backend_dev_t> & dev
         }
     }
 }
+// SPDX-SnippetEnd
 
 // the extra model runs in a context of its own: one backend overhead on each device of the extra model
 static void common_fit_add_extra_ctx_overhead(const std::vector<ggml_backend_dev_t> & devs, const std::vector<ggml_backend_dev_t> & devs_extra,
