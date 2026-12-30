@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-fa-hot.h"
 #include "ggml-vulkan-common.h"
 #include "ggml-vulkan-defaults.h"
@@ -13119,6 +13121,10 @@ static void ggml_vk_flash_attn_impl(ggml_backend_vk_context * ctx, vk_context& s
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Runs dst in groups of n_group chats that use the same scratch one after the other. false: nothing was recorded
 static bool ggml_vk_flash_attn_groups(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, uint32_t n_group, uint64_t sz_all) {
     struct part { int src; int dim; int64_t per_chat; }; // src -1: dst
@@ -13172,6 +13178,7 @@ static bool ggml_vk_flash_attn_groups(ggml_backend_vk_context * ctx, vk_context&
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     ggml_vk_flash_attn_impl(ctx, subctx, q, k, v, mask, sinks, dst, 0);
 }
+// SPDX-SnippetEnd
 
 static vk_conv_shapes ggml_vk_conv_base_shape(ggml_backend_vk_context * ctx, uint32_t K, uint32_t NPQ) {
     auto n_tiles = [&](vk_conv_shapes s) {
