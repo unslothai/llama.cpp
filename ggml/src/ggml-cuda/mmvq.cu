@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1256,6 +1258,10 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static constexpr bool mmvq_dense_type(const ggml_type type) {
     switch (type) {
@@ -1494,6 +1500,7 @@ static bool mmvq_dense(
     }
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// SPDX-SnippetEnd
 
 static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
     return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
@@ -2061,6 +2068,10 @@ bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_type type, const int64_t
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The src1 q8_1 cache of the CUDA context, where this build has one (a context without src1_cache: no reuse).
 // The call depends on the context type, so it is only looked up where the member exists.
 template <typename C, typename = void>
@@ -2088,6 +2099,7 @@ static void * mmvq_multi_src1_cache_get(C & ctx, const ggml_tensor * src1, const
 }
 
 // One column: matrices that each take the unrolled few-row launch alone (at most 512 rows in all, a long K) share one launch.
+// SPDX-SnippetEnd
 bool ggml_cuda_mul_mat_vec_q_multi_ncols1_ok(const ggml_type type, const int64_t ne00, const int64_t nrows_total, const int cc) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     static const bool disabled = [] { const char * e = getenv("GGML_CUDA_MMVQ_MULTI_NCOLS1"); return e != nullptr && atoi(e) == 0; }();
