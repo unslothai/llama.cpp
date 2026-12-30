@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1575,6 +1577,10 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The qwen4exp prompt hyper-connection block that GGML_CUDA_HC_PROMPT_FUSE (NVIDIA) / GGML_HIP_HC_PROMPT_FUSE (HIP RDNA)
 // fuse in ggml_cuda_try_fuse_hc_prompt, built in qwen4exp's node order:
 //   VIEW(inject) -> SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL -> RESHAPE -> RESHAPE -> MUL_MAT(Q8_0 down+inject)
@@ -1635,6 +1641,7 @@ struct test_hc_prompt_fuse : public test_case {
         return mixed;
     }
 };
+// SPDX-SnippetEnd
 
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
