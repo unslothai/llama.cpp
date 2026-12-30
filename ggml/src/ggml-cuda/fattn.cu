@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1185,6 +1187,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Only the split-D pin consumes the compressed cache at this shape. A build
 // without that implementation must always reserve both F16 conversions.
 #if defined(FLASH_ATTN_AVAILABLE) && GGML_CUDA_FA_Q8_0_Q8_0 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __has_include("fattn-split-d.cuh")
@@ -1239,6 +1245,7 @@ static bool compact_split_d(int device, const ggml_tensor * dst) {
     return true;
 }
 #endif
+// SPDX-SnippetEnd
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
