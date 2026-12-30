@@ -1453,6 +1453,24 @@ template<int DKQ, int ncols> struct mma_tile_sizes_vkq<DKQ, ncols, true> : mma_t
 };
 #endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
 
+#ifdef GGML_USE_HIP
+// Prompts on RDNA3 and RDNA4: one FP16 sum of the values over all K/V cells loses the small terms of a long text. The sum stays in FP16 for this many K/V cells of a warp,
+//     then it is added to an FP32 total. GGML_CUDA_FA_FP16_SUM=1 brings back the one sum, the kernels get it in the highest bit of n_head_log2 like the tile kernels.
+#ifndef GGML_FA_VKQ_LOOP_CELLS
+#define GGML_FA_VKQ_LOOP_CELLS 4096
+#endif
+static constexpr __host__ __device__ bool ggml_fa_vkq_loop_blocks(const int DKQ, const int ncols, const bool use_sparse) {
+    return DKQ <= 256 && ncols >= 32 && !use_sparse;
+}
+#define FATTN_MMA_N_HEAD_LOG2    (n_head_log2 & ~FATTN_FP16_SUM_BIT)
+#define FATTN_MMA_FP16_SUM_PARAM , const bool vkq_fp16_sum
+#define FATTN_MMA_FP16_SUM_ARG   , (n_head_log2 & FATTN_FP16_SUM_BIT) != 0
+#else
+#define FATTN_MMA_N_HEAD_LOG2    n_head_log2
+#define FATTN_MMA_FP16_SUM_PARAM
+#define FATTN_MMA_FP16_SUM_ARG
+#endif // GGML_USE_HIP
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V, ggml_fa_vkq_sum vkq_sum>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -1483,7 +1501,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int zt_gqa,
         const int kb0_start,
         const int kb0_stop,
-        const int kb0_max) {
+        const int kb0_max
+        FATTN_MMA_FP16_SUM_PARAM) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
 
@@ -1548,10 +1567,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         KQ_max[col] = -FLT_MAX/2.0f;
     }
 
+    // FP16 ends at 65,504 and the total of a long text can be larger. So an FP32 total goes back to FP16 as the quotient total/(sum of the weights),
+    //     which is not larger than the values. VKQ_C*vkq_norm is the total. Used with vkq_quot.
+    constexpr bool vkq_float = std::is_same_v<decltype(T_C_VKQ::x), float[T_C_VKQ::ne]>; // always on CDNA, else vkq_f32 and some head sizes on RDNA3
+    float vkq_norm[cols_per_thread];
+    float vkq_norm_inv[cols_per_thread];
+
 #if defined(TURING_MMA_AVAILABLE)
     // The loop over the K/V tiles is split into blocks, so its body has no code for the total. The total lives in local memory, which is read and written
     //     once per block. It keeps the scale of KQ_max at its last update. Nothing of it stays in registers during a block: each register costs speed.
     constexpr bool vkq_split = vkq_sum == GGML_FA_VKQ_SUM_BLOCKS;
+    constexpr bool vkq_quot  = vkq_split || vkq_float;
     constexpr int  vkq_block_tiles = np*ggml_fa_vkq_block_cells/nbatch_fa; // K/V tiles
     constexpr int  vkq_tiles = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
     struct vkq_total {
@@ -1560,11 +1586,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     };
     alignas(16) vkq_total VKQ_T_mem;
     bool VKQ_T_used = false;
-    // FP16 ends at 65,504 and the total of a long text can be larger. So an FP32 total goes back to FP16 as the quotient total/(sum of the weights),
-    //     which is not larger than the values. VKQ_C*vkq_norm is the total.
-    constexpr bool vkq_quot = vkq_split || vkq_f32;
-    float vkq_norm[cols_per_thread];
-    float vkq_norm_inv[cols_per_thread];
     // VKQ_C + total: either the new total, or the quotient in VKQ_C. first: there is no total yet
     auto vkq_add_total = [&](const bool store, const bool first) {
         if constexpr (vkq_split) {
@@ -1619,8 +1640,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // Head size 512 (fattn-wmma512.cuh): one FP16 sum of the values has an error of up to 6% at 32K cells. The sum stays in FP16 for ggml_fa_wmma512_sum_cells K/V cells,
     //     then it is added to an FP32 total. The total does not fit into registers (256 values per thread), so it lives in private memory, which is read
     //     and written once per block of cells and not once per K/V tile. The total keeps the scale of KQ_max at its last update.
-    // Smaller head sizes keep one FP16 sum: blocks cost them up to 7% of the prompt speed at 32K cells.
-    constexpr bool vkq_blocks = DKQ == 512 && DV == 512 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
+    // With vkq_split the loop over the K/V tiles is split into blocks, so its body has no code for the total: that code costs the smaller head sizes up to 7% of
+    //     the prompt speed. Texts of up to one block do the same sums as without the total.
+    constexpr bool vkq_split  = ggml_fa_vkq_loop_blocks(DKQ, ncols, use_sparse) && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>;
+    constexpr bool vkq_blocks = vkq_split || (DKQ == 512 && DV == 512 && std::is_same_v<decltype(T_C_VKQ::x), half2[T_C_VKQ::ne]>);
+    // K/V tiles per block
+    const     int  vkq_block_tiles = vkq_fp16_sum ? 1 << 24 : np*GGML_FA_VKQ_LOOP_CELLS/nbatch_fa;
+    constexpr bool vkq_quot   = vkq_blocks || vkq_float;
     constexpr int  vkq_tiles  = sizeof(VKQ_C)/sizeof(VKQ_C[0]);
     float   VKQ_T_mem[vkq_blocks ? 2*vkq_tiles*T_C_VKQ::ne : 1];
     float * VKQ_T = VKQ_T_mem;
@@ -1630,14 +1656,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     if constexpr (vkq_blocks) {
         __asm__ volatile("" : "+v"(VKQ_T)); // keeps the compiler from putting the total into registers, it would spill them for every K/V tile
     }
-    // after a K/V tile that is not the last one
-    auto vkq_block_end = [&]() {
+    auto vkq_add_total = [&]() {
         if constexpr (vkq_blocks) {
-            VKQ_cells += nbatch_fa;
-            if (VKQ_cells < ggml_fa_wmma512_sum_cells) {
-                return;
-            }
-            VKQ_cells = 0;
             const float diff = VKQ_T_KQ_max - KQ_max[0];
             const float s    = VKQ_T_used && diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
             if (VKQ_T_used) {
@@ -1669,16 +1689,26 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             VKQ_T_used   = true;
         }
     };
+    // after a K/V tile that is not the last one
+    auto vkq_block_end = [&]() {
+        if constexpr (vkq_blocks && !vkq_split) {
+            VKQ_cells += nbatch_fa;
+            if (VKQ_cells >= ggml_fa_wmma512_sum_cells) {
+                VKQ_cells = 0;
+                vkq_add_total();
+            }
+        }
+    };
+    auto vkq_block_stop  = [&](const int i) { return (i/vkq_block_tiles + 1)*vkq_block_tiles; };
+    auto vkq_block_flush = [&](const int, const int) { vkq_add_total(); };
 #else
-    auto vkq_block_end = [&]() {};
-#endif // defined(AMD_WMMA_AVAILABLE)
-
-#if !defined(TURING_MMA_AVAILABLE)
-    constexpr bool vkq_split = false;
-    constexpr bool vkq_quot  = false;
+    constexpr bool vkq_quot   = vkq_float;
+    constexpr bool VKQ_T_used = false;
+    constexpr bool vkq_split  = false;
+    auto vkq_block_end   = [&]() {};
     auto vkq_block_stop  = [&](const int) { return INT_MAX; };
     auto vkq_block_flush = [&](const int, const int) {};
-#endif // !defined(TURING_MMA_AVAILABLE)
+#endif // defined(AMD_WMMA_AVAILABLE)
 
     // Load Q data into tile_Q, either temporarily or permanently.
     // Q in registers is faster, but register pressure is the biggest bottleneck.
@@ -1897,24 +1927,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
              KQ_max, KQ_rowsum, bias, jt, zt_gqa, kb0, kb0, k_VKQ_sup);
     }
 
-#if !defined(TURING_MMA_AVAILABLE) && defined(AMD_WMMA_AVAILABLE)
-    if constexpr (vkq_blocks) {
-        if (VKQ_T_used) {
-            const float diff = VKQ_T_KQ_max - KQ_max[0];
-            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
-#pragma unroll
-            for (int i = 0; i < vkq_tiles; ++i) {
-#pragma unroll
-                for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                    const float2  v = __half22float2(VKQ_C[i].x[l]);
-                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
-                    VKQ_C[i].x[l] = make_half2(t[0]*s + v.x, t[1]*s + v.y);
-                }
-            }
-        }
-    }
-#endif // !defined(TURING_MMA_AVAILABLE) && defined(AMD_WMMA_AVAILABLE)
-
     // With multi-stage loading there is no __syncthreads at the end of the iter,
     //     there can be a race condition on shared memory access for combining/writing back results.
     if constexpr (nstages > 1 && nwarps*cols_per_warp > nbatch_fa) {
@@ -1949,30 +1961,45 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         }
     }
 
-#if defined(TURING_MMA_AVAILABLE)
 #pragma unroll
     for (int col = 0; col < cols_per_thread; ++col) {
         vkq_norm[col] = 1.0f;
     }
-    if (vkq_quot && (vkq_f32 || VKQ_T_used)) {
+    if (vkq_quot && (vkq_float || VKQ_T_used)) {
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
             vkq_norm[col]     = KQ_rowsum[col];
             vkq_norm_inv[col] = KQ_rowsum[col] == 0.0f ? 0.0f : 1.0f/KQ_rowsum[col];
         }
-        if constexpr (vkq_f32) {
+        if constexpr (vkq_float) {
 #pragma unroll
             for (int i = 0; i < DVp/T_C_VKQ::J; ++i) {
 #pragma unroll
                 for (int l = 0; l < T_C_VKQ::ne; ++l) {
-                    VKQ_C[i].x[l] *= vkq_norm_inv[(l/2) % 2];
+                    VKQ_C[i].x[l] *= vkq_norm_inv[cols_per_thread == 1 ? 0 : (l/2) % 2];
                 }
             }
-        } else {
+        }
+#if defined(TURING_MMA_AVAILABLE)
+        if constexpr (vkq_split) {
             vkq_add_total(false, false);
         }
-    }
+#elif defined(AMD_WMMA_AVAILABLE)
+        if constexpr (vkq_blocks) {
+            const float diff = VKQ_T_KQ_max - KQ_max[0];
+            const float s    = diff >= SOFTMAX_FTZ_THRESHOLD ? expf(diff) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < vkq_tiles; ++i) {
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const float2  v = __half22float2(VKQ_C[i].x[l]);
+                    const float * t = VKQ_T + 2*(i*T_C_VKQ::ne + l);
+                    VKQ_C[i].x[l] = make_half2((t[0]*s + v.x)*vkq_norm_inv[0], (t[1]*s + v.y)*vkq_norm_inv[0]);
+                }
+            }
+        }
 #endif // defined(TURING_MMA_AVAILABLE)
+    }
 
     // If attention sinks are used, potentially re-scale if KQ_max is small.
     // Also add the sink as a value to KQ_rowsum, this is done after synchronization of KQ_rowsum
@@ -2124,11 +2151,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         if (((!needs_fixup && !is_fixup) || np > 1) && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2] = KQ_cmr;
         }
-#if defined(TURING_MMA_AVAILABLE)
         if (vkq_quot && thread_should_write) {
             ((float2 *) tile_Q)[jc_cwm*(tile_stride/2) + nbatch_combine/2 + 1] = make_float2(vkq_norm[threadIdx.x % cols_per_thread], 0.0f); // factor of the values
         }
-#endif // defined(TURING_MMA_AVAILABLE)
 
         __syncthreads();
 
@@ -2579,7 +2604,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // GGML_USE_HIP
 
         const float slope = banded_bias ? 1.0f :
-            (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f);
+            (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, FATTN_MMA_N_HEAD_LOG2, m0, m1) : 1.0f);
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
         if (use_sparse) {
@@ -2594,12 +2619,12 @@ static __global__ void flash_attn_ext_f16(
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, vkq_sum>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, rel_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+                 rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max FATTN_MMA_FP16_SUM_ARG);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, vkq_sum>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, rel_f, dstk, dst_meta, scale, slope, logit_softcap,
-                 rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+                 rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max FATTN_MMA_FP16_SUM_ARG);
         }
 
         kbc += iter_k;
@@ -2647,7 +2672,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // GGML_USE_HIP
 
     const float slope = banded_bias ? 1.0f :
-        (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f);
+        (ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, FATTN_MMA_N_HEAD_LOG2, m0, m1) : 1.0f);
 
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
@@ -2661,7 +2686,7 @@ static __global__ void flash_attn_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V, vkq_sum>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, rel_f, dstk, dst_meta, scale, slope, logit_softcap,
-         rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+         rel_extent, zt_Q, ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max FATTN_MMA_FP16_SUM_ARG);
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
@@ -2802,8 +2827,14 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
 
     constexpr bool convert_kv = !std::is_same_v<T_K, block_q8_0>;
     const bool async_kv_preload = nstages == 2 && !use_sparse;
+#ifdef GGML_USE_HIP
+    const uint32_t fp16_sum = ggml_fa_vkq_loop_blocks(DKQ, ncols, use_sparse) ? ggml_cuda_fattn_fp16_sum_flag() : 0;
+    launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, convert_kv, convert_kv, true, use_sparse, warp_size_host, async_kv_preload, fp16_sum);
+#else
     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, convert_kv, convert_kv, true, use_sparse, warp_size_host, async_kv_preload);
+#endif // GGML_USE_HIP
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
