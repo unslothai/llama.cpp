@@ -21,6 +21,11 @@ this script exists for; see STRUCTURAL below.
 
 The one exception: a conflict recorded word for word in merge-resolutions.json gets its recorded answer.
 
+Our license lines (license_header.py: the header and the marks around our blocks) are no content: where a side has them, the file is merged
+again without them, then the header is put back once and each mark at its block. A line with any other text is content like every other line.
+Every merge of pins runs with merge_args(): for a file with marks git asks this script (license_merge.sh) in place of its own text merge. Git alone
+does not always stop there: in a merge with several bases it once kept a function twice, without a conflict.
+
 Reads a conflicted work tree, writes resolutions in place, exits 0 if every
 conflict in every file was resolved and 1 otherwise. `--report` emits JSON
 describing what it did for the caller to quote in a PR body.
@@ -31,9 +36,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+import license_header
 
 OURS = "<<<<<<< "
 BASE = "||||||| "
@@ -42,6 +51,16 @@ THEIRS = ">>>>>>> "
 
 
 RECORDED = Path(__file__).resolve().parent / "merge-resolutions.json"
+
+
+HERE = Path(__file__).resolve().parent
+
+
+def merge_args(here: Path = HERE) -> list[str]:
+    """Options of git for a merge of pins; `here` is the folder of these scripts for as long as the merge runs. diff3 shows the base to this script."""
+    return ["-c", "merge.conflictStyle=diff3", "-c", f"core.attributesFile={here / 'license.gitattributes'}",
+            "-c", f"merge.license.driver=sh {shlex.quote(str(here / 'license_merge.sh'))} %O %A %B %L %S %X %Y %P",
+            "-c", "merge.license.recursive=text"]    # between several merge bases git's own merge: thousands of calls, and only the base text comes from it
 
 
 class Unresolvable(Exception):
@@ -73,6 +92,7 @@ def load_recorded(path: Path = RECORDED) -> dict[tuple[str, str, str], tuple]:
 
 
 USED = re.compile(r"^recorded answer (\d+) used for (.+)$", re.M)
+UNION = re.compile(r"^both sides kept in ", re.M)
 
 
 def stale(log: str, path: Path = RECORDED) -> list[str]:
@@ -252,7 +272,78 @@ def resolve_region(ours: list[str], base: list[str], theirs: list[str]) -> list[
 
 def decide_file(path: Path, name: str = "", recorded: dict | None = None) -> tuple[str, list[dict]]:
     """Return the resolved content and a per-hunk record, without writing."""
-    lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines(keepends=True)
+    return decide_text(path.read_text(encoding="utf-8", errors="surrogateescape"), name, recorded)
+
+
+def merge_text(name: str, sides: list[bytes], *marker: str) -> tuple[bool, str, bool, list] | None:
+    """(clean, text with diff3 markers if not, header?, the sides for carry()) of a merge without our license lines; None if no side has any."""
+    head = any(license_header.has(name, t) for t in sides)
+    try:
+        split = [license_header.marks(name, license_header.strip(name, t)) for t in sides[1:]]
+    except ValueError as e:
+        raise Unresolvable(str(e)) from None
+    if not head and not any(pairs for _, pairs in split):
+        return None
+    # A base that git made of several can have half a mark: there the lines only go out.
+    sides = [license_header.unmarked(name, license_header.strip(name, sides[0])), *(t for t, _ in split)]
+    if any(license_header.foreign(t) for t in sides):
+        raise Unresolvable("two different license headers")
+    with tempfile.TemporaryDirectory() as tmp:
+        files = [Path(tmp) / n for n in ("base", "ours", "theirs")]
+        for f, t in zip(files, sides):
+            f.write_bytes(t)
+        for how in (["--diff-algorithm=histogram"], []):      # git before 2.44 does not know the option
+            r = subprocess.run(["git", "merge-file", "-p", "--diff3", *how, *marker, str(files[1]), str(files[0]), str(files[2])], capture_output=True)
+            if r.returncode != 129:
+                break
+    if r.returncode > 127:                   # else the number of conflicts
+        raise Unresolvable(f"git merge-file: {r.stderr.decode(errors='replace').strip()}")
+    return r.returncode == 0, r.stdout.decode("utf-8", "surrogateescape"), head, split
+
+
+def with_license(name: str, content: str, head: bool, sides: list) -> bytes:
+    out, gone = license_header.carry(content.encode("utf-8", "surrogateescape"), sides)
+    if gone:
+        print(f"{name}: {gone} block(s) of ours are gone, their marks too", file=sys.stderr)
+    return license_header.add(name, out) if head else out
+
+
+def driver(base: str, ours: str, theirs: str, size: str, base_label: str, ours_label: str, theirs_label: str, name: str) -> int:
+    """The git merge driver: the result goes to `ours`; 1 means conflicts, which main() then reads from the index."""
+    labels = ("-L", ours_label, "-L", base_label, "-L", theirs_label)
+    try:
+        clean, text, head, sides = merge_text(name, [Path(p).read_bytes() for p in (base, ours, theirs)], f"--marker-size={size}", *labels)
+    except Unresolvable as e:
+        print(f"{name}: {e}", file=sys.stderr)
+        subprocess.run(["git", "merge-file", "--diff3", f"--marker-size={size}", *labels, ours, base, theirs])
+        return 1
+    Path(ours).write_bytes(with_license(name, text, head, sides) if clean else text.encode("utf-8", "surrogateescape"))
+    return 0 if clean else 1
+
+
+def without_license(repo: Path, name: str) -> tuple[bool, str, bool, list] | None:
+    """merge_text() of a conflicted file of the index."""
+    sides = []
+    for stage in (1, 2, 3):
+        r = subprocess.run(["git", "show", f":{stage}:{name}"], cwd=repo, capture_output=True)
+        if r.returncode and stage != 1:      # deleted or renamed on one side
+            return None
+        sides.append(r.stdout if r.returncode == 0 else b"")
+    return merge_text(name, sides)
+
+
+def decide(repo: Path, name: str, recorded: dict | None = None) -> tuple[str, list[dict]]:
+    """decide_file(), and for a file with license lines of ours the same on its text without them."""
+    merged = without_license(repo, name)
+    if merged is None:
+        return decide_file(repo / name, name, recorded)
+    clean, text, head, sides = merged
+    content, hunks = (text, []) if clean else decide_text(text, name, recorded)
+    return with_license(name, content, head, sides).decode("utf-8", "surrogateescape"), hunks
+
+
+def decide_text(text: str, name: str = "", recorded: dict | None = None) -> tuple[str, list[dict]]:
+    lines = text.splitlines(keepends=True)
     regions = parse_conflicts(lines)
     if not regions:
         raise Unresolvable("no conflict markers found")
@@ -294,8 +385,11 @@ def main() -> int:
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--dry-run", action="store_true", help="decide, but do not write")
     ap.add_argument("--stale", metavar="LOG", help="only warn about recorded answers that the merges in LOG did not use")
+    ap.add_argument("--driver", nargs=8, help=argparse.SUPPRESS)
     args = ap.parse_args()
 
+    if args.driver:
+        return driver(*args.driver)
     if args.stale:
         load_recorded()
         for line in stale(Path(args.stale).read_text(encoding="utf-8")):
@@ -317,7 +411,7 @@ def main() -> int:
     recorded = load_recorded()
     for f in files:
         try:
-            content, hunks = decide_file(repo / f, f, recorded)
+            content, hunks = decide(repo, f, recorded)
             pending.append((repo / f, content))
             report["resolved"].append({"file": f, "hunks": hunks})
         except Unresolvable as e:
@@ -334,6 +428,8 @@ def main() -> int:
 
     for r in report["resolved"] if report["ok"] else []:
         print(f"resolved {r['file']}")
+        if any(not h["recorded"] for h in r["hunks"]):
+            print(f"both sides kept in {r['file']}")
         for n in sorted({h["recorded"] for h in r["hunks"] if h["recorded"]}):
             print(f"recorded answer {n} used for {r['file']}")
     for r in report["refused"]:

@@ -31,6 +31,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import additive_merge  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 TAG_RE = re.compile(r"^b(\d+)$")
 OWN_TAG_RE = re.compile(r"^b(\d+)(?:-mix-[0-9a-f]+)?$")
@@ -127,7 +130,7 @@ def run_check(script: str, *args: str, cwd: Path) -> tuple[bool, str]:
 
 
 def start_merge(repo: Path, p: dict, *extra: str) -> bool:
-    return git(repo, "-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-edit", *extra,
+    return git(repo, *([] if extra else additive_merge.merge_args(HERE)), "merge", "--no-ff", "--no-edit", *extra,
                "-m", f"Merge {p['repo']}#{p['number']} @ {p['sha']}", p["sha"], check=False).returncode == 0
 
 

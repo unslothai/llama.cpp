@@ -1,5 +1,5 @@
 {
-  "_doc": "New files of the pins that do not start with our AGPL-3.0-only header, each with the reason. check_license_headers.py fails for every other new file without it.",
+  "_doc": "`files`: new files of the pins that do not start with our AGPL-3.0-only header, each with the reason. `upstream_files`: files of upstream that a pin changes and that get no header of license_header.py. check_license_headers.py fails for every other file without its header.",
   "files": {
     "conversion/diffusion_gemma.py": "DiffusionGemma, offered to upstream under its MIT license",
     "conversion/inkling.py": "Inkling 1, offered to upstream under its MIT license",
@@ -27,5 +27,9 @@
     "tests/test-flash-attn-generic-hash.cpp": "Inkling 1, offered to upstream under its MIT license",
     "tools/mtmd/models/inkling.cpp": "Inkling 1, offered to upstream under its MIT license",
     "licenses/LICENSE-glimmer-turbo": "the MIT license of glimmer-turbo, parts of which are ported"
+  },
+  "upstream_files": {
+    "src/llama-impl.h": "the change is a port of ggml-org#35321, under its MIT license",
+    "tests/test-grammar-integration.cpp": "the change is ggml-org#34123, under its MIT license"
   }
 }

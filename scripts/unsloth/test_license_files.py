@@ -37,8 +37,8 @@ class Master(unittest.TestCase):
 
     def test_the_release_source_gets_them(self):
         text = (ROOT / ".github/workflows/unsloth-prebuilt.yml").read_text(encoding="utf-8")
-        copy, merge, add, commit = (text.index(s) for s in ("cp -r COPYING NOTICE AGENTS.md CLAUDE.md licenses ", "us/merge_pins.py", "us/add_license_files.py", "git diff --quiet HEAD || "))
-        self.assertTrue(copy < merge < add < commit)
+        copy, merge, header, add, commit = (text.index(s) for s in ("cp -r COPYING NOTICE AGENTS.md CLAUDE.md licenses ", "us/merge_pins.py", "us/license_header.py", "us/add_license_files.py", "git diff --quiet HEAD || "))
+        self.assertTrue(copy < merge < header < add < commit)
 
     def test_licenses_of_ported_code(self):
         for p in PORTED:
