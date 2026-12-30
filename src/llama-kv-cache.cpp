@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -1921,6 +1923,10 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // I32 position mask over the kv_rows slices: per slice, the key of each listed row (-1 if the row is padding, an empty
 // cell or a cell of another sequence) followed by the key of each query of the slice, a query sees a row iff 0 <= key_row <= key_query
 // keys are the positions, for a 2D (M-RoPE) ubatch the dense ranks of (pos, y, x) in lexicographic order, which is the order
@@ -2025,6 +2031,7 @@ static void set_input_attn_pos_mask_rows(
         }
     }
 }
+// SPDX-SnippetEnd
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice

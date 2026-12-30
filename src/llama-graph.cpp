@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-graph.h"
 
 #include "llama-impl.h"
@@ -4353,6 +4355,10 @@ bool llm_graph_context::can_use_fa_pos_mask() const {
     return found_layer;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the I32 position mask over the kv_rows slices of a unified cache, decided per model so that reserve and runtime agree
 // SWA, ALiBi, MLA and relative position buckets keep the F16 mask: their visibility is not a causal order of one key per cell
 bool llm_graph_context::can_use_fa_pos_mask_rows() const {
@@ -4392,6 +4398,7 @@ bool llm_graph_context::can_use_fa_pos_mask_rows() const {
     }
     return found_layer;
 }
+// SPDX-SnippetEnd
 
 // TODO: maybe separate the inner implementation into a separate function
 //       like with the non-sliding window equivalent
