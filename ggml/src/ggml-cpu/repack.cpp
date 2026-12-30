@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #define GGML_COMMON_IMPL_CPP
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -4552,6 +4554,10 @@ template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__F16C__) && defined(__FMA__)
 static bool q4k_route4_enabled() {
     static const bool enabled = [] {
@@ -4636,6 +4642,7 @@ static void q4k_route4(int64_t nb, int64_t nc, const block_q4_Kx8 * w, const blo
     }
 }
 #endif
+// SPDX-SnippetEnd
 
 class tensor_traits_base : public ggml::cpu::tensor_traits {
   public:
