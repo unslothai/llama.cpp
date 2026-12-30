@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-memory-hybrid-idx.h"
 
 #include "llama-impl.h"
@@ -390,6 +392,10 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // Per global cell, how many pools have it as their last member: sequences that share cells share pools too.
     std::vector<uint16_t> n_rep;
     uint32_t              n_rep_kv_size = 0; // cells per stream that n_rep was built for
@@ -433,6 +439,7 @@ struct llama_memory_hybrid_idx::kpool_layout {
             sq.pool_members.resize(n*kpool);
         }
     }
+    // SPDX-SnippetEnd
 
     uint32_t n_pool_real = 0;
 };
