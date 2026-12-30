@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "speculative.h"
 
 #include "common.h"
@@ -1635,6 +1637,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // adaptive draft length (--spec-draft-adaptive): each verify row costs about adapt_cost of a one-token target
     // decode (MoE targets read more experts per extra row), so a long draft only pays off while the target accepts
     // most of it. Per sequence, a decayed estimate of the per-position acceptance p picks the length n in
@@ -1667,6 +1673,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
         return e / (1.0f + cost * n);
     }
+    // SPDX-SnippetEnd
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1846,6 +1853,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (!adapt || is_other || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1883,6 +1894,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             adapt_age[seq_id] = 0;
         }
     }
+    // SPDX-SnippetEnd
 };
 
 // LiliCorr: walks the lattice of the scorer over the top-k candidates of the block, which reads the
