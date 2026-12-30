@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -1903,6 +1905,10 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The fit tries powers of two. If doubling failed, try the smallest 64-row
 // multiple that removes one pass over the host experts in a full batch.
 // Require the fit-ubatch API so an explicit -ub or -fitu off always wins.
@@ -1974,6 +1980,7 @@ static void common_fit_one_less_pass(const Params & params, const llama_model * 
         }
     }
 }
+// SPDX-SnippetEnd
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
