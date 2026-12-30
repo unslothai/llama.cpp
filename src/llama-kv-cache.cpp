@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -15,6 +17,10 @@
 #include <stdexcept>
 #include <unordered_map>
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static thread_local int  llama_kv_cache_global_rows_depth      = 0;
 static thread_local bool llama_kv_cache_global_rows_kvu        = false;
 static thread_local bool llama_kv_cache_global_rows_per_stream = false;
@@ -68,6 +74,7 @@ bool llama_kv_cache_writes_per_stream(ggml_backend_dev_t dev, ggml_type type, in
     return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU &&
         !llama_kv_merged_write_supported(dev, type, n_embd, kv_size*n_stream) && llama_kv_merged_write_supported(dev, type, n_embd, kv_size);
 }
+// SPDX-SnippetEnd
 
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
@@ -1604,6 +1611,10 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // one SET_ROWS per stream slice with stream-local row ids (set_input_k_idxs / set_input_v_idxs); each view is taken from
 // the previous result so every write stays in the graph. nullptr when the streams are not ascending.
 static ggml_tensor * llama_kv_set_rows_per_stream(ggml_context * ctx, ggml_tensor * dst, ggml_tensor * cur, ggml_tensor * idxs,
@@ -1675,6 +1686,7 @@ void llama_kv_cache::disable_set_rows_per_stream(bool kv_unified_requested) {
         }
     }
 }
+// SPDX-SnippetEnd
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
