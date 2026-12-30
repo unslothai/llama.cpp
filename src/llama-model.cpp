@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-model.h"
 
 #include "llama-arch.h"
@@ -2351,6 +2353,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // a file converted before the weight scale was required has no ".scale" for these weights: each gets a scalar F32 scale
 // of 1.0 in w_scales, so the matmul computes what it computed for such files before, and a re-saved model carries it
 void llama_model_base::load_tensors_default_scales(
@@ -2418,6 +2424,7 @@ void llama_model_base::load_tensors_default_scales(
         pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
     }
 }
+// SPDX-SnippetEnd
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
