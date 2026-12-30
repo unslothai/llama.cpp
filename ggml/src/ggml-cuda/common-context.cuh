@@ -99,6 +99,9 @@ bool ggml_cuda_pool_debug_enabled();
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
+    // device memory the pool would have to allocate for size more bytes
+    virtual size_t missing(size_t size) const { return size; }
+
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
 
