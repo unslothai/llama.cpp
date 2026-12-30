@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -4138,6 +4140,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     if (ggml_cuda_mmq_few_multi_enabled()) {
         const auto is_mmq_few_multi_proj = [](const ggml_tensor * t) -> bool {
             if (t->op != GGML_OP_MUL_MAT || t->type != GGML_TYPE_F32 || t->view_src != nullptr ||
@@ -4210,6 +4216,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
     }
+    // SPDX-SnippetEnd
     // the fused mul_mat_vec_f + ADD reads all of src1 while writing rows: the ADD output must not reuse src1 (GGML_CUDA_MMVF_ADD_ALIAS=1: old placement)
     static const bool mmvf_add_alias = [] {
         const char * e = getenv("GGML_CUDA_MMVF_ADD_ALIAS");

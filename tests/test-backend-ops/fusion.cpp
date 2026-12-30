@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -5881,6 +5883,10 @@ struct test_mul_mat_vec_f32_multi : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Sibling quantized projections sharing one few-row F32 activation (GGML_CUDA_MMQ_FEW_MULTI).
 // pattern 0: Q/K/V + intervening attention ops + late output gate sharing act;
 // pattern 1: five products (> MMQ_FEW_MULTI_MAX) with non-tile-multiple row counts;
@@ -5944,6 +5950,7 @@ struct test_mul_mat_q_few_multi : public test_case {
         return 5e-4;
     }
 };
+// SPDX-SnippetEnd
 
 // MUL_MATs sharing one src1 (CUDA src1 cache); mode 1: unrelated MUL_MAT in between, mode 2: src1 overwritten in between
 struct test_mul_mat_shared_src1 : public test_case {

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1778,6 +1780,10 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 struct mmq_few_multi_args {
     const char *  x[MMQ_FEW_MULTI_MAX];
     const float * x_scale[MMQ_FEW_MULTI_MAX];
@@ -2232,6 +2238,7 @@ void ggml_cuda_mul_mat_q_few_multi(ggml_backend_cuda_context & ctx, const int n,
     GGML_ABORT("fatal error");
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
+// SPDX-SnippetEnd
 
 #else // !defined(GGML_USE_MUSA)
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -3005,6 +3007,10 @@ static bool ggml_cuda_mmvq_multi(ggml_backend_cuda_context * ctx, const ggml_cgr
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_cuda_mmq_few_multi_candidate(const ggml_backend_cuda_context * ctx, const ggml_tensor * node, const ggml_tensor ** out_scale) {
     *out_scale = nullptr;
     if (node->op != GGML_OP_MUL_MAT || !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || node->type != GGML_TYPE_F32 ||
@@ -3037,6 +3043,7 @@ static bool ggml_cuda_mmq_few_multi_candidate(const ggml_backend_cuda_context * 
             !ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false)) &&
         ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
 }
+// SPDX-SnippetEnd
 
 static bool ggml_cuda_mmq_few_multi(ggml_backend_cuda_context * ctx, const ggml_cgraph * cgraph, const int i) {
     if (!ggml_cuda_mmq_few_multi_enabled()) {
