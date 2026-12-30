@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -6931,6 +6933,10 @@ private:
         return write_share.next(t_now, any_live ? 0 : n_writers, n_pending, llama_n_ubatch(ctx_tgt));
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // LLAMA_SERVER_PROMPT_SHARE (server-step-plan.h): all slots in the order in which the next step adds their prompts. The first n_first
     // have the step, the others get a part only if those add nothing. Empty: slot order, as without the switch
     std::vector<server_slot *> plan_prompts(size_t & n_first) {
@@ -6975,6 +6981,7 @@ private:
         }
         return res;
     }
+    // SPDX-SnippetEnd
 
     void pre_decode() {
         // start populating the batch for this iteration
