@@ -67,6 +67,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/staged-copy.h"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -1822,12 +1823,29 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// rows of `size` bytes, see ggml_cuda_staged_copy
+static bool ggml_cuda_staged_copy_2d(const int device, const bool to_host, char * dev, const size_t stride_dev, char * host, const size_t stride_host,
+        const size_t size, const size_t n_rows) {
+    if (!ggml_cuda_staged_copy_enabled(device, false)) {
+        return false;
+    }
+    std::vector<ggml_cuda_staged_seg> segs(n_rows);
+    for (size_t i = 0; i < n_rows; i++) {
+        segs[i] = { dev + i*stride_dev, host + i*stride_host, size };
+    }
+    return ggml_cuda_staged_copy(device, to_host, segs.data(), segs.size(), false);
+}
+
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_keepalive_fill_wake(ggml_cuda_get_physical_device(ctx->device), false);
 #ifdef GGML_USE_HIP
+    const ggml_cuda_staged_seg seg = { (char *) tensor->data + offset, (char *) data, size };
+    if (ggml_cuda_staged_copy(ctx->device, false, &seg, 1, false)) {
+        return;
+    }
     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, size,
@@ -1843,6 +1861,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    const ggml_cuda_staged_seg seg = { (char *) tensor->data + offset, (char *) data, size };
+    if (ggml_cuda_staged_copy(ctx->device, true, &seg, 1, false)) {
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1854,6 +1876,9 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_keepalive_fill_wake(ggml_cuda_get_physical_device(ctx->device), false);
 #ifdef GGML_USE_HIP
+    if (ggml_cuda_staged_copy_2d(ctx->device, false, (char *) tensor->data + offset, stride_tensor, (char *) data, stride_data, size, n_copies)) {
+        return;
+    }
     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
                 (char *) tensor->data + offset, stride_tensor,
@@ -1871,6 +1896,9 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ggml_cuda_staged_copy_2d(ctx->device, true, (char *) tensor->data + offset, stride_tensor, (char *) data, stride_data, size, n_copies)) {
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1884,6 +1912,15 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
+    }
+    if (ggml_cuda_staged_copy_enabled(ctx->device, true)) {
+        std::vector<ggml_cuda_staged_seg> segs(n_tensors);
+        for (size_t i = 0; i < n_tensors; i++) {
+            segs[i] = { (char *) tensors[i]->data + offsets[i], (char *) data[i], sizes[i] };
+        }
+        if (ggml_cuda_staged_copy(ctx->device, false, segs.data(), segs.size(), true)) {
+            return;
+        }
     }
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1909,6 +1946,15 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
+    }
+    if (ggml_cuda_staged_copy_enabled(ctx->device, true)) {
+        std::vector<ggml_cuda_staged_seg> segs(n_tensors);
+        for (size_t i = 0; i < n_tensors; i++) {
+            segs[i] = { (char *) tensors[i]->data + offsets[i], (char *) data[i], sizes[i] };
+        }
+        if (ggml_cuda_staged_copy(ctx->device, true, segs.data(), segs.size(), true)) {
+            return;
+        }
     }
 
     for (size_t i = 0; i < n_tensors; i++) {
