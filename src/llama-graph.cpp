@@ -2358,6 +2358,8 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
 }
 
+static bool llm_graph_f32_act(const ggml_tensor * w, bool experts);
+
 ggml_tensor * llm_graph_context::get_weight_scale(const ggml_tensor * w) const {
     ggml_tensor * s = w_scales ? w_scales->get(w) : nullptr;
     // weights shared from the target model
@@ -2403,14 +2405,23 @@ ggml_tensor * llm_graph_context::build_draft_head(
     if (dh == nullptr) {
         return nullptr;
     }
+    // as in build_lora_mm, which asks for the draft head first
+    if (llm_graph_f32_act(w, false)) {
+        cur = build_f32_input(cur);
+    }
+    // the logits stay F32 with BF16 activations: they are scattered into an F32 row, build_out_f32 comes too late for them
+    const ggml_type act_type = ggml_get_compute_type(ctx0);
+    ggml_set_compute_type(ctx0, GGML_TYPE_F32);
     if (!dh->runs.empty()) {
-        if (dh->extra_w != nullptr && dh->extra_ids != nullptr) {
-            return build_draft_head_view_extra(w, cur, w_s, dh->d2t, dh->runs, dh->extra_w, dh->extra_ids);
-        }
-        return build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs);
+        ggml_tensor * out = dh->extra_w != nullptr && dh->extra_ids != nullptr ?
+            build_draft_head_view_extra(w, cur, w_s, dh->d2t, dh->runs, dh->extra_w, dh->extra_ids) :
+            build_draft_head_view(w, cur, w_s, dh->d2t, dh->runs);
+        ggml_set_compute_type(ctx0, act_type);
+        return out;
     }
 
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, dh->w, cur, w_s, get_input_scale(w));
+    ggml_set_compute_type(ctx0, act_type);
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
     }

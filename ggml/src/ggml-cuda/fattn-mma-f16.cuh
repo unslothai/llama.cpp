@@ -1224,6 +1224,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         if constexpr (vkq_split && DV == 256 && ncols2 == 1) {
             asm volatile("" : "+r"(tile_V_offset_i));
         }
+        (void) 0; // Workaround for nvcc <= 12.6 bug: a discarded if constexpr branch drops a #pragma unroll immediately afterwards.
 #endif // defined(TURING_MMA_AVAILABLE)
 
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)

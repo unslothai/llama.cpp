@@ -1760,7 +1760,8 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             if (const auto * slot = slot_of_short(*ret)) {
                 SLT_TRC(*ret, "a chat with %d tokens stays, the request with %d takes slot %d\n", ret->prompt->n_tokens(), (int) task.tokens.size(), slot->id);
                 ret = slot;
-                f_sim_best = float(ret->prompt->tokens.get_common_prefix(task.tokens)) / task.tokens.size();
+                n_keep     = (int32_t) ret->prompt->tokens.get_common_prefix(task.tokens);
+                f_sim_best = float(n_keep) / task.tokens.size();
             }
         }
 

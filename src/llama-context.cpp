@@ -8046,13 +8046,17 @@ ggml_cgraph * llama_context::graph_reserve(
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
+    sched_slots_free();
+
     ggml_backend_sched_reset(sched.get());
+    moe_cache_ids.clear();
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;
+    gf_small_epoch++;
 
     auto * gf = graph_build_reserve(n_tokens, n_seqs, n_outputs, mctx);
 
@@ -8075,7 +8079,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // initialize scheduler with the specified graph
-    prefetch_n_tokens = n_tokens;
+    prefetch_n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // as graph_build_reserve rounds it
     if (split_only) {
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);

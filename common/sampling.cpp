@@ -1616,7 +1616,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                            !(grammar_first && grammar_should_apply(gsmpl));
 
     if (!ranked || !tiles.select(chain, nullptr, gsmpl->cur, cur_p)) {
-        gsmpl->set_logits(ctx, idx);
+        gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->k_first : 0);
     }
 
     // Check if a backend sampler has already sampled a token in which case we
@@ -1673,7 +1673,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
     // the grammar changes the logits before the chain, so it needs all of them
     if (!ranked || !tiles.select(chain, grmr, gsmpl->cur, cur_p)) {
-        gsmpl->set_logits(ctx, idx);
+        gsmpl->set_logits(ctx, idx, 0);
     }
 
     llama_sampler_apply(rbudget,  &cur_p);

@@ -319,6 +319,10 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
         const block_stack * st = stack(blocks, il);
         all.states   = st ? ggml_concat(ctx0, st->states,   normed,   1) : normed;
         all.states_t = st && normed_t ? ggml_concat(ctx0, st->states_t, normed_t, 0) : normed_t;
+        if (!all.states_t && all.states->type != GGML_TYPE_F32) {
+            // OUT_PROD reads F32, so BF16 states take the mul_mat below
+            all.states_t = ggml_cont(ctx0, ggml_transpose(ctx0, all.states));
+        }
     }
     ggml_tensor * states = all.states;
 

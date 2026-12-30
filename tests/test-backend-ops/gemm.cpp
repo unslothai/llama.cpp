@@ -2260,6 +2260,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat_view_b(GGML_TYPE_F32, 2,  n, 16, {bs, 1}, 18, 2));
         }
     }
+    // few rows, many columns: the kernel for skinny matrices reads b in pairs, which an odd offset does not allow
+    for (int64_t offset : {0, 1, 2}) {
+        test_cases.emplace_back(new test_mul_mat_view_b(GGML_TYPE_F32, 32, 12, 512, {1, 1}, 514, offset));
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 77, 77, {12,1}, {1,1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 4, 96, {3, 2}, {1, 1}, {0, 1, 2, 3}, 0, 1, true));
     // the first rows of a KV cache: a is a view whose batches are strided by the cache length

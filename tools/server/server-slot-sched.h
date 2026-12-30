@@ -172,9 +172,10 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
-    int32_t last_user_end = -1;
 
     server_ckpt_forks forks;
+
+    int32_t last_user_end = -1;
 
     // the checkpoint at the end of the fixed start is still there
     bool has_fork() const;
