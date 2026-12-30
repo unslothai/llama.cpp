@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 // Per-quant-type data structures and functions for the cm1 int8 coopmat path.
 // Each quant type defines:
 //   struct block_a_prefetch  — register data for one A-block per thread
