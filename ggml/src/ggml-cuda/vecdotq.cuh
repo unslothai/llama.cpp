@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #pragma once
 
 #include "common-float.cuh"
@@ -1190,6 +1192,10 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     return d1q * (ds.x*sumi + ds.y*delta);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The narrow IQ1 types below differ from IQ1_S only in how the grid index is reassembled and where
 // the per-sub-block scale/sign nibble is stored. Everything else, including the 4-bit grid packing
 // and the (grid + delta) offset trick, is inherited unchanged.
@@ -1293,6 +1299,7 @@ static __device__ __forceinline__ float vec_dot_iq1_xxxs_q8_1(
     const float2 ds    = __half22float2(bq8_1[iqs].ds);
     return d1q * (ds.x*sumi + ds.y*delta);
 }
+// SPDX-SnippetEnd
 
 #define VDR_IQ1_M_Q8_1_MMVQ 1
 

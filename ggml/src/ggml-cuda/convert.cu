@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-fastdiv.cuh"
@@ -231,6 +233,10 @@ static __global__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_
     dequantize_iq1_s(vx, i, yy + i*QK_K, threadIdx.x);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 template<typename dst_t>
 static __global__ void dequantize_block_iq1_xs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
 
@@ -293,6 +299,7 @@ static __global__ void dequantize_block_iq1_xxxs(const void * __restrict__ vx, d
         y[j] = d * (q[j] + delta);
     }
 }
+// SPDX-SnippetEnd
 
 template<typename dst_t>
 static __global__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy) {
