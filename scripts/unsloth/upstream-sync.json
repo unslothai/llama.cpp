@@ -18,8 +18,8 @@
     "     check_fork_delta.py waives the paths named here, none of which is source:",
     "     `removed_ok`: deleted on purpose (CODEOWNERS 43b49facd). Only the deletion is waived.",
     "     `added_ok`: the license files. If upstream gets a file of that name, the check is red.",
-    "     `master_only_ok`: the same, but add_license_files.py leaves them out of a release: no code of",
-    "     these projects is in it (and LICENSE-llama.cpp is there as LICENSE already).",
+    "     `master_only_ok`: license files that are kept in the repository only; add_license_files.py does",
+    "     not copy them into a release.",
     "     `replaced_ok`: AGENTS.md and CLAUDE.md hold our text. In a sync conflict keep ours.",
     "     `footer_ok`: README.md is upstream's with the named text appended, nothing else changed.",
     "     In a sync conflict take upstream's file and append the text again.",
@@ -36,8 +36,8 @@
                "licenses/LICENSE-Unsloth-AGPL-3.0", "licenses/LICENSE-chonk.cpp", "licenses/LICENSE-glimmer-turbo",
                "licenses/LICENSE-llama-cpp-rdna-boosts", "licenses/LICENSE-llama.cpp-LXD-8", "licenses/LICENSE-llama.cpp-potto007",
                "licenses/LICENSE-mlx", "licenses/README.md"],
-  "master_only_ok": ["licenses/LICENSE-exllamav3", "licenses/LICENSE-llama.cpp", "licenses/LICENSE-sglang", "licenses/LICENSE-transformers",
-                     "licenses/LICENSE-vllm"],
+  "master_only_ok": ["licenses/LICENSE-exllamav3", "licenses/LICENSE-llama.cpp", "licenses/LICENSE-pytorch", "licenses/LICENSE-sglang",
+                     "licenses/LICENSE-transformers", "licenses/LICENSE-vllm", "licenses/NOTICE-pytorch"],
   "replaced_ok": ["AGENTS.md", "CLAUDE.md"],
   "footer_ok": {"README.md": "scripts/unsloth/readme-footer.md"}
 }
