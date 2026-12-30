@@ -1196,6 +1196,18 @@ private:
 
 struct mtmd_graph_muse_glimmer : mtmd_graph {
     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
+
+    // one window of the sparse layers, in patches
+    struct window { int x, y, w, h; };
+
+    // windows of the sparse layers, those of the same size are next to each other (at most 4 sizes)
+    static std::vector<window> get_windows(int grid_w, int grid_h, int win);
+
+    // share of the position table that a resized row or column reads, the rest lies outside
+    static std::vector<float> get_pos_edge(int n_out, int n_table);
+
+    // MTMD_MUSE_DENSE_MASK=1: the old mask over all patches instead of one attention per window size
+    static bool use_dense_mask();
     ggml_cgraph * build() override;
     ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;
 };

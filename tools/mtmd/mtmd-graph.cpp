@@ -253,8 +253,31 @@ ggml_tensor * mtmd_graph::build_vit(
             }
 
             // build_attn returns a flat 2D [n_embd, n_pos*B]
-            cur = build_attn(layer.o_w, layer.o_b,
-                Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
+            if (opts.attn_windows_layers.size() > (size_t) il && opts.attn_windows_layers[il]) {
+                GGML_ASSERT(B == 1);
+                ggml_tensor * out = nullptr;
+                int64_t       pos = 0;
+                for (const auto & group : opts.attn_windows) {
+                    const int64_t n_win_pos = group.first;
+                    const int64_t n_win     = group.second;
+                    auto split = [&](ggml_tensor * t) {
+                        return ggml_view_4d(ctx0, t, t->ne[0], t->ne[1], n_win_pos, n_win,
+                                t->nb[1], t->nb[2], t->nb[2] * n_win_pos, t->nb[2] * pos);
+                    };
+                    ggml_tensor * part = build_attn(nullptr, nullptr,
+                        split(Qcur), split(Kcur), split(Vcur), nullptr, kq_scale, il);
+                    out  = out ? ggml_concat(ctx0, out, part, 1) : part;
+                    pos += n_win_pos * n_win;
+                }
+                GGML_ASSERT(pos == n_pos);
+                cur = build_mm(layer.o_w, out);
+                if (layer.o_b) {
+                    cur = ggml_add(ctx0, cur, layer.o_b);
+                }
+            } else {
+                cur = build_attn(layer.o_w, layer.o_b,
+                    Qcur, Kcur, Vcur, attn_mask, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
         }
 

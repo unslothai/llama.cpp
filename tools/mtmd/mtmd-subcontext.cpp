@@ -1724,22 +1724,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 // pos-emb bilinear interp via resize_position_embeddings().
 
                 // --- sparse window grouping (pgrid x pgrid windows) ---
-                const int win = pgrid;
-                const int nwin_h = (grid_h + win - 1) / win;
-                const int nwin_w = (grid_w + win - 1) / win;
+                const auto windows = mtmd_graph_muse_glimmer::get_windows(grid_w, grid_h, pgrid);
                 std::vector<int32_t> sp_perm; sp_perm.reserve(n_tok);
-                std::vector<int>     sp_slens;
-                for (int wy = 0; wy < nwin_h; wy++) {
-                    for (int wx = 0; wx < nwin_w; wx++) {
-                        int cnt = 0;
-                        for (int hh = 0; hh < win; hh++) {
-                            for (int ww = 0; ww < win; ww++) {
-                                const int gy = wy * win + hh;
-                                const int gx = wx * win + ww;
-                                if (gy < grid_h && gx < grid_w) { sp_perm.push_back(gy * grid_w + gx); cnt++; }
-                            }
+                for (const auto & w : windows) {
+                    for (int gy = w.y; gy < w.y + w.h; gy++) {
+                        for (int gx = w.x; gx < w.x + w.w; gx++) {
+                            sp_perm.push_back(gy * grid_w + gx);
                         }
-                        if (cnt > 0) sp_slens.push_back(cnt);
                     }
                 }
                 std::vector<int32_t> rpos_w(n_tok), rpos_h(n_tok), inv_perm(n_tok);
@@ -1754,18 +1745,34 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 set_input_i32("muse_glimmer_pos_w",    rpos_w);
                 set_input_i32("muse_glimmer_pos_h",    rpos_h);
 
+                // position table at the picture edge, same layout as the interpolation in the graph
+                if (std::max(grid_w, grid_h) > pgrid) {
+                    const bool swap = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+                    const auto edge_w = mtmd_graph_muse_glimmer::get_pos_edge(swap ? grid_h : grid_w, pgrid);
+                    const auto edge_h = mtmd_graph_muse_glimmer::get_pos_edge(swap ? grid_w : grid_h, pgrid);
+                    std::vector<float> edge;
+                    edge.reserve(n_tok);
+                    for (const float h : edge_h) {
+                        for (const float w : edge_w) {
+                            edge.push_back(h * w);
+                        }
+                    }
+                    set_input_f32("muse_glimmer_pos_edge", edge);
+                }
+
                 // block-diagonal window mask (permuted order)
-                std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
-                {
+                if (mtmd_graph_muse_glimmer::use_dense_mask()) {
+                    std::vector<float> sp_mask((size_t) n_tok * n_tok, -INFINITY);
                     int off = 0;
-                    for (int s : sp_slens) {
-                        for (int a = 0; a < s; a++)
-                            for (int b = 0; b < s; b++)
-                                sp_mask[(size_t) (off + a) * n_tok + (off + b)] = 0.0f;
+                    for (const auto & w : windows) {
+                        const int s = w.w * w.h;
+                        for (int a = 0; a < s; a++) {
+                            std::fill_n(sp_mask.begin() + (size_t) (off + a) * n_tok + off, s, 0.0f);
+                        }
                         off += s;
                     }
+                    set_input_attn_mask(sp_mask);
                 }
-                set_input_attn_mask(sp_mask);
 
                 // pixel-shuffle gather (raster order, after optional video pf x pf average pool): f*f spatial neighbours grouped
                 const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
