@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -4254,6 +4256,10 @@ struct test_l2_norm_batch : public test_case {
         return out;
     }
 };
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // MUL_MATs sharing one src1 (CUDA src1 cache); mode 1: unrelated MUL_MAT in between, mode 2: src1 overwritten in between
 struct test_mul_mat_shared_src1 : public test_case {
     const ggml_type type_a;
@@ -4309,6 +4315,7 @@ struct test_mul_mat_shared_src1 : public test_case {
         return out;
     }
 };
+// SPDX-SnippetEnd
 
 
 #ifdef _MSC_VER
