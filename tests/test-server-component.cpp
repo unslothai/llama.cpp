@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -869,6 +871,10 @@ static void test_server_ckpt_spread(testing & t) {
     t.assert_true("no minimum spacing", step);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // By default the list is the one of before the spread, whatever is written.
 static void test_server_ckpt_few(testing & t) {
     using forks_t = server_ckpt_forks;
@@ -927,6 +933,7 @@ static void test_server_ckpt_few(testing & t) {
         t.assert_true("the message before the last one, list of " + std::to_string(n_max), before_last);
     }
 }
+// SPDX-SnippetEnd
 
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
