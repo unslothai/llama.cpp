@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-kv-cache.h"
 
 #include "llama-impl.h"
@@ -2503,6 +2505,10 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 void llama_kv_cache::get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, uint32_t & n_kv) const {
     lo = 0;
     if (!kv_range || ubatch.n_tokens == 0) {
@@ -2553,6 +2559,7 @@ void llama_kv_cache::get_kv_range(const llama_ubatch & ubatch, uint32_t & lo, ui
     }
     n_kv = hi - lo;
 }
+// SPDX-SnippetEnd
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo, uint32_t kv_lo) const {
     const int32_t ikv = map_layer_ids.at(il);
