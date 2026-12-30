@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -4096,6 +4098,10 @@ static bool common_state_advise_huge(size_t size) {
     return free_huge >= 2*size + (size_t(1) << 30);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // LLAMA_STATE_HUGE_STALL=0: one fault over 1 ms is enough to go back to 4 KiB pages
 static bool common_state_stall_rule() {
     static const bool res = [] {
@@ -4143,6 +4149,7 @@ struct common_state_stall {
         return !common_state_stall_rule() || n_row >= 3 || t_us > t_max;
     }
 };
+// SPDX-SnippetEnd
 
 // fault a MADV_HUGEPAGE buffer in now, one huge page at a time (each fault zeroes 2 MiB, well under a millisecond);
 // a slower fault means the kernel is reclaiming or compacting inline. When that costs more than small pages (common_state_stall), the rest of the
