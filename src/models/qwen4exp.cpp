@@ -933,7 +933,7 @@ static bool qsa_compact_indexer_enabled() {
 // ubatch while the card waits (2048 tokens at position 24K: 28 MB), and a prompt group holds one copy per ubatch on the card.
 // Unlike LLAMA_QSA_COMPACT_INDEXER=1 the graph stays the same otherwise: no scoring in chunks, and the short ubatches of a
 // reply keep the dense mask and with it their own kernel. Same scores: from 8 tokens on both masks take the same kernel,
-// which adds 0 or -inf. CUDA and ROCm only, as the other backends read an fp16 mask (=2, a test: on every device)
+// which adds 0 or -inf. CUDA, ROCm and Metal only, as the other backends read an fp16 mask (=2, a test: on every device)
 static bool qsa_prompt_range(const llama_model & model, int64_t n_tokens) {
     static const int mode = [] {
         const char * e = std::getenv("LLAMA_QSA_PROMPT_RANGE");
@@ -948,7 +948,7 @@ static bool qsa_prompt_range(const llama_model & model, int64_t n_tokens) {
             break;
         }
         const char * name = d.dev == nullptr ? "" : ggml_backend_reg_name(ggml_backend_dev_backend_reg(d.dev));
-        if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0) {
+        if (strcmp(name, "CUDA") != 0 && strcmp(name, "ROCm") != 0 && strcmp(name, "MTL") != 0) {
             return false;
         }
     }

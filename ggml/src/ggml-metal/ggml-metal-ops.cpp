@@ -1478,7 +1478,7 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
                 k->type == GGML_TYPE_Q8_0 ||
                 k->type == GGML_TYPE_F8_E4M3);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
-    GGML_ASSERT(m->type == GGML_TYPE_F16);
+    GGML_ASSERT(m->type == GGML_TYPE_F16 || (m->type == GGML_TYPE_I32 && m->ne[0] == 2));
     GGML_ASSERT(op->type == GGML_TYPE_F32);
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
@@ -1499,6 +1499,7 @@ static void ggml_metal_op_encode_lightning_indexer(ggml_metal_op_t ctx, const gg
         /*.nbm1      =*/ m->nb[1],
         /*.nbm3      =*/ m->nb[3],
         /*.w_val     =*/ w_fill ? ggml_get_op_params_f32(w_fill, 0) : 0.0f,
+        /*.m_range   =*/ m->type == GGML_TYPE_I32,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);

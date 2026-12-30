@@ -1586,6 +1586,7 @@ typedef struct {
     uint64_t nbm1;
     uint64_t nbm3;
     float    w_val;  // FC_lightning_indexer_w_const: every head weight
+    int32_t  m_range; // the mask holds the range [first, last) of the keys that a row sees (I32)
 } ggml_metal_kargs_lightning_indexer;
 
 typedef struct {

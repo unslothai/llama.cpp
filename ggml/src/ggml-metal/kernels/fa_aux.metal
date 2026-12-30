@@ -1005,7 +1005,13 @@ kernel void kernel_lightning_indexer(
                 device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
                 device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
 
-                pd[ik] = score + (float) pm[ik];
+                if (args.m_range) {
+                    device const int * pr = (device const int *) pm;
+
+                    pd[ik] = ik >= pr[0] && ik < pr[1] ? score : -INFINITY;
+                } else {
+                    pd[ik] = score + (float) pm[ik];
+                }
             }
         }
     }
