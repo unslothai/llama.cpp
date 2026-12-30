@@ -108,6 +108,9 @@ int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op);
 // the weights of K per simdgroup step of the few-row MMA kernel for a src0 type and rt src1 tiles, 0 if none takes the type
 int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt);
 
+// true if the kernels that attend to a list of cells take this FLASH_ATTN_EXT with a mask of one bit per cell (ggml_top_k_mask_bits)
+bool ggml_metal_op_flash_attn_ext_mask_bits_ok(const struct ggml_tensor * op);
+
 #ifdef __cplusplus
 }
 #endif

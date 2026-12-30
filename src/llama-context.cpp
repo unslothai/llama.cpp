@@ -521,13 +521,14 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
-    // LLAMA_QSA_BIT_MASK=1: only the ROCm backend knows the bit mask, the probe then checks that its attention takes it
+    // LLAMA_QSA_BIT_MASK=1: only the ROCm and Metal backends know the bit mask, the probe then checks that their attention takes it
     {
         const char * e = getenv("LLAMA_QSA_BIT_MASK");
         cparams.qsa_bit_mask = e && atoi(e) != 0 && hparams.indexer_top_k > 0 && !model.devices.empty();
         for (const auto & dev : model.devices) {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev.dev);
-            cparams.qsa_bit_mask = cparams.qsa_bit_mask && reg && strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
+            cparams.qsa_bit_mask = cparams.qsa_bit_mask && reg &&
+                (strcmp(ggml_backend_reg_name(reg), "ROCm") == 0 || strcmp(ggml_backend_reg_name(reg), "MTL") == 0);
         }
     }
 

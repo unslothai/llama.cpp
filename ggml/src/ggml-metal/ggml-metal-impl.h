@@ -585,6 +585,7 @@ typedef struct {
     uint64_t nb_s2;
     uint64_t nb_i1;   // indexed bias: bins row of one query (0 without it)
     uint64_t nb_i3;
+    int32_t  mask_bits; // the mask holds one bit per cell (ggml_top_k_mask_bits): every listed cell is seen
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {

@@ -1532,6 +1532,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_sigmul(ggml
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask_bits(ggml_metal_library_t lib) {
+    const char * name = "kernel_top_k_mask_bits";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_qsa_topk(ggml_metal_library_t lib, ggml_type type, bool has_blocks, bool has_extra) {
     char base[256];
     char name[256];
@@ -2599,6 +2610,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_s
     char name[256];
 
     snprintf(name, 256, "kernel_flash_attn_ext_sel_runs_%d", gt);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_idx_bits(ggml_metal_library_t lib, int32_t gt, bool runs) {
+    char name[256];
+
+    snprintf(name, 256, "kernel_flash_attn_ext_%s_bits_%d", runs ? "runs" : "idx", gt);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

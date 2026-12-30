@@ -308,7 +308,7 @@ kernel void kernel_flash_attn_ext_vec(
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         const int i11 = spidx[tiisg];
                         if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
-                            sm[qq*C + tiisg] = pm[qq][i11];
+                            sm[qq*C + tiisg] = args.mask_bits ? 0.0h : pm[qq][i11];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }

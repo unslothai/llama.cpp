@@ -697,6 +697,127 @@ typedef decltype(kernel_flash_attn_ext_sel_runs<4>) flash_attn_ext_sel_runs_t;
 template [[host_name("kernel_flash_attn_ext_sel_runs_2")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<2>;
 template [[host_name("kernel_flash_attn_ext_sel_runs_4")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<4>;
 
+// the lists of kernel_flash_attn_ext_vec_idx (GT = 1), kernel_flash_attn_ext_sel_idx and (RUNS) kernel_flash_attn_ext_sel_runs from a
+// mask with one bit per cell (ggml_top_k_mask_bits). args.ne30 is the number of 32-bit words of a mask row
+template<short GT, bool RUNS>
+kernel void kernel_flash_attn_ext_idx_bits(
+        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
+        device const uint * mask,
+        device       int  * idx,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg[[threads_per_threadgroup]]) {
+    constexpr short NW = N_SIMDWIDTH;
+
+    const int i1 = tgpig[0];
+    const int i2 = tgpig[1];
+    const int i3 = tgpig[2];
+
+    device const char * pm = (device const char *) mask + i1*GT*args.nb31 + i2*args.nb32 + i3*args.nb33;
+
+    const int64_t il = ((int64_t) i3*args.ne32 + i2)*((args.ne31 + GT - 1)/GT) + i1;
+
+    device int * pidx = idx + (RUNS ? il*(GT*args.n_kv_max_padded + 1) : il*GT*args.n_kv_max_padded);
+
+    const int n_max = RUNS ? GT*args.n_kv_max_padded : GT*args.n_kv_max;
+    const short nr  = min((int) GT, args.ne31 - i1*GT);
+
+    // each thread handles a contiguous slice of the words
+    const int q  = args.ne30/ntg.x;
+    const int r  = args.ne30%ntg.x;
+    const int r0 = q*tiitg + min((int) tiitg, r);
+    const int r1 = r0 + q + (tiitg < r ? 1 : 0);
+
+    const short sgitg = tiitg/NW;
+    const short tiisg = tiitg%NW;
+
+    threadgroup int tcount[32];
+
+    int cnt  = 0;
+    int base = 0;
+
+    // first the number of entries of every thread, then the entries
+    for (short pass = 0; pass < 2; ++pass) {
+        int j = 0;
+
+        for (int i = r0; i < r1; ++i) {
+            uint w[GT];
+            uint u = 0;
+            FOR_UNROLL (short g = 0; g < GT; ++g) {
+                w[g] = g < nr ? ((device const uint *) (pm + g*args.nb31))[i] : 0u;
+                u |= w[g];
+            }
+
+            if (RUNS) {
+                // one bit per run of 4 cells
+                u |= u >> 1;
+                u |= u >> 2;
+                u &= 0x11111111u;
+            }
+
+            if (pass == 0) {
+                cnt += popcount(u);
+                continue;
+            }
+
+            for (; u != 0 && base + j < n_max; u &= u - 1, ++j) {
+                const int b = ctz(u);
+
+                if (RUNS) {
+                    uint e = 0;
+                    FOR_UNROLL (short g = 0; g < GT; ++g) {
+                        e |= ((w[g] >> b) & 15u) << (4*g);
+                    }
+                    pidx[1 + base + j] = (int) (((uint) (8*i + b/4) << 16) | e);
+                } else {
+                    pidx[base + j] = 32*i + b;
+                }
+            }
+        }
+
+        if (pass == 0) {
+            // simd_sum is a collective: all lanes must evaluate it
+            const int sg_sum = simd_sum(cnt);
+            base = simd_prefix_exclusive_sum(cnt);
+
+            if (tiisg == 0) {
+                tcount[sgitg] = sg_sum;
+            }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (short s = 0; s < sgitg; ++s) {
+                base += tcount[s];
+            }
+        }
+    }
+
+    int total = 0;
+    for (short s = 0; s < ntg.x/NW; ++s) {
+        total += tcount[s];
+    }
+    total = min(total, n_max);
+
+    if (RUNS) {
+        if (tiitg == 0) {
+            pidx[0] = 2*total; // all values are 0 or -INF
+        }
+    } else {
+        // pad the tail of the list with -1
+        for (int i = total + tiitg; i < GT*args.n_kv_max_padded; i += ntg.x) {
+            pidx[i] = -1;
+        }
+    }
+}
+
+typedef decltype(kernel_flash_attn_ext_idx_bits<4, false>) flash_attn_ext_idx_bits_t;
+
+template [[host_name("kernel_flash_attn_ext_idx_bits_1")]]  kernel flash_attn_ext_idx_bits_t kernel_flash_attn_ext_idx_bits<1, false>;
+template [[host_name("kernel_flash_attn_ext_idx_bits_2")]]  kernel flash_attn_ext_idx_bits_t kernel_flash_attn_ext_idx_bits<2, false>;
+template [[host_name("kernel_flash_attn_ext_idx_bits_4")]]  kernel flash_attn_ext_idx_bits_t kernel_flash_attn_ext_idx_bits<4, false>;
+template [[host_name("kernel_flash_attn_ext_runs_bits_2")]] kernel flash_attn_ext_idx_bits_t kernel_flash_attn_ext_idx_bits<2, true>;
+template [[host_name("kernel_flash_attn_ext_runs_bits_4")]] kernel flash_attn_ext_idx_bits_t kernel_flash_attn_ext_idx_bits<4, true>;
+
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
 

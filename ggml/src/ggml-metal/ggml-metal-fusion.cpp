@@ -617,7 +617,12 @@ static bool ggml_metal_fusion_check_qsa_topk(
 
     if (sc->type != GGML_TYPE_F32 || sc->nb[0] != sizeof(float) || sc->ne[0] > 16384 ||
         tm->ne[1] != sc->ne[1] || tm->ne[2] != sc->ne[2] || tm->ne[3] != sc->ne[3] ||
-        (tm->type != GGML_TYPE_F16 && tm->type != GGML_TYPE_F32) || tm->nb[0] != ggml_type_size(tm->type)) {
+        (tm->type != GGML_TYPE_F16 && tm->type != GGML_TYPE_F32 && tm->type != GGML_TYPE_I32) || tm->nb[0] != ggml_type_size(tm->type)) {
+        return false;
+    }
+
+    // one bit per cell (ggml_top_k_mask_bits) has no mask to copy from
+    if ((tm->type == GGML_TYPE_I32) != (tm->src[0] == nullptr)) {
         return false;
     }
 
@@ -654,10 +659,10 @@ static bool ggml_metal_fusion_check_qsa_topk(
     }
 
     if (mode == GGML_METAL_FUSION_FULL) {
-        if (!sc->data || !tm->data || !tm->src[0]->data || (gr && (!gr->src[0]->data || !gr->src[1]->data))) {
+        if (!sc->data || !tm->data || (tm->src[0] && !tm->src[0]->data) || (gr && (!gr->src[0]->data || !gr->src[1]->data))) {
             return false;
         }
-        if (ggml_metal_fusion_overlap(tm, sc) || ggml_metal_fusion_overlap(tm, tm->src[0])) {
+        if (ggml_metal_fusion_overlap(tm, sc) || (tm->src[0] && ggml_metal_fusion_overlap(tm, tm->src[0]))) {
             return false;
         }
     }

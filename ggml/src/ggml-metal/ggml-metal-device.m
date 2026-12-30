@@ -2026,6 +2026,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     return false;
                 }
             }
+            // one bit per cell (ggml_top_k_mask_bits): the kernels that attend to a list of cells
+            if (op->src[3] != NULL && op->src[3]->type == GGML_TYPE_I32 &&
+                (!ggml_flash_attn_ext_mask_is_bits(op->src[3], op->src[1]) || !ggml_metal_op_flash_attn_ext_mask_bits_ok(op))) {
+                return false;
+            }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
             if (op->src[5] != NULL) {
                 const struct ggml_tensor * kv_rows = op->src[5];
@@ -2260,6 +2265,13 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
         case GGML_OP_TOP_K_MASK:
+            // one bit per cell, see ggml_top_k_mask_bits
+            if (op->type == GGML_TYPE_I32) {
+                return op->src[0] == NULL && op->nb[0] == sizeof(int32_t) &&
+                    op->src[2] && op->src[2]->nb[0] == sizeof(float) &&
+                    op->src[3] && op->src[3]->type == GGML_TYPE_I32 &&
+                    op->src[4] && op->src[4]->type == GGML_TYPE_I32 && op->src[4]->nb[0] == sizeof(int32_t);
+            }
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&
                 op->src[0]->nb[0] == ggml_type_size(op->src[0]->type) &&
