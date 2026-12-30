@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 kernel void kernel_argmax_f32(
@@ -1106,6 +1108,10 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // ggml_top_k_mask_bits: one bit per cell, one threadgroup per row. args.n_kv is the number of cells
 kernel void kernel_top_k_mask_bits(
         constant ggml_metal_kargs_top_k_mask & args,
@@ -1153,6 +1159,7 @@ kernel void kernel_top_k_mask_bits(
         }
     }
 }
+// SPDX-SnippetEnd
 
 constant bool FC_qsa_topk_has_blocks [[function_constant(FC_QSA_TOPK + 0)]];
 constant bool FC_qsa_topk_has_extra  [[function_constant(FC_QSA_TOPK + 1)]];
