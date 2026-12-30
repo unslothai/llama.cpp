@@ -4938,6 +4938,7 @@ private:
                 staged = {};
                 std::vector<uint8_t> data_spec;
                 if (size_tgt == 0 || (ctx_dft && size_dft == 0) || server_host_ram_missing(size_tgt + size_dft) > 0 ||
+                        server_host_drive_missing(size_tgt + size_dft) > 0 ||
                         !slot.prompt_save_spec(data_spec) ||
                         !prompt_cache->make_idle_room(slot.prompt, server_prompt_data::size_of(size_tgt, size_dft, data_spec.size()))) {
                     slot.t_idle_saved = slot.t_last_used;

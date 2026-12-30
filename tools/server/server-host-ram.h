@@ -24,6 +24,21 @@ int64_t server_host_ram_missing(size_t need, int64_t margin_max = -1);
 // the margin for the last checkpoints of a chat, see make_checkpoint_room() in server-context.cpp
 static constexpr int64_t SERVER_HOST_RAM_MARGIN_CHAT = INT64_C(512)*1024*1024;
 
+// Windows: the free space that a chat saved to the prompt cache leaves on the drives with a page file that Windows makes larger by itself.
+// LLAMA_SERVER_PAGEFILE_DRIVES="C:\=20480;D:\=10240": each drive and the MiB to leave free on it. Without the variable (the default) no drive is looked at.
+// LLAMA_SERVER_PAGEFILE_AHEAD_MIB: how much commit is still left when Windows makes a page file larger (default: a tenth of the limit, at least 1 GiB).
+// LLAMA_SERVER_RAM_GUARD=0 turns this off too, a ROCm device does not
+
+// bytes missing to save `need` more without a page file that takes the drives below that, at most `need`. 0 if there is room or no check
+int64_t server_host_drive_missing(size_t need);
+
+// "C:\=20480;D:\=10240" -> bytes that the drives can still give in all, a drive that cannot be read gives nothing. -1: not in this form
+int64_t server_host_drive_room(const char * drives);
+
+// for tests: what server_host_drive_missing() reads, bytes and -1 if unknown
+extern int64_t (*server_host_commit_left_fn)();
+extern int64_t (*server_host_drive_room_fn)(const char * drives);
+
 // for tests: what server_host_ram_missing() reads, and its margin in bytes (negative: the default)
 extern int64_t (*server_host_ram_room_fn)();
 extern int64_t server_host_ram_margin;

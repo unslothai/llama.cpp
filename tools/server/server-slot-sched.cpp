@@ -1323,7 +1323,7 @@ static size_t server_prompt_cache_state_held(const server_prompt_cache_state & s
     return res;
 }
 
-size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cache_state * stay) {
+size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cache_state * stay, bool is_drive) {
     staged = {};
     size_t res = common_state_trim();
     size_t n_dropped = 0;
@@ -1339,8 +1339,10 @@ size_t server_prompt_cache::release_ram(size_t n_bytes, const server_prompt_cach
     }
     if (n_dropped > 0) {
         common_state_trim(); // the freed states are kept for reuse otherwise
-        SRV_WRN(" - the system is short of RAM: dropped the %zu oldest cached prompts, %zu left (%.3f MiB given back, LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
-                n_dropped, states.size(), res / (1024.0 * 1024.0));
+        SRV_WRN(" - %s: dropped the %zu oldest cached prompts, %zu left (%.3f MiB given back, %s)\n",
+                is_drive ? "the drive with the page file is short of free space" : "the system is short of RAM",
+                n_dropped, states.size(), res / (1024.0 * 1024.0),
+                is_drive ? "LLAMA_SERVER_PAGEFILE_DRIVES" : "LLAMA_SERVER_RAM_GUARD=0 to disable");
     }
     return res;
 }
@@ -1358,10 +1360,13 @@ const server_prompt_cache_state * server_prompt_cache::last_chat(size_t need) co
 }
 
 bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t need) {
-    const int64_t missing = server_host_ram_missing(need);
+    const int64_t missing_ram   = server_host_ram_missing(need);
+    const int64_t missing_drive = server_host_drive_missing(need);
+    const int64_t missing       = std::max(missing_ram, missing_drive);
     if (missing <= 0) {
         return true;
     }
+    const bool is_drive = missing_drive > missing_ram;
 
     const server_prompt_cache_state * stay = keep;
     if (stay == nullptr && next_tokens != nullptr && next_lora != nullptr) {
@@ -1388,16 +1393,19 @@ bool server_prompt_cache::make_ram_room(const server_prompt & prompt, size_t nee
         for (const auto & ckpt : prompt.checkpoints) {
             ckpt_max = std::max(ckpt_max, ckpt->size());
         }
-        const int64_t missing_chat = server_host_ram_missing(need + 2*ckpt_max, SERVER_HOST_RAM_MARGIN_CHAT);
+        const int64_t missing_chat = std::max(missing_drive, server_host_ram_missing(need + 2*ckpt_max, SERVER_HOST_RAM_MARGIN_CHAT));
         if (missing_chat <= (int64_t) held) {
             fits   = true;
             target = std::max(target, (size_t) missing_chat);
         }
     }
     if (target > trimmed) {
-        release_ram(target - trimmed, stay);
+        release_ram(target - trimmed, stay, is_drive);
     }
-    if (!fits) {
+    if (!fits && is_drive) {
+        SRV_WRN(" - prompt not cached: the drive with the page file is short of free space, %.3f MiB more are needed (LLAMA_SERVER_PAGEFILE_DRIVES)\n",
+                (missing - (int64_t) held) / (1024.0 * 1024.0));
+    } else if (!fits) {
         SRV_WRN(" - prompt not cached: the system is short of RAM, %.3f MiB more are needed (LLAMA_SERVER_RAM_GUARD=0 to disable)\n",
                 (missing - (int64_t) held) / (1024.0 * 1024.0));
     }

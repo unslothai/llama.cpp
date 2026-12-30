@@ -280,6 +280,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-server-host-ram PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-host-ram PRIVATE server-context)
     llama_test(test-server-host-ram NAME test-server-host-ram-off LABEL behavior ARGS off)
+    llama_test(test-server-host-ram NAME test-server-host-ram-drive LABEL behavior ARGS drive)
     llama_test(test-server-host-ram NAME test-server-host-ram-rocm LABEL behavior ARGS rocm)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
