@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -2032,6 +2034,10 @@ static void ggml_cuda_lendable_mem_free(ggml_cuda_lendable_mem * mem) {
     delete mem;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #ifdef GGML_CUDA_LENDABLE_AVAILABLE
 // LLAMA_MOE_EXPERTS_AT=1: the prompt products count the places of experts in the MoE cache and in the compute buffer from one base, in blocks
 // with int ("ggml_backend_experts_at"). Without a wish the driver puts a reserved range far away from usual allocations (129,624 GB on Linux with
@@ -2068,6 +2074,7 @@ static CUresult ggml_cuda_lendable_reserve(ggml_cuda_lendable_mem * mem) {
     return cuMemAddressReserve(&mem->va, mem->size, mem->chunk, 0, 0);
 }
 #endif // GGML_CUDA_LENDABLE_AVAILABLE
+// SPDX-SnippetEnd
 
 // a lendable buffer of buffer type buft (a CUDA device buffer type), nullptr when the device has no VMM; chunk_hint = 0: the
 // allocation granularity, at most 8192 chunks
