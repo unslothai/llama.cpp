@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-ingraph.h"
 #include "llama-moe-prompt-cpu.h"
@@ -1972,6 +1974,10 @@ struct llama_moe_cache::impl {
         return false;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // take the slots of a window out of the lists and note its experts, for restore_window
     void evict_window(group & g, llama_moe_cache_lend_window & w) {
         // the host must hold the newest state of the group, and no queued graph may still read the window
@@ -2058,6 +2064,7 @@ struct llama_moe_cache::impl {
         lend.win.push_back(std::move(w));
         return stage_places;
     }
+    // SPDX-SnippetEnd
 
     // unmap whole chunks of slot windows of the groups on backend's device, about `bytes` (each group at most max_frac of its slots),
     // after evicting their experts; returns the bytes unmapped (the device sees them free)
