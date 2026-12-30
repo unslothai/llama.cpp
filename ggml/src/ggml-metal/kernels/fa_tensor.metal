@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -1032,6 +1034,10 @@ template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk128_h16")]] kerne
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h8" )]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 8>;
 template [[host_name("kernel_flash_attn_ext_sel4_tensor_q8_0_dk256_h16")]] kernel flash_attn_ext_sel4_tensor_t kernel_flash_attn_ext_sel4_tensor<block_q8_0, 256, 16>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // The same product as kernel_flash_attn_ext_sel4_tensor with twice the simdgroups and cells per step and about a quarter of the threadgroup
 // memory, so that more threadgroups run at a time. The lists (kernel_flash_attn_ext_sel_runs) name runs of 4 neighbouring cells
 // with one bit per cell and query row, the mask itself is read again only if it holds values other than 0 and -INF.
@@ -1387,6 +1393,7 @@ template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk128_h8")]]       
 template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk128_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 128, 16, false>;
 template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk256_h8")]]            kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 8, false>;
 template [[host_name("kernel_flash_attn_ext_sel8_tensor_q8_0_dk256_h16")]]           kernel flash_attn_ext_sel8_tensor_t kernel_flash_attn_ext_sel8_tensor<block_q8_0, 256, 16, false>;
+// SPDX-SnippetEnd
 
 #endif // OS 26.2
 

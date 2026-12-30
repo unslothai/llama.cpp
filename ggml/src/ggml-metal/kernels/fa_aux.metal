@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "dequantize.h"
 
@@ -568,6 +570,10 @@ typedef decltype(kernel_flash_attn_ext_sel_idx<4>) flash_attn_ext_sel_idx_t;
 template [[host_name("kernel_flash_attn_ext_sel_idx_2")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<2>;
 template [[host_name("kernel_flash_attn_ext_sel_idx_4")]] kernel flash_attn_ext_sel_idx_t kernel_flash_attn_ext_sel_idx<4>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the bits of 4 neighbouring cells that a mask row sees. soft: one of them has another finite value than 0
 static inline uint fa_sel_run(device const half * pm, int i, int n, thread bool & soft) {
     uint res = 0;
@@ -696,6 +702,7 @@ typedef decltype(kernel_flash_attn_ext_sel_runs<4>) flash_attn_ext_sel_runs_t;
 
 template [[host_name("kernel_flash_attn_ext_sel_runs_2")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<2>;
 template [[host_name("kernel_flash_attn_ext_sel_runs_4")]] kernel flash_attn_ext_sel_runs_t kernel_flash_attn_ext_sel_runs<4>;
+// SPDX-SnippetEnd
 
 constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
 constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
