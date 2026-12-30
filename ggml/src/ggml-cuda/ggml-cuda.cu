@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -292,6 +294,10 @@ struct ggml_hip_freed {
 static ggml_hip_freed ggml_hip_freed_dev[GGML_CUDA_MAX_DEVICES];
 static constexpr size_t GGML_HIP_FREE_WAIT_MIN = 16u << 20;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static int64_t ggml_hip_free_wait_us(size_t size = 0) {
     static const int64_t wait_us = 1000 * (int64_t) std::min(150, std::max(0, ggml_cuda_env_int("GGML_HIP_FREE_WAIT_MS", 20)));
     const int64_t more_mib = (int64_t) (size >> 20) - 1024;
@@ -327,6 +333,7 @@ static size_t ggml_hip_driver_free(int device) {
     }
     return free;
 }
+// SPDX-SnippetEnd
 
 static cudaError_t ggml_hip_free(void * ptr) {
     size_t size   = 0;
