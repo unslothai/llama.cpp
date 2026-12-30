@@ -4238,23 +4238,52 @@ static bool common_state_is_slow(int64_t t_us, size_t size) {
     return common_state_test_slow() || t_us > (int64_t) (3000*(size >> 20));
 }
 
-// the same step by step, so that slow memory is seen before the copy
-static void common_state_populate_watched(char * ptr, size_t size) {
-    if (!common_state_stall_rule()) {
-        common_state_populate(ptr, size);
-        return;
+// Threads make the small pages of a buffer from its begin on, while the copy into it already runs: it waits only where it is faster than they are.
+// Without them the time to make the pages comes on top of the copy. Where the kernel does not know the call (before 5.14) or memory is short, the copy makes them
+struct common_state_fill {
+    char * const ptr;
+    const size_t size;
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> workers;
+
+    common_state_fill(char * ptr, size_t size) : ptr(ptr), size(size) {}
+
+    void run() {
+#ifndef MADV_POPULATE_WRITE
+        constexpr int MADV_POPULATE_WRITE = 23;
+#endif
+        constexpr size_t step = size_t(4) << 20;
+        for (size_t off = next.fetch_add(step); off < size; off = next.fetch_add(step)) {
+            const size_t  n  = std::min(step, size - off);
+            const int64_t t0 = common_state_now_us();
+            if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
+                next.store(size);
+                return;
+            }
+            if (common_state_is_slow(common_state_now_us() - t0, n)) {
+                common_state_make_room(size - std::min(size, next.load()));
+            }
+        }
     }
+
+    void join() {
+        for (auto & w : workers) {
+            w.join();
+        }
+        workers.clear();
+    }
+};
+
+// the same step by step by the caller, for LLAMA_STATE_POPULATE=0
+static void common_state_populate_watched(char * ptr, size_t size) {
 #ifndef MADV_POPULATE_WRITE
     constexpr int MADV_POPULATE_WRITE = 23;
 #endif
-    const int    n_thr = common_state_populate_threads();
-    const size_t step  = n_thr > 1 ? size_t(64) << 20 : size_t(8) << 20;
+    const size_t step = size_t(8) << 20;
     for (size_t off = 0; off < size; off += step) {
         const size_t  n  = std::min(step, size - off);
         const int64_t t0 = common_state_now_us();
-        if (n_thr > 0) {
-            common_state_populate(ptr + off, n);
-        } else if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
+        if (madvise(ptr + off, n, MADV_POPULATE_WRITE) != 0) {
             for (size_t i = 0; i < n; i += 4096) {
                 static_cast<volatile char *>(ptr)[off + i] = 0;
             }
@@ -4265,11 +4294,35 @@ static void common_state_populate_watched(char * ptr, size_t size) {
     }
 }
 
+// the pages of a new buffer that are still missing. A result has threads that go on: common_state_free waits for them
+static std::shared_ptr<common_state_fill> common_state_make_pages(char * ptr, size_t size) {
+    const int n_max = common_state_populate_threads();
+    if (!common_state_stall_rule()) {
+        common_state_populate(ptr, size);
+        return nullptr;
+    }
+    if (n_max == 0) {
+        common_state_populate_watched(ptr, size);
+        return nullptr;
+    }
+    auto fill = std::make_shared<common_state_fill>(ptr, size);
+    const size_t n_thr = std::min<size_t>(n_max, std::max<size_t>(1, size >> 24)); // 16 MiB or more for each
+    for (size_t i = 0; i < n_thr; i++) {
+        try {
+            fill->workers.emplace_back([fill_ptr = fill.get()] { fill_ptr->run(); });
+        } catch (const std::exception &) {
+            break; // no thread to be had (std::system_error, std::bad_alloc): the copy makes these pages
+        }
+    }
+    return fill;
+}
+
 // freed large state buffers are kept for reuse: a server makes new checkpoints of the same size for every prompt, and a
 // buffer that is already faulted in costs neither page faults nor compaction again
 struct common_state_pool {
     std::mutex mutex;
     std::unordered_map<void *, size_t> capacity; // every live or pooled buffer -> its allocated size
+    std::unordered_map<void *, std::shared_ptr<common_state_fill>> fills; // buffers in use whose pages may still be in the making
     std::vector<std::pair<void *, size_t>> free_list; // oldest first
     size_t free_bytes = 0;
     size_t limit;
@@ -4497,7 +4550,10 @@ static void * common_state_alloc_impl(size_t size) {
             // the rest needs the same watch as a new buffer: without it each of its huge pages may wait for a compaction during the copy
             if (!(huge && common_state_stall_rule() && common_state_thp_defrag_inline() && common_state_still_huge(ptr + done, cap - done) &&
                   common_state_fault_huge(ptr + done, cap - done, cap - done))) {
-                common_state_populate_watched(ptr + done, cap - done);
+                if (auto fill = common_state_make_pages(ptr + done, cap - done)) {
+                    lock.lock();
+                    pool.fills[ptr] = std::move(fill);
+                }
             }
             return ptr;
         }
@@ -4522,14 +4578,22 @@ static void * common_state_alloc_impl(size_t size) {
     } else if (common_state_thp_may_wait_unasked() && (common_state_stall_rule() || common_state_populate_threads() > 0)) {
         madvise(ptr, cap, MADV_NOHUGEPAGE); // the kernel would try huge pages all the same, and nobody would see that they are slow
     }
+    std::shared_ptr<common_state_fill> fill;
     if (!is_ready) {
-        common_state_populate_watched(static_cast<char *>(ptr), cap);
+        fill = common_state_make_pages(static_cast<char *>(ptr), cap);
     }
     std::lock_guard<std::mutex> lock(pool.mutex);
     try {
         pool.capacity[ptr] = cap;
+        if (fill) {
+            pool.fills[ptr] = fill;
+        }
         pool.bytes += cap;
     } catch (...) {
+        pool.capacity.erase(ptr);
+        if (fill) {
+            fill->join();
+        }
         free(ptr);
         throw;
     }
@@ -4546,6 +4610,19 @@ void common_state_free(void * ptr, size_t size) {
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     auto & pool = common_state_get_pool();
+    std::shared_ptr<common_state_fill> fill;
+    {
+        std::lock_guard<std::mutex> lock(pool.mutex);
+        const auto it = pool.fills.find(ptr);
+        if (it != pool.fills.end()) {
+            fill = std::move(it->second);
+            pool.fills.erase(it);
+        }
+    }
+    if (fill) {
+        fill->next.store(fill->size); // what is missing is not needed any more
+        fill->join();
+    }
     // keep nothing back when the system is short of memory
     const bool keep = pool.limit > 0 && common_state_meminfo("MemAvailable:") >= (size_t(2) << 30);
     std::vector<void *> release;

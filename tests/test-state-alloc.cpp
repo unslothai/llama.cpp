@@ -3,6 +3,7 @@
 // a buffer that several threads fill with pages must hold what was written, in its first and its last byte
 #include "common.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,34 +65,39 @@ static int test_no_huge_pages(const std::string & mode) {
     std::remove(thp.c_str());
     std::remove(node.c_str());
 
+    // threads make the pages while the caller goes on
+    void * one = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const bool   known = one != MAP_FAILED && madvise(one, 4096, 23) == 0; // MADV_POPULATE_WRITE, the kernel knows it since 5.14
+    const size_t want  = size - (mode == "gone" ? size_t(8) << 20 : 0);
+
     // the mapping that holds the last byte: "gone" has its first 8 MiB in huge pages
     const uintptr_t last = (uintptr_t) ptr + size - 1;
-    std::ifstream f("/proc/self/smaps");
-    std::string line;
     std::string flags;
     size_t rss  = 0;
     size_t huge = 0;
-    bool is_here = false;
-    while (std::getline(f, line)) {
-        unsigned long long beg = 0;
-        unsigned long long end = 0;
-        if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
-            is_here = beg <= last && last < end;
-        } else if (is_here && line.rfind("Rss:", 0) == 0) {
-            rss = strtoull(line.c_str() + 4, nullptr, 10) << 10;
-        } else if (is_here && line.rfind("AnonHugePages:", 0) == 0) {
-            huge = strtoull(line.c_str() + 14, nullptr, 10) << 10;
-        } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
-            flags = line + " ";
+    for (int i = 0; i < 200 && (i == 0 || (known && !flags.empty() && rss < want)); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(i > 0 ? 50 : 0));
+        std::ifstream f("/proc/self/smaps");
+        std::string line;
+        bool is_here = false;
+        while (std::getline(f, line)) {
+            unsigned long long beg = 0;
+            unsigned long long end = 0;
+            if (sscanf(line.c_str(), "%llx-%llx ", &beg, &end) == 2) {
+                is_here = beg <= last && last < end;
+            } else if (is_here && line.rfind("Rss:", 0) == 0) {
+                rss = strtoull(line.c_str() + 4, nullptr, 10) << 10;
+            } else if (is_here && line.rfind("AnonHugePages:", 0) == 0) {
+                huge = strtoull(line.c_str() + 14, nullptr, 10) << 10;
+            } else if (is_here && line.rfind("VmFlags:", 0) == 0) {
+                flags = line + " ";
+            }
         }
     }
     printf("%s: %.0f MiB there, %.0f of it in huge pages, %s\n", mode.c_str(), rss / 1024.0 / 1024.0, huge / 1024.0 / 1024.0, flags.c_str());
     if (!flags.empty()) {
         assert(flags.find(" hg ") == std::string::npos);
-        void * one = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (one != MAP_FAILED && madvise(one, 4096, 23) == 0) { // MADV_POPULATE_WRITE, the kernel knows it since 5.14
-            assert(rss >= size - (mode == "gone" ? size_t(8) << 20 : 0));
-        }
+        assert(!known || rss >= want);
     }
     memset(ptr, 1, size);
     common_state_free(ptr, size);
