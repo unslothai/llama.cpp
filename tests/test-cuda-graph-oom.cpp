@@ -210,6 +210,20 @@ int main() {
         printf("%d MiB free, empty pool: %s, NMSE %.3g %s\n", free_mib, n_eager > 0 ? "no capture" : "captured", worst, good ? "ok" : "FAIL");
     }
 
+    // the Windows driver has more memory free than CUDA reports: a capture uses it, but leaves the reserve of 128 MiB and the pool's 128 MiB
+    for (int driver_mib : { 0, 200, 300 }) {
+        n_eager = 0;
+        set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE", "0");
+        set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE_DRIVER", std::to_string(driver_mib));
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        const double worst = nmse(run(backend, 1, 0));
+        ggml_backend_free(backend);
+        const bool good = worst < 1e-7 && (n_eager > 0) == (driver_mib < 256);
+        ok = ok && good;
+        printf("0 MiB free by CUDA, %d by the driver: %s, NMSE %.3g %s\n", driver_mib, n_eager > 0 ? "no capture" : "captured", worst, good ? "ok" : "FAIL");
+    }
+    set_env("GGML_CUDA_GRAPH_OOM_TEST_FREE_DRIVER", "");
+
     // memory that a prompt borrows looks free, but a graph captured into it would keep its part: no capture until it is given back
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     const auto lend_alloc = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lendable_buffer_alloc");
