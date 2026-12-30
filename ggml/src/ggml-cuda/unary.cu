@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -174,6 +176,10 @@ static __global__ void unary_op_q8_1_kernel(const float * x, float * dst, void *
     y[ib].ds = make_half2(d, d * sum);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // SCALE -> SILU of the first ne10 values of each row -> quantize_q8_1 in one kernel: x and scaled have rows of ne0 >= ne10 values, act (nullptr: not
 // stored) and vy rows of ne10 values, padded to ne10q >= ne0 in vy. The expressions are those of scale_f32, op_silu and quantize_q8_1, so the same bits.
 static __global__ void scale_silu_q8_1_kernel(const float * x, float * scaled, float * act, void * vy, const float scale, const float bias,
@@ -234,6 +240,7 @@ void ggml_cuda_op_scale_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor *
         store_silu ? (float *) silu->data : nullptr, vy, ggml_get_op_params_f32(scaled, 0), ggml_get_op_params_f32(scaled, 1),
         (int) scaled->ne[0], (int) silu->ne[0], ne10q, nrows);
 }
+// SPDX-SnippetEnd
 
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {

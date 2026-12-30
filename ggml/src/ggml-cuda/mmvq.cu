@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -2993,6 +2995,10 @@ bool ggml_cuda_q8_1_once_enabled() {
 #endif
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the tensor whose values src1 has in the same order, when its q8_1 rows need no padding: src1 itself or the source of a reshape of all of it
 static const ggml_tensor * mmvq_q8_1_once_producer(const ggml_tensor * src1) {
     if (src1->type != GGML_TYPE_F32 || src1->ne[0] % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(src1)) {
@@ -3070,6 +3076,7 @@ const void * ggml_cuda_q8_1_once_get(const ggml_backend_cuda_context & ctx, cons
     const auto it = once.rows.find(p);
     return it == once.rows.end() ? nullptr : it->second;
 }
+// SPDX-SnippetEnd
 
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream,
