@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 #include <atomic>
 
@@ -19796,6 +19798,10 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Smallest token count (ne[2]) the fused SiTU takes. Default 64: above every
 // decode / verify batch a Studio plan builds (slots x (draft max + 1) <= 4 x 8 = 32)
 // and equal to the drafter's prompt ubatch (--spec-draft-n-ubatch 64), so decode
@@ -19881,6 +19887,7 @@ bool ggml_vk_situ_keeps(const ggml_backend_vk_context * ctx, const ggml_cgraph *
     }
     return inside;
 }
+// SPDX-SnippetEnd
 
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
