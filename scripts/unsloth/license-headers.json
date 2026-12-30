@@ -26,7 +26,12 @@
     "tests/test-flash-attn-bias.cpp": "Inkling 1, offered to upstream under its MIT license",
     "tests/test-flash-attn-generic-hash.cpp": "Inkling 1, offered to upstream under its MIT license",
     "tools/mtmd/models/inkling.cpp": "Inkling 1, offered to upstream under its MIT license",
-    "licenses/LICENSE-glimmer-turbo": "the MIT license of glimmer-turbo, parts of which are ported"
+    "licenses/LICENSE-glimmer-turbo": "the MIT license of glimmer-turbo, parts of which are ported",
+    "ggml/include/ggml-ext.h": "from https://github.com/leejet/ggml (extension interface that stable-diffusion.cpp uses), under its MIT license, which the file names",
+    "ggml/include/ggml-ext-metal.h": "from https://github.com/leejet/ggml (extension interface that stable-diffusion.cpp uses), under its MIT license, which the file names",
+    "ggml/include/ggml-ext-vulkan.h": "from https://github.com/leejet/ggml (extension interface that stable-diffusion.cpp uses), under its MIT license, which the file names",
+    "ggml/src/ggml-ext-impl.h": "from https://github.com/leejet/ggml (extension interface that stable-diffusion.cpp uses), under its MIT license, which the file names",
+    "ggml/src/ggml-ext.cpp": "from https://github.com/leejet/ggml (extension interface that stable-diffusion.cpp uses), under its MIT license, which the file names"
   },
   "upstream_files": {
     "src/llama-impl.h": "the change is a port of ggml-org#35321, under its MIT license",
