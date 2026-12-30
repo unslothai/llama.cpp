@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ops.h"
 
 #include "ggml-cpu.h"
@@ -9172,6 +9174,10 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 #if defined(__AVX2__) && defined(__F16C__)
 // Transpose eight half rows in registers before widening. The caller has
 // already resolved each KV row, including repeated or permuted row indices.
@@ -9214,6 +9220,7 @@ static void ggml_cpu_fa_pack_k8(float * out, const ggml_fp16_t * const rows[8], 
     }
 }
 #endif
+// SPDX-SnippetEnd
 
 static void ggml_compute_forward_flash_attn_ext_tiled(
         const ggml_compute_params * params,
@@ -9570,6 +9577,10 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
 // Reduction function: combines partial results across KV chunks
 // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_CPU_FA_DECODE_ROWS=1: few-query FA (decode / MTP verify, kv_rows lists) in groups of up to
 // 4 query rows that share one K/V head. Each K row is converted once and each V row once per group;
 // every query row keeps the stock arithmetic (ggml_vec_dot_f16_f32 accumulators and reduction, the
@@ -9952,6 +9963,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_rows(
     GGML_ABORT("GGML_CPU_FA_DECODE_ROWS: unsupported build");
 #endif
 }
+// SPDX-SnippetEnd
 
 static void ggml_flash_attn_ext_reduce_partials(
         const ggml_compute_params * params,
