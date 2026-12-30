@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant short FC_gated_delta_net_ne20 [[function_constant(FC_GATED_DELTA_NET + 0)]];
@@ -645,6 +647,10 @@ template [[host_name("kernel_gdn_delta_step_f32_8")]]  kernel kernel_gdn_delta_s
 template [[host_name("kernel_gdn_delta_step_f32_16")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<16>;
 template [[host_name("kernel_gdn_delta_step_f32_32")]] kernel kernel_gdn_delta_step_t kernel_gdn_delta_step_f32_impl<32>;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // rs_replay conv step (1..8 tokens, n_seqs == 1):
 // GET_ROWS(hist, win_cols) + CONCAT + CPY(tail, hist_dst) + CONT(TRANSPOSE) + SSM_CONV + SILU + 2 x (RMS_NORM + SCALE)
 kernel void kernel_gdn_conv_replay_step_f32(
@@ -968,3 +974,4 @@ kernel void kernel_gdn_spk_store_f32(
         kd[i] = ks[i];
     }
 }
+// SPDX-SnippetEnd

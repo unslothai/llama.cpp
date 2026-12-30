@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -1166,6 +1168,10 @@ static bool ggml_metal_fusion_check_gdn_delta_step(
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static constexpr int64_t GGML_METAL_GDN_REPLAY_MAX_T = 8;
 
 static bool ggml_metal_gdn_replay_enabled() {
@@ -1633,6 +1639,7 @@ static bool ggml_metal_fusion_check_gdn_delta_replay(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 // MUL + SIN + SQR + MUL|DIV + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(

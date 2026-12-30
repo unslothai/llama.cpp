@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #ifndef GGML_METAL_IMPL
 #define GGML_METAL_IMPL
 
@@ -744,6 +746,10 @@ typedef struct {
     uint64_t nbe3;
 } ggml_metal_kargs_qsa_topk;
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 typedef struct {
     int32_t  n_q;      // q heads (k heads follow, then v heads), 128 channels each
     int32_t  n_c;      // total conv channels C
@@ -813,6 +819,7 @@ typedef struct {
     uint64_t nb_dpk1;
     uint64_t nb_dpk2;
 } ggml_metal_kargs_gdn_spk_store;
+// SPDX-SnippetEnd
 
 typedef struct {
     int32_t  n_q;     // q heads (the k heads follow, then the v heads), 128 channels each
