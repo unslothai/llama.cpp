@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-device.h"
 #include "ggml-metal-common.h"
 
@@ -1206,6 +1208,10 @@ static bool ggml_metal_mul_mv_need_bounds(ggml_type tsrc0, int64_t ne01, int nr0
     return ggml_metal_mul_mv_bounds_enabled() && ne01 % (row_group ? nr0 : nr0*nsg) != 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // lanes of a simdgroup that share a row in the mul_mv kernels, 32 = all. every round of the 32 lanes takes a fixed part of a row: when the
 // last round is not full, the idle lanes would only add zeros, so fewer lanes take the row in full rounds and the others take the next rows
 // GGML_METAL_MV_LANES=1 turns it on, 2: with 4 rows per lane for NVFP4 experts
@@ -1247,6 +1253,7 @@ static int ggml_metal_mul_mv_lanes(ggml_type tsrc0, int64_t ne00, int64_t ne01, 
 
     return lanes >= 4 && ne01 >= 8*nrows && ne00 >= nrows ? lanes : 32;
 }
+// SPDX-SnippetEnd
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);

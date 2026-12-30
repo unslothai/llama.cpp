@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 constant bool FC_topk_moe_with_norm [[function_constant(FC_TOPK_MOE + 0)]];
@@ -642,6 +644,10 @@ kernel void kernel_topk_moe_f32(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // dst[:, j, t] = sum over k of a[:, k, t]*b[j, k, t], for a few k. the host guarantees rows of 4n floats at 16 bytes
 kernel void kernel_out_prod_f32(
         constant ggml_metal_kargs_out_prod & args,
@@ -688,6 +694,7 @@ kernel void kernel_situ_f32(
         d[i] = (args.s[1]*precise::tanh(args.s[0]*x))*(1.0f/(1.0f + exp(-x)))*(args.s[3]*precise::tanh(args.s[2]*u[i]));
     }
 }
+// SPDX-SnippetEnd
 
 // fused MoE expert weighting + reduction: weighted = sum(experts[e] * weights[e]).
 // The host guarantees all tensors are contiguous F32.

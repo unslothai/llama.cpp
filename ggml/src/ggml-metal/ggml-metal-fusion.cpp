@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-metal-fusion.h"
 
 #include "ggml-metal-common.h"
@@ -435,6 +437,10 @@ static bool ggml_metal_fusion_is_silu(const ggml_tensor * t) {
     return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool ggml_metal_fusion_is_tanh(const ggml_tensor * t) {
     return t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_TANH;
 }
@@ -497,6 +503,7 @@ static bool ggml_metal_fusion_check_situ(
 
     return true;
 }
+// SPDX-SnippetEnd
 
 // nodes = sigmoid, scale (the hc_post weights from the inject rows), hc_post, rms_norm, mul
 static bool ggml_metal_fusion_check_hc_tail_attn(

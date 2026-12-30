@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 
 #include <algorithm>
@@ -1985,6 +1987,10 @@ struct test_snake_fuse : public test_case {
     }
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // the gated activation of Inkling 2 and Kimi K3 on one gate_up tensor: b*tanh(g/b)*sigmoid(g) * l*tanh(u/l)
 struct test_situ_fuse : public test_case {
     const int64_t n_ff;
@@ -2031,6 +2037,7 @@ struct test_situ_fuse : public test_case {
         }
     }
 };
+// SPDX-SnippetEnd
 
 // MUL -> ADD -> SIGMOID -> SCALE of the pre/post weights, used by HC_PRE and HC_POST
 struct test_dsv4_hc_weights : public test_case {
