@@ -884,6 +884,9 @@ public:
     // [base, swa] device copies, made once per graph
     ggml_tensor * self_rel_pos_dev[2] = { nullptr, nullptr };
 
+    // Global mask views of this graph only, keyed by first query row and row count.
+    std::map<std::pair<int64_t, int64_t>, ggml_tensor *> mask_chunks;
+
     // [base, swa] K/V cells of the banded attention, 0 = dense
     uint32_t n_kv_banded[2] = { 0, 0 };
     bool     banded         = false;

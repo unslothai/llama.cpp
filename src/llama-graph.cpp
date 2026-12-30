@@ -5653,8 +5653,30 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * rel_pos = ggml_cont(ctx0, ggml_view_3d(ctx0, dev, dev->ne[0], n_rows, n_stream,
                 dev->nb[1], n_seq_tokens*dev->nb[1], i_row*dev->nb[1]));
         rel_pos = ggml_reshape_2d(ctx0, rel_pos, rel_pos->ne[0], n_rows*n_stream);
-        kq_mask = ggml_cont(ctx0, ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], n_rows, kq_mask->ne[2], kq_mask->ne[3],
-                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], i_row*kq_mask->nb[1]));
+        // The scheduler copies split inputs by tensor identity. Share the read-only view
+        // across layers, not the CONT output (which should die after each attention).
+        // LLAMA_INKLING_SHARE_CHUNK_MASK=0 gives each layer its own view, and so its own copy.
+        static const bool share_mask = [] {
+            const char * e = getenv("LLAMA_INKLING_SHARE_CHUNK_MASK");
+            return !e || strcmp(e, "0") != 0;
+        }();
+        ggml_tensor ** slot = nullptr;
+        if (share_mask && !is_swa && n_stream == 1 && cparams.flash_attn &&
+                model.devices.size() == 1 && kq_mask->type == GGML_TYPE_F16) {
+            ggml_backend_dev_t device = model.dev_layer(il);
+            if (device && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "Vulkan") == 0) {
+                slot = &inp->mask_chunks[{i_row, n_rows}];
+            }
+        }
+        ggml_tensor * chunk = slot ? *slot : nullptr;
+        if (!chunk) {
+            chunk = ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], n_rows, kq_mask->ne[2], kq_mask->ne[3],
+                    kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], i_row*kq_mask->nb[1]);
+            if (slot) {
+                *slot = chunk;
+            }
+        }
+        kq_mask = ggml_cont(ctx0, chunk);
 
         return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr,
                 sinks, nullptr, kq_scale, il, bias, rel_pos);
