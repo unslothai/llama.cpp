@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "testing.h"
 
 #include "../tools/server/server-chat.h"
@@ -766,6 +768,10 @@ static void test_server_ckpt_forks(testing & t) {
     t.assert_true("some tokens further back", loss_max > 0);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // A long chat in small steps: wherever a prompt parts from it, a checkpoint is near. "near" is the way back to the end of the chat, and the spacing.
 static void test_server_ckpt_spread(testing & t) {
     std::mt19937 rng(7);
@@ -819,6 +825,7 @@ static void test_server_ckpt_spread(testing & t) {
     t.assert_true("full: one is left between the start and the end", few);
     t.assert_true("no minimum spacing", step);
 }
+// SPDX-SnippetEnd
 
 static void test_server_slot_sched_donor(testing & t) {
     const int n_min = 64;
