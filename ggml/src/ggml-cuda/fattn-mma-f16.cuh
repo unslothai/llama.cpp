@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -581,6 +583,10 @@ static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // For a pair of 34-byte blocks, words 0 and 8 contain the two half scales.
 // Each lane reads two aligned payload words. In the first block, bring in
 // the high half of the preceding word to undo the two-byte displacement.
@@ -624,6 +630,7 @@ static __device__ __forceinline__ void fattn_gemma_q8_tile(
     NO_DEVICE_CODE;
 #endif
 }
+// SPDX-SnippetEnd
 
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
