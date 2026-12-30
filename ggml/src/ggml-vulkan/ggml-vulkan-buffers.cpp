@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml-vulkan-common.h"
 
 #include <chrono>
@@ -53,6 +55,10 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
     return indices;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // On Linux vkFreeMemory returns before the driver has given the memory back. A buffer that changes its size is then on the card twice for a
 // moment: on an RX 9060 XT with 413 MiB free the compute buffer grew by 16 MiB and only 125 MiB were left. So a device-local buffer of 16 MiB or
 // more waits until the driver counts the last big frees, at most GGML_VK_FREE_WAIT_MS (default 40, 0 = never) after them, plus 12 ms for every GiB
@@ -180,6 +186,7 @@ static void ggml_vk_wait_freed(vk_device_struct * device, size_t size) {
         f.skip = 63;
     }
 }
+// SPDX-SnippetEnd
 
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
                                        void *import_ptr = nullptr) {
