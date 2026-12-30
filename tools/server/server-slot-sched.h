@@ -195,6 +195,16 @@ struct server_prompt {
         return tokens.size();
     }
 
+    // the checkpoint that goes first when RAM is short: one at a fork, else the oldest, but the one at the last user message only if it is alone
+    std::list<std::shared_ptr<const common_prompt_checkpoint>>::iterator first_ckpt_to_drop();
+
+    // gives up the oldest checkpoints but the last n_keep, until `need` bytes are free. returns the bytes that came back: none for one that a cached prompt shares
+    size_t drop_old_ckpts(size_t n_keep, size_t need);
+
+    // place for a new checkpoint of this size with SERVER_HOST_RAM_MARGIN_CHAT left, if it must be by giving up an older one
+    // given: bytes that this prompt gave up for it already. false: no place, and every checkpoint is still there
+    bool make_ckpt_place(size_t size, size_t given);
+
     server_prompt clone() const {
         return server_prompt {
             tokens.clone(),
