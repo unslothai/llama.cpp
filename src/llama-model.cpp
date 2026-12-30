@@ -3590,6 +3590,15 @@ std::vector<llama_model::mapping> llama_model::get_mappings() const {
     return res;
 }
 
+bool llama_model::is_mlocked(const ggml_tensor * t) const {
+    for (const auto & lock : pimpl->mlock_mmaps) {
+        if (lock->covers(t->data, ggml_nbytes(t))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool llama_model::no_alloc() const {
     return params.no_alloc;
 }
