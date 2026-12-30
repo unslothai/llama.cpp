@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -3226,6 +3228,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return 0;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     const int64_t t0_us = ggml_time_us();
     const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
 
@@ -3276,6 +3282,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 
     // pageable: the scheduler copies user inputs synchronously, and pinning per prompt costs more than it saves
     ggml_backend_buffer_type_t inp_buft = ggml_backend_cpu_buffer_type();
+    // SPDX-SnippetEnd
 
     lm_arena_used = 0;
     lm_arena_old.clear();
@@ -3356,6 +3363,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
             }
         }
         inp_size += align;
+        // SPDX-SnippetBegin
+        // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+        // SPDX-License-Identifier: AGPL-3.0-only
+        // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
         // a group that outgrows the arena starts a larger one, the earlier members keep the old one until the group is computed
         if (!lm_arena || lm_arena_used + inp_size > ggml_backend_buffer_get_size(lm_arena.get())) {
             const size_t want = std::max<size_t>(inp_size*(size_t) (lm_ub_max - k), lm_arena ? ggml_backend_buffer_get_size(lm_arena.get())*3/2 : 0);
@@ -3397,6 +3408,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         n_tokens_group += ub.n_tokens;
         n_outputs_group += n_out;
         moe_cache->count_large_ubatch();
+        // SPDX-SnippetEnd
 
         if (!mctx->next()) {
             more = false;
@@ -3415,6 +3427,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return t->buffer != nullptr && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
             ggml_backend_buffer_is_host(t->buffer) ? t : nullptr;
     };
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     std::vector<std::vector<int>>               cuts(group.size()); // first node of each piece
     std::vector<std::vector<const ggml_tensor *>> cw(group.size());   // weight that starts each piece
     bool aligned = true;
@@ -3518,6 +3534,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     }
 
     ggml_context_ptr ctx_m;
+    // SPDX-SnippetEnd
     auto build_merged = [&](size_t a, size_t b) -> ggml_cgraph * {
         size_t size = 64;
         for (size_t k = a; k < b; ++k) {
@@ -3560,6 +3577,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
     };
     ggml_cgraph * gm = aligned && group.size() > 1 ? build_merged(0, group.size()) : nullptr;
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // the last large ubatch seeds the MoE cache as in the ubatch-by-ubatch order; its routing exists only mid-graph, so lm_eval_cb seeds
     lm_ask.clear();
     lm_staged.clear();
@@ -3648,6 +3669,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
 
     // right after the graph that computed them: a later graph of the group reuses their memory
     size_t n_extracted = 0;
+    // SPDX-SnippetEnd
     auto extract_upto = [&](size_t n) {
         for (; n_extracted < n; ++n_extracted) {
             const auto & g = group[n_extracted];
@@ -3783,6 +3805,10 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         return run_range(mid, b);
     };
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     if (gm != nullptr) {
         status = run_range(0, group.size());
         lm_n_graphs += n_sub;
@@ -3826,6 +3852,7 @@ int llama_context::decode_layer_major(llama_memory_context_i * mctx, int64_t n_o
         buf_after += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
     lm_arena_old.clear();
+    // SPDX-SnippetEnd
     // no scheduler prefetch (e.g. a backend it does not support): whole copies cost more than the cache-aware usual path
     if (lm_auto && lm_n_whole > 0) {
         lm_enabled = false;
