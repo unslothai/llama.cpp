@@ -3985,13 +3985,12 @@ static const char * common_state_buddyinfo_path() {
 }
 
 // threads that make the pages of a fresh state buffer before the copy (default: up to 4)
-// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones. That is the default where
-// /proc/buddyinfo cannot be read, as containers often have it: with small pages checkpoints of 70 to 80 MiB took 3 to 6 ms longer there.
-// LLAMA_STATE_POPULATE=4 there: huge pages only while much memory is free, so no stall of seconds by a compaction
+// 0: the copy faults them in, and huge pages are asked for also where nobody knows if there are free ones, because /proc/buddyinfo cannot be read, as in
+// many containers. One huge page then took up to 3.4 s on a PC with 5 GiB free, small pages never. LLAMA_STATE_HUGE_STALL=0: that is the default there, as before
 static int common_state_populate_threads() {
     static const int n = [] {
         const char * env = getenv("LLAMA_STATE_POPULATE");
-        if (env == nullptr) {
+        if (env == nullptr && !common_state_stall_rule()) {
             std::ifstream f(common_state_buddyinfo_path());
             if (!f || f.peek() == std::ifstream::traits_type::eof()) {
                 return 0;
@@ -4151,9 +4150,11 @@ static bool common_state_advise_huge(size_t size) {
     }
     const size_t free_huge = common_state_free_huge_bytes();
     if (free_huge == SIZE_MAX) {
-        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), and
-        // stopping after the first slow one is too late then. That happens when the RAM is full of file cache, so ask for huge pages
-        // only while an eighth of it is free; without them a buffer costs about twice the time
+        // a container that hides /proc/buddyinfo: one 2 MiB fault can compact for seconds (13.9 s seen in a 73 MiB buffer), also with 23 % of the
+        // RAM free, and stopping after the first slow one is too late then. Small pages made by several threads take as long as huge pages that are free
+        if (common_state_stall_rule()) {
+            return common_state_populate_threads() == 0;
+        }
         const size_t mem_free  = common_state_meminfo("MemFree:");
         const size_t mem_total = common_state_meminfo("MemTotal:");
         return common_state_populate_threads() == 0 || (mem_free != SIZE_MAX && mem_total != SIZE_MAX && mem_free >= 2*size + mem_total/8);

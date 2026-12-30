@@ -37,16 +37,19 @@ static void fill_and_check(size_t size, uint8_t v) {
     common_state_free(p, size);
 }
 
-// /proc/buddyinfo cannot be read, as in many containers: a new buffer asks for huge pages whatever memory is free, and no thread makes small pages
-// for it in advance. An own process, the choice is made once
+// /proc/buddyinfo cannot be read, as in many containers: nobody knows if there are free huge pages, and a search for one can take seconds. So a new buffer
+// does not ask for them, whatever memory is free, and its small pages are made before the copy. An own process, the choice is made once
 static int test_hidden_buddyinfo() {
 #if defined(__linux__)
     setenv("LLAMA_STATE_BUDDYINFO", "/nonexistent/buddyinfo", 1);
     for (const char * name : { "LLAMA_STATE_POPULATE", "LLAMA_STATE_HUGEPAGE", "LLAMA_STATE_POOL_MIB" }) {
         unsetenv(name);
     }
+    std::ofstream("test-state-alloc-hidden.txt") << "always defer defer+madvise [madvise] never" << std::endl;
+    setenv("LLAMA_STATE_THP_DEFRAG", "test-state-alloc-hidden.txt", 1); // a request for a huge page may search for one
     const size_t size = size_t(72) << 20;
     void * ptr = common_state_alloc(size);
+    std::remove("test-state-alloc-hidden.txt");
 
     // the mapping that begins at the buffer or holds its first byte
     std::ifstream f("/proc/self/smaps");
@@ -70,9 +73,11 @@ static int test_hidden_buddyinfo() {
     }
     printf("buddyinfo hidden: %.0f MiB there, %.0f of it in huge pages, %s\n", rss / 1024.0 / 1024.0, huge / 1024.0 / 1024.0, flags.c_str());
     if (!flags.empty()) {
-        std::ifstream g("/sys/kernel/mm/transparent_hugepage/enabled"); // not there: the kernel does not know the request
-        assert(!g || flags.find(" hg ") != std::string::npos);
-        assert(rss < huge + size / 2);
+        assert(flags.find(" hg ") == std::string::npos);
+        void * one = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (one != MAP_FAILED && madvise(one, 4096, 23) == 0) { // MADV_POPULATE_WRITE, the kernel knows it since 5.14
+            assert(rss >= size);
+        }
     }
     memset(ptr, 1, size);
     common_state_free(ptr, size);
@@ -101,6 +106,7 @@ static int test_left_to_the_copy(const std::string & mode) {
     }
     const size_t size = size_t(200) << 20;
     if (rest) {
+        setenv("LLAMA_STATE_POPULATE", "0", 1); // asks for huge pages though /proc/buddyinfo is hidden
         const bool begun = common_state_prepare({ size }, size_t(1) << 30);
         assert(begun);
     }
