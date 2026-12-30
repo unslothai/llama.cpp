@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
@@ -750,6 +752,10 @@ void ggml_cuda_mul_mat_q_ext(
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // Whether the MUL_MAT_ID nodes dst[0 .. n-1] (the same experts, the tokens of n ubatches) can run as one product: it reads each expert once
 // instead of n times and fills its tiles better.
 bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, const int n, const int cc) {
@@ -796,7 +802,12 @@ bool ggml_cuda_mul_mat_q_join_supported(const ggml_tensor * const * dst, const i
 
 // As ggml_cuda_mul_mat_q_ext for one MUL_MAT_ID, with the rows of all nodes sorted together. The activations and the ids of every node are read
 // before anything is written: the memory of a source may already belong to the dst of a later node.
+// SPDX-SnippetEnd
 void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * const * dst, const int n) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     constexpr int unit = GGML_CUDA_MM_IDS_JOIN_UNIT;
     const ggml_tensor * src0 = dst[0]->src[0];
     const ggml_tensor * x0   = dst[0]->src[1];
@@ -845,6 +856,7 @@ void ggml_cuda_mul_mat_q_join(ggml_backend_cuda_context & ctx, ggml_tensor * con
     const int64_t n_tokens = parts.first[n];
     const int64_t n_rows   = n_tokens*neu;
     const bool    fallback = ggml_cuda_mmq_needs_fallback(ne01);
+    // SPDX-SnippetEnd
 
     int nthreads = 0;
     const int J = ggml_cuda_mmq_get_J_best(src0->type, (n_rows + ne02 - 1)/ne02, fallback, cc, smpbo, GGML_PREC_Q8, &nthreads);

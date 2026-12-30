@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-context.cuh"
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
@@ -876,6 +878,10 @@ void ggml_cuda_launch_mm_ids_place(ggml_cuda_mm_id_tile_spec * tile_spec, const 
     mm_ids_place<<<(n_tiles + block_size - 1)/block_size, block_size, 0, stream>>>(tile_spec, n_tiles, n_experts, table);
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static __device__ __forceinline__ int mm_ids_join_part(const ggml_cuda_mm_ids_join_parts & parts, const int it) {
     int m = 0;
     while (m + 1 < parts.n && it >= parts.first[m + 1]) {
@@ -932,3 +938,4 @@ void ggml_cuda_launch_mm_ids_join_zero(
         const ggml_cuda_mm_ids_join_parts & parts, const int32_t * ids, float * dst, const int nrows, const int n_expert_used, cudaStream_t stream) {
     mm_ids_join_zero<<<(parts.first[parts.n] + 63)/64, 128, 0, stream>>>(parts, ids, dst, nrows, n_expert_used);
 }
+// SPDX-SnippetEnd
