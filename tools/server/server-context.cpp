@@ -3490,6 +3490,7 @@ private:
     }
 
     // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
     // SPDX-License-Identifier: AGPL-3.0-only
     // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // The idle slots are saved and cleared when a task starts. A saved prompt that the task continues was restored before that, so its cells came after
