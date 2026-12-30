@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
@@ -3902,6 +3904,10 @@ static const std::string & common_state_thp_defrag() {
     return mode;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 static bool common_state_thp_defrag_inline() {
     return common_state_thp_defrag() != "defer" && common_state_thp_defrag() != "never";
 }
@@ -3934,6 +3940,7 @@ static int common_state_populate_threads() {
     }();
     return n;
 }
+// SPDX-SnippetEnd
 
 // bytes free in blocks of 2 MiB or more, i.e. huge pages the kernel can hand out without reclaim or compaction
 // SIZE_MAX if /proc/buddyinfo cannot be read (containers often deny it)
@@ -4332,6 +4339,10 @@ void common_state_set_limit(size_t limit) {
 
 bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     auto & pool = common_state_get_pool();
     std::unique_lock<std::mutex> lock(pool.mutex);
     if (pool.limit == 0) {
@@ -4373,6 +4384,7 @@ bool common_state_prepare(const std::vector<size_t> & sizes, size_t limit) {
     char * beg = static_cast<char *>(pool.part_ptr) + pool.part_done;
     const size_t left = pool.part_cap - pool.part_done;
     const size_t n    = std::min(left, size_t(8) << 20);
+    // SPDX-SnippetEnd
     if (pool.part_huge && common_state_thp_defrag_inline()) {
         common_state_fault_huge(beg, left, n);
     }

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 #include "llama-logits-bsum.h"
 #include "llama-lm-batch-cap.h"
@@ -8331,6 +8333,10 @@ private:
     std::vector<write_info> winfos;
 };
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // what llama_io_write_host writes, but only the bytes [beg, end) of it
 class llama_io_write_part : public llama_io_write_i {
 public:
@@ -8386,6 +8392,7 @@ private:
     std::vector<size_t> sizes;
     std::vector<size_t> data_offsets;
 };
+// SPDX-SnippetEnd
 
 class llama_io_read_host : public llama_io_read_i {
 public:

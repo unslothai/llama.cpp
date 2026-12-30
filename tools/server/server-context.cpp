@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "server-context.h"
 #include <atomic>
 #include <thread>
@@ -4506,6 +4508,10 @@ private:
         return true;
     }
 
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     // LLAMA_SERVER_IDLE_SAVE: nothing to do now, so do what the next request would wait for before its first token: save the chats of the slots and
     // get the memory for two checkpoints. New memory costs more than the copy into it
     void idle_save_step() {
@@ -4547,6 +4553,7 @@ private:
         slot.t_idle_saved = -1;
         idle_save_time    = -1;
     }
+    // SPDX-SnippetEnd
 
     // RAM for one more checkpoint. if the system runs short of it, the oldest cached prompts go first, then the oldest checkpoints of this slot
     // but the newest one. false: still no room, so there is no new checkpoint and a later rollback reads more of the prompt again
