@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "llama-context.h"
 
 #include "ggml.h"
@@ -7188,6 +7190,10 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     llama_kv_cache_restore_need = 0;
     size_t res = state_seq_set_data_once(seq_id, src, size, flags);
@@ -7235,6 +7241,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     }
     return res;
 }
+// SPDX-SnippetEnd
 
 size_t llama_context::state_set_data_once(const uint8_t * src, size_t size) {
     llama_io_read_host io(src, size);
@@ -7517,6 +7524,10 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     return io.n_bytes();
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 //
 // KV-tail lending (LLAMA_KV_LEND=<initial cells>)
 //
@@ -7668,6 +7679,7 @@ size_t llama_context::kv_lend_dev_compute() const {
 }
 
 // the free memory of the GPU, SIZE_MAX without one
+// SPDX-SnippetEnd
 size_t llama_context::kv_lend_dev_free() const {
     size_t res = SIZE_MAX;
     for (auto * b : backend_ptrs) {
@@ -7682,6 +7694,10 @@ size_t llama_context::kv_lend_dev_free() const {
     return res;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 uint32_t llama_context::kv_lend_extent() const {
     llama_kv_cache * kv = llama_kv_lend_attn(memory.get());
     return kv ? kv->lend_extent() : 0;
@@ -7718,8 +7734,13 @@ uint32_t llama_context::kv_lend_used() const {
 }
 
 static void llama_kv_lend_log_drop(ggml_log_level, const char *, void *) {}
+// SPDX-SnippetEnd
 
 bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
+    // SPDX-SnippetBegin
+    // Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+    // SPDX-License-Identifier: AGPL-3.0-only
+    // SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
     const char * env = getenv("LLAMA_KV_LEND");
     if (env == nullptr) {
         return false;
@@ -7774,6 +7795,7 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
 
     // the logical memory without allocation: its size, and later the compute buffers at the logical size
     std::unique_ptr<llama_memory_i> mem_log;
+    // SPDX-SnippetEnd
     if (why == nullptr) {
         llama_memory_params pm_log = params_mem;
         pm_log.no_alloc = true;
@@ -7844,6 +7866,10 @@ bool llama_context::kv_lend_init(const llama_memory_params & params_mem) {
     return true;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // device compute buffers of the usual graphs (pp and tg) with the memory mem, measured without allocating
 size_t llama_context::kv_lend_measure(llama_memory_i * mem) {
     const uint32_t n_seqs       = cparams.n_seq_max;
@@ -7868,6 +7894,7 @@ size_t llama_context::kv_lend_measure(llama_memory_i * mem) {
     }
     return res;
 }
+// SPDX-SnippetEnd
 
 void llama_context::kv_lend_measure_compute() {
     if (moe_cache && kv_lend.mem_log && sched) {
