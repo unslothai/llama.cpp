@@ -2379,9 +2379,8 @@ static void ggml_backend_sched_on_realloc(ggml_backend_sched_t sched, bool backe
     }
 }
 
-// GGML_ALLOC_PLANS_COPIES=1 (default off): the plans are also kept with several input copies (a model split by layers over several cards): each new plan
-// waits for all cards, which ends the overlap of the prompt steps. One plan serves all copies: they are leafs with memory of their own that is never
-// given away, and the one in use is also a node at a fixed place. Without it GGML_ALLOC_PLANS=1 does nothing for such a scheduler
+// GGML_ALLOC_PLANS_COPIES=1 (default off): keep the plans with several input copies too, where each new plan waits for all cards. One plan serves
+// all copies: they are leafs with memory of their own that is never given away, and the one in use is also a node at a fixed place
 static void ggml_backend_sched_keep_plans_of_copies(ggml_backend_sched_t sched) {
     if (sched->n_copies > 1) {
         const char * keep = getenv("GGML_ALLOC_PLANS_COPIES");

@@ -2442,10 +2442,8 @@ static void test_sched_share_buffers_stale_plan() {
     }
 }
 
-// a model split over two devices with four input copies: one plan serves the copies in turn, each copy keeps memory of its own, and steps of another
-// shape between prompt steps that grow do not cost a new plan
+// two devices, four input copies: one plan serves the copies in turn, and steps of another shape do not cost the growing prompt steps a new plan
 static void test_sched_keeps_plans_with_copies(bool keeps) {
-    // read when a scheduler is created
 #ifdef _WIN32
     _putenv_s("GGML_ALLOC_PLANS_COPIES", keeps ? "1" : "0");
 #else
@@ -2490,7 +2488,6 @@ static void test_sched_keeps_plans_with_copies(bool keeps) {
             GGML_ASSERT(t->buffer != nullptr && ggml_backend_buffer_get_type(t->buffer) == bufts[i >= n_nodes/2]);
             GGML_ASSERT((const char *) t->data + ggml_nbytes(t) <=
                 (const char *) ggml_backend_buffer_get_base(t->buffer) + ggml_backend_buffer_get_size(t->buffer));
-            // nothing may write over an input
             for (const ggml_tensor * s : { (const ggml_tensor *) graph->nodes[0]->src[0], (const ggml_tensor *) graph->nodes[0]->src[1], in }) {
                 GGML_ASSERT(t->buffer != s->buffer || (const char *) t->data + ggml_nbytes(t) <= (const char *) s->data ||
                     (const char *) s->data + ggml_nbytes(s) <= (const char *) t->data);
@@ -2515,7 +2512,7 @@ static void test_sched_keeps_plans_with_copies(bool keeps) {
     for (int64_t size : { 48, 64, 96, 128, 256 }) {
         step(24, 8, false);
         step(20, size - 8, false);
-        step(22, size - 8, false); // a third shape that grows
+        step(22, size - 8, false);
         step(20, size, false);
     }
     GGML_ASSERT(keeps ? n_plans <= 7 : n_plans >= 20);

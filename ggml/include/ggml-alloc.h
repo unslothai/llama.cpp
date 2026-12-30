@@ -82,7 +82,7 @@ GGML_API bool ggml_gallocr_reserve_n(
 // returns false if using multiple buffers and a re-allocation is needed (call ggml_gallocr_reserve_n first to set the node buffers)
 GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
 
-// GGML_ALLOC_PLANS=1 (default off; for a scheduler with several input copies GGML_ALLOC_PLANS_COPIES=1): the plans of the last graphs are kept. A step of a few tokens has another graph than a prompt step, or
+// GGML_ALLOC_PLANS=1 (default off; with several input copies GGML_ALLOC_PLANS_COPIES=1): the plans of the last graphs are kept. A step of a few tokens has another graph than a prompt step, or
 // needs more room for one tensor: with a single plan each such change plans the graph again (with a synchronization of the backends), and
 // after it each prompt step that sees more K/V cells once more. A kept plan is used again when the graph has the same operations on the
 // same tensors and fits; otherwise the new plan has the room of both. The buffers never grow for a kept plan.
