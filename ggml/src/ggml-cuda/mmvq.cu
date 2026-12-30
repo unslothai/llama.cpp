@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-launch.cuh"
@@ -1257,6 +1259,10 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_HIP_MMVQ_MULTI=1 (HIP builds only, off by default): products over one activation share one launch, as on CUDA
 bool ggml_hip_mmvq_multi_enabled() {
 #if defined(GGML_USE_HIP)
@@ -1583,6 +1589,7 @@ static bool mmvq_dense(
     }
 }
 #endif // defined(GGML_USE_HIP)
+// SPDX-SnippetEnd
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 static constexpr bool mmvq_dense_type(const ggml_type type) {

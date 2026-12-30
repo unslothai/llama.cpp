@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2594,6 +2596,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     return 0;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGML_HIP_MMVQ_MULTI=1: the outputs of the products that ggml_cuda_mmvq_multi packs into one launch are all written at the first
 // of them, so none may reuse memory of the nodes in between. No check of the column count: deps that change with the batch size
 // would force a graph reallocation on every switch between prompt and generation.
@@ -2693,6 +2699,7 @@ static void ggml_cuda_mmvq_multi_add_alloc_deps(ggml_cgraph * cgraph, ggml_backe
         }
     }
 }
+// SPDX-SnippetEnd
 
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
