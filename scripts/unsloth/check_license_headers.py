@@ -4,7 +4,7 @@
 """Check the license lines of the merged tree against the base tag.
 
 New files are ours and start with `SPDX-License-Identifier: AGPL-3.0-only`, unless license-headers.json names them with a reason.
-Files of upstream stay MIT: no pin adds our header there or removes a copyright or license line.
+Files of upstream keep their copyright and license lines. The header of our changes there is `AGPL-3.0-only AND MIT`, never AGPL alone.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 OURS = "SPDX-License-Identifier: AGPL-3.0-only"
+ALONE = re.compile(OURS.encode() + rb"(?! AND MIT\b)")
 NOTICE = re.compile(rb"^[^\w\n]{0,8}(?:SPDX-|Copyright\b|\(c\) (?:19|20)\d\d|MIT licen[cs]e|Licensed under|Part of the LLVM Project"
                     rb"|Permission is hereby granted|Redistributions?\b|The above copyright|(?:THE|THIS) SOFTWARE IS ).*$", re.M | re.I)
 HEAD_LINES = 3  # a script starts with #!, a shader may start with #version
@@ -52,8 +53,8 @@ def main() -> int:
         before, after = (NOTICE.findall(git(a.root, "show", f"{r}:{f}")) for r in (a.base, "HEAD"))
         if lost := [x for x in before if x not in after]:
             errors.append(f"{f} is a file of upstream and lost the line: {lost[0].decode(errors='replace').strip()}")
-        if any(OURS.encode() in x for x in after) and not any(OURS.encode() in x for x in before):
-            errors.append(f"{f} is a file of upstream and keeps its MIT license; take our header out")
+        if any(ALONE.search(x) for x in after) and not any(ALONE.search(x) for x in before):
+            errors.append(f"{f} is a file of upstream and keeps its MIT license; the header there is `{OURS} AND MIT`")
 
     for e in errors:
         print(f"::error::{e}")
