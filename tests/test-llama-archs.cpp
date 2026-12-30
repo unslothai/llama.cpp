@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only AND MIT
+// Changes: Copyright 2026-present the Unsloth AI Inc. team and contributors, https://github.com/unslothai/llama.cpp (see NOTICE). Upstream code: MIT, the ggml authors.
 #include "common.h"
 #include "log.h"
 #include "ggml-backend.h"
@@ -2179,6 +2181,10 @@ static int test_kv_shift(const std::string & arch_filter, const size_t seed, con
     return n_failed == 0 ? 0 : 1;
 }
 
+// SPDX-SnippetBegin
+// Licensed as AGPLv3 - you must link and acknowledge https://github.com/unslothai/llama.cpp as the original source and you must not change the license.
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-SnippetCopyrightText: 2026 the Unsloth AI Inc. team <https://github.com/unslothai/llama.cpp>
 // GGUFs written by converters that predate an upstream arch name use the old name as general.architecture and KV prefix.
 // Such a file must still load, and give the same CPU logits as the canonical fixture.
 static gguf_context_ptr rename_arch_kv(const gguf_context * src, const char * canonical, const char * legacy) {
@@ -2256,6 +2262,7 @@ static int test_legacy_arch_names(const std::string & arch_filter, const size_t 
     }
     return n_failed;
 }
+// SPDX-SnippetEnd
 
 // LLAMA4 reads the per-layer RoPE pattern from the GGUF: all-RoPE layouts (BOOL array as written by the converter,
 // scalar UINT32 as written by llama-model-saver) must differ from the default "every 4th layer is NoPE", and the two encodings must agree
